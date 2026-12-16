@@ -210,7 +210,7 @@ Open http://localhost:3000 and enter the passcode.
 ### First deploy
 
 1. In Vercel, choose **Add New… → Project** and import `shashankbl/ABHYASA`.
-2. Leave the build settings as Vercel detects them: framework **Next.js**, build command `next build`, install command `npm install`. No `vercel.json` is needed.
+2. Leave the build settings as they are. [`vercel.json`](vercel.json) pins the framework to **Next.js**, the build command to `next build` and the output to `.next`, and those win over whatever the dashboard shows.
 3. Before clicking **Deploy**, open **Environment Variables** on the same screen and add the passcode (next section). If you deploy first, the site works but nobody can sign in until you add it and redeploy.
 4. Click **Deploy**.
 
@@ -276,8 +276,15 @@ ABHYASA/
 │   └── highlight.ts                  # Shiki syntax highlighting
 ├── styles/prose.css                  # note typography, shared with downloads
 ├── proxy.ts                          # the passcode gate
-└── next.config.ts
+├── next.config.ts
+└── vercel.json                       # pins the Vercel framework preset to Next.js
 ```
+
+## Troubleshooting a Vercel build
+
+- **`No Output Directory named "public" found after the Build completed`:** Vercel built the app as a static site instead of a Next.js app. That happens when the project's Framework Preset is **Other**, typically because it was imported before the app existed on `main`. `vercel.json` now overrides it; to tidy the dashboard too, set **Settings → Build and Deployment → Framework Preset** to **Next.js** and turn off any **Output Directory** override.
+- **Signed out right after entering the passcode, or "no passcode set":** the environment variables are missing for that environment (Production or Preview), or were added after the deployment was built. Add them and redeploy.
+- **`npm warn Unknown env config "cache-dir"`** in the build log comes from Vercel's build machine, not this project, and is harmless.
 
 ## Known quirks
 
