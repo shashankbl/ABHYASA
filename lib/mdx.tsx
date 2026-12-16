@@ -1,0 +1,62 @@
+import "server-only";
+import { isValidElement, type ComponentProps, type ReactElement, type ReactNode } from "react";
+import { compileMDX } from "next-mdx-remote/rsc";
+import { MermaidDiagram } from "@/components/mermaid-diagram";
+import { P5Sketch } from "@/components/p5-sketch";
+import { rehypePlugins, remarkPlugins } from "./markdown-plugins";
+
+/**
+ * Renders a note on the site:
+ *
+ *   GitHub-flavoured Markdown + $math$ (KaTeX) + highlighted code (Shiki)
+ *   + ```mermaid and ```p5 fences, which become live client components.
+ *
+ * Downloads use the same plugins without React; see lib/export.ts.
+ */
+
+type CodeProps = { className?: string; children?: ReactNode };
+
+/** Pull ("mermaid", source) out of <pre><code class="language-mermaid">…</code></pre>. */
+function liveFence(children: ReactNode): { lang: "mermaid" | "p5"; source: string } | undefined {
+  if (!isValidElement(children)) return undefined;
+  const { className, children: text } = (children as ReactElement<CodeProps>).props;
+  const lang = className?.match(/language-(mermaid|p5)\b/)?.[1] as "mermaid" | "p5" | undefined;
+  if (!lang) return undefined;
+  const source = Array.isArray(text) ? text.join("") : String(text ?? "");
+  return { lang, source: source.replace(/\n$/, "") };
+}
+
+const components = {
+  pre(props: ComponentProps<"pre">) {
+    const fence = liveFence(props.children);
+    if (fence?.lang === "mermaid") return <MermaidDiagram chart={fence.source} />;
+    if (fence?.lang === "p5") return <P5Sketch code={fence.source} />;
+    return <pre {...props} />;
+  },
+  table(props: ComponentProps<"table">) {
+    return (
+      <div className="table-scroll">
+        <table {...props} />
+      </div>
+    );
+  },
+};
+
+export async function renderMarkdown(source: string, format: "mdx" | "md" = "mdx"): Promise<ReactElement> {
+  const { content } = await compileMDX({
+    source,
+    components,
+    options: {
+      parseFrontmatter: false,
+      // Notes are your own, so allow {expressions} in MDX. next-mdx-remote
+      // still blocks eval, Function, process and require on the server.
+      blockJS: false,
+      mdxOptions: {
+        format,
+        remarkPlugins,
+        rehypePlugins,
+      },
+    },
+  });
+  return content;
+}
