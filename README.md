@@ -205,9 +205,51 @@ Open http://localhost:3000 and enter the passcode.
 
 ## Deployment
 
-1. Import the repository into Vercel. It detects Next.js; no build settings are needed.
-2. Add the environment variables above for **Production** and **Preview**.
-3. Push to `main` and Vercel deploys. Other branches get their own preview URLs, behind the same passcode.
+`main` is the production branch: every push to it deploys the live site, and every other branch gets its own preview URL behind the same passcode.
+
+### First deploy
+
+1. In Vercel, choose **Add New… → Project** and import `shashankbl/ABHYASA`.
+2. Leave the build settings as Vercel detects them: framework **Next.js**, build command `next build`, install command `npm install`. No `vercel.json` is needed.
+3. Before clicking **Deploy**, open **Environment Variables** on the same screen and add the passcode (next section). If you deploy first, the site works but nobody can sign in until you add it and redeploy.
+4. Click **Deploy**.
+
+### Setting the passcode
+
+**In the dashboard:** Project → **Settings** → **Environment Variables** → add:
+
+| Key | Value | Environments |
+| --- | --- | --- |
+| `ABHYASA_PASSCODE` | the passcode you'll type to get in | Production, Preview |
+| `ABHYASA_COOKIE_SECRET` | output of `openssl rand -base64 32` | Production, Preview |
+
+Mark both as **Sensitive**, so their values can't be read back from the dashboard. You can use a different passcode for Preview than for Production.
+
+**Or with the Vercel CLI**, from the project folder (each command prompts for the value, so it stays out of your shell history):
+
+```bash
+npx vercel link
+```
+
+```bash
+npx vercel env add ABHYASA_PASSCODE production
+```
+
+```bash
+npx vercel env add ABHYASA_COOKIE_SECRET production
+```
+
+Repeat the last two with `preview` in place of `production`.
+
+**Then redeploy.** A change to an environment variable reaches only new deployments: **Deployments** → the latest production deployment → **⋯** → **Redeploy**, or push to `main`.
+
+### Changing the passcode
+
+Edit `ABHYASA_PASSCODE` in **Settings → Environment Variables** and redeploy. Because the cookie signature depends on the passcode, every open session is signed out and everyone needs the new passcode. To sign everyone out but keep the same passcode, change `ABHYASA_COOKIE_SECRET` instead.
+
+### Preview deployments
+
+Vercel's **Deployment Protection** asks for a Vercel login on preview URLs by default, in front of ABHYASA's own passcode. That's harmless; turn it off under **Settings → Deployment Protection** if you want previews to show only the passcode page.
 
 ---
 
