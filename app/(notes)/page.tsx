@@ -1,49 +1,60 @@
 import Link from "next/link";
+import { PageFrame } from "@/components/page-frame";
+import { roman, SideMenu } from "@/components/side-menu";
 import { listNotes, listSubjects } from "@/lib/content";
+
+function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
 
 export default function Home() {
   const subjects = listSubjects().map((subject) => {
     const notes = listNotes(subject.slug);
-    return {
-      ...subject,
-      docs: notes.filter((n) => n.kind === "doc").length,
-      notebooks: notes.filter((n) => n.kind === "notebook").length,
-    };
+    const docs = notes.filter((n) => n.kind === "doc").length;
+    return { ...subject, docs, notebooks: notes.length - docs };
   });
 
   return (
-    <>
-      <section className="intro">
-        <h1>Study notes</h1>
-        <p className="muted">
-          <em>Abhyāsa</em>, steady practice. Interactive documents and Jupyter notebooks, by subject.
+    <PageFrame crumbs={[{ label: "Subjects" }]} menu={<SideMenu />}>
+      <section className="with-margin">
+        <aside className="marginnote">
+          <span lang="sa">स तु दीर्घकालनैरन्तर्यसत्कारासेवितो दृढभूमिः</span>
+          <br />
+          <em>
+            Practice becomes firmly grounded when it is kept up for a long time, without a break, and with
+            care.
+          </em>{" "}
+          Yoga Sūtra 1.14
+        </aside>
+        <h1 className="page-title">Study notes</h1>
+        <p className="page-lede">
+          <em>Abhyāsa</em>, steady practice: interactive documents and Jupyter notebooks, gathered by subject.
         </p>
+
+        <h2 className="section-heading">Subjects</h2>
+        {subjects.length === 0 ? (
+          <p className="empty">
+            No subjects yet. Add a folder under <code>content/</code>, such as <code>content/physics/</code>,
+            and put a <code>.mdx</code> or <code>.ipynb</code> in it.
+          </p>
+        ) : (
+          <ol className="contents">
+            {subjects.map((subject, i) => (
+              <li key={subject.slug}>
+                <Link href={subject.href} className="contents-line">
+                  <span className="numeral">{roman(i + 1)}.</span>
+                  <span className="title">{subject.title}</span>
+                  <span className="leader" aria-hidden />
+                  <span className="detail">
+                    {plural(subject.docs, "document")}, {plural(subject.notebooks, "notebook")}
+                  </span>
+                </Link>
+                {subject.description && <p className="contents-description">{subject.description}</p>}
+              </li>
+            ))}
+          </ol>
+        )}
       </section>
-
-      {subjects.length === 0 ? (
-        <p className="empty">
-          No subjects yet. Add a folder under <code>content/</code>, such as{" "}
-          <code>content/machine-learning/</code>, and put a <code>.mdx</code> or <code>.ipynb</code> in it.
-        </p>
-      ) : (
-        <ul className="subject-grid">
-          {subjects.map((subject) => (
-            <li key={subject.slug}>
-              <Link href={subject.href} className="subject-card">
-                <h2>{subject.title}</h2>
-                {subject.description && <p>{subject.description}</p>}
-                <p className="subject-counts">
-                  {plural(subject.docs, "document")} · {plural(subject.notebooks, "notebook")}
-                </p>
-              </Link>
-            </li>
-          ))}
-        </ul>
-      )}
-    </>
+    </PageFrame>
   );
-}
-
-function plural(count: number, noun: string): string {
-  return `${count} ${noun}${count === 1 ? "" : "s"}`;
 }

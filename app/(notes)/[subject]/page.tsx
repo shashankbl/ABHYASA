@@ -1,7 +1,8 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { NoteMeta } from "@/components/note-meta";
+import { PageFrame } from "@/components/page-frame";
+import { SideMenu } from "@/components/side-menu";
 import { getSubject, humanize, listNotes, listSubjects, type NoteSummary } from "@/lib/content";
 
 export async function generateStaticParams() {
@@ -17,44 +18,49 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
   const subject = getSubject((await params).subject);
   if (!subject) notFound();
 
+  const notes = listNotes(subject.slug);
   // Group notes by their topic folder; notes at the subject's top level come first.
   const topics = new Map<string, NoteSummary[]>();
-  for (const note of listNotes(subject.slug)) {
-    const key = note.topic.join("/");
+  for (const note of notes) {
+    const key = note.topic.map(humanize).join(" › ");
     topics.set(key, [...(topics.get(key) ?? []), note]);
   }
+  const docs = notes.filter((n) => n.kind === "doc").length;
 
   return (
-    <>
-      <nav className="breadcrumbs" aria-label="Breadcrumb">
-        <Link href="/">Subjects</Link>
-      </nav>
-      <section className="intro">
-        <h1>{subject.title}</h1>
-        {subject.description && <p className="muted">{subject.description}</p>}
+    <PageFrame
+      crumbs={[{ label: "Subjects", href: "/" }, { label: subject.title }]}
+      menu={<SideMenu currentSubject={subject.slug} />}
+    >
+      <section className="with-margin">
+        <aside className="marginnote">
+          {docs} {docs === 1 ? "document" : "documents"} and {notes.length - docs}{" "}
+          {notes.length - docs === 1 ? "notebook" : "notebooks"}
+          {topics.size > 1 && `, in ${topics.size} topics`}.
+        </aside>
+        <h1 className="page-title">{subject.title}</h1>
+        {subject.description && <p className="page-lede">{subject.description}</p>}
+
+        {notes.length === 0 && <p className="empty">No notes in this subject yet.</p>}
+
+        {[...topics].map(([topic, list]) => (
+          <section key={topic}>
+            {topic && <h2 className="section-heading">{topic}</h2>}
+            <ul className="contents notes">
+              {list.map((note) => (
+                <li key={note.href}>
+                  <Link href={note.href} className="contents-line">
+                    <span className="title">{note.title}</span>
+                    <span className="leader" aria-hidden />
+                    <span className="detail">{note.kind === "doc" ? "document" : "notebook"}</span>
+                  </Link>
+                  {note.description && <p className="contents-description">{note.description}</p>}
+                </li>
+              ))}
+            </ul>
+          </section>
+        ))}
       </section>
-
-      {topics.size === 0 && <p className="empty">No notes in this subject yet.</p>}
-
-      {[...topics].map(([topic, notes]) => (
-        <section key={topic} className="topic">
-          {topic && <h2>{topic.split("/").map(humanize).join(" › ")}</h2>}
-          <ul className="note-list">
-            {notes.map((note) => (
-              <li key={note.href}>
-                <Link href={note.href} className="note-link">
-                  <span className={`kind-badge kind-${note.kind}`}>
-                    {note.kind === "doc" ? "Doc" : "Notebook"}
-                  </span>
-                  <span className="note-title">{note.title}</span>
-                </Link>
-                {note.description && <p className="note-description">{note.description}</p>}
-                <NoteMeta note={note} />
-              </li>
-            ))}
-          </ul>
-        </section>
-      ))}
-    </>
+    </PageFrame>
   );
 }

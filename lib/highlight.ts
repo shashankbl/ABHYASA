@@ -5,10 +5,11 @@ import { visit } from "unist-util-visit";
 
 /**
  * Syntax highlighting with Shiki, done once on the server at build time.
- * Both a light and a dark theme are emitted; CSS picks one (see globals.css).
+ * Solarized Light's warm palette sits well on the page's paper colour; the
+ * block background itself comes from styles/prose.css.
  */
 
-const THEMES = { light: "github-light", dark: "github-dark" } as const;
+const THEME = "solarized-light";
 
 const LANGUAGES = [
   "python",
@@ -59,7 +60,7 @@ const ALIASES: Record<string, string> = {
 let highlighter: Promise<Highlighter> | undefined;
 
 function getHighlighter(): Promise<Highlighter> {
-  highlighter ??= createHighlighter({ themes: Object.values(THEMES), langs: [...LANGUAGES] });
+  highlighter ??= createHighlighter({ themes: [THEME], langs: [...LANGUAGES] });
   return highlighter;
 }
 
@@ -74,8 +75,7 @@ export async function highlightToHtml(code: string, lang: string | undefined): P
   const shiki = await getHighlighter();
   return shiki.codeToHtml(code.replace(/\n$/, ""), {
     lang: resolveLanguage(lang, shiki.getLoadedLanguages()),
-    themes: THEMES,
-    defaultColor: false,
+    theme: THEME,
   });
 }
 
@@ -118,8 +118,7 @@ export function rehypeShiki() {
 
       const highlighted = shiki.codeToHast(textOf(code).replace(/\n$/, ""), {
         lang: resolveLanguage(lang, loaded),
-        themes: THEMES,
-        defaultColor: false,
+        theme: THEME,
       });
       const pre = highlighted.children[0];
       if (pre?.type === "element") parent.children[index] = pre;

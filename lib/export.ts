@@ -11,14 +11,21 @@ import { unified } from "unified";
 import { visit, SKIP } from "unist-util-visit";
 import type { DocNote, Subject } from "./content";
 import { rehypePlugins, remarkPlugins } from "./markdown-plugins";
+import { MERMAID_CONFIG } from "./mermaid-theme";
+import { DEFAULT_AUTHOR, SITE_TITLE } from "./site";
+import { noteHeadings, type Heading } from "./toc";
 
 /**
  * Turns one interactive document into a single .html file that can be hosted
  * anywhere (GitHub Pages, S3, any static server) or opened straight from disk.
  *
- * Inlined: the text, highlighted code, rendered math and the note styles.
- * From jsDelivr, pinned to the versions this site runs: Mermaid and p5.js
- * (only when the note uses them) and the KaTeX stylesheet (only with math).
+ * Inlined: the text, highlighted code, rendered math, sidenotes and the
+ * manuscript styles. From jsDelivr, pinned to the versions this site runs: the
+ * EB Garamond typeface, Mermaid and p5.js (only when the note uses them) and
+ * the KaTeX stylesheet (only with math).
+ *
+ * Laid out like the site: contents on the left, text in the centre, sidenotes
+ * in the right margin.
  *
  * Built with unified rather than React, using the same remark and rehype
  * plugins as the site. MDX extras come through like this:
@@ -30,6 +37,8 @@ import { rehypePlugins, remarkPlugins } from "./markdown-plugins";
 const MERMAID_VERSION = process.env.ABHYASA_MERMAID_VERSION;
 const P5_VERSION = process.env.ABHYASA_P5_VERSION;
 const KATEX_VERSION = process.env.ABHYASA_KATEX_VERSION;
+const GARAMOND_VERSION = process.env.ABHYASA_GARAMOND_VERSION;
+const TIRO_VERSION = process.env.ABHYASA_TIRO_VERSION;
 const CDN = "https://cdn.jsdelivr.net/npm";
 
 /* ----------------------------------------------------------------------- */
@@ -152,16 +161,21 @@ function escapeHtml(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
+function fontLinks(): string {
+  const garamond = ["400", "400-italic", "500", "600"].map(
+    (weight) => `${CDN}/@fontsource/eb-garamond@${GARAMOND_VERSION}/${weight}.css`,
+  );
+  const tiro = `${CDN}/@fontsource/tiro-devanagari-sanskrit@${TIRO_VERSION}/400.css`;
+  return [...garamond, tiro].map((href) => `<link rel="stylesheet" href="${href}">`).join("\n");
+}
+
 function liveScript(usesMermaid: boolean, usesP5: boolean): string {
   const parts: string[] = [];
   if (usesMermaid) {
     parts.push(`
 const { default: mermaid } = await import("${CDN}/mermaid@${MERMAID_VERSION}/dist/mermaid.esm.min.mjs");
-mermaid.initialize({
-  startOnLoad: false,
-  securityLevel: "strict",
-  theme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "default",
-});
+mermaid.initialize(${JSON.stringify(MERMAID_CONFIG)});
+await document.fonts.ready;
 await mermaid.run({ querySelector: "pre.mermaid", suppressErrors: true });`);
   }
   if (usesP5) {
@@ -182,48 +196,90 @@ for (const el of document.querySelectorAll(".p5-sketch")) {
   return parts.length ? `<script type="module">${parts.join("\n")}\n</script>\n` : "";
 }
 
+function contentsNav(headings: Heading[]): string {
+  if (headings.length === 0) return "";
+  const items = headings
+    .map((h) => `<li class="depth-${h.depth}"><a href="#${escapeHtml(h.id)}">${escapeHtml(h.text)}</a></li>`)
+    .join("\n");
+  return `<nav class="menu" aria-label="Contents">\n<p class="menu-heading">Contents</p>\n<ul>\n${items}\n</ul>\n</nav>`;
+}
+
+/** The parts of the site's frame a single document needs (see app/globals.css). */
 const PAGE_STYLES = `
-body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--font-sans); }
-main { max-width: 46rem; margin: 0 auto; padding: 3rem 1.25rem 5rem; }
-.note-header { margin-bottom: 2.5rem; padding-bottom: 1.5rem; border-bottom: 1px solid var(--border); }
-.note-header h1 { font-size: 2.2rem; line-height: 1.15; letter-spacing: -0.02em; margin: 0 0 .5rem; }
-.note-header p { margin: 0 0 .75rem; color: var(--muted); }
-.export-footer { margin-top: 4rem; color: var(--muted); font-size: .85rem; }
+* { box-sizing: border-box; }
+a { color: inherit; }
+body { margin: 0; background: var(--desk); color: var(--ink); font-family: var(--font-serif); }
+.masthead { text-align: center; padding-bottom: 1rem; margin-bottom: 2rem; border-bottom: 1px solid var(--rule);
+  font-variant: small-caps; letter-spacing: .3em; color: var(--ink-faded); }
+.columns { display: grid; grid-template-columns: minmax(10rem, 15rem) minmax(0, 1fr); gap: clamp(1.5rem, 3vw, 3.25rem); align-items: start; }
+.columns.single { grid-template-columns: minmax(0, 1fr); }
+.menu { position: sticky; top: 1.25rem; padding-right: .5rem; border-right: 1px solid var(--rule); font-size: .95rem; line-height: 1.4; }
+.menu-heading { margin: 0 0 .8rem; font-variant: small-caps; letter-spacing: .12em; color: var(--rubric); }
+.menu ul { list-style: none; margin: 0; padding: 0; }
+.menu li { margin: .3rem 0; }
+.menu .depth-3 { padding-left: .9rem; font-size: .9em; color: var(--ink-faded); }
+.menu a { text-decoration: none; }
+.menu a:hover { color: var(--rubric); }
+.export-footer { margin-top: 4rem; padding-top: 1rem; border-top: 1px solid var(--rule); color: var(--ink-faded); font-style: italic; font-size: .9rem; text-align: center; }
+@media (max-width: 60rem) {
+  .columns { grid-template-columns: minmax(0, 1fr); }
+  .menu { position: static; border-right: 0; border-bottom: 1px solid var(--rule); padding-bottom: .8rem; }
+}
 `;
 
 export async function exportDocument(note: DocNote, subject: Subject): Promise<string> {
-  const body = await renderBody(note.body, note.format);
+  const [body, headings] = await Promise.all([renderBody(note.body, note.format), noteHeadings(note)]);
   const usesMermaid = body.includes('class="mermaid"');
   const usesP5 = body.includes("p5-sketch");
   const usesMath = body.includes('class="katex');
   const styles = fs.readFileSync(path.join(process.cwd(), "styles", "prose.css"), "utf8");
 
   const title = escapeHtml(note.title);
+  const author = escapeHtml(note.author || DEFAULT_AUTHOR);
   const description = note.description ? escapeHtml(note.description) : undefined;
-  const meta = [subject.title, note.date, ...note.tags].filter(Boolean).map((v) => escapeHtml(String(v)));
+  const marginalia = [
+    `<p><span class="label">${escapeHtml(subject.title)}</span>${note.date ? `, <time datetime="${escapeHtml(note.date)}">${escapeHtml(note.date)}</time>` : ""}</p>`,
+    note.tags.length
+      ? `<p class="tags">${note.tags.map((t) => `<span class="tag">${escapeHtml(t)}</span>`).join("")}</p>`
+      : "",
+  ].join("");
+  const nav = contentsNav(headings);
 
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
 <title>${title}</title>
-${description ? `<meta name="description" content="${description}">\n` : ""}<meta name="generator" content="ABHYASA">
+<meta name="author" content="${author}">
+${description ? `<meta name="description" content="${description}">\n` : ""}<meta name="generator" content="${SITE_TITLE}">
+${fontLinks()}
 ${usesMath ? `<link rel="stylesheet" href="${CDN}/katex@${KATEX_VERSION}/dist/katex.min.css" crossorigin="anonymous">\n` : ""}<style>
 ${styles}
 ${PAGE_STYLES}
 </style>
 </head>
 <body>
-<main>
+<div class="leaf">
+<header class="masthead">${escapeHtml(subject.title)}</header>
+<div class="columns${nav ? "" : " single"}">
+${nav}
+<div class="margin-host">
+<article class="with-margin">
 <header class="note-header">
+<aside class="marginnote marginalia">${marginalia}</aside>
 <h1>${title}</h1>
-${description ? `<p>${description}</p>\n` : ""}${meta.length ? `<p class="note-meta">${meta.join(" · ")}</p>\n` : ""}</header>
-<article class="prose">
+<p class="byline">by <span class="author">${author}</span></p>
+${description ? `<p class="note-description">${description}</p>\n` : ""}</header>
+<div class="prose">
 ${body}
+</div>
+<footer class="export-footer">From the study notes of ${author}.</footer>
 </article>
-<footer class="export-footer">Exported from ABHYASA.</footer>
-</main>
+</div>
+</div>
+</div>
 ${liveScript(usesMermaid, usesP5)}</body>
 </html>
 `;

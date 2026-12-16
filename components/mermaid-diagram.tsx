@@ -1,10 +1,9 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
+import { MERMAID_CONFIG } from "@/lib/mermaid-theme";
 
-const darkQuery = "(prefers-color-scheme: dark)";
-
-/** A ```mermaid fence, drawn in the browser. Redraws when the colour scheme flips. */
+/** A ```mermaid fence, drawn in the browser. */
 export function MermaidDiagram({ chart }: { chart: string }) {
   const id = "mermaid-" + useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const ref = useRef<HTMLDivElement>(null);
@@ -12,16 +11,13 @@ export function MermaidDiagram({ chart }: { chart: string }) {
 
   useEffect(() => {
     let cancelled = false;
-    const media = window.matchMedia(darkQuery);
 
-    async function draw() {
+    (async () => {
       const { default: mermaid } = await import("mermaid");
-      mermaid.initialize({
-        startOnLoad: false,
-        securityLevel: "strict",
-        theme: media.matches ? "dark" : "default",
-      });
+      mermaid.initialize({ ...MERMAID_CONFIG });
       try {
+        // Measure labels in the real typeface, not a fallback.
+        await document.fonts.ready;
         const { svg, bindFunctions } = await mermaid.render(id, chart);
         if (cancelled || !ref.current) return;
         ref.current.innerHTML = svg;
@@ -30,13 +26,10 @@ export function MermaidDiagram({ chart }: { chart: string }) {
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err));
       }
-    }
+    })();
 
-    draw();
-    media.addEventListener("change", draw);
     return () => {
       cancelled = true;
-      media.removeEventListener("change", draw);
     };
   }, [chart, id]);
 

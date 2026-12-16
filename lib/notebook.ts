@@ -42,3 +42,17 @@ export function notebookLanguage(notebook: Notebook): string {
     notebook.metadata?.language_info?.name ?? notebook.metadata?.kernelspec?.language ?? "python"
   );
 }
+
+/**
+ * Jupyter treats `$$ … $$` as display math wherever it appears, even with text
+ * on the same line as the delimiters; remark-math wants `$$` on lines of their
+ * own. Put them there, leaving fenced code alone.
+ */
+export function jupyterDisplayMath(source: string): string {
+  return source
+    .split(/(^```[\s\S]*?^```)/m)
+    .map((part, i) =>
+      i % 2 === 1 ? part : part.replace(/\$\$([\s\S]+?)\$\$/g, (_, math: string) => `\n$$\n${math.trim()}\n$$\n`),
+    )
+    .join("");
+}

@@ -9,9 +9,11 @@ Shashank's study notes, kept as a small website and organized by subject. ABHYAS
 
 The site is a [Next.js](https://nextjs.org) 16 app hosted on **Vercel**. A **passcode** keeps it private, and that passcode lives in a Vercel environment variable, never in the code.
 
-| Interactive document | Notebook | Downloaded HTML (dark mode) |
+It reads like a **manuscript**: one sheet of warm paper 90% of the window wide, set in EB Garamond, with section headings in red ink, an illuminated first letter, and three columns. The contents are on the left, the text is in the centre, and sidenotes are written in the right margin beside the lines they belong to. An address bar across the top shows where you are.
+
+| Interactive document | Notebook | Downloaded HTML |
 | --- | --- | --- |
-| ![An interactive document with a Mermaid flowchart, math, a table and a p5 sketch](docs/screenshots/document.png) | ![A notebook page with highlighted code, a pandas table and a matplotlib figure](docs/screenshots/notebook.png) | ![The same document opened as a standalone HTML file in dark mode](docs/screenshots/download-standalone-dark.png) |
+| ![An interactive document: contents menu on the left, text with a Mermaid flowchart, math, a table and a p5 sketch in the centre, sidenotes in the right margin](docs/screenshots/document.jpg) | ![A notebook page with highlighted code, a pandas table and a matplotlib figure on paper](docs/screenshots/notebook.jpg) | ![The same document opened as a standalone HTML file](docs/screenshots/download-standalone.jpg) |
 
 ---
 
@@ -92,12 +94,13 @@ Create `content/<subject>/<topic>/<name>.mdx`. Frontmatter is optional; without 
 ````mdx
 ---
 title: Gradient descent
+author: Shashank Bangalore Lakshman # optional; this name is the default
 description: Finding the bottom of a valley by feel, one step at a time.
 date: 2026-12-16
 tags: [optimization, calculus]
 ---
 
-Inline math $\eta > 0$, display math:
+Gradient descent is old.[^cauchy] Inline math $\eta > 0$, display math:
 
 $$
 \theta_{t+1} = \theta_t - \eta \, \nabla L(\theta_t)
@@ -120,14 +123,19 @@ p.draw = () => {
 ```python
 theta = theta - lr * grad(theta)  # highlighted with Shiki
 ```
+
+[^cauchy]: Cauchy described it in 1847. This note appears in the right margin.
 ````
 
 | Feature | How to write it |
 | --- | --- |
-| Diagrams | A fenced block tagged `mermaid`. It follows light and dark mode. |
-| Sketches | A fenced block tagged `p5`, written as a function body using `p` and `width`. Errors are shown under the sketch. |
+| Sidenotes | Markdown footnotes: `text[^name]` and, anywhere in the file, `[^name]: the note`. Each one is numbered and written in the right margin beside its line; on a phone, tapping the number opens it under the line. Keep them to a paragraph or two of plain text. |
+| Author | `author:` in the frontmatter, shown under the title. Without it, the default in [`lib/site.ts`](lib/site.ts) is used. |
+| Diagrams | A fenced block tagged `mermaid`, drawn in ink on the paper. |
+| Sketches | A fenced block tagged `p5`, written as a function body using `p` and `width`. Errors are shown under the sketch. To match the page, paint the background `246, 238, 219` and draw in ink `43, 33, 24` and red `155, 45, 31`. |
 | Math | `$inline$` and `$$display$$` (display delimiters on their own lines), rendered by KaTeX. |
 | Code | Fenced blocks with a language (`python`, `ts`, `bash`, `sql`, `rust`, `cpp`, `verilog`, …). |
+| Sections | `##` headings become red small capitals, and with `###` they're listed under the note in the left menu. |
 | Tables, task lists, strikethrough | GitHub-flavoured Markdown. |
 | JSX and `{expressions}` | Allowed in `.mdx`. Use `.md` for plain Markdown, where `<` and `{` are just text. |
 
@@ -137,9 +145,9 @@ The sample note at [`content/machine-learning/optimization/gradient-descent.mdx`
 
 Each document page has a **Download HTML** button, served from `/download/<subject>/<note>`. The file:
 
-- contains the text, highlighted code, rendered math and the note styles, inlined;
-- loads Mermaid, p5.js and the KaTeX stylesheet from [jsDelivr](https://www.jsdelivr.com), pinned to the exact versions the site runs, and only the ones the note uses;
-- follows the reader's light or dark mode;
+- has the same manuscript layout: contents of the document on the left, text in the centre, sidenotes in the margin, author under the title;
+- contains the text, highlighted code, rendered math and the styles, inlined;
+- loads the EB Garamond typeface, Mermaid, p5.js and the KaTeX stylesheet from [jsDelivr](https://www.jsdelivr.com), pinned to the exact versions the site runs, and only the scripts the note uses;
 - works opened from disk, or uploaded as-is to GitHub Pages, S3, Netlify or any static host.
 
 In a download, plain HTML tags in MDX (`<details>`, `<div className="…">`) are kept, custom components keep only their children, and `{expressions}` and `import`/`export` lines are dropped.
@@ -149,16 +157,16 @@ In a download, plain HTML tags in MDX (`<details>`, `<div className="…">`) are
 Drop the `.ipynb` into a subject folder. **Save it with its outputs**: the site shows the notebook as it was saved and never runs it.
 
 - **Title:** taken from `metadata.abhyasa.title`, else `metadata.title`, else the first `# Heading` in the first Markdown cell, else the file name.
-- **Description, date, tags:** optional, under `metadata.abhyasa`:
+- **Author, description, date, tags:** optional, under `metadata.abhyasa`. Jupyter's own `metadata.authors` list also sets the author; without either, the default in [`lib/site.ts`](lib/site.ts) is used.
 
   ```json
   "metadata": {
-    "abhyasa": { "description": "…", "date": "2026-12-16", "tags": ["optimization", "numpy"] }
+    "abhyasa": { "author": "…", "description": "…", "date": "2026-12-16", "tags": ["optimization", "numpy"] }
   }
   ```
 
   In JupyterLab, edit these under **Property Inspector → Advanced Tools → Notebook metadata**.
-- **What's shown:** Markdown cells (with math, Mermaid fences and pasted image attachments), highlighted code with `[n]` prompts, stdout and stderr, tracebacks, PNG/JPEG/SVG images, HTML tables (such as pandas DataFrames), and Markdown or LaTeX outputs. Raw cells are skipped. Scripts inside HTML outputs don't run, so interactive widgets such as Plotly charts need a static image saved alongside them.
+- **What's shown:** Markdown cells (with math, sidenotes, Mermaid fences and pasted image attachments), highlighted code with `[n]` prompts, stdout and stderr, tracebacks, PNG/JPEG/SVG images, HTML tables (such as pandas DataFrames), and Markdown or LaTeX outputs. Raw cells are skipped. Scripts inside HTML outputs don't run, so interactive widgets such as Plotly charts need a static image saved alongside them.
 - **Download:** the button returns the original `.ipynb`.
 
 ---
@@ -265,16 +273,24 @@ ABHYASA/
 │   ├── download/[subject]/[...slug]/ # .html / .ipynb downloads
 │   ├── login/                        # passcode page
 │   └── api/{login,logout}/           # sets / clears the session cookie
-├── components/                       # Mermaid, p5 and notebook views
+├── components/
+│   ├── page-frame.tsx                # address bar + the three columns
+│   ├── side-menu.tsx                 # left column: subjects, notes, headings
+│   ├── notebook-view.tsx             # renders a saved .ipynb
+│   └── mermaid-diagram.tsx, p5-sketch.tsx, copy-link.tsx
 ├── content/                          # the notes, one folder per subject
 ├── lib/
+│   ├── site.ts                       # site title and default author
 │   ├── auth.ts                       # passcode check and signed cookies
 │   ├── content.ts                    # finds subjects and notes on disk
 │   ├── mdx.tsx                       # renders notes on the site
 │   ├── export.ts                     # builds standalone HTML downloads
 │   ├── markdown-plugins.ts           # shared remark/rehype plugins
-│   └── highlight.ts                  # Shiki syntax highlighting
-├── styles/prose.css                  # note typography, shared with downloads
+│   ├── sidenotes.ts                  # footnotes → margin sidenotes
+│   ├── toc.ts                        # section headings for the menu
+│   ├── highlight.ts                  # Shiki syntax highlighting
+│   └── mermaid-theme.ts              # Mermaid's ink-on-paper colours
+├── styles/prose.css                  # paper, ink, type, margin layout; shared with downloads
 ├── proxy.ts                          # the passcode gate
 ├── next.config.ts
 └── vercel.json                       # pins the Vercel framework preset to Next.js

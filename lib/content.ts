@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import type { Notebook } from "./notebook";
+import { DEFAULT_AUTHOR } from "./site";
 
 /**
  * Notes are organized by subject. Every top-level folder under content/ is a
@@ -49,6 +50,7 @@ export type NoteSummary = {
   /** Where the downloadable copy lives (.html for documents, .ipynb for notebooks). */
   downloadHref: string;
   title: string;
+  author: string;
   description?: string;
   date?: string;
   tags: string[];
@@ -100,6 +102,24 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+}
+
+function nameOf(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  const name = asRecord(value).name;
+  return typeof name === "string" ? name.trim() : "";
+}
+
+/**
+ * The first of `values` that names someone: a string, or a list of strings or
+ * {name} objects (Jupyter's `metadata.authors`). Falls back to DEFAULT_AUTHOR.
+ */
+function asAuthor(...values: unknown[]): string {
+  for (const value of values) {
+    const names = (Array.isArray(value) ? value : [value]).map(nameOf).filter(Boolean);
+    if (names.length) return names.join(", ");
+  }
+  return DEFAULT_AUTHOR;
 }
 
 /** Route params may arrive still percent-encoded ("my%20note"). */
@@ -207,6 +227,7 @@ function readNote(subject: string, file: string): Note {
       ...base,
       kind,
       title: title ?? firstHeading(joinSource(firstMarkdown?.source)) ?? fallbackTitle,
+      author: asAuthor(own.author, meta.authors),
       description: typeof own.description === "string" ? own.description : undefined,
       date: asDateString(own.date),
       tags: asTags(own.tags),
@@ -224,6 +245,7 @@ function readNote(subject: string, file: string): Note {
     kind: "doc",
     format: extension === ".md" ? "md" : "mdx",
     title,
+    author: asAuthor(data.author),
     description: typeof data.description === "string" ? data.description : undefined,
     date: asDateString(data.date),
     tags: asTags(data.tags),
@@ -232,8 +254,8 @@ function readNote(subject: string, file: string): Note {
 }
 
 function summarize(note: Note): NoteSummary {
-  const { kind, slug, subject, href, downloadHref, title, description, date, tags, topic } = note;
-  return { kind, slug, subject, href, downloadHref, title, description, date, tags, topic };
+  const { kind, slug, subject, href, downloadHref, title, author, description, date, tags, topic } = note;
+  return { kind, slug, subject, href, downloadHref, title, author, description, date, tags, topic };
 }
 
 /** Every note in a subject, ordered by topic folder, then title. */

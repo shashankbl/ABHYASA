@@ -1,0 +1,47 @@
+import "server-only";
+import type { Element, Root } from "hast";
+import { toString } from "hast-util-to-string";
+import remarkMdx from "remark-mdx";
+import remarkParse from "remark-parse";
+import remarkRehype from "remark-rehype";
+import { unified } from "unified";
+import { visit } from "unist-util-visit";
+import { joinSource, type Note } from "./content";
+import { headingPlugins, remarkPlugins } from "./markdown-plugins";
+import { rehypeSidenotes } from "./sidenotes";
+import { jupyterDisplayMath } from "./notebook";
+
+/**
+ * Section headings (## and ###) of a note, for the "On this page" list in the
+ * left menu. Ids come from the same plugins that render the page, so the
+ * links always land.
+ */
+
+export type Heading = { id: string; text: string; depth: 2 | 3 };
+
+async function headingsOf(source: string, format: "mdx" | "md"): Promise<Heading[]> {
+  const processor = unified()
+    .use(remarkParse)
+    .use(format === "mdx" ? [remarkMdx] : [])
+    .use(remarkPlugins)
+    .use(remarkRehype)
+    .use(headingPlugins)
+    // Footnotes become sidenotes on the page, so their "Footnotes" heading isn't a section.
+    .use(rehypeSidenotes);
+  const tree = (await processor.run(processor.parse(source))) as Root;
+
+  const headings: Heading[] = [];
+  visit(tree, "element", (node: Element) => {
+    if ((node.tagName === "h2" || node.tagName === "h3") && typeof node.properties?.id === "string") {
+      headings.push({ id: node.properties.id, text: toString(node).trim(), depth: node.tagName === "h2" ? 2 : 3 });
+    }
+  });
+  return headings;
+}
+
+export async function noteHeadings(note: Note): Promise<Heading[]> {
+  if (note.kind === "doc") return headingsOf(note.body, note.format);
+  const cells = note.notebook.cells.filter((cell) => cell.cell_type === "markdown");
+  const perCell = await Promise.all(cells.map((cell) => headingsOf(jupyterDisplayMath(joinSource(cell.source)), "md")));
+  return perCell.flat();
+}

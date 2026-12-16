@@ -1,0 +1,66 @@
+@AGENTS.md
+
+# ABHYASA
+
+Shashank's private study notes: a Next.js 16 app (App Router, Cache Components, TypeScript) on Vercel, behind a passcode. Notes are files in `content/`; there is no database and no CMS.
+
+## Commands
+
+- `npm run dev`: dev server on :3000. Needs `ABHYASA_PASSCODE` in `.env.local` (copy `.env.example`), or nobody can sign in.
+- `npm run build`: production build. It renders every note and every download, so it is the real test: a broken note, a duplicate URL or a Cache Components violation fails here.
+- `npm run lint`: ESLint 9 (flat config). Stay on 9: `eslint-config-next`'s plugins don't support 10.
+- There is no unit-test suite. Verify changes with build + lint, then look at the pages in a browser (`npm start` with `ABHYASA_PASSCODE` set; sign in at `/login`).
+
+## Next.js 16 specifics that bite
+
+Read `node_modules/next/dist/docs/` before using an API you remember from older versions.
+
+- Middleware is `proxy.ts` (Node runtime). It is the passcode gate for every route except `/login`, `/api/login`, `/api/logout`, `/_next/static`, `favicon.ico`, `robots.txt`.
+- `cacheComponents: true`: async work in a page must be in a `"use cache"` function with `cacheLife("max")` (see `NoteBody` and `getHeadings` in `app/(notes)/[subject]/[...slug]/page.tsx`). Arguments of a cached function are its cache key, so pass plain strings, never components or functions.
+- `generateStaticParams` must return at least one entry, so `content/` must always contain at least one note.
+- Route handlers can't import `react-dom/server` (the build refuses). That's why downloads are built with unified, not React.
+- `notFound()` on a streamed page answers with status 200 (the shell is already sent). Known and accepted.
+
+## Content model (`lib/content.ts`)
+
+- `content/<subject>/[<topic>/…]<note>.{mdx,md,ipynb}` → `/<subject>/<topic>/<note>`. Top-level folders are subjects; deeper folders are topics.
+- `_subject.yml` (title, description, order) is optional. Names starting with `.` or `_` are skipped. `api`, `login` and `download` are reserved subject names.
+- Docs: YAML frontmatter `title`, `author`, `description`, `date`, `tags`. Notebooks: `metadata.abhyasa.{title,author,description,date,tags}`, or Jupyter's `metadata.authors`. The default author is `DEFAULT_AUTHOR` in `lib/site.ts`.
+- A leading `# Title` that repeats the title is dropped from the body (the page header shows it).
+- Notebooks are rendered as saved and never executed.
+
+## Rendering: three pipelines, one plugin list
+
+`lib/markdown-plugins.ts` is the single list of remark/rehype plugins: GFM, math → KaTeX, heading ids (rehype-slug), footnotes → sidenotes (`lib/sidenotes.ts`), Shiki (`lib/highlight.ts`). It is used by:
+
+1. `lib/mdx.tsx`: the site, via next-mdx-remote. ```` ```mermaid ```` and ```` ```p5 ```` fences become the client components in `components/`.
+2. `lib/export.ts`: `/download/<subject>/<note>` builds one self-contained HTML file with unified + rehype-stringify. Fences become plain markup plus a module script that loads Mermaid/p5 from jsDelivr. MDX JSX is flattened to HTML, and expressions are dropped.
+3. `lib/toc.ts`: the section headings listed in the left menu. It must produce the same ids as the page, so it uses the same plugins.
+
+When you change how Markdown renders, change it in the shared list (or in all three places) and check the site page, a download and the menu links.
+
+CDN versions in downloads (Mermaid, p5, KaTeX, @fontsource fonts) are read from `node_modules` in `next.config.ts` and exposed as `ABHYASA_*_VERSION`, so they always match what the site bundles. Adding a CDN dependency means adding it there too.
+
+## Design: the manuscript
+
+- Light only, by design: no dark mode and no `prefers-color-scheme`. Paper/ink colours are CSS variables at the top of `styles/prose.css`; `lib/mermaid-theme.ts` mirrors them for diagrams (keep them in step).
+- `styles/prose.css` is inlined into downloads, so keep it self-contained (no imports, no site navigation). Site-only chrome lives in `app/globals.css`.
+- Layout: `.leaf` (the sheet, 90% of the window) → `PageFrame` (address bar + columns) → left `SideMenu` + `.margin-host` (a size container). Inside it, children of `.with-margin` stop short of a right-hand margin, where `.sidenote` and `.marginnote` float. Below a 42rem container width, notes fold into the text (tap to open); below 60rem of window width, the menu folds behind a "Contents" toggle. Both use CSS only (checkbox toggles), no JS.
+- The sidenote counter is reset on `.with-margin`, not `.margin-host`: a size container has style containment, which hides its own counters from its children.
+- Typefaces: EB Garamond (text), Tiro Devanagari Sanskrit (Devanagari), from `@fontsource/*` imported in `app/layout.tsx`. Code uses the system monospace font with Shiki's `solarized-light` theme.
+
+## Auth (`lib/auth.ts`, `proxy.ts`, `app/api/*`)
+
+- The cookie is `v1.<expiry>.<HMAC-SHA256>`, lasts 30 days, and is keyed on `ABHYASA_COOKIE_SECRET` + `ABHYASA_PASSCODE`, so changing either signs everyone out. Without `ABHYASA_PASSCODE` it fails closed.
+- Never log, render or bundle the passcode or secret; only server code reads `process.env.ABHYASA_*`. Keep `safeNextPath` for any redirect target taken from user input.
+
+## Deployment
+
+- Vercel deploys `main` to production. `vercel.json` pins the framework to Next.js (the project was once misdetected as a static site and failed with "No Output Directory named public").
+- Environment variables are set in Vercel (Production + Preview) and only take effect after a redeploy.
+
+## Known noise (not bugs)
+
+- p5 requests optional translation files (`en-US.json`, `…/translations/…/extracted.json`) and logs 404s; sketches work.
+- Vercel's build log shows `npm warn Unknown env config "cache-dir"`; that comes from Vercel.
+- A stopped `next start` keeps running as a process named `next-server`; stop it by its pid before restarting on the same port.

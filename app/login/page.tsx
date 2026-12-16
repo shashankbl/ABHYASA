@@ -7,8 +7,8 @@ export const metadata: Metadata = { title: "Enter passcode" };
 export default function LoginPage() {
   return (
     <main className="login">
-      <div className="login-card">
-        <p className="login-mark" aria-hidden>
+      <div className="leaf login-card">
+        <p className="login-mark" lang="sa" aria-hidden>
           अभ्यास
         </p>
         <h1>ABHYASA</h1>

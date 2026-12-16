@@ -3,6 +3,7 @@ import { joinSource, LEADING_HEADING } from "@/lib/content";
 import { highlightToHtml } from "@/lib/highlight";
 import { renderMarkdown } from "@/lib/mdx";
 import {
+  jupyterDisplayMath,
   notebookLanguage,
   type Cell,
   type CodeCell,
@@ -45,20 +46,6 @@ function inlineAttachments(cell: MarkdownCell, source: string): string {
     const mime = bundle && Object.keys(bundle).find((key) => key.startsWith("image/"));
     return mime ? `data:${mime};base64,${text(bundle[mime]).replace(/\s/g, "")}` : match;
   });
-}
-
-/**
- * Jupyter treats `$$ … $$` as display math wherever it appears, even with text
- * on the same line as the delimiters; remark-math wants `$$` on lines of their
- * own. Put them there, leaving fenced code alone.
- */
-function jupyterDisplayMath(source: string): string {
-  return source
-    .split(/(^```[\s\S]*?^```)/m)
-    .map((part, i) =>
-      i % 2 === 1 ? part : part.replace(/\$\$([\s\S]+?)\$\$/g, (_, math: string) => `\n$$\n${math.trim()}\n$$\n`),
-    )
-    .join("");
 }
 
 async function MarkdownCellView({ cell, dropHeading }: { cell: MarkdownCell; dropHeading?: string }) {
