@@ -47,6 +47,23 @@ export type Subject = {
   title: string;
   description?: string;
   order: number;
+  /** The collection it sits in, if any (see Group). */
+  group?: { slug: string; title: string; href: string };
+};
+
+/**
+ * A collection of subjects (a "super-note"), such as Mathematics for ML: a
+ * top-level folder with a `_group.yml` (title, description, subjects for
+ * their order). Each folder inside it is a subject. Subjects keep their own
+ * short address (/linear-algebra); the collection's page is /<group>.
+ */
+export type Group = {
+  slug: string;
+  href: string;
+  title: string;
+  description?: string;
+  /** Its subjects' slugs, in order. */
+  subjects: string[];
 };
 
 /** The last URL segment of a section's notebook: /subject/chapter/section/notebook. */
@@ -60,6 +77,8 @@ export type NoteSummary = {
   variant?: string;
   /** The file, relative to its subject folder. */
   file: string;
+  /** The file's path in the repository, e.g. content/mathematics-for-ml/calculus/limits/epsilon.mdx. */
+  repoPath: string;
   subject: string;
   /** The section's page, which shows its document (or, without one, its notebook). */
   sectionHref: string;
@@ -193,23 +212,146 @@ function urlPath(parts: string[]): string {
 /* Subjects                                                                 */
 /* ----------------------------------------------------------------------- */
 
-function subjectDirs(): string[] {
-  if (!fs.existsSync(CONTENT_ROOT)) return [];
+type Layout = {
+  /** Subject slug → its folder, relative to content/ ("calculus" or "mathematics-for-ml/calculus"). */
+  subjects: Map<string, string>;
+  /** Group slug → its subjects' slugs, in folder order. */
+  groups: Map<string, string[]>;
+  /** Subject slug → the group it's in. */
+  groupOf: Map<string, string>;
+};
+
+function isReserved(name: string, where: string): boolean {
+  if (!RESERVED_SUBJECTS.has(name.toLowerCase())) return false;
+  console.warn(`[abhyasa] ${where} is skipped: "${name}" is a reserved path.`);
+  return true;
+}
+
+function folders(dir: string): string[] {
   return fs
-    .readdirSync(CONTENT_ROOT, { withFileTypes: true })
+    .readdirSync(dir, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && !isHidden(entry.name))
     .map((entry) => entry.name)
-    .filter((name) => {
-      if (!RESERVED_SUBJECTS.has(name.toLowerCase())) return true;
-      console.warn(`[abhyasa] content/${name}/ is skipped: "${name}" is a reserved path.`);
-      return false;
-    });
+    .sort();
+}
+
+/**
+ * Where every subject and group is. Top-level folders are subjects, except
+ * those with a _group.yml, whose own folders are the subjects. Every subject
+ * and group needs a different name, since each gets an address /<name>.
+ */
+function layout(): Layout {
+  const result: Layout = { subjects: new Map(), groups: new Map(), groupOf: new Map() };
+  if (!fs.existsSync(CONTENT_ROOT)) return result;
+  const claim = (name: string, where: string) => {
+    if (result.subjects.has(name) || result.groups.has(name)) {
+      throw new Error(`Two folders under content/ are both called "${name}" (${where}). Each subject and group needs its own name.`);
+    }
+  };
+  for (const name of folders(CONTENT_ROOT)) {
+    if (isReserved(name, `content/${name}/`)) continue;
+    if (fs.existsSync(path.join(CONTENT_ROOT, name, "_group.yml"))) {
+      claim(name, `content/${name}/`);
+      const members: string[] = [];
+      result.groups.set(name, members);
+      for (const inner of folders(path.join(CONTENT_ROOT, name))) {
+        if (isReserved(inner, `content/${name}/${inner}/`)) continue;
+        claim(inner, `content/${name}/${inner}/`);
+        result.subjects.set(inner, `${name}/${inner}`);
+        result.groupOf.set(inner, name);
+        members.push(inner);
+      }
+    } else {
+      claim(name, `content/${name}/`);
+      result.subjects.set(name, name);
+    }
+  }
+  return result;
+}
+
+function subjectDirs(): string[] {
+  return [...layout().subjects.keys()];
+}
+
+/** The folder a subject's notes live in. */
+export function subjectRoot(slug: string): string {
+  const dir = layout().subjects.get(slug);
+  if (!dir) throw new Error(`No subject "${slug}" under content/.`);
+  return path.join(CONTENT_ROOT, dir);
+}
+
+/** A subject's folder as a repository path: content/calculus or content/mathematics-for-ml/calculus. */
+export function subjectRepoPath(slug: string): string {
+  return `content/${layout().subjects.get(slug) ?? slug}`;
+}
+
+/**
+ * The site address of a file given by its repository path, or of the
+ * subject page for a chapter's introduction:
+ *   content/[group/]subject/chapter/section.mdx → /subject/chapter/section
+ *   content/[group/]subject/chapter/_intro.mdx  → /subject#chapter-chapter
+ */
+export function hrefForRepoPath(repoPath: string): string {
+  let parts = repoPath.replace(/^content\//, "").replace(/\.(mdx|md)$/, "").split("/");
+  if (layout().groups.has(parts[0])) parts = parts.slice(1);
+  if (parts[parts.length - 1] === CHAPTER_INTRO && parts.length === 3) return `${urlPath([parts[0]])}#${chapterAnchor(parts[1])}`;
+  return urlPath(parts);
+}
+
+function readMeta(file: string): Record<string, unknown> {
+  return fs.existsSync(file) ? asRecord(parseYaml(fs.readFileSync(file, "utf8"))) : {};
+}
+
+function readGroup(name: string): Group {
+  const meta = readMeta(path.join(CONTENT_ROOT, name, "_group.yml"));
+  const members = layout().groups.get(name) ?? [];
+  // `subjects:` in _group.yml sets their order; others follow, by title.
+  const listed = (Array.isArray(meta.subjects) ? meta.subjects.map(String) : []).filter((slug) => members.includes(slug));
+  const rest = members
+    .filter((slug) => !listed.includes(slug))
+    .map((slug) => ({ slug, title: readSubject(slug).title }))
+    .sort((a, b) => a.title.localeCompare(b.title))
+    .map(({ slug }) => slug);
+  return {
+    slug: name,
+    href: urlPath([name]),
+    title: typeof meta.title === "string" ? meta.title : humanize(name),
+    description: typeof meta.description === "string" ? meta.description : undefined,
+    subjects: [...listed, ...rest],
+  };
+}
+
+export function getGroup(slug: string): Group | undefined {
+  const name = decode(slug);
+  return layout().groups.has(name) ? readGroup(name) : undefined;
+}
+
+export function listGroups(): Group[] {
+  return [...layout().groups.keys()].map(readGroup);
+}
+
+/**
+ * What the Notes page shows: every group, and every subject that isn't in
+ * one. (Subjects in a group are on the group's page.)
+ */
+export function listShelf(): ({ kind: "group"; group: Group } | { kind: "subject"; subject: Subject })[] {
+  const { groups, groupOf } = layout();
+  return [
+    ...[...groups.keys()].map((slug) => ({ kind: "group" as const, group: readGroup(slug) })),
+    ...listSubjects()
+      .filter((subject) => !groupOf.has(subject.slug))
+      .map((subject) => ({ kind: "subject" as const, subject })),
+  ];
 }
 
 function readSubject(name: string): Subject {
-  const file = path.join(CONTENT_ROOT, name, "_subject.yml");
-  const meta = fs.existsSync(file) ? asRecord(parseYaml(fs.readFileSync(file, "utf8"))) : {};
+  const meta = readMeta(path.join(subjectRoot(name), "_subject.yml"));
+  const groupSlug = layout().groupOf.get(name);
+  const groupMeta = groupSlug ? readMeta(path.join(CONTENT_ROOT, groupSlug, "_group.yml")) : {};
   return {
+    group: groupSlug
+      ? { slug: groupSlug, href: urlPath([groupSlug]), title: typeof groupMeta.title === "string" ? groupMeta.title : humanize(groupSlug) }
+      : undefined,
     slug: name,
     href: urlPath([name]),
     title: typeof meta.title === "string" ? meta.title : humanize(name),
@@ -235,7 +377,9 @@ export type Stage = { title: string; description?: string; subjects: string[]; s
 export function listStudyPath(): Stage[] {
   const file = path.join(CONTENT_ROOT, "_path.yml");
   if (!fs.existsSync(file)) return [];
-  const known = new Set(subjectDirs());
+  // Stages list what the Notes page shows: groups, and subjects outside a group.
+  const { groups, groupOf } = layout();
+  const known = new Set([...groups.keys(), ...subjectDirs().filter((slug) => !groupOf.has(slug))]);
   const placed = new Set<string>();
   const stages = asRecord(parseYaml(fs.readFileSync(file, "utf8"))).stages;
   if (!Array.isArray(stages)) return [];
@@ -244,7 +388,7 @@ export function listStudyPath(): Stage[] {
     const stage = asRecord(value);
     const subjects = (Array.isArray(stage.subjects) ? stage.subjects : []).map(String).filter((name) => {
       if (!known.has(name)) {
-        console.warn(`[abhyasa] content/_path.yml: stage ${i + 1} names "${name}", which isn't a subject folder.`);
+        console.warn(`[abhyasa] content/_path.yml: stage ${i + 1} names "${name}", which isn't a subject or group on the Notes page.`);
         return false;
       }
       if (placed.has(name)) {
@@ -292,7 +436,7 @@ export function joinSource(source: string | string[] | undefined): string {
 }
 
 function readNote(subject: string, file: string): Note {
-  const relative = path.relative(path.join(CONTENT_ROOT, subject), file);
+  const relative = path.relative(subjectRoot(subject), file);
   const extension = path.extname(relative);
   const parts = relative.slice(0, -extension.length).split(path.sep);
   const kind = EXTENSIONS[extension];
@@ -304,18 +448,19 @@ function readNote(subject: string, file: string): Note {
     variant = name.slice(dot + 1);
     name = name.slice(0, dot);
     if (!isSafeSegment(variant)) {
-      throw new Error(`content/${subject}/${relative}: "${variant}" can't be a notebook's name. Rename the file.`);
+      throw new Error(`${subjectRepoPath(subject)}/${relative}: "${variant}" can't be a notebook's name. Rename the file.`);
     }
   }
   const slug = [...parts.slice(0, -1), name];
   if (slug.includes(NOTEBOOK_SEGMENT)) {
-    throw new Error(`content/${subject}/${relative}: "${NOTEBOOK_SEGMENT}" can't be a note's or folder's name, it's the notebook URL. Rename it.`);
+    throw new Error(`${subjectRepoPath(subject)}/${relative}: "${NOTEBOOK_SEGMENT}" can't be a note's or folder's name, it's the notebook URL. Rename it.`);
   }
   const suffix = kind === "notebook" ? [NOTEBOOK_SEGMENT, ...(variant ? [variant] : [])] : [];
   const base = {
     slug,
     variant,
     file: relative,
+    repoPath: `${subjectRepoPath(subject)}/${relative.split(path.sep).join("/")}`,
     subject,
     sectionHref: urlPath([subject, ...slug]),
     href: urlPath([subject, ...slug, ...suffix]),
@@ -364,9 +509,9 @@ function readNote(subject: string, file: string): Note {
 }
 
 function summarize(note: Note): NoteSummary {
-  const { kind, slug, variant, file, subject, sectionHref, href, downloadHref, title, author, description, date, tags, order, topic } =
+  const { kind, slug, variant, file, repoPath, subject, sectionHref, href, downloadHref, title, author, description, date, tags, order, topic } =
     note;
-  return { kind, slug, variant, file, subject, sectionHref, href, downloadHref, title, author, description, date, tags, order, topic };
+  return { kind, slug, variant, file, repoPath, subject, sectionHref, href, downloadHref, title, author, description, date, tags, order, topic };
 }
 
 const LAST = Number.MAX_SAFE_INTEGER;
@@ -377,7 +522,7 @@ function byOrderThenTitle(a: { order?: number; title?: string }, b: { order?: nu
 
 /** Every note in a subject, ordered by topic folder, then order, then title. */
 export function listNotes(subject: string): NoteSummary[] {
-  const notes = walk(path.join(CONTENT_ROOT, subject)).map((file) =>
+  const notes = walk(subjectRoot(subject)).map((file) =>
     summarize(readNote(subject, file)),
   );
 
@@ -400,7 +545,7 @@ export function listNotes(subject: string): NoteSummary[] {
 /** A chapter's own text, not a section: `_intro.mdx` (or `.md`) in its folder. */
 export const CHAPTER_INTRO = "_intro";
 
-export type ChapterIntro = { body: string; format: "mdx" | "md"; file: string };
+export type ChapterIntro = { body: string; format: "mdx" | "md"; file: string; repoPath: string };
 
 /**
  * The introduction of chapter `chapter` in `subject`, if it has one. Its
@@ -410,16 +555,17 @@ export function readChapterIntro(subject: string, chapter: string): ChapterIntro
   const name = decode(chapter);
   if (!subjectDirs().includes(subject) || !isSafeSegment(name)) return undefined;
   for (const format of ["mdx", "md"] as const) {
-    const file = path.join(CONTENT_ROOT, subject, name, `${CHAPTER_INTRO}.${format}`);
+    const file = path.join(subjectRoot(subject), name, `${CHAPTER_INTRO}.${format}`);
     if (fs.existsSync(file)) {
-      return { body: splitFrontmatter(fs.readFileSync(file, "utf8")).body, format, file: `${name}/${CHAPTER_INTRO}.${format}` };
+      const relative = `${name}/${CHAPTER_INTRO}.${format}`;
+      return { body: splitFrontmatter(fs.readFileSync(file, "utf8")).body, format, file: relative, repoPath: `${subjectRepoPath(subject)}/${relative}` };
     }
   }
   return undefined;
 }
 
 function readChapter(subject: string, name: string): { title: string; order?: number } {
-  const file = path.join(CONTENT_ROOT, subject, name, "_chapter.yml");
+  const file = path.join(subjectRoot(subject), name, "_chapter.yml");
   const meta = fs.existsSync(file) ? asRecord(parseYaml(fs.readFileSync(file, "utf8"))) : {};
   return { title: typeof meta.title === "string" ? meta.title : humanize(name), order: asOrder(meta.order) };
 }
@@ -433,7 +579,7 @@ function readChapter(subject: string, name: string): { title: string; order?: nu
 export function listChapters(subject: string): Chapter[] {
   const chapters = new Map<string, Chapter>();
   // Every chapter folder counts, even one with only a _chapter.yml so far.
-  for (const entry of fs.readdirSync(path.join(CONTENT_ROOT, subject), { withFileTypes: true })) {
+  for (const entry of fs.readdirSync(subjectRoot(subject), { withFileTypes: true })) {
     if (!entry.isDirectory() || isHidden(entry.name)) continue;
     const meta = readChapter(subject, entry.name);
     chapters.set(entry.name, { slug: entry.name, title: meta.title, anchor: chapterAnchor(entry.name), order: meta.order ?? LAST, sections: [] });
@@ -504,7 +650,7 @@ export function getNote(subject: string, slug: string[]): Note | undefined {
   const summary = onNotebook
     ? section.notebooks.find((notebook) => notebook.variant === parts[at + 1])
     : (section.doc ?? section.notebooks[0]);
-  return summary ? readNote(subjectName, path.join(CONTENT_ROOT, subjectName, summary.file)) : undefined;
+  return summary ? readNote(subjectName, path.join(subjectRoot(subjectName), summary.file)) : undefined;
 }
 
 /** The URL path of a note under its subject, e.g. ["optimization", "gradient-descent", "notebook"]. */

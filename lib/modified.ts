@@ -1,7 +1,7 @@
 import "server-only";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
-import { CONTENT_ROOT, listNotes } from "./content";
+import { CONTENT_ROOT, getGroup, listNotes, subjectRoot } from "./content";
 
 /**
  * When a subject folder was last modified, worked out at build time: an ISO
@@ -62,5 +62,19 @@ function fromNotes(subject: string): string | undefined {
 }
 
 export function subjectModified(subject: string): string | undefined {
-  return fromGit(path.join(CONTENT_ROOT, subject)) ?? fromNotes(subject);
+  return fromGit(subjectRoot(subject)) ?? fromNotes(subject);
+}
+
+/** A group's date: its folder's last commit, else the newest date among its subjects. */
+export function groupModified(slug: string): string | undefined {
+  const group = getGroup(slug);
+  if (!group) return undefined;
+  return (
+    fromGit(path.join(CONTENT_ROOT, slug)) ??
+    group.subjects
+      .map(fromNotes)
+      .filter((date): date is string => Boolean(date))
+      .sort()
+      .at(-1)
+  );
 }

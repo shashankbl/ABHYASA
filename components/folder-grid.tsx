@@ -4,7 +4,14 @@ import Link from "next/link";
 import { useSyncExternalStore } from "react";
 
 /** `modified` is an ISO timestamp or a YYYY-MM-DD date (see lib/modified.ts). */
-export type Folder = { slug: string; href: string; title: string; modified?: string };
+export type Folder = {
+  slug: string;
+  href: string;
+  title: string;
+  modified?: string;
+  /** For a collection of subjects (a group): how many it holds. */
+  subjects?: number;
+};
 
 /** A stage of the study path: its subjects can be studied side by side. */
 export type PathStage = { title: string; description?: string; subjects: string[]; step: boolean };
@@ -62,12 +69,32 @@ function FolderIcon() {
   );
 }
 
+/** A collection: two folders stacked, in the accent colour. */
+function CollectionIcon() {
+  return (
+    <svg className="dir-icon" viewBox="0 0 64 52" aria-hidden focusable="false">
+      <path className="dir-icon-back" d="M10 5a4 4 0 0 1 4-4h12l5 5h25a4 4 0 0 1 4 4v3" />
+      <path
+        className="dir-icon-body"
+        d="M4 13a4 4 0 0 1 4-4h15l6 6h27a4 4 0 0 1 4 4v25a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4Z"
+      />
+      <path className="dir-icon-flap" d="M4 22h56" />
+    </svg>
+  );
+}
+
 function Tile({ folder }: { folder: Folder }) {
+  const group = folder.subjects !== undefined;
   return (
     <li>
-      <Link href={folder.href} className="dir-tile">
-        <FolderIcon />
+      <Link href={folder.href} className={group ? "dir-tile dir-tile-group" : "dir-tile"}>
+        {group ? <CollectionIcon /> : <FolderIcon />}
         <span className="dir-tile-name">{folder.title}</span>
+        {group && (
+          <span className="dir-tile-count">
+            {folder.subjects} {folder.subjects === 1 ? "subject" : "subjects"}
+          </span>
+        )}
         <span className="dir-tile-date">
           {folder.modified ? (
             <>
@@ -150,5 +177,16 @@ export function FolderGrid({ folders, stages }: { folders: Folder[]; stages: Pat
         </ul>
       )}
     </>
+  );
+}
+
+/** A plain grid of folders, in the order given (a collection's page). */
+export function DirGrid({ folders }: { folders: Folder[] }) {
+  return (
+    <ul className="dir-grid">
+      {folders.map((folder) => (
+        <Tile key={folder.slug} folder={folder} />
+      ))}
+    </ul>
   );
 }

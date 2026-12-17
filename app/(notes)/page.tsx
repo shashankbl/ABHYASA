@@ -1,10 +1,15 @@
 import { FolderGrid } from "@/components/folder-grid";
 import { PageFrame } from "@/components/page-frame";
-import { listStudyPath, listSubjects } from "@/lib/content";
-import { subjectModified } from "@/lib/modified";
+import { listShelf, listStudyPath } from "@/lib/content";
+import { groupModified, subjectModified } from "@/lib/modified";
 
 export default function Home() {
-  const folders = listSubjects().map(({ slug, href, title }) => ({ slug, href, title, modified: subjectModified(slug) }));
+  // Collections and the subjects outside them; a collection's subjects are on its own page.
+  const folders = listShelf().map((item) =>
+    item.kind === "group"
+      ? { slug: item.group.slug, href: item.group.href, title: item.group.title, modified: groupModified(item.group.slug), subjects: item.group.subjects.length }
+      : { slug: item.subject.slug, href: item.subject.href, title: item.subject.title, modified: subjectModified(item.subject.slug) },
+  );
 
   // No contents menu here: the folders are the contents.
   return (

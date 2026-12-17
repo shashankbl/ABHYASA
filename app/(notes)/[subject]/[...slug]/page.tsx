@@ -1,4 +1,3 @@
-import path from "node:path";
 import Link from "next/link";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
@@ -43,6 +42,7 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
   const viewingNotebookPage = slug.length > section.slug.length;
   const crumbs = [
     { label: "Notes", href: "/" },
+    ...(subjectInfo.group ? [{ label: subjectInfo.group.title, href: subjectInfo.group.href }] : []),
     { label: subjectInfo.title, href: subjectInfo.href },
     ...(chapter ? [{ label: chapter.title ?? humanize(chapter.slug!), href: `${subjectInfo.href}#${chapter.anchor}` }] : []),
     ...note.topic.slice(1).map((part) => ({ label: humanize(part) })),
@@ -104,7 +104,7 @@ function Marginalia({ note, section }: { note: NoteSummary; section: Section }) 
       </p>
       {note.kind === "doc" && editingEnabled() && (
         <p className="edit-only">
-          <Link className="download" href={`/edit?path=${encodeURIComponent(`content/${note.subject}/${note.file.split(path.sep).join("/")}`)}`}>
+          <Link className="download" href={`/edit?path=${encodeURIComponent(note.repoPath)}`}>
             Edit
           </Link>
         </p>

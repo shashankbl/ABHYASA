@@ -101,11 +101,17 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
   const router = useRouter();
   const editPath = params.get("path") ?? undefined;
   const requestedDir = params.get("new") ?? undefined;
-  // content/<subject>[/<chapter>]: the subject, and the chapter to start in.
-  const [, newSubject, startChapter] = requestedDir?.split("/") ?? [];
+  // content/[<group>/]<subject>[/<chapter>]: the subject's folder (a key of
+  // `chapters`), and the chapter to start in.
+  const newSubject =
+    (requestedDir &&
+      Object.keys(chapters).find((dir) => requestedDir === dir || requestedDir.startsWith(`${dir}/`))) ??
+    requestedDir ??
+    "";
+  const startChapter = requestedDir && newSubject && requestedDir !== newSubject ? requestedDir.slice(newSubject.length + 1) : undefined;
   const [pickedChapter, setPickedChapter] = useState<string | undefined>(undefined);
   const chapterChoice = pickedChapter ?? startChapter ?? "";
-  const newDir = requestedDir && `content/${newSubject}${chapterChoice ? `/${chapterChoice}` : ""}`;
+  const newDir = requestedDir && `${newSubject}${chapterChoice ? `/${chapterChoice}` : ""}`;
   const askChapter = params.get("chapter") === "1";
   // ?path=…&create=1: start that file if it doesn't exist yet (a chapter's introduction).
   const createMissing = params.get("create") === "1";
@@ -266,7 +272,7 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
               <span className="editor-label">{askChapter ? "New chapter and section in" : "New section in"}</span>
               {!askChapter && (chapters[newSubject] ?? []).length > 0 ? (
                 <>
-                  <code>content/{newSubject}/</code>
+                  <code>{newSubject}/</code>
                   <select
                     aria-label="Chapter"
                     value={chapterChoice}

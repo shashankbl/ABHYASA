@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
-import { getSubject, listChapters } from "@/lib/content";
+import { getSubject, listChapters, subjectRepoPath } from "@/lib/content";
 import { editingEnabled } from "@/lib/editor";
 import { sectionNumbers, type Heading } from "@/lib/toc";
 
@@ -47,10 +47,10 @@ export function SideMenu({
   const newIn = (dir: string, extra = "") => `/edit?new=${encodeURIComponent(dir)}${extra}`;
   const actions = editingEnabled() ? (
     <div className="menu-actions edit-only">
-      <Link className="menu-button" href={newIn(`content/${subject}${target ? `/${target}` : ""}`)} title="New section">
+      <Link className="menu-button" href={newIn(`${subjectRepoPath(subject)}${target ? `/${target}` : ""}`)} title="New section">
         + Section
       </Link>
-      <Link className="menu-button" href={newIn(`content/${subject}`, "&chapter=1")} title="New chapter">
+      <Link className="menu-button" href={newIn(subjectRepoPath(subject), "&chapter=1")} title="New chapter">
         + Chapter
       </Link>
     </div>

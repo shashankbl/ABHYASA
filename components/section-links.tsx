@@ -24,7 +24,7 @@ function PencilIcon() {
 
 /** The editor's address for a document, from its file under the subject folder. */
 function editHref(note: NoteSummary): string {
-  return `/edit?path=${encodeURIComponent(`content/${note.subject}/${note.file.replaceAll("\\", "/")}`)}`;
+  return `/edit?path=${encodeURIComponent(note.repoPath)}`;
 }
 
 /** A spiral-bound notebook with a code cell on it. */

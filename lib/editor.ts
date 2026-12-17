@@ -1,5 +1,5 @@
 import "server-only";
-import { chapterAnchor, NOTEBOOK_SEGMENT } from "./content";
+import { hrefForRepoPath, NOTEBOOK_SEGMENT } from "./content";
 
 /**
  * Editing notes from the site. The deployed site can't change its own files,
@@ -54,10 +54,10 @@ export function editablePath(value: unknown): string | undefined {
   const parts = value.split("/");
   if (parts.length < 3 || parts[0] !== "content") return undefined;
   const rest = parts.slice(1);
-  // A chapter's introduction: content/<subject>/<chapter>/_intro.mdx (or .md).
+  // A chapter's introduction: content/[<group>/]<subject>/<chapter>/_intro.mdx (or .md).
   const last = rest[rest.length - 1];
-  if (rest.length === 3 && /^_intro\.(mdx|md)$/.test(last)) {
-    return rest.slice(0, 2).every((part) => SEGMENT.test(part) && part !== NOTEBOOK_SEGMENT) ? parts.join("/") : undefined;
+  if (rest.length >= 3 && /^_intro\.(mdx|md)$/.test(last)) {
+    return rest.slice(0, -1).every((part) => SEGMENT.test(part) && part !== NOTEBOOK_SEGMENT) ? parts.join("/") : undefined;
   }
   if (!rest.every((part) => SEGMENT.test(part) && part !== NOTEBOOK_SEGMENT)) return undefined;
   if (!DOCUMENT.test(rest[rest.length - 1])) return undefined;
@@ -133,12 +133,7 @@ export async function writeFile(path: string, source: string, sha: string | unde
   return data.content?.sha ?? "";
 }
 
-/**
- * Where a saved document will appear on the site: content/a/b/c.mdx → /a/b/c;
- * a chapter's introduction, on its subject page: content/a/b/_intro.mdx → /a#chapter-b.
- */
+/** Where a saved document (or a chapter's introduction) appears on the site. */
 export function pageHref(path: string): string {
-  const parts = path.replace(/^content\//, "").replace(DOCUMENT, "").split("/");
-  if (parts[parts.length - 1] === "_intro") return `/${parts[0]}#${chapterAnchor(parts[1])}`;
-  return "/" + parts.join("/");
+  return hrefForRepoPath(path);
 }
