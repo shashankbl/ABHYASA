@@ -91,6 +91,7 @@ content/
 - **Order:** chapters follow `order:` in their `_chapter.yml`, then title. Sections follow `order:` in the document's frontmatter (or `metadata.abhyasa.order` in a notebook-only section), then title. A section takes its title, description and order from its document when it has one.
 - A section's address shows its document, or its first notebook if it has no document; `…/notebook` shows its main notebook and `…/notebook/<name>` the notebook `<section>.<name>.ipynb`. Notebooks are listed main one first, then by `order` and title. "notebook" therefore can't be a note's or folder's name.
 - Notes placed directly in a subject folder are sections without a chapter, listed first.
+- A chapter can be added before it has any notes: a folder with just a `_chapter.yml` shows as that chapter, with "No sections yet".
 - "Modified" is the date of the last git commit that touched the folder. Vercel clones only recent history, so for a folder untouched in a while the date can be missing from that history. The site then shows the newest `date` among the folder's notes. For exact dates on Vercel, set the environment variable `VERCEL_DEEP_CLONE=true`, which makes Vercel clone the full history.
 - `_subject.yml` is optional. Without it the title comes from the folder name (`machine-learning` → "Machine learning").
 

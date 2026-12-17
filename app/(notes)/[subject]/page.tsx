@@ -21,7 +21,6 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
   if (!subject) notFound();
 
   const chapters = listChapters(subject.slug);
-  const sections = chapters.flatMap((chapter) => chapter.sections);
   let chapterNumber = 0;
 
   return (
@@ -34,7 +33,7 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
         <h1 className="page-title">{subject.title}</h1>
         {subject.description && <p className="page-lede">{subject.description}</p>}
 
-        {sections.length === 0 && <p className="empty">No notes in this subject yet.</p>}
+        {chapters.length === 0 && <p className="empty">No notes in this subject yet.</p>}
 
         {chapters.map((chapter) => {
           const number = chapter.slug ? ++chapterNumber : undefined;
@@ -46,6 +45,7 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
                   {chapter.title}
                 </h2>
               )}
+              {chapter.sections.length === 0 && <p className="empty">No sections yet.</p>}
               <ol className="sections">
                 {chapter.sections.map((section, i) => (
                   <li key={section.href} className="section-row">

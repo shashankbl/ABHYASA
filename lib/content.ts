@@ -405,9 +405,16 @@ function readChapter(subject: string, name: string): { title: string; order?: nu
  * A subject as a book: chapters (its folders) in order, each with its
  * sections in order, each section with its document and/or notebook. Notes
  * directly in the subject folder come first, as sections without a chapter.
+ * A chapter folder with no notes yet is listed, with no sections.
  */
 export function listChapters(subject: string): Chapter[] {
   const chapters = new Map<string, Chapter>();
+  // Every chapter folder counts, even one with only a _chapter.yml so far.
+  for (const entry of fs.readdirSync(path.join(CONTENT_ROOT, subject), { withFileTypes: true })) {
+    if (!entry.isDirectory() || isHidden(entry.name)) continue;
+    const meta = readChapter(subject, entry.name);
+    chapters.set(entry.name, { slug: entry.name, title: meta.title, anchor: chapterAnchor(entry.name), order: meta.order ?? LAST, sections: [] });
+  }
   for (const note of listNotes(subject)) {
     const name = note.topic[0];
     let chapter = chapters.get(name ?? "");
