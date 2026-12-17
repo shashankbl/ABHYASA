@@ -224,6 +224,43 @@ export function listSubjects(): Subject[] {
     .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title));
 }
 
+export type Stage = { title: string; description?: string; subjects: string[] };
+
+/**
+ * The study path from content/_path.yml: stages taken one after another, the
+ * subjects within a stage side by side. Unknown names are skipped with a
+ * warning; subjects in no stage are left for the caller to list last.
+ */
+export function listStudyPath(): Stage[] {
+  const file = path.join(CONTENT_ROOT, "_path.yml");
+  if (!fs.existsSync(file)) return [];
+  const known = new Set(subjectDirs());
+  const placed = new Set<string>();
+  const stages = asRecord(parseYaml(fs.readFileSync(file, "utf8"))).stages;
+  if (!Array.isArray(stages)) return [];
+
+  return stages.map((value, i) => {
+    const stage = asRecord(value);
+    const subjects = (Array.isArray(stage.subjects) ? stage.subjects : []).map(String).filter((name) => {
+      if (!known.has(name)) {
+        console.warn(`[abhyasa] content/_path.yml: stage ${i + 1} names "${name}", which isn't a subject folder.`);
+        return false;
+      }
+      if (placed.has(name)) {
+        console.warn(`[abhyasa] content/_path.yml: "${name}" is in more than one stage; only the first counts.`);
+        return false;
+      }
+      placed.add(name);
+      return true;
+    });
+    return {
+      title: typeof stage.title === "string" ? stage.title : `Stage ${i + 1}`,
+      description: typeof stage.description === "string" ? stage.description : undefined,
+      subjects,
+    };
+  });
+}
+
 export function getSubject(slug: string): Subject | undefined {
   const name = decode(slug);
   return subjectDirs().includes(name) ? readSubject(name) : undefined;

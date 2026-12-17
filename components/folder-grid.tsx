@@ -6,20 +6,25 @@ import { useSyncExternalStore } from "react";
 /** `modified` is an ISO timestamp or a YYYY-MM-DD date (see lib/modified.ts). */
 export type Folder = { slug: string; href: string; title: string; modified?: string };
 
-type Sort = "name" | "modified";
+/** A stage of the study path: its subjects can be studied side by side. */
+export type PathStage = { title: string; description?: string; subjects: string[] };
+
+type Sort = "path" | "name" | "modified";
 const SORTS: { value: Sort; label: string }[] = [
+  { value: "path", label: "Study order" },
   { value: "name", label: "Name" },
   { value: "modified", label: "Modified" },
 ];
 
 /** The reader's choice, kept in the browser like the theme. */
 const STORAGE_KEY = "abhyasa-notes-sort";
-const DEFAULT_SORT: Sort = "name";
+const DEFAULT_SORT: Sort = "path";
 const CHANGE = "abhyasa-notes-sort";
 
 function currentSort(): Sort {
   try {
-    return localStorage.getItem(STORAGE_KEY) === "modified" ? "modified" : "name";
+    const saved = localStorage.getItem(STORAGE_KEY);
+    return saved === "name" || saved === "modified" ? saved : DEFAULT_SORT;
   } catch {
     return DEFAULT_SORT;
   }
@@ -62,11 +67,66 @@ function FolderIcon() {
   );
 }
 
-/** The "Notes" heading with a Name / Modified switch, and the folders in that order. */
-export function FolderGrid({ folders }: { folders: Folder[] }) {
-  // The server renders by name; the browser applies a saved choice.
+function Tile({ folder }: { folder: Folder }) {
+  return (
+    <li>
+      <Link href={folder.href} className="dir-tile">
+        <FolderIcon />
+        <span className="dir-tile-name">{folder.title}</span>
+        <span className="dir-tile-date">
+          {folder.modified ? (
+            <>
+              <span className="sr-only">Modified </span>
+              <time dateTime={folder.modified}>{folder.modified.slice(0, 10)}</time>
+            </>
+          ) : (
+            "—"
+          )}
+        </span>
+      </Link>
+    </li>
+  );
+}
+
+/**
+ * The study path: stages one after another, each a row of folders that can be
+ * studied in parallel. Subjects in no stage come last, unplaced.
+ */
+function StudyPath({ folders, stages }: { folders: Folder[]; stages: PathStage[] }) {
+  const bySlug = new Map(folders.map((folder) => [folder.slug, folder]));
+  const placed = new Set(stages.flatMap((stage) => stage.subjects));
+  const rest = folders.filter((folder) => !placed.has(folder.slug)).sort(byName);
+  const rows = [
+    ...stages.map((stage, i) => ({ ...stage, number: `Stage ${i + 1}` })),
+    ...(rest.length ? [{ title: "Not yet placed", number: "", description: undefined, subjects: rest.map((f) => f.slug) }] : []),
+  ].filter((row) => row.subjects.length > 0);
+
+  return (
+    <ol className="study-path">
+      {rows.map((row) => (
+        <li key={row.title} className="stage">
+          <div className="stage-label">
+            {row.number && <span className="stage-number">{row.number}</span>}
+            <span className="stage-title">{row.title}</span>
+            {row.description && <span className="stage-description">{row.description}</span>}
+            {row.number && row.subjects.length > 1 && <span className="stage-parallel">In parallel</span>}
+          </div>
+          <ul className="dir-grid">
+            {row.subjects.map((slug) => {
+              const folder = bySlug.get(slug);
+              return folder ? <Tile key={slug} folder={folder} /> : null;
+            })}
+          </ul>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+/** The "Notes" heading with a Study order / Name / Modified switch, and the folders in that order. */
+export function FolderGrid({ folders, stages }: { folders: Folder[]; stages: PathStage[] }) {
+  // The server renders the default; the browser applies a saved choice.
   const sort = useSyncExternalStore(subscribeSort, currentSort, () => DEFAULT_SORT);
-  const sorted = [...folders].sort(sort === "modified" ? byModified : byName);
 
   return (
     <>
@@ -83,26 +143,15 @@ export function FolderGrid({ folders }: { folders: Folder[] }) {
           ))}
         </div>
       </div>
-      <ul className="dir-grid">
-        {sorted.map((folder) => (
-          <li key={folder.slug}>
-            <Link href={folder.href} className="dir-tile">
-              <FolderIcon />
-              <span className="dir-tile-name">{folder.title}</span>
-              <span className="dir-tile-date">
-                {folder.modified ? (
-                  <>
-                    <span className="sr-only">Modified </span>
-                    <time dateTime={folder.modified}>{folder.modified.slice(0, 10)}</time>
-                  </>
-                ) : (
-                  "—"
-                )}
-              </span>
-            </Link>
-          </li>
-        ))}
-      </ul>
+      {sort === "path" ? (
+        <StudyPath folders={folders} stages={stages} />
+      ) : (
+        <ul className="dir-grid">
+          {[...folders].sort(sort === "modified" ? byModified : byName).map((folder) => (
+            <Tile key={folder.slug} folder={folder} />
+          ))}
+        </ul>
+      )}
     </>
   );
 }
