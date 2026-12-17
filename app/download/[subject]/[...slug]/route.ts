@@ -1,17 +1,17 @@
 import { cacheLife } from "next/cache";
-import { getNote, getSubject, listAllNotes } from "@/lib/content";
+import { getNote, getSubject, notePaths } from "@/lib/content";
 import { exportDocument } from "@/lib/export";
 
 /**
- * GET /download/<subject>/<note>
- *   interactive document → one self-contained .html file
- *   notebook             → the original .ipynb
+ * GET /download/<subject>/<section>           → the document as one self-contained .html file
+ *                                                (the notebook, if the section has no document)
+ * GET /download/<subject>/<section>/notebook  → the notebook's original .ipynb
  *
  * Behind the passcode like everything else (see proxy.ts).
  */
 
 export async function generateStaticParams() {
-  return listAllNotes().map(({ subject, slug }) => ({ subject, slug }));
+  return notePaths();
 }
 
 type Download = { body: string; filename: string; type: string };

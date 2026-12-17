@@ -1,19 +1,11 @@
 import Link from "next/link";
-import { humanize, listNotes, listSubjects, type NoteSummary } from "@/lib/content";
+import { listChapters, listSubjects } from "@/lib/content";
 import { sectionNumbers, type Heading } from "@/lib/toc";
 
-function groupByTopic(notes: NoteSummary[]): [string, NoteSummary[]][] {
-  const topics = new Map<string, NoteSummary[]>();
-  for (const note of notes) {
-    const key = note.topic.map(humanize).join(" › ");
-    topics.set(key, [...(topics.get(key) ?? []), note]);
-  }
-  return [...topics];
-}
-
 /**
- * The left column: every subject, and inside the one being read its topics and
- * notes. Under the open note, its section headings.
+ * The left column: every subject, and inside the one being read its chapters
+ * and their sections, numbered as on the subject page. Under the open
+ * section, the headings of the page being read.
  */
 export function SideMenu({
   currentSubject,
@@ -25,7 +17,6 @@ export function SideMenu({
   headings?: Heading[];
 }) {
   const subjects = listSubjects();
-  const numbers = sectionNumbers(headings);
 
   return (
     <nav className="menu" aria-label="Contents">
@@ -46,34 +37,9 @@ export function SideMenu({
                   <span className="numeral">{i + 1}</span>
                   <span>{subject.title}</span>
                 </Link>
-                {open &&
-                  groupByTopic(listNotes(subject.slug)).map(([topic, notes]) => (
-                    <div key={topic}>
-                      {topic && <p className="menu-topic">{topic}</p>}
-                      <ul className="menu-notes">
-                        {notes.map((note) => {
-                          const current = note.href === currentHref;
-                          return (
-                            <li key={note.href}>
-                              <Link href={note.href} aria-current={current ? "page" : undefined}>
-                                {note.title}
-                              </Link>
-                              {current && headings.length > 0 && (
-                                <ul className="menu-headings" aria-label="On this page">
-                                  {headings.map((heading, h) => (
-                                    <li key={heading.id} className={`depth-${heading.depth}`}>
-                                      <span className="section-number">{numbers[h]}</span>
-                                      <a href={`#${heading.id}`}>{heading.text}</a>
-                                    </li>
-                                  ))}
-                                </ul>
-                              )}
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </div>
-                  ))}
+                {open && (
+                  <ChapterList subject={subject.slug} subjectHref={subject.href} currentHref={currentHref} headings={headings} />
+                )}
               </li>
             );
           })}
@@ -81,4 +47,58 @@ export function SideMenu({
       </div>
     </nav>
   );
+}
+
+/** One subject's chapters and sections, with the current section's headings under it. */
+function ChapterList({
+  subject,
+  subjectHref,
+  currentHref,
+  headings,
+}: {
+  subject: string;
+  subjectHref: string;
+  currentHref?: string;
+  headings: Heading[];
+}) {
+  const numbers = sectionNumbers(headings);
+  let chapterNumber = 0;
+
+  return listChapters(subject).map((chapter) => {
+    const number = chapter.slug ? ++chapterNumber : undefined;
+    return (
+      <div key={chapter.anchor}>
+        {chapter.title && (
+          <p className="menu-topic">
+            <a href={`${subjectHref}#${chapter.anchor}`}>
+              {number}. {chapter.title}
+            </a>
+          </p>
+        )}
+        <ol className="menu-notes">
+          {chapter.sections.map((section, i) => {
+            const current = section.href === currentHref;
+            return (
+              <li key={section.href}>
+                <Link href={section.href} aria-current={current ? "page" : undefined}>
+                  <span className="section-number">{number ? `${number}.${i + 1}` : i + 1}</span>
+                  {section.title}
+                </Link>
+                {current && headings.length > 0 && (
+                  <ul className="menu-headings" aria-label="On this page">
+                    {headings.map((heading, h) => (
+                      <li key={heading.id} className={`depth-${heading.depth}`}>
+                        <span className="section-number">{numbers[h]}</span>
+                        <a href={`#${heading.id}`}>{heading.text}</a>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </li>
+            );
+          })}
+        </ol>
+      </div>
+    );
+  });
 }

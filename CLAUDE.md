@@ -23,7 +23,7 @@ Read `node_modules/next/dist/docs/` before using an API you remember from older 
 
 ## Content model (`lib/content.ts`)
 
-- `content/<subject>/[<topic>/…]<note>.{mdx,md,ipynb}` → `/<subject>/<topic>/<note>`. Top-level folders are subjects; deeper folders are topics.
+- A subject is a book: `content/<subject>/<chapter>/<section>.{mdx,md,ipynb}`. Top-level folders are subjects, their folders are chapters (`_chapter.yml`: title, order), and each file is a section. A same-named document and notebook are one section (`listChapters`/`getSection` in `lib/content.ts`): the document is at `/<subject>/<chapter>/<section>` and the notebook at `…/<section>/notebook` (`NOTEBOOK_SEGMENT`). A notebook-only section also renders at the section address. "notebook" can't be a note's name. Section order is `order:` (frontmatter or `metadata.abhyasa.order`), then title; a section takes title, description and order from its document. `notePaths()` lists every page and download URL for `generateStaticParams`. Pages that look a note up must pass the URL path, not `note.slug`, or `…/notebook` would render the document.
 - `_subject.yml` (title, description, order) is optional. Names starting with `.` or `_` are skipped. `api`, `login` and `download` are reserved subject names.
 - Docs: YAML frontmatter `title`, `author`, `description`, `date`, `tags`. Notebooks: `metadata.abhyasa.{title,author,description,date,tags}`, or Jupyter's `metadata.authors`. The site title (`SITE_TITLE`, "Abhyasa") and the default author (`DEFAULT_AUTHOR`) are in `lib/site.ts`; use `SITE_TITLE` rather than writing the name out.
 - The home page ("Notes") shows subjects as a grid of large folder icons with their modified date, and no left menu (`PageFrame` without `menu`), from `lib/modified.ts`: the last git commit touching the folder, unless the clone is shallow and that commit is at the cut-off (Vercel clones shallowly), then the newest note `date`. Don't use file mtimes: a fresh clone sets every file's to the clone time.
@@ -35,7 +35,7 @@ Read `node_modules/next/dist/docs/` before using an API you remember from older 
 `lib/markdown-plugins.ts` is the single list of remark/rehype plugins: GFM, math → KaTeX, heading ids (rehype-slug), footnotes → sidenotes (`lib/sidenotes.ts`), Shiki (`lib/highlight.ts`). It is used by:
 
 1. `lib/mdx.tsx`: the site, via next-mdx-remote. ```` ```mermaid ```` and ```` ```p5 ```` fences become the client components in `components/`.
-2. `lib/export.ts`: `/download/<subject>/<note>` builds one self-contained HTML file with unified + rehype-stringify. Fences become plain markup plus a module script that loads Mermaid/p5 from jsDelivr. MDX JSX is flattened to HTML, and expressions are dropped.
+2. `lib/export.ts`: `/download/<subject>/<chapter>/<section>` builds one self-contained HTML file with unified + rehype-stringify. Fences become plain markup plus a module script that loads Mermaid/p5 from jsDelivr. MDX JSX is flattened to HTML, and expressions are dropped.
 3. `lib/toc.ts`: the section headings listed in the left menu. It must produce the same ids as the page, so it uses the same plugins.
 
 When you change how Markdown renders, change it in the shared list (or in all three places) and check the site page, a download and the menu links.

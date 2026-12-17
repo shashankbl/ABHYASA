@@ -3,13 +3,24 @@ import { notFound } from "next/navigation";
 import { cacheLife } from "next/cache";
 import { NotebookView } from "@/components/notebook-view";
 import { PageFrame } from "@/components/page-frame";
+import { SectionLinks } from "@/components/section-links";
 import { SideMenu } from "@/components/side-menu";
-import { getNote, getSubject, humanize, listAllNotes, type NoteSummary } from "@/lib/content";
+import {
+  getNote,
+  getSection,
+  getSubject,
+  humanize,
+  listChapters,
+  NOTEBOOK_SEGMENT,
+  notePaths,
+  type NoteSummary,
+  type Section,
+} from "@/lib/content";
 import { renderMarkdown } from "@/lib/mdx";
 import { noteHeadings } from "@/lib/toc";
 
 export async function generateStaticParams() {
-  return listAllNotes().map(({ subject, slug }) => ({ subject, slug }));
+  return notePaths();
 }
 
 export async function generateMetadata({ params }: PageProps<"/[subject]/[...slug]">): Promise<Metadata> {
@@ -22,13 +33,19 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
   const { subject, slug } = await params;
   const note = getNote(subject, slug);
   const subjectInfo = getSubject(subject);
-  if (!note || !subjectInfo) notFound();
+  const section = note && getSection(note.subject, note.slug);
+  if (!note || !subjectInfo || !section) notFound();
 
+  const chapter = listChapters(note.subject).find((c) => c.slug && c.slug === note.topic[0]);
+  // At …/section/notebook (rather than a notebook-only section's own address).
+  const viewingNotebookPage = slug.length > 1 && slug[slug.length - 1] === NOTEBOOK_SEGMENT;
   const crumbs = [
     { label: "Notes", href: "/" },
     { label: subjectInfo.title, href: subjectInfo.href },
-    ...note.topic.map((part) => ({ label: humanize(part) })),
-    { label: note.title },
+    ...(chapter ? [{ label: chapter.title ?? humanize(chapter.slug!), href: `${subjectInfo.href}#${chapter.anchor}` }] : []),
+    ...note.topic.slice(1).map((part) => ({ label: humanize(part) })),
+    { label: section.title, href: section.href },
+    ...(viewingNotebookPage ? [{ label: "Notebook" }] : []),
   ];
 
   return (
@@ -37,39 +54,42 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
       menu={
         <SideMenu
           currentSubject={note.subject}
-          currentHref={note.href}
-          headings={await getHeadings(note.subject, note.slug)}
+          currentHref={section.href}
+          headings={await getHeadings(note.subject, slug)}
         />
       }
     >
       <article className="with-margin note">
         <header className="note-header">
-          <Marginalia note={note} />
+          <Marginalia note={note} section={section} />
           <h1>{note.title}</h1>
           <p className="byline">
             by <span className="author">{note.author}</span>
           </p>
           {note.description && <p className="note-description">{note.description}</p>}
         </header>
-        <NoteBody subject={note.subject} slug={note.slug} />
+        {/* The URL path, not the section's: …/notebook must render the notebook. */}
+        <NoteBody subject={note.subject} slug={slug} />
       </article>
     </PageFrame>
   );
 }
 
-/** Date, tags and the download link, written in the margin beside the title. */
-function Marginalia({ note }: { note: NoteSummary }) {
+/**
+ * In the margin beside the title: the section's document and notebook (the
+ * one being read marked), then date, tags and the download link.
+ */
+function Marginalia({ note, section }: { note: NoteSummary; section: Section }) {
   return (
     <aside className="marginnote marginalia">
       <p>
-        <span className="label">{note.kind === "doc" ? "Document" : "Notebook"}</span>
-        {note.date && (
-          <>
-            {", "}
-            <time dateTime={note.date}>{note.date}</time>
-          </>
-        )}
+        <SectionLinks section={section} current={note.kind} />
       </p>
+      {note.date && (
+        <p>
+          <time dateTime={note.date}>{note.date}</time>
+        </p>
+      )}
       {note.tags.length > 0 && (
         <p className="tags">
           {note.tags.map((tag) => (

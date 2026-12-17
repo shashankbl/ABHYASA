@@ -6,18 +6,22 @@ import type { Notebook } from "./notebook";
 import { DEFAULT_AUTHOR } from "./site";
 
 /**
- * Notes are organized by subject. Every top-level folder under content/ is a
- * subject, and it holds interactive documents and notebooks side by side, in
- * topic sub-folders as deep as you like:
+ * Notes are organized like a book. Every top-level folder under content/ is a
+ * subject; each folder inside a subject is a chapter; each note is a section.
+ * A section can have a document, a notebook, or both, sharing a file name:
  *
  *   content/
- *   └── machine-learning/                  → /machine-learning
- *       ├── _subject.yml                     (optional: title, description, order)
- *       ├── gradient-descent.mdx           → /machine-learning/gradient-descent
- *       └── transformers/
- *           └── attention.ipynb            → /machine-learning/transformers/attention
+ *   └── machine-learning/                      → /machine-learning
+ *       ├── _subject.yml                         (optional: title, description, order)
+ *       └── optimization/                        chapter
+ *           ├── _chapter.yml                     (optional: title, order)
+ *           ├── gradient-descent.mdx           → /machine-learning/optimization/gradient-descent
+ *           └── gradient-descent.ipynb         → /machine-learning/optimization/gradient-descent/notebook
  *
- * Names starting with "." or "_" are skipped, so `_drafts/` stays unpublished.
+ * Sections are ordered by `order:` (frontmatter, or metadata.abhyasa.order in a
+ * notebook), then by title. Notes directly in a subject folder are sections
+ * without a chapter. Names starting with "." or "_" are skipped, so `_drafts/`
+ * stays unpublished; "notebook" can't be a note's name (it's the notebook URL).
  */
 
 export const CONTENT_ROOT = path.join(process.cwd(), "content");
@@ -41,11 +45,17 @@ export type Subject = {
   order: number;
 };
 
+/** The last URL segment of a section's notebook: /subject/chapter/section/notebook. */
+export const NOTEBOOK_SEGMENT = "notebook";
+
 export type NoteSummary = {
   kind: NoteKind;
-  /** Path segments under the subject, e.g. ["transformers", "attention"]. */
+  /** The section's path under the subject, e.g. ["optimization", "gradient-descent"]. */
   slug: string[];
   subject: string;
+  /** The section's page, which shows its document (or, without one, its notebook). */
+  sectionHref: string;
+  /** This note's own page: the section page for a document, …/notebook for a notebook. */
   href: string;
   /** Where the downloadable copy lives (.html for documents, .ipynb for notebooks). */
   downloadHref: string;
@@ -54,8 +64,30 @@ export type NoteSummary = {
   description?: string;
   date?: string;
   tags: string[];
-  /** Folders between the subject and the file, e.g. ["transformers"]. */
+  /** Position among its chapter's sections; lower comes first. */
+  order?: number;
+  /** Folders between the subject and the file; the first is the chapter. */
   topic: string[];
+};
+
+export type Section = {
+  slug: string[];
+  href: string;
+  title: string;
+  description?: string;
+  order: number;
+  doc?: NoteSummary;
+  notebook?: NoteSummary;
+};
+
+export type Chapter = {
+  /** The chapter's folder name; undefined for notes directly in the subject. */
+  slug?: string;
+  title?: string;
+  /** The chapter's id on its subject page. */
+  anchor: string;
+  order: number;
+  sections: Section[];
 };
 
 export type DocNote = NoteSummary & { kind: "doc"; format: "mdx" | "md"; body: string };
@@ -82,9 +114,13 @@ function walk(dir: string): string[] {
   return files.sort();
 }
 
-/** The id of a topic's section on its subject page, e.g. "topic-optimization". */
-export function topicAnchor(topic: string[]): string {
-  return "topic-" + topic.map((part) => part.toLowerCase().replace(/[^a-z0-9]+/g, "-")).join("--");
+/** The id of a chapter on its subject page, e.g. "chapter-optimization". */
+export function chapterAnchor(chapter: string | undefined): string {
+  return chapter ? "chapter-" + chapter.toLowerCase().replace(/[^a-z0-9]+/g, "-") : "sections";
+}
+
+function asOrder(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
 export function humanize(name: string): string {
@@ -212,11 +248,16 @@ function readNote(subject: string, file: string): Note {
   const extension = path.extname(relative);
   const slug = relative.slice(0, -extension.length).split(path.sep);
   const kind = EXTENSIONS[extension];
+  if (slug[slug.length - 1] === NOTEBOOK_SEGMENT) {
+    throw new Error(`content/${subject}/${relative}: "${NOTEBOOK_SEGMENT}" can't be a note's name, it's the notebook URL. Rename the file.`);
+  }
+  const suffix = kind === "notebook" ? [NOTEBOOK_SEGMENT] : [];
   const base = {
     slug,
     subject,
-    href: urlPath([subject, ...slug]),
-    downloadHref: urlPath(["download", subject, ...slug]),
+    sectionHref: urlPath([subject, ...slug]),
+    href: urlPath([subject, ...slug, ...suffix]),
+    downloadHref: urlPath(["download", subject, ...slug, ...suffix]),
     topic: slug.slice(0, -1),
   };
   const fallbackTitle = humanize(slug[slug.length - 1]);
@@ -236,6 +277,7 @@ function readNote(subject: string, file: string): Note {
       description: typeof own.description === "string" ? own.description : undefined,
       date: asDateString(own.date),
       tags: asTags(own.tags),
+      order: asOrder(own.order),
       notebook,
       raw,
     };
@@ -254,22 +296,31 @@ function readNote(subject: string, file: string): Note {
     description: typeof data.description === "string" ? data.description : undefined,
     date: asDateString(data.date),
     tags: asTags(data.tags),
+    order: asOrder(data.order),
     body: leading && leading[1].trim() === title ? body.slice(leading[0].length) : body,
   };
 }
 
 function summarize(note: Note): NoteSummary {
-  const { kind, slug, subject, href, downloadHref, title, author, description, date, tags, topic } = note;
-  return { kind, slug, subject, href, downloadHref, title, author, description, date, tags, topic };
+  const { kind, slug, subject, sectionHref, href, downloadHref, title, author, description, date, tags, order, topic } =
+    note;
+  return { kind, slug, subject, sectionHref, href, downloadHref, title, author, description, date, tags, order, topic };
 }
 
-/** Every note in a subject, ordered by topic folder, then title. */
+const LAST = Number.MAX_SAFE_INTEGER;
+
+function byOrderThenTitle(a: { order?: number; title?: string }, b: { order?: number; title?: string }): number {
+  return (a.order ?? LAST) - (b.order ?? LAST) || (a.title ?? "").localeCompare(b.title ?? "");
+}
+
+/** Every note in a subject, ordered by topic folder, then order, then title. */
 export function listNotes(subject: string): NoteSummary[] {
   const notes = walk(path.join(CONTENT_ROOT, subject)).map((file) =>
     summarize(readNote(subject, file)),
   );
 
-  // `a.mdx` and `a.ipynb` in the same folder would share one URL.
+  // `a.mdx` and `a.md` in the same folder would share one URL. (`a.mdx` and
+  // `a.ipynb` are fine: they're one section's document and notebook.)
   const seen = new Map<string, NoteKind>();
   for (const note of notes) {
     const previous = seen.get(note.href);
@@ -281,25 +332,90 @@ export function listNotes(subject: string): NoteSummary[] {
     seen.set(note.href, note.kind);
   }
 
-  return notes.sort(
-    (a, b) => a.topic.join("/").localeCompare(b.topic.join("/")) || a.title.localeCompare(b.title),
+  return notes.sort((a, b) => a.topic.join("/").localeCompare(b.topic.join("/")) || byOrderThenTitle(a, b));
+}
+
+function readChapter(subject: string, name: string): { title: string; order?: number } {
+  const file = path.join(CONTENT_ROOT, subject, name, "_chapter.yml");
+  const meta = fs.existsSync(file) ? asRecord(parseYaml(fs.readFileSync(file, "utf8"))) : {};
+  return { title: typeof meta.title === "string" ? meta.title : humanize(name), order: asOrder(meta.order) };
+}
+
+/**
+ * A subject as a book: chapters (its folders) in order, each with its
+ * sections in order, each section with its document and/or notebook. Notes
+ * directly in the subject folder come first, as sections without a chapter.
+ */
+export function listChapters(subject: string): Chapter[] {
+  const chapters = new Map<string, Chapter>();
+  for (const note of listNotes(subject)) {
+    const name = note.topic[0];
+    let chapter = chapters.get(name ?? "");
+    if (!chapter) {
+      const meta = name ? readChapter(subject, name) : undefined;
+      chapter = { slug: name, title: meta?.title, anchor: chapterAnchor(name), order: meta?.order ?? LAST, sections: [] };
+      chapters.set(name ?? "", chapter);
+    }
+    const key = note.slug.join("/");
+    let section = chapter.sections.find((s) => s.slug.join("/") === key);
+    if (!section) {
+      section = { slug: note.slug, href: note.sectionHref, title: note.title, order: LAST };
+      chapter.sections.push(section);
+    }
+    section[note.kind === "doc" ? "doc" : "notebook"] = note;
+    // A section is named, described and placed by its document when it has one.
+    const primary = section.doc ?? note;
+    section.title = primary.title;
+    section.description = primary.description;
+    section.order = section.doc?.order ?? section.notebook?.order ?? LAST;
+  }
+
+  for (const chapter of chapters.values()) chapter.sections.sort(byOrderThenTitle);
+  return [...chapters.values()].sort(
+    (a, b) => Number(Boolean(a.slug)) - Number(Boolean(b.slug)) || byOrderThenTitle(a, b),
   );
 }
 
-/** Every note in every subject. */
-export function listAllNotes(): NoteSummary[] {
-  return listSubjects().flatMap((subject) => listNotes(subject.slug));
+/** The section at `slug` (its document and/or notebook), if there is one. */
+export function getSection(subject: string, slug: string[]): Section | undefined {
+  const key = slug.map(decode).join("/");
+  for (const chapter of listChapters(decode(subject))) {
+    const section = chapter.sections.find((s) => s.slug.join("/") === key);
+    if (section) return section;
+  }
+  return undefined;
 }
 
+/**
+ * The note a URL path points at: …/section is the section's document (or its
+ * notebook, if it has no document); …/section/notebook is its notebook.
+ */
 export function getNote(subject: string, slug: string[]): Note | undefined {
   const subjectName = decode(subject);
-  const parts = slug.map(decode);
+  let parts = slug.map(decode);
   if (!subjectDirs().includes(subjectName) || !parts.every(isSafeSegment)) return undefined;
 
+  let extensions = [".mdx", ".md", ".ipynb"];
+  if (parts.length > 1 && parts[parts.length - 1] === NOTEBOOK_SEGMENT) {
+    parts = parts.slice(0, -1);
+    extensions = [".ipynb"];
+  }
   const base = path.join(CONTENT_ROOT, subjectName, ...parts);
-  for (const extension of Object.keys(EXTENSIONS)) {
+  for (const extension of extensions) {
     const file = base + extension;
     if (fs.existsSync(file) && fs.statSync(file).isFile()) return readNote(subjectName, file);
   }
   return undefined;
+}
+
+/** Every URL path (under its subject) that shows a note: each section, and each notebook. */
+export function notePaths(): { subject: string; slug: string[] }[] {
+  return listSubjects().flatMap(({ slug: subject }) =>
+    listChapters(subject).flatMap((chapter) =>
+      chapter.sections.flatMap((section) => [
+        { subject, slug: section.slug },
+        ...(section.notebook ? [{ subject, slug: [...section.slug, NOTEBOOK_SEGMENT] }] : []),
+      ]),
+    ),
+  );
 }

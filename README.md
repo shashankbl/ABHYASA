@@ -69,20 +69,25 @@ Pages and downloads are built once at `next build` (with Cache Components and `"
 
 ---
 
-## Organizing notes by subject
+## Organizing notes: subjects, chapters and sections
 
-Every top-level folder in `content/` is a **subject**. Inside a subject, documents and notebooks sit side by side, and sub-folders become **topics**, as deep as you like. The URL follows the path:
+Each subject reads like a book. Every top-level folder in `content/` is a **subject**, each folder inside a subject is a **chapter**, and each note is a **section**. A section can have a **document**, a **notebook**, or both: give them the same file name and they become one section.
 
 ```text
 content/
-└── machine-learning/                          → /machine-learning
-    ├── _subject.yml                             (optional: title, description, order)
-    └── optimization/                            (topic)
-        ├── gradient-descent.mdx               → /machine-learning/optimization/gradient-descent
-        └── linear-regression.ipynb            → /machine-learning/optimization/linear-regression
+└── machine-learning/                            → /machine-learning
+    ├── _subject.yml                               (optional: title, description, order)
+    └── optimization/                              Chapter 1
+        ├── _chapter.yml                           (optional: title, order)
+        ├── gradient-descent.mdx                 → /machine-learning/optimization/gradient-descent           (1.1, document)
+        └── gradient-descent.ipynb               → /machine-learning/optimization/gradient-descent/notebook  (1.1, notebook)
 ```
 
-- The home page, **Notes**, shows the subjects as a grid of large folder icons, each with its name and the date it was last modified. It has no contents menu, since the folders are the contents. Each subject page lists its notes grouped by topic.
+- The home page, **Notes**, shows the subjects as a grid of large folder icons, each with its name and the date it was last modified. It has no contents menu, since the folders are the contents.
+- A subject's page lists its chapters in order ("Chapter 1 · Optimization"), each with a numbered list of sections (1.1, 1.2, …). Next to each section title are its **Document** and **Notebook** links; a half the section doesn't have yet is shown greyed. The left menu numbers chapters and sections the same way.
+- **Order:** chapters follow `order:` in their `_chapter.yml`, then title. Sections follow `order:` in the document's frontmatter (or `metadata.abhyasa.order` in a notebook-only section), then title. A section takes its title, description and order from its document when it has one.
+- A section's address shows its document, or its notebook if it has no document; `…/notebook` always shows the notebook. "notebook" therefore can't be a note's file name.
+- Notes placed directly in a subject folder are sections without a chapter, listed first.
 - "Modified" is the date of the last git commit that touched the folder. Vercel clones only recent history, so for a folder untouched in a while the date can be missing from that history. The site then shows the newest `date` among the folder's notes. For exact dates on Vercel, set the environment variable `VERCEL_DEEP_CLONE=true`, which makes Vercel clone the full history.
 - `_subject.yml` is optional. Without it the title comes from the folder name (`machine-learning` → "Machine learning").
 
@@ -94,13 +99,13 @@ content/
 
 - Files and folders whose names start with `.` or `_` are skipped. Use `_drafts/` for work in progress; Jupyter's `.ipynb_checkpoints/` is ignored automatically.
 - `api`, `login` and `download` can't be subject names, because the app uses those paths.
-- Two notes can't share a URL (for example `attention.mdx` and `attention.ipynb` in the same folder). The build stops and names both.
+- A document can't be both `.mdx` and `.md` (for example `attention.mdx` and `attention.md` in one folder), since they'd share a URL. The build stops and names both.
 
 ---
 
 ## Writing an interactive document
 
-Create `content/<subject>/<topic>/<name>.mdx`. Frontmatter is optional; without a `title`, a leading `# Heading` is used.
+Create `content/<subject>/<chapter>/<name>.mdx`. Frontmatter is optional; without a `title`, a leading `# Heading` is used.
 
 ````mdx
 ---
@@ -109,6 +114,7 @@ author: Shashank Bangalore Lakshman # optional; this name is the default
 description: Finding the bottom of a valley by feel, one step at a time.
 date: 2026-12-16
 tags: [optimization, calculus]
+order: 1 # optional; its position in the chapter
 ---
 
 Gradient descent is old.[^cauchy] Inline math $\eta > 0$, display math:
@@ -154,7 +160,7 @@ The sample note at [`content/machine-learning/optimization/gradient-descent.mdx`
 
 ### Downloading a document as standalone HTML
 
-Each document page has a **Download HTML** button, served from `/download/<subject>/<note>`. The file:
+Each document page has a **Download HTML** button, served from `/download/<subject>/<chapter>/<section>`. The file:
 
 - has the same layout: numbered contents on the left, text in the centre, sidenotes in the margin, author under the title;
 - contains the text, highlighted code, rendered math and the styles, inlined;
@@ -165,10 +171,10 @@ In a download, plain HTML tags in MDX (`<details>`, `<div className="…">`) are
 
 ## Adding a notebook
 
-Drop the `.ipynb` into a subject folder. **Save it with its outputs**: the site shows the notebook as it was saved and never runs it.
+Drop the `.ipynb` into a chapter folder. To pair it with a document, give it the same name (`gradient-descent.mdx` and `gradient-descent.ipynb`). **Save it with its outputs**: the site shows the notebook as it was saved and never runs it.
 
 - **Title:** taken from `metadata.abhyasa.title`, else `metadata.title`, else the first `# Heading` in the first Markdown cell, else the file name.
-- **Author, description, date, tags:** optional, under `metadata.abhyasa`. Jupyter's own `metadata.authors` list also sets the author; without either, the default in [`lib/site.ts`](lib/site.ts) is used.
+- **Author, description, date, tags, order:** optional, under `metadata.abhyasa`. Jupyter's own `metadata.authors` list also sets the author; without either, the default in [`lib/site.ts`](lib/site.ts) is used.
 
   ```json
   "metadata": {
@@ -178,7 +184,7 @@ Drop the `.ipynb` into a subject folder. **Save it with its outputs**: the site 
 
   In JupyterLab, edit these under **Property Inspector → Advanced Tools → Notebook metadata**.
 - **What's shown:** Markdown cells (with math, sidenotes, Mermaid fences and pasted image attachments), highlighted code with `[n]` prompts, stdout and stderr, tracebacks, PNG/JPEG/SVG images, HTML tables (such as pandas DataFrames), and Markdown or LaTeX outputs. Raw cells are skipped. Scripts inside HTML outputs don't run, so interactive widgets such as Plotly charts need a static image saved alongside them.
-- **Download:** the button returns the original `.ipynb`.
+- **Download:** the button returns the original `.ipynb`, from `/download/<subject>/<chapter>/<section>/notebook`.
 
 ---
 
@@ -279,7 +285,7 @@ ABHYASA/
 ├── app/
 │   ├── (notes)/                      # everything behind the gate
 │   │   ├── page.tsx                  # home (Notes): a grid of subject folders, with modified dates
-│   │   ├── [subject]/page.tsx        # one subject, notes grouped by topic
+│   │   ├── [subject]/page.tsx        # one subject: chapters and their numbered sections
 │   │   └── [subject]/[...slug]/      # one note (document or notebook)
 │   ├── download/[subject]/[...slug]/ # .html / .ipynb downloads
 │   ├── login/                        # landing page: identity and passcode, two columns

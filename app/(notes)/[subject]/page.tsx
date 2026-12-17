@@ -2,8 +2,9 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { PageFrame } from "@/components/page-frame";
+import { SectionLinks } from "@/components/section-links";
 import { SideMenu } from "@/components/side-menu";
-import { getSubject, humanize, listNotes, listSubjects, topicAnchor, type NoteSummary } from "@/lib/content";
+import { getSubject, listChapters, listSubjects } from "@/lib/content";
 
 export async function generateStaticParams() {
   return listSubjects().map(({ slug }) => ({ subject: slug }));
@@ -14,20 +15,23 @@ export async function generateMetadata({ params }: PageProps<"/[subject]">): Pro
   return subject ? { title: subject.title, description: subject.description } : {};
 }
 
+function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/** A subject as a book: numbered chapters, each an ordered list of sections. */
 export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
   const subject = getSubject((await params).subject);
   if (!subject) notFound();
 
-  const notes = listNotes(subject.slug);
-  // Group notes by their topic folder; notes at the subject's top level come first.
-  const topics = new Map<string, { id: string; label: string; notes: NoteSummary[] }>();
-  for (const note of notes) {
-    const key = note.topic.join("/");
-    const group = topics.get(key) ?? { id: topicAnchor(note.topic), label: note.topic.map(humanize).join(" › "), notes: [] };
-    group.notes.push(note);
-    topics.set(key, group);
-  }
-  const docs = notes.filter((n) => n.kind === "doc").length;
+  const chapters = listChapters(subject.slug);
+  const sections = chapters.flatMap((chapter) => chapter.sections);
+  const summary = [
+    plural(chapters.filter((c) => c.slug).length, "chapter"),
+    plural(sections.length, "section"),
+    `${plural(sections.filter((s) => s.doc).length, "document")} and ${plural(sections.filter((s) => s.notebook).length, "notebook")}`,
+  ].join(", ");
+  let chapterNumber = 0;
 
   return (
     <PageFrame
@@ -35,35 +39,39 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
       menu={<SideMenu currentSubject={subject.slug} />}
     >
       <section className="with-margin">
-        {notes.length > 0 && (
-          <aside className="marginnote">
-            {docs} {docs === 1 ? "document" : "documents"} and {notes.length - docs}{" "}
-            {notes.length - docs === 1 ? "notebook" : "notebooks"}
-            {topics.size > 1 && `, in ${topics.size} topics`}.
-          </aside>
-        )}
+        {sections.length > 0 && <aside className="marginnote">{summary}.</aside>}
         <h1 className="page-title">{subject.title}</h1>
         {subject.description && <p className="page-lede">{subject.description}</p>}
 
-        {notes.length === 0 && <p className="empty">No notes in this subject yet.</p>}
+        {sections.length === 0 && <p className="empty">No notes in this subject yet.</p>}
 
-        {[...topics.values()].map(({ id, label, notes: list }) => (
-          <section key={id} id={label ? id : undefined}>
-            {label && <h2 className="section-heading">{label}</h2>}
-            <ul className="contents notes">
-              {list.map((note) => (
-                <li key={note.href}>
-                  <Link href={note.href} className="contents-line">
-                    <span className="title">{note.title}</span>
-                    <span className="leader" aria-hidden />
-                    <span className="detail">{note.kind === "doc" ? "document" : "notebook"}</span>
-                  </Link>
-                  {note.description && <p className="contents-description">{note.description}</p>}
-                </li>
-              ))}
-            </ul>
-          </section>
-        ))}
+        {chapters.map((chapter) => {
+          const number = chapter.slug ? ++chapterNumber : undefined;
+          return (
+            <section key={chapter.anchor} id={chapter.anchor} className="chapter">
+              {chapter.title && (
+                <h2 className="chapter-heading">
+                  <span className="chapter-number">Chapter {number}</span>
+                  {chapter.title}
+                </h2>
+              )}
+              <ol className="sections">
+                {chapter.sections.map((section, i) => (
+                  <li key={section.href} className="section-row">
+                    <span className="section-number">{number ? `${number}.${i + 1}` : i + 1}</span>
+                    <div className="section-main">
+                      <Link href={section.href} className="section-title">
+                        {section.title}
+                      </Link>
+                      {section.description && <p className="section-description">{section.description}</p>}
+                    </div>
+                    <SectionLinks section={section} />
+                  </li>
+                ))}
+              </ol>
+            </section>
+          );
+        })}
       </section>
     </PageFrame>
   );
