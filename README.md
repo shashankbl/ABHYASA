@@ -81,7 +81,7 @@ content/
         └── linear-regression.ipynb            → /machine-learning/optimization/linear-regression
 ```
 
-- The home page lists subjects, and each subject page lists its notes grouped by topic.
+- The home page shows each subject as a folder: its path, description, the topic folders inside it (each linking to its section) and how many documents and notebooks it holds. Each subject page lists its notes grouped by topic.
 - `_subject.yml` is optional. Without it the title comes from the folder name (`machine-learning` → "Machine learning").
 
   ```yaml

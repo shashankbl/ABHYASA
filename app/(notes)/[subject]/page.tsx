@@ -3,7 +3,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { PageFrame } from "@/components/page-frame";
 import { SideMenu } from "@/components/side-menu";
-import { getSubject, humanize, listNotes, listSubjects, type NoteSummary } from "@/lib/content";
+import { getSubject, humanize, listNotes, listSubjects, topicAnchor, type NoteSummary } from "@/lib/content";
 
 export async function generateStaticParams() {
   return listSubjects().map(({ slug }) => ({ subject: slug }));
@@ -20,10 +20,12 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
 
   const notes = listNotes(subject.slug);
   // Group notes by their topic folder; notes at the subject's top level come first.
-  const topics = new Map<string, NoteSummary[]>();
+  const topics = new Map<string, { id: string; label: string; notes: NoteSummary[] }>();
   for (const note of notes) {
-    const key = note.topic.map(humanize).join(" › ");
-    topics.set(key, [...(topics.get(key) ?? []), note]);
+    const key = note.topic.join("/");
+    const group = topics.get(key) ?? { id: topicAnchor(note.topic), label: note.topic.map(humanize).join(" › "), notes: [] };
+    group.notes.push(note);
+    topics.set(key, group);
   }
   const docs = notes.filter((n) => n.kind === "doc").length;
 
@@ -43,9 +45,9 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
 
         {notes.length === 0 && <p className="empty">No notes in this subject yet.</p>}
 
-        {[...topics].map(([topic, list]) => (
-          <section key={topic}>
-            {topic && <h2 className="section-heading">{topic}</h2>}
+        {[...topics.values()].map(({ id, label, notes: list }) => (
+          <section key={id} id={label ? id : undefined}>
+            {label && <h2 className="section-heading">{label}</h2>}
             <ul className="contents notes">
               {list.map((note) => (
                 <li key={note.href}>

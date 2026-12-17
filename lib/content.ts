@@ -82,6 +82,11 @@ function walk(dir: string): string[] {
   return files.sort();
 }
 
+/** The id of a topic's section on its subject page, e.g. "topic-optimization". */
+export function topicAnchor(topic: string[]): string {
+  return "topic-" + topic.map((part) => part.toLowerCase().replace(/[^a-z0-9]+/g, "-")).join("--");
+}
+
 export function humanize(name: string): string {
   return name.replace(/[-_]+/g, " ").replace(/^\w/, (c) => c.toUpperCase());
 }
