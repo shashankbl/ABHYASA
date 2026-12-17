@@ -84,7 +84,7 @@ content/
         └── gradient-descent.momentum.ipynb      → …/gradient-descent/notebook/momentum                       (1.1, second notebook)
 ```
 
-- The home page, **Notes**, shows the subjects as a grid of large folder icons, each with its name and the date it was last modified. It has no contents menu, since the folders are the contents.
+- The home page, **Notes**, shows the subjects as a grid of large folder icons, each with its name and the date it was last modified. A **Sort: Name / Modified** switch orders them alphabetically or newest first; the browser remembers the choice. The page has no contents menu, since the folders are the contents.
 - A subject's page lists its chapters in order ("Chapter 1 · Optimization"), each with a numbered list of sections (1.1, 1.2, …). Next to each section title are icons: a page for its **document** and one notebook icon per **notebook** (hover for the notebook's title); a missing document or notebook is shown greyed. The left menu numbers chapters and sections the same way.
 - The left menu shows only the subject you're in: its chapters and sections, with the headings of the note you're reading under its section. A subject's page has no right-hand margin, so its table of contents uses the full width.
 - **Order:** chapters follow `order:` in their `_chapter.yml`, then title. Sections follow `order:` in the document's frontmatter (or `metadata.abhyasa.order` in a notebook-only section), then title. A section takes its title, description and order from its document when it has one.

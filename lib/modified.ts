@@ -4,8 +4,9 @@ import path from "node:path";
 import { CONTENT_ROOT, listNotes } from "./content";
 
 /**
- * When a subject folder was last modified, as YYYY-MM-DD, worked out at build
- * time.
+ * When a subject folder was last modified, worked out at build time: an ISO
+ * timestamp from git (so folders changed on the same day still sort), or a
+ * YYYY-MM-DD date from the notes. Show the first ten characters.
  *
  * File timestamps can't be trusted: a fresh clone (every Vercel build) stamps
  * every file with the clone time. So, in order:
@@ -43,11 +44,12 @@ function atShallowBoundary(hash: string): boolean {
 }
 
 function fromGit(folder: string): string | undefined {
-  const out = git(["log", "-1", "--format=%H %cs", "--", path.relative(REPO_ROOT, folder)]);
+  const out = git(["log", "-1", "--format=%H %ct", "--", path.relative(REPO_ROOT, folder)]);
   if (!out) return undefined;
-  const [hash, date] = out.split(" ");
+  const [hash, seconds] = out.split(" ");
   if (atShallowBoundary(hash)) return undefined;
-  return /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : undefined;
+  const time = new Date(Number(seconds) * 1000);
+  return Number.isNaN(time.getTime()) ? undefined : time.toISOString();
 }
 
 function fromNotes(subject: string): string | undefined {
