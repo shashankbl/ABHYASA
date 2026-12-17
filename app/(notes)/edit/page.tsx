@@ -4,6 +4,7 @@ import { MermaidDiagram } from "@/components/mermaid-diagram";
 import { NoteEditor } from "@/components/note-editor";
 import { P5Sketch } from "@/components/p5-sketch";
 import { PageFrame } from "@/components/page-frame";
+import { listChapters, listSubjects } from "@/lib/content";
 
 export const metadata: Metadata = { title: "Edit" };
 
@@ -18,11 +19,21 @@ void [MermaidDiagram, P5Sketch];
  * The editor. The shell is static; the editor itself reads the query string
  * and talks to the server actions in ./actions.ts, which save to GitHub.
  */
+/** Each subject's chapters, so a new section's chapter can be chosen in the editor. */
+function chapterChoices(): Record<string, { slug: string; title: string }[]> {
+  return Object.fromEntries(
+    listSubjects().map(({ slug }) => [
+      slug,
+      listChapters(slug).flatMap((chapter) => (chapter.slug ? [{ slug: chapter.slug, title: chapter.title ?? chapter.slug }] : [])),
+    ]),
+  );
+}
+
 export default function EditPage() {
   return (
     <PageFrame crumbs={[{ label: "Notes", href: "/" }, { label: "Edit" }]}>
       <Suspense fallback={<p className="empty">Opening the editor…</p>}>
-        <NoteEditor />
+        <NoteEditor chapters={chapterChoices()} />
       </Suspense>
     </PageFrame>
   );

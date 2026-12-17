@@ -41,7 +41,6 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
 
   const chapters = listChapters(subject.slug);
   const canEdit = editingEnabled();
-  const newIn = (dir: string, extra = "") => `/edit?new=${encodeURIComponent(dir)}${extra}`;
   let chapterNumber = 0;
 
   return (
@@ -95,19 +94,9 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
                   </li>
                 ))}
               </ol>
-              {canEdit && (
-                <p className="editor-links edit-only">
-                  <Link href={newIn(`content/${subject.slug}${chapter.slug ? `/${chapter.slug}` : ""}`)}>+ New section</Link>
-                </p>
-              )}
             </section>
           );
         })}
-        {canEdit && (
-          <p className="editor-links edit-only">
-            <Link href={newIn(`content/${subject.slug}`, "&chapter=1")}>+ New chapter</Link>
-          </p>
-        )}
       </section>
     </PageFrame>
   );

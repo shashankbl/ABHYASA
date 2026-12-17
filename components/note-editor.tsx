@@ -96,11 +96,16 @@ function Unlock({ onUnlocked }: { onUnlocked: () => void }) {
  *   /edit?new=content/<subject>/<chapter>                    a new section in that chapter
  *   /edit?new=content/<subject>&chapter=1                    a new section in a new chapter
  */
-export function NoteEditor() {
+export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug: string; title: string }[]> }) {
   const params = useSearchParams();
   const router = useRouter();
   const editPath = params.get("path") ?? undefined;
-  const newDir = params.get("new") ?? undefined;
+  const requestedDir = params.get("new") ?? undefined;
+  // content/<subject>[/<chapter>]: the subject, and the chapter to start in.
+  const [, newSubject, startChapter] = requestedDir?.split("/") ?? [];
+  const [pickedChapter, setPickedChapter] = useState<string | undefined>(undefined);
+  const chapterChoice = pickedChapter ?? startChapter ?? "";
+  const newDir = requestedDir && `content/${newSubject}${chapterChoice ? `/${chapterChoice}` : ""}`;
   const askChapter = params.get("chapter") === "1";
   // ?path=…&create=1: start that file if it doesn't exist yet (a chapter's introduction).
   const createMissing = params.get("create") === "1";
@@ -239,7 +244,26 @@ export function NoteEditor() {
           {isNew ? (
             <>
               <span className="editor-label">{askChapter ? "New chapter and section in" : "New section in"}</span>
-              <code>{newDir}/</code>
+              {!askChapter && (chapters[newSubject] ?? []).length > 0 ? (
+                <>
+                  <code>content/{newSubject}/</code>
+                  <select
+                    aria-label="Chapter"
+                    value={chapterChoice}
+                    onChange={(event) => setPickedChapter(event.target.value)}
+                  >
+                    {!startChapter && <option value="">(no chapter)</option>}
+                    {chapters[newSubject].map((chapter) => (
+                      <option key={chapter.slug} value={chapter.slug}>
+                        {chapter.title}
+                      </option>
+                    ))}
+                  </select>
+                  <code>/</code>
+                </>
+              ) : (
+                <code>{newDir}/</code>
+              )}
               {askChapter && (
                 <input
                   aria-label="Chapter folder name"

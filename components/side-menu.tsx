@@ -1,12 +1,14 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
 import { getSubject, listChapters } from "@/lib/content";
+import { editingEnabled } from "@/lib/editor";
 import { sectionNumbers, type Heading } from "@/lib/toc";
 
 /** The left column's shell: a "Contents" heading that folds away on narrow screens. */
-function MenuShell({ children }: { children: ReactNode }) {
+function MenuShell({ children, actions }: { children: ReactNode; actions?: ReactNode }) {
   return (
     <nav className="menu" aria-label="Contents">
+      {actions}
       {/* On narrow screens the checkbox folds the menu away; no script needed. */}
       <input type="checkbox" id="menu-toggle" className="menu-toggle" />
       <label htmlFor="menu-toggle" className="menu-heading menu-toggle-label">
@@ -37,8 +39,25 @@ export function SideMenu({
   const numbers = sectionNumbers(headings);
   let chapterNumber = 0;
 
+  // New sections go in the chapter being read, else the last chapter, else
+  // directly in the subject; the editor lets you pick another.
+  const named = chapters.filter((chapter) => chapter.slug);
+  const here = chapters.find((chapter) => chapter.sections.some((section) => section.href === currentHref));
+  const target = (here?.slug ? here : named[named.length - 1])?.slug;
+  const newIn = (dir: string, extra = "") => `/edit?new=${encodeURIComponent(dir)}${extra}`;
+  const actions = editingEnabled() ? (
+    <div className="menu-actions edit-only">
+      <Link className="menu-button" href={newIn(`content/${subject}${target ? `/${target}` : ""}`)}>
+        + New section
+      </Link>
+      <Link className="menu-button" href={newIn(`content/${subject}`, "&chapter=1")}>
+        + New chapter
+      </Link>
+    </div>
+  ) : undefined;
+
   return (
-    <MenuShell>
+    <MenuShell actions={actions}>
       {info && (
         <p className="menu-subject-title">
           <Link href={info.href} aria-current={currentHref ? undefined : "page"}>

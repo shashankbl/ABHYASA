@@ -185,9 +185,9 @@ flowchart LR
     C --> D["Page updated"]
 ```
 
-- An **Edit** button in the header (beside the theme switch and **Sign out**) switches between **view mode** and **edit mode**; the browser remembers which. In view mode the editing controls are hidden. In edit mode they appear: a pencil beside each document on a subject page, **Edit** in a note's margin, and the New links below.
+- An **Edit** button in the header (beside the theme switch and **Sign out**) switches between **view mode** and **edit mode**; the browser remembers which. In view mode the editing controls are hidden. In edit mode they appear: a pencil beside each document on a subject page, **Edit** in a note's margin, and **+ New section** and **+ New chapter** buttons at the top of the left menu.
 - **Edit** (or the pencil) opens a document's source beside a live preview, drawn by the same renderer as the site (diagrams, sketches, math and sidenotes included). <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>S</kbd> saves.
-- **+ New section** under each chapter, and **+ New chapter** at the end of a subject page, start a new document from a template; its file name follows the title unless you change it.
+- **+ New section** and **+ New chapter**, at the top of the left menu, start a new document from a template; its file name follows the title unless you change it. A new section starts in the chapter you're reading (or the subject's last chapter); the editor has a chapter menu to put it elsewhere.
 - If the note changed on GitHub since you opened it, the save is refused rather than overwriting it; reload and redo the change.
 - Notebooks aren't edited here: edit them in Jupyter and commit them.
 
