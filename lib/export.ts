@@ -11,7 +11,7 @@ import { unified } from "unified";
 import { visit, SKIP } from "unist-util-visit";
 import type { DocNote, Subject } from "./content";
 import { rehypePlugins, remarkPlugins } from "./markdown-plugins";
-import { etBookFontFaces, fontStylesheetLinks } from "./fonts";
+import { fontStylesheetLinks } from "./fonts";
 import { MERMAID_CONFIG } from "./mermaid-theme";
 import { DEFAULT_AUTHOR, SITE_TITLE } from "./site";
 import { noteHeadings, sectionNumbers, type Heading } from "./toc";
@@ -21,8 +21,8 @@ import { noteHeadings, sectionNumbers, type Heading } from "./toc";
  * anywhere (GitHub Pages, S3, any static server) or opened straight from disk.
  *
  * Inlined: the text, highlighted code, rendered math, sidenotes and the
- * styles. From jsDelivr, pinned to the versions this site runs: the ET Book,
- * JetBrains Mono and Tiro Devanagari typefaces, Mermaid and p5.js (only when
+ * styles. From jsDelivr, pinned to the versions this site runs: the Lato,
+ * Noto Sans (Greek), JetBrains Mono and Noto Sans Devanagari typefaces, Mermaid and p5.js (only when
  * the note uses them) and the KaTeX stylesheet (only with math).
  *
  * Laid out like the site: contents on the left, text in the centre, sidenotes
@@ -203,16 +203,16 @@ function contentsNav(headings: Heading[]): string {
 const PAGE_STYLES = `
 * { box-sizing: border-box; }
 a { color: inherit; }
-body { margin: 0; background: var(--paper); color: var(--ink); font-family: var(--font-serif); }
+body { margin: 0; background: var(--paper); color: var(--ink); font-family: var(--font-text); }
 .masthead { padding-bottom: .6rem; margin-bottom: 2.5rem; border-bottom: 1px solid var(--rule);
-  font-size: 1.05rem; font-variant: small-caps; letter-spacing: .08em; color: var(--ink-soft); }
+  font-size: .8rem; text-transform: uppercase; letter-spacing: .08em; color: var(--ink-soft); }
 .columns { display: grid; grid-template-columns: minmax(10rem, 15rem) minmax(0, 1fr); gap: clamp(1.5rem, 3.5vw, 3.75rem); align-items: start; }
 .columns.single { grid-template-columns: minmax(0, 1fr); }
 .menu { position: sticky; top: 1.25rem; padding-right: .5rem; font-size: 1rem; line-height: 1.35; }
-.menu-heading { margin: 0 0 .8rem; font-variant: small-caps; letter-spacing: .08em; color: var(--ink-soft); }
+.menu-heading { margin: 0 0 .8rem; font-size: .8rem; text-transform: uppercase; letter-spacing: .08em; color: var(--ink-soft); }
 .menu ul { list-style: none; margin: 0; padding: 0; }
 .menu li { display: flex; gap: .45rem; margin: .25rem 0; }
-.menu .section-number { flex: none; min-width: 1.6rem; font-family: var(--font-oldstyle); color: var(--ink-soft); }
+.menu .section-number { flex: none; min-width: 1.6rem; font-variant-numeric: tabular-nums; color: var(--ink-soft); }
 .menu .depth-3 { padding-left: .6rem; font-size: .92em; }
 .menu a { text-decoration: none; }
 .menu a:hover { color: var(--accent); }
@@ -252,7 +252,6 @@ export async function exportDocument(note: DocNote, subject: Subject): Promise<s
 ${description ? `<meta name="description" content="${description}">\n` : ""}<meta name="generator" content="${SITE_TITLE}">
 ${fontStylesheetLinks()}
 ${usesMath ? `<link rel="stylesheet" href="${CDN}/katex@${KATEX_VERSION}/dist/katex.min.css" crossorigin="anonymous">\n` : ""}<style>
-${etBookFontFaces()}
 ${styles}
 ${PAGE_STYLES}
 </style>

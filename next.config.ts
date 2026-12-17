@@ -16,9 +16,10 @@ const nextConfig: NextConfig = {
     ABHYASA_MERMAID_VERSION: installedVersion("mermaid"),
     ABHYASA_P5_VERSION: installedVersion("p5"),
     ABHYASA_KATEX_VERSION: installedVersion("katex"),
-    ABHYASA_TUFTE_CSS_VERSION: installedVersion("tufte-css"),
+    ABHYASA_LATO_VERSION: installedVersion("@fontsource/lato"),
+    ABHYASA_NOTO_SANS_VERSION: installedVersion("@fontsource/noto-sans"),
     ABHYASA_JETBRAINS_MONO_VERSION: installedVersion("@fontsource/jetbrains-mono"),
-    ABHYASA_TIRO_VERSION: installedVersion("@fontsource/tiro-devanagari-sanskrit"),
+    ABHYASA_NOTO_DEVANAGARI_VERSION: installedVersion("@fontsource/noto-sans-devanagari"),
   },
 
   // Notes are read from disk; make sure they ship with every server function.

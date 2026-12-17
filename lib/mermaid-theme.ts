@@ -1,7 +1,7 @@
 /**
  * Mermaid settings shared by the site (components/mermaid-diagram.tsx) and
  * downloaded HTML (lib/export.ts): thin ink lines on the page's paper, labels
- * in ET Book, the one accent kept for notes. Colours mirror the variables in
+ * in Lato, the one accent kept for notes. Colours mirror the variables in
  * styles/prose.css.
  */
 export const MERMAID_CONFIG = {
@@ -9,7 +9,7 @@ export const MERMAID_CONFIG = {
   securityLevel: "strict",
   theme: "base",
   themeVariables: {
-    fontFamily: '"et-book", Palatino, "Palatino Linotype", Georgia, serif',
+    fontFamily: '"Lato", "Noto Sans", -apple-system, "Segoe UI", Roboto, Arial, sans-serif',
     fontSize: "17px",
     background: "transparent",
     primaryColor: "#fffff8",

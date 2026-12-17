@@ -1,10 +1,17 @@
 import type { Metadata, Viewport } from "next";
-// Typefaces, bundled with the site. Downloaded HTML loads the same packages
-// from jsDelivr (lib/fonts.ts). ET Book is declared in styles/et-book.css.
+// Typefaces, bundled with the site. Downloaded HTML loads the same files from
+// jsDelivr (FONT_FILES in lib/fonts.ts); keep the two lists in step.
+import "@fontsource/lato/400.css";
+import "@fontsource/lato/400-italic.css";
+import "@fontsource/lato/700.css";
+import "@fontsource/lato/700-italic.css";
+// Lato has no Greek; Noto Sans fills in letters such as θ and η.
+import "@fontsource/noto-sans/greek-400.css";
+import "@fontsource/noto-sans/greek-400-italic.css";
+import "@fontsource/noto-sans/greek-700.css";
 import "@fontsource/jetbrains-mono/400.css";
 import "@fontsource/jetbrains-mono/600.css";
-import "@fontsource/tiro-devanagari-sanskrit/400.css";
-import "../styles/et-book.css";
+import "@fontsource/noto-sans-devanagari/400.css";
 import "katex/dist/katex.min.css";
 import "./globals.css";
 

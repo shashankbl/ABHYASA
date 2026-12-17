@@ -1,37 +1,22 @@
 /**
- * Typefaces for downloaded HTML, served from jsDelivr at the versions the site
- * bundles. The site itself declares the same ET Book faces in
- * styles/et-book.css and imports the @fontsource packages in app/layout.tsx;
- * keep the three in step.
+ * Typefaces for downloaded HTML: the same @fontsource files the site imports
+ * in app/layout.tsx, served from jsDelivr at the versions the site bundles.
+ * Keep FONT_FILES and those imports in step.
  */
 
 const CDN = "https://cdn.jsdelivr.net/npm";
-const TUFTE_VERSION = process.env.ABHYASA_TUFTE_CSS_VERSION;
-const MONO_VERSION = process.env.ABHYASA_JETBRAINS_MONO_VERSION;
-const TIRO_VERSION = process.env.ABHYASA_TIRO_VERSION;
 
-const ET_BOOK_FACES = [
-  { family: "et-book", file: "et-book-roman-line-figures", weight: "normal", style: "normal" },
-  { family: "et-book", file: "et-book-display-italic-old-style-figures", weight: "normal", style: "italic" },
-  { family: "et-book", file: "et-book-bold-line-figures", weight: "bold", style: "normal" },
-  { family: "et-book-roman-old-style", file: "et-book-roman-old-style-figures", weight: "normal", style: "normal" },
+const FONT_FILES = [
+  { pkg: "lato", version: process.env.ABHYASA_LATO_VERSION, files: ["400", "400-italic", "700", "700-italic"] },
+  // Lato has no Greek; Noto Sans fills in letters such as θ and η.
+  { pkg: "noto-sans", version: process.env.ABHYASA_NOTO_SANS_VERSION, files: ["greek-400", "greek-400-italic", "greek-700"] },
+  { pkg: "jetbrains-mono", version: process.env.ABHYASA_JETBRAINS_MONO_VERSION, files: ["400", "600"] },
+  { pkg: "noto-sans-devanagari", version: process.env.ABHYASA_NOTO_DEVANAGARI_VERSION, files: ["400"] },
 ];
 
-/** @font-face rules for ET Book, to put in a <style> element. */
-export function etBookFontFaces(): string {
-  return ET_BOOK_FACES.map(
-    ({ family, file, weight, style }) =>
-      `@font-face { font-family: "${family}"; src: url("${CDN}/tufte-css@${TUFTE_VERSION}/et-book/${file}/${file}.woff") format("woff"); font-weight: ${weight}; font-style: ${style}; font-display: swap; }`,
-  ).join("\n");
-}
-
-/** <link> elements for the monospace and Devanagari typefaces. */
+/** <link> elements for every typeface a note uses. */
 export function fontStylesheetLinks(): string {
-  return [
-    `${CDN}/@fontsource/jetbrains-mono@${MONO_VERSION}/400.css`,
-    `${CDN}/@fontsource/jetbrains-mono@${MONO_VERSION}/600.css`,
-    `${CDN}/@fontsource/tiro-devanagari-sanskrit@${TIRO_VERSION}/400.css`,
-  ]
-    .map((href) => `<link rel="stylesheet" href="${href}">`)
-    .join("\n");
+  return FONT_FILES.flatMap(({ pkg, version, files }) =>
+    files.map((file) => `<link rel="stylesheet" href="${CDN}/@fontsource/${pkg}@${version}/${file}.css">`),
+  ).join("\n");
 }
