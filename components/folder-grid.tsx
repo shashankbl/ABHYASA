@@ -9,11 +9,10 @@ export type Folder = { slug: string; href: string; title: string; modified?: str
 /** A stage of the study path: its subjects can be studied side by side. */
 export type PathStage = { title: string; description?: string; subjects: string[] };
 
-type Sort = "path" | "name" | "modified";
+type Sort = "path" | "name";
 const SORTS: { value: Sort; label: string }[] = [
   { value: "path", label: "Study order" },
   { value: "name", label: "Name" },
-  { value: "modified", label: "Modified" },
 ];
 
 /** The reader's choice, kept in the browser like the theme. */
@@ -24,7 +23,7 @@ const CHANGE = "abhyasa-notes-sort";
 function currentSort(): Sort {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    return saved === "name" || saved === "modified" ? saved : DEFAULT_SORT;
+    return saved === "name" ? saved : DEFAULT_SORT;
   } catch {
     return DEFAULT_SORT;
   }
@@ -49,10 +48,6 @@ function subscribeSort(onChange: () => void) {
 }
 
 const byName = (a: Folder, b: Folder) => a.title.localeCompare(b.title);
-
-/** Newest first; folders without a date go last; ties by name. */
-const byModified = (a: Folder, b: Folder) =>
-  (b.modified ?? "").localeCompare(a.modified ?? "") || byName(a, b);
 
 /** A folder, drawn large: a tab, a body, and the line where the flap folds. */
 function FolderIcon() {
@@ -123,7 +118,7 @@ function StudyPath({ folders, stages }: { folders: Folder[]; stages: PathStage[]
   );
 }
 
-/** The "Notes" heading with a Study order / Name / Modified switch, and the folders in that order. */
+/** The "Notes" heading with a Study order / Name switch, and the folders in that order. */
 export function FolderGrid({ folders, stages }: { folders: Folder[]; stages: PathStage[] }) {
   // The server renders the default; the browser applies a saved choice.
   const sort = useSyncExternalStore(subscribeSort, currentSort, () => DEFAULT_SORT);
@@ -147,7 +142,7 @@ export function FolderGrid({ folders, stages }: { folders: Folder[]; stages: Pat
         <StudyPath folders={folders} stages={stages} />
       ) : (
         <ul className="dir-grid">
-          {[...folders].sort(sort === "modified" ? byModified : byName).map((folder) => (
+          {[...folders].sort(byName).map((folder) => (
             <Tile key={folder.slug} folder={folder} />
           ))}
         </ul>
