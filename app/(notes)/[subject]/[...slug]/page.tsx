@@ -4,7 +4,7 @@ import { cacheLife } from "next/cache";
 import { NotebookView } from "@/components/notebook-view";
 import { PageFrame } from "@/components/page-frame";
 import { SectionLinks } from "@/components/section-links";
-import { NoteContents } from "@/components/side-menu";
+import { SideMenu } from "@/components/side-menu";
 import {
   getNote,
   getSection,
@@ -50,7 +50,9 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
   return (
     <PageFrame
       crumbs={crumbs}
-      menu={<NoteContents headings={await getHeadings(note.subject, slug)} />}
+      menu={
+        <SideMenu subject={note.subject} currentHref={section.href} headings={await getHeadings(note.subject, slug)} />
+      }
     >
       <article className="with-margin note">
         <header className="note-header">

@@ -15,10 +15,6 @@ export async function generateMetadata({ params }: PageProps<"/[subject]">): Pro
   return subject ? { title: subject.title, description: subject.description } : {};
 }
 
-function plural(count: number, noun: string): string {
-  return `${count} ${noun}${count === 1 ? "" : "s"}`;
-}
-
 /** A subject as a book: numbered chapters, each an ordered list of sections. */
 export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
   const subject = getSubject((await params).subject);
@@ -26,20 +22,15 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
 
   const chapters = listChapters(subject.slug);
   const sections = chapters.flatMap((chapter) => chapter.sections);
-  const summary = [
-    plural(chapters.filter((c) => c.slug).length, "chapter"),
-    plural(sections.length, "section"),
-    `${plural(sections.filter((s) => s.doc).length, "document")} and ${plural(sections.reduce((n, s) => n + s.notebooks.length, 0), "notebook")}`,
-  ].join(", ");
   let chapterNumber = 0;
 
   return (
     <PageFrame
       crumbs={[{ label: "Notes", href: "/" }, { label: subject.title }]}
-      menu={<SideMenu currentSubject={subject.slug} />}
+      menu={<SideMenu subject={subject.slug} />}
     >
-      <section className="with-margin">
-        {sections.length > 0 && <aside className="marginnote">{summary}.</aside>}
+      {/* No right-hand margin here: the table of contents takes the full width. */}
+      <section className="subject-contents">
         <h1 className="page-title">{subject.title}</h1>
         {subject.description && <p className="page-lede">{subject.description}</p>}
 

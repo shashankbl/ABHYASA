@@ -86,7 +86,7 @@ content/
 
 - The home page, **Notes**, shows the subjects as a grid of large folder icons, each with its name and the date it was last modified. It has no contents menu, since the folders are the contents.
 - A subject's page lists its chapters in order ("Chapter 1 · Optimization"), each with a numbered list of sections (1.1, 1.2, …). Next to each section title are icons: a page for its **document** and one notebook icon per **notebook** (hover for the notebook's title); a missing document or notebook is shown greyed. The left menu numbers chapters and sections the same way.
-- A note's page shows only that note's table of contents in the left menu; the address bar leads back to its chapter and subject.
+- The left menu shows only the subject you're in: its chapters and sections, with the headings of the note you're reading under its section. A subject's page has no right-hand margin, so its table of contents uses the full width.
 - **Order:** chapters follow `order:` in their `_chapter.yml`, then title. Sections follow `order:` in the document's frontmatter (or `metadata.abhyasa.order` in a notebook-only section), then title. A section takes its title, description and order from its document when it has one.
 - A section's address shows its document, or its first notebook if it has no document; `…/notebook` shows its main notebook and `…/notebook/<name>` the notebook `<section>.<name>.ipynb`. Notebooks are listed main one first, then by `order` and title. "notebook" therefore can't be a note's or folder's name.
 - Notes placed directly in a subject folder are sections without a chapter, listed first.
@@ -154,7 +154,7 @@ theta = theta - lr * grad(theta)  # highlighted with Shiki
 | Sketches | A fenced block tagged `p5`, written as a function body using `p`, `width` and `theme`. `theme` holds the page's colours as `[r, g, b]`: `theme.paper`, `theme.ink`, `theme.soft`, `theme.accent`, plus `theme.dark`. It updates when the reader switches themes, so read it inside `draw()`, as in `p.background(...theme.paper)`. Errors are shown under the sketch. |
 | Math | `$inline$` and `$$display$$` (display delimiters on their own lines), rendered by KaTeX. |
 | Code | Fenced blocks with a language (`python`, `ts`, `bash`, `sql`, `rust`, `cpp`, `verilog`, …). |
-| Sections | `##` and `###` headings are numbered automatically (1, 1.1, …) and listed, with the same numbers, as the note's contents in the left menu. |
+| Sections | `##` and `###` headings are numbered automatically (1, 1.1, …) and listed, with the same numbers, under the note in the left menu. |
 | Tables, task lists, strikethrough | GitHub-flavoured Markdown. |
 | JSX and `{expressions}` | Allowed in `.mdx`. Use `.md` for plain Markdown, where `<` and `{` are just text. |
 
@@ -294,7 +294,7 @@ ABHYASA/
 │   └── api/{login,logout}/           # sets / clears the session cookie
 ├── components/
 │   ├── page-frame.tsx                # address bar + the three columns
-│   ├── side-menu.tsx                 # left column: subjects and chapters, or a note's contents
+│   ├── side-menu.tsx                 # left column: the open subject's chapters, sections and headings
 │   ├── notebook-view.tsx             # renders a saved .ipynb
 │   └── mermaid-diagram.tsx, p5-sketch.tsx, copy-link.tsx
 ├── content/                          # the notes, one folder per subject
