@@ -125,6 +125,26 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
   const previewTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   // After creating a note the address changes to ?path=…; that note is already loaded.
   const justCreated = useRef<string>(undefined);
+  const textarea = useRef<HTMLTextAreaElement>(null);
+
+  // Put a ```agent block at the cursor, on lines of its own, and select its placeholder.
+  const insertPrompt = () => {
+    const el = textarea.current;
+    if (!el) return;
+    const at = el.selectionStart ?? source.length;
+    const before = source.slice(0, at);
+    const lead = before === "" || before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
+    const placeholder = "Describe what to add here: a code snippet, a p5 sketch, a Mermaid diagram…";
+    const block = `${lead}\`\`\`agent\n${placeholder}\n\`\`\`\n\n`;
+    // Keep focus in the text, so typing replaces the placeholder (not the button).
+    el.focus();
+    setSource(before + block + source.slice(at));
+    requestAnimationFrame(() => {
+      const start = at + lead.length + "```agent\n".length;
+      el.focus();
+      el.setSelectionRange(start, start + placeholder.length);
+    });
+  };
 
   const isNew = !sha && Boolean(newDir);
   const dirty = source !== saved;
@@ -293,6 +313,15 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
         </div>
         <div className="editor-actions">
           {dirty && <span className="editor-dirty">Unsaved changes</span>}
+          <button
+            type="button"
+            className="editor-insert"
+            onClick={insertPrompt}
+            disabled={!loaded}
+            title="Insert a ```agent block: instructions for an AI code editor. Hidden from readers."
+          >
+            + AI prompt
+          </button>
           <button type="button" className="editor-save" onClick={save} disabled={saving || !targetPath || !loaded || (!dirty && !isNew)}>
             {saving ? "Saving…" : !sha ? "Create" : "Save"}
           </button>
@@ -313,6 +342,7 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
 
       <div className="editor-panes">
         <textarea
+          ref={textarea}
           className="editor-source"
           aria-label="Note source (Markdown / MDX)"
           spellCheck

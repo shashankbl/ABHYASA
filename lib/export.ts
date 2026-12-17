@@ -92,7 +92,7 @@ function textOf(node: ElementContent): string {
   return "";
 }
 
-/** rehype: ```mermaid and ```p5 fences become markup the page script brings to life. */
+/** rehype: ```mermaid and ```p5 fences become markup the page script brings to life; ```agent prompts are dropped. */
 function rehypeLiveFences() {
   return (tree: HastRoot) => {
     visit(tree, "element", (node: Element, index, parent) => {
@@ -110,6 +110,10 @@ function rehypeLiveFences() {
             { type: "element", tagName: "pre", properties: { className: ["mermaid"] }, children: [{ type: "text", value: source }] },
           ],
         };
+      } else if (classes.includes("language-agent")) {
+        // Prompts for an AI code editor stay out of downloads.
+        parent.children.splice(index, 1);
+        return [SKIP, index];
       } else if (classes.includes("language-p5")) {
         parent.children[index] = {
           type: "element",

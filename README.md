@@ -103,7 +103,7 @@ content/
   ```
 
 - Files and folders whose names start with `.` or `_` are skipped. Use `_drafts/` for work in progress; Jupyter's `.ipynb_checkpoints/` is ignored automatically.
-- `api`, `login`, `download` and `edit` can't be subject names, because the app uses those paths.
+- `api`, `login`, `download`, `edit` and `help` can't be subject names, because the app uses those paths.
 - A document can't be both `.mdx` and `.md` (for example `attention.mdx` and `attention.md` in one folder), since they'd share a URL. The build stops and names both.
 
 ---
@@ -174,6 +174,10 @@ Each document page has a **Download HTML** button, served from `/download/<subje
 
 In a download, plain HTML tags in MDX (`<details>`, `<div className="…">`) are kept, custom components keep only their children, and `{expressions}` and `import`/`export` lines are dropped.
 
+## User guide
+
+The **?** button in the header opens the user guide, a tour of reading, sorting, editing, chapter introductions and AI prompts. Its text is [`docs/user-guide.md`](docs/user-guide.md).
+
 ## Editing on the site
 
 Documents (`.mdx`, `.md`) can be edited from the deployed site. The site can't change its own files, so **Save** commits the file to GitHub, and Vercel then rebuilds `main`: the page shows the change a minute or two later.
@@ -185,9 +189,9 @@ flowchart LR
     C --> D["Page updated"]
 ```
 
-- An **Edit** button in the header (beside the theme switch and **Sign out**) switches between **view mode** and **edit mode**; the browser remembers which. In view mode the editing controls are hidden. In edit mode they appear: a pencil beside each document on a subject page, **Edit** in a note's margin, and **+ New section** and **+ New chapter** buttons at the top of the left menu.
+- An **Edit** button in the header (beside the theme switch and **Sign out**) switches between **view mode** and **edit mode**; the browser remembers which. In view mode the editing controls are hidden. In edit mode they appear: a pencil beside each document on a subject page, **Edit** in a note's margin, and **+ Section** and **+ Chapter** buttons side by side at the top of the left menu.
 - **Edit** (or the pencil) opens a document's source beside a live preview, drawn by the same renderer as the site (diagrams, sketches, math and sidenotes included). <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>S</kbd> saves.
-- **+ New section** and **+ New chapter**, at the top of the left menu, start a new document from a template; its file name follows the title unless you change it. A new section starts in the chapter you're reading (or the subject's last chapter); the editor has a chapter menu to put it elsewhere.
+- **+ Section** and **+ Chapter**, at the top of the left menu, start a new document from a template; its file name follows the title unless you change it. A new section starts in the chapter you're reading (or the subject's last chapter); the editor has a chapter menu to put it elsewhere.
 - If the note changed on GitHub since you opened it, the save is refused rather than overwriting it; reload and redo the change.
 - Notebooks aren't edited here: edit them in Jupyter and commit them.
 
@@ -198,6 +202,21 @@ To turn it on, set these in Vercel (Production), then redeploy:
 | `ABHYASA_GITHUB_TOKEN` | A [fine-grained token](https://github.com/settings/personal-access-tokens/new): **Repository access** → only this repository; **Permissions** → **Contents: Read and write**. Without it, the Edit links don't appear. |
 | `ABHYASA_EDITOR_PASSCODE` | Recommended. A second passcode, asked for once per browser before saving, so the reading passcode can be shared without letting others edit. Without it, anyone signed in can edit. |
 | `ABHYASA_GITHUB_REPO`, `ABHYASA_GITHUB_BRANCH` | Optional; default `shashankbl/ABHYASA` and `main`. |
+
+## Prompts for an AI code editor
+
+To leave instructions for an AI code editor (such as Claude Code) inside a note, put them in an `agent` block where the result should go:
+
+````markdown
+```agent
+Add an interactive p5 sketch here: a ball rolling down the loss curve,
+with a slider for the learning rate.
+```
+````
+
+- Readers don't see it: the block shows (dashed, labelled **AI prompt**) only in edit mode and in the editor's preview, and it's left out of downloads.
+- In the editor, **+ AI prompt** inserts one at the cursor.
+- Later, ask the code editor to "work on the AI prompts in the notes". [`CLAUDE.md`](CLAUDE.md) tells it how to find them, what conventions to follow (p5, Mermaid, math, sidenotes), and to replace each prompt with its result.
 
 ## Adding a notebook
 

@@ -82,8 +82,8 @@ export async function highlightToHtml(code: string, lang: string | undefined): P
   });
 }
 
-/** Fenced code languages that are drawn, not highlighted. */
-export const LIVE_LANGUAGES = new Set(["mermaid", "p5"]);
+/** Fenced code languages that are drawn (or, for ```agent prompts, set aside), not highlighted. */
+export const LIVE_LANGUAGES = new Set(["mermaid", "p5", "agent"]);
 
 function codeLanguage(code: Element): string | undefined {
   const classes = code.properties?.className;

@@ -47,11 +47,11 @@ export function SideMenu({
   const newIn = (dir: string, extra = "") => `/edit?new=${encodeURIComponent(dir)}${extra}`;
   const actions = editingEnabled() ? (
     <div className="menu-actions edit-only">
-      <Link className="menu-button" href={newIn(`content/${subject}${target ? `/${target}` : ""}`)}>
-        + New section
+      <Link className="menu-button" href={newIn(`content/${subject}${target ? `/${target}` : ""}`)} title="New section">
+        + Section
       </Link>
-      <Link className="menu-button" href={newIn(`content/${subject}`, "&chapter=1")}>
-        + New chapter
+      <Link className="menu-button" href={newIn(`content/${subject}`, "&chapter=1")} title="New chapter">
+        + Chapter
       </Link>
     </div>
   ) : undefined;
@@ -103,6 +103,24 @@ export function SideMenu({
           </div>
         );
       })}
+    </MenuShell>
+  );
+}
+
+/** A left menu that lists only one page's headings, numbered (the user guide). */
+export function HeadingsMenu({ title, headings }: { title: string; headings: Heading[] }) {
+  const numbers = sectionNumbers(headings);
+  return (
+    <MenuShell>
+      <p className="menu-subject-title">{title}</p>
+      <ul className="menu-toc menu-toc-plain" aria-label="On this page">
+        {headings.map((heading, h) => (
+          <li key={heading.id} className={`depth-${heading.depth}`}>
+            <span className="section-number">{numbers[h]}</span>
+            <a href={`#${heading.id}`}>{heading.text}</a>
+          </li>
+        ))}
+      </ul>
     </MenuShell>
   );
 }
