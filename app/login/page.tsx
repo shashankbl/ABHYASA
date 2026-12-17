@@ -27,7 +27,12 @@ export default function LoginPage() {
           <p className="login-mark" lang="sa" aria-hidden>
             अभ्यास
           </p>
-          <h1>{SITE_TITLE}</h1>
+          <h1 className="login-title">
+            {/* The site icon (app/icon.svg), as in the header. */}
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img className="login-icon" src="/icon.svg" alt="" width={44} height={44} />
+            {SITE_TITLE}
+          </h1>
           <p className="login-subtitle">Deep Study Knowledge Base</p>
         </section>
         <section className="login-access" aria-label="Sign in">

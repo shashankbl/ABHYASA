@@ -9,6 +9,9 @@ export default function NotesLayout({ children }: LayoutProps<"/">) {
     <div className="leaf">
       <header className="masthead">
         <Link href="/" className="masthead-title">
+          {/* The site icon (app/icon.svg): an open book under a lamp's flame. */}
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img className="masthead-icon" src="/icon.svg" alt="" width={28} height={28} />
           <span className="latin">{SITE_TITLE}</span>
           <span className="deva" lang="sa">
             {SITE_TITLE_DEVANAGARI}
