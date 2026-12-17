@@ -9,3 +9,6 @@ export const SITE_TITLE_DEVANAGARI = "अभ्यास";
  * in a notebook).
  */
 export const DEFAULT_AUTHOR = "Shashank Bangalore Lakshman";
+
+/** The copyright holder named in the footer. */
+export const SITE_OWNER = "Shashank Bangalore Lakshman";

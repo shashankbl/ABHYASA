@@ -10,10 +10,6 @@ export default function Home() {
   return (
     <PageFrame crumbs={[{ label: "Notes" }]}>
       <section>
-        <p className="page-lede">
-          <em>Abhyāsa</em>, steady practice: interactive documents and Jupyter notebooks, gathered by subject.
-        </p>
-
         {folders.length === 0 ? (
           <>
             <h2 className="section-heading">Notes</h2>

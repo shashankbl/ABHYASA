@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { ThemeToggle } from "@/components/theme-toggle";
-import { SITE_TITLE, SITE_TITLE_DEVANAGARI } from "@/lib/site";
+import { SITE_OWNER, SITE_TITLE, SITE_TITLE_DEVANAGARI } from "@/lib/site";
 
 export default function NotesLayout({ children }: LayoutProps<"/">) {
   return (
@@ -22,6 +22,12 @@ export default function NotesLayout({ children }: LayoutProps<"/">) {
         </div>
       </header>
       <main>{children}</main>
+      <footer className="site-footer">
+        <p>
+          <em>Abhyāsa</em>, steady practice: interactive documents and Jupyter notebooks, gathered by subject.
+        </p>
+        <p className="copyright">© {SITE_OWNER}</p>
+      </footer>
     </div>
   );
 }
