@@ -1,3 +1,5 @@
+import path from "node:path";
+import Link from "next/link";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { cacheLife } from "next/cache";
@@ -15,6 +17,7 @@ import {
   type NoteSummary,
   type Section,
 } from "@/lib/content";
+import { editingEnabled } from "@/lib/editor";
 import { renderMarkdown } from "@/lib/mdx";
 import { noteHeadings } from "@/lib/toc";
 
@@ -99,6 +102,13 @@ function Marginalia({ note, section }: { note: NoteSummary; section: Section }) 
           {note.kind === "doc" ? "Download HTML" : "Download .ipynb"}
         </a>
       </p>
+      {note.kind === "doc" && editingEnabled() && (
+        <p>
+          <Link className="download" href={`/edit?path=${encodeURIComponent(`content/${note.subject}/${note.file.split(path.sep).join("/")}`)}`}>
+            Edit
+          </Link>
+        </p>
+      )}
     </aside>
   );
 }

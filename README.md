@@ -102,7 +102,7 @@ content/
   ```
 
 - Files and folders whose names start with `.` or `_` are skipped. Use `_drafts/` for work in progress; Jupyter's `.ipynb_checkpoints/` is ignored automatically.
-- `api`, `login` and `download` can't be subject names, because the app uses those paths.
+- `api`, `login`, `download` and `edit` can't be subject names, because the app uses those paths.
 - A document can't be both `.mdx` and `.md` (for example `attention.mdx` and `attention.md` in one folder), since they'd share a URL. The build stops and names both.
 
 ---
@@ -172,6 +172,30 @@ Each document page has a **Download HTML** button, served from `/download/<subje
 - works opened from disk, or uploaded as-is to GitHub Pages, S3, Netlify or any static host.
 
 In a download, plain HTML tags in MDX (`<details>`, `<div className="…">`) are kept, custom components keep only their children, and `{expressions}` and `import`/`export` lines are dropped.
+
+## Editing on the site
+
+Documents (`.mdx`, `.md`) can be edited from the deployed site. The site can't change its own files, so **Save** commits the file to GitHub, and Vercel then rebuilds `main`: the page shows the change a minute or two later.
+
+```mermaid
+flowchart LR
+    A["Edit on /edit"] --> B["Save: a commit to main"]
+    B --> C["Vercel rebuilds"]
+    C --> D["Page updated"]
+```
+
+- **Edit** in a note's margin opens its source beside a live preview, drawn by the same renderer as the site (diagrams, sketches, math and sidenotes included). <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>S</kbd> saves.
+- **+ New section** under each chapter, and **+ New chapter** at the end of a subject page, start a new document from a template; its file name follows the title unless you change it.
+- If the note changed on GitHub since you opened it, the save is refused rather than overwriting it; reload and redo the change.
+- Notebooks aren't edited here: edit them in Jupyter and commit them.
+
+To turn it on, set these in Vercel (Production), then redeploy:
+
+| Variable | |
+| --- | --- |
+| `ABHYASA_GITHUB_TOKEN` | A [fine-grained token](https://github.com/settings/personal-access-tokens/new): **Repository access** → only this repository; **Permissions** → **Contents: Read and write**. Without it, the Edit links don't appear. |
+| `ABHYASA_EDITOR_PASSCODE` | Recommended. A second passcode, asked for once per browser before saving, so the reading passcode can be shared without letting others edit. Without it, anyone signed in can edit. |
+| `ABHYASA_GITHUB_REPO`, `ABHYASA_GITHUB_BRANCH` | Optional; default `shashankbl/ABHYASA` and `main`. |
 
 ## Adding a notebook
 

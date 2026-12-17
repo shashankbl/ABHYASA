@@ -31,7 +31,7 @@ import { DEFAULT_AUTHOR } from "./site";
 export const CONTENT_ROOT = path.join(process.cwd(), "content");
 
 /** First URL segments that belong to the app, so a subject can't use them. */
-const RESERVED_SUBJECTS = new Set(["api", "login", "download", "favicon.ico", "robots.txt"]);
+const RESERVED_SUBJECTS = new Set(["api", "login", "download", "edit", "favicon.ico", "robots.txt"]);
 
 const EXTENSIONS: Record<string, NoteKind> = {
   ".mdx": "doc",

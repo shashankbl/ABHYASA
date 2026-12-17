@@ -5,6 +5,7 @@ import { PageFrame } from "@/components/page-frame";
 import { SectionLinks } from "@/components/section-links";
 import { SideMenu } from "@/components/side-menu";
 import { getSubject, listChapters, listSubjects } from "@/lib/content";
+import { editingEnabled } from "@/lib/editor";
 
 export async function generateStaticParams() {
   return listSubjects().map(({ slug }) => ({ subject: slug }));
@@ -21,6 +22,8 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
   if (!subject) notFound();
 
   const chapters = listChapters(subject.slug);
+  const canEdit = editingEnabled();
+  const newIn = (dir: string, extra = "") => `/edit?new=${encodeURIComponent(dir)}${extra}`;
   let chapterNumber = 0;
 
   return (
@@ -60,9 +63,19 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
                   </li>
                 ))}
               </ol>
+              {canEdit && (
+                <p className="editor-links">
+                  <Link href={newIn(`content/${subject.slug}${chapter.slug ? `/${chapter.slug}` : ""}`)}>+ New section</Link>
+                </p>
+              )}
             </section>
           );
         })}
+        {canEdit && (
+          <p className="editor-links">
+            <Link href={newIn(`content/${subject.slug}`, "&chapter=1")}>+ New chapter</Link>
+          </p>
+        )}
       </section>
     </PageFrame>
   );

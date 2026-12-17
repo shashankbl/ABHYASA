@@ -1,0 +1,296 @@
+"use client";
+
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import { type ReactElement, useCallback, useEffect, useRef, useState, useTransition } from "react";
+import {
+  editorState,
+  type EditorState,
+  loadNote,
+  previewNote,
+  saveNote,
+  unlockEditor,
+} from "@/app/(notes)/edit/actions";
+
+/** "Attention, in brief!" → "attention-in-brief" */
+function slugify(text: string): string {
+  return text
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function today(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function template(title: string): string {
+  return `---
+title: ${title}
+description:
+date: ${today()}
+tags: []
+---
+
+## Introduction
+
+Write here. Footnotes[^1] become sidenotes; $math$ and fenced \`\`\`mermaid and \`\`\`p5 blocks work as on the site.
+
+[^1]: Like this one.
+`;
+}
+
+function titleOf(source: string): string | undefined {
+  return /^---\r?\n[\s\S]*?^title:\s*(.+?)\s*$/m.exec(source)?.[1]?.replace(/^["']|["']$/g, "");
+}
+
+type Status = { kind: "info" | "error" | "saved"; text: string; href?: string } | undefined;
+
+/** Ask for the editor passcode, when the deployment sets one. */
+function Unlock({ onUnlocked }: { onUnlocked: () => void }) {
+  const [passcode, setPasscode] = useState("");
+  const [error, setError] = useState<string>();
+  const [pending, startTransition] = useTransition();
+  return (
+    <form
+      className="editor-unlock"
+      onSubmit={(event) => {
+        event.preventDefault();
+        startTransition(async () => {
+          const result = await unlockEditor(passcode);
+          if (result.ok) onUnlocked();
+          else setError(result.message);
+        });
+      }}
+    >
+      <label htmlFor="editor-passcode">Editor passcode</label>
+      <input
+        id="editor-passcode"
+        type="password"
+        autoComplete="current-password"
+        value={passcode}
+        onChange={(event) => setPasscode(event.target.value)}
+        autoFocus
+      />
+      <button type="submit" disabled={pending || !passcode}>
+        Unlock editing
+      </button>
+      {error && <p className="editor-status error">{error}</p>}
+    </form>
+  );
+}
+
+/**
+ * Edit a document's source with a live preview, and save it to GitHub.
+ *
+ *   /edit?path=content/<subject>/<chapter>/<section>.mdx   edit that note
+ *   /edit?new=content/<subject>/<chapter>                    a new section in that chapter
+ *   /edit?new=content/<subject>&chapter=1                    a new section in a new chapter
+ */
+export function NoteEditor() {
+  const params = useSearchParams();
+  const router = useRouter();
+  const editPath = params.get("path") ?? undefined;
+  const newDir = params.get("new") ?? undefined;
+  const askChapter = params.get("chapter") === "1";
+
+  const [state, setState] = useState<EditorState>();
+  const [path, setPath] = useState<string | undefined>(editPath);
+  const [sha, setSha] = useState<string>();
+  const [source, setSource] = useState<string>(newDir ? template("Untitled") : "");
+  const [saved, setSaved] = useState<string>(newDir ? template("Untitled") : "");
+  const [loaded, setLoaded] = useState(!editPath);
+  const [chapter, setChapter] = useState("");
+  const [name, setName] = useState("");
+  const [nameEdited, setNameEdited] = useState(false);
+  const [status, setStatus] = useState<Status>();
+  const [preview, setPreview] = useState<{ title?: string; body?: ReactElement; error?: string }>();
+  const [saving, startSaving] = useTransition();
+  const previewTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  // After creating a note the address changes to ?path=…; that note is already loaded.
+  const justCreated = useRef<string>(undefined);
+
+  const isNew = !sha && Boolean(newDir);
+  const dirty = source !== saved;
+  const format = (path ?? "").endsWith(".md") ? "md" : "mdx";
+
+  // A new note's file name follows its title until it's edited by hand.
+  const fileName = nameEdited ? slugify(name) : slugify(titleOf(source) ?? "");
+  const chapterSlug = slugify(chapter);
+  const newPath =
+    newDir && fileName ? `${newDir}${askChapter ? (chapterSlug ? `/${chapterSlug}` : "") : ""}/${fileName}.mdx` : undefined;
+  const targetPath = isNew ? newPath : path;
+
+  const refresh = useCallback(async () => {
+    const next = await editorState();
+    setState(next);
+    if (next.access !== "ok" || !editPath) return;
+    if (justCreated.current === editPath) {
+      justCreated.current = undefined;
+      return;
+    }
+    const result = await loadNote(editPath);
+    if (result.ok) {
+      setPath(result.path);
+      setSha(result.sha);
+      setSource(result.source);
+      setSaved(result.source);
+      setStatus({ kind: "info", text: "Loaded the latest version from GitHub.", href: result.href });
+    } else {
+      setStatus({ kind: "error", text: result.message });
+    }
+    setLoaded(true);
+  }, [editPath]);
+
+  useEffect(() => {
+    // Loading the note from GitHub once, when the editor opens.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void refresh();
+  }, [refresh]);
+
+  // Re-render the preview shortly after typing stops.
+  useEffect(() => {
+    if (state?.access !== "ok" || !loaded) return;
+    clearTimeout(previewTimer.current);
+    previewTimer.current = setTimeout(async () => {
+      const result = await previewNote(source, format);
+      setPreview(result.ok ? { title: result.title, body: result.body } : { error: result.message });
+    }, 600);
+    return () => clearTimeout(previewTimer.current);
+  }, [source, format, state?.access, loaded]);
+
+  // Warn before leaving with unsaved changes.
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
+
+  const save = useCallback(() => {
+    if (!targetPath || saving) return;
+    if (askChapter && isNew && !chapterSlug) {
+      setStatus({ kind: "error", text: "Give the new chapter a name." });
+      return;
+    }
+    startSaving(async () => {
+      setStatus({ kind: "info", text: "Saving to GitHub…" });
+      const result = await saveNote(targetPath, source, sha);
+      if (!result.ok) {
+        setStatus({ kind: "error", text: result.message });
+        return;
+      }
+      setSha(result.sha);
+      setSaved(source);
+      setPath(targetPath);
+      setStatus({
+        kind: "saved",
+        text: "Saved to GitHub. Vercel is rebuilding the site; the page shows the change in a minute or two.",
+        href: result.href,
+      });
+      if (isNew) {
+        justCreated.current = targetPath;
+        router.replace(`/edit?path=${encodeURIComponent(targetPath)}`);
+      }
+    });
+  }, [targetPath, saving, askChapter, isNew, chapterSlug, source, sha, router]);
+
+  // Ctrl+S / Cmd+S saves.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        save();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [save]);
+
+  if (!editPath && !newDir) {
+    return <p className="empty">Open a note and choose Edit, or choose New section on a subject page.</p>;
+  }
+  if (!state) return <p className="empty">Opening the editor…</p>;
+  if (state.access === "locked") return <Unlock onUnlocked={() => void refresh()} />;
+  if (state.access !== "ok") return <p className="editor-status error">{state.message}</p>;
+
+  return (
+    <div className="editor">
+      <div className="editor-bar">
+        <div className="editor-file">
+          {isNew ? (
+            <>
+              <span className="editor-label">{askChapter ? "New chapter and section in" : "New section in"}</span>
+              <code>{newDir}/</code>
+              {askChapter && (
+                <input
+                  aria-label="Chapter folder name"
+                  placeholder="chapter-name"
+                  value={chapter}
+                  onChange={(event) => setChapter(event.target.value)}
+                />
+              )}
+              {askChapter && <code>/</code>}
+              <input
+                aria-label="File name"
+                placeholder="section-name"
+                value={nameEdited ? name : fileName}
+                onChange={(event) => {
+                  setNameEdited(true);
+                  setName(event.target.value);
+                }}
+              />
+              <code>.mdx</code>
+            </>
+          ) : (
+            <>
+              <span className="editor-label">Editing</span>
+              <code>{path}</code>
+            </>
+          )}
+        </div>
+        <div className="editor-actions">
+          {dirty && <span className="editor-dirty">Unsaved changes</span>}
+          <button type="button" className="editor-save" onClick={save} disabled={saving || !targetPath || !loaded || (!dirty && !isNew)}>
+            {saving ? "Saving…" : isNew ? "Create" : "Save"}
+          </button>
+        </div>
+      </div>
+
+      {status && (
+        <p className={`editor-status ${status.kind}`} role="status">
+          {status.text}{" "}
+          {status.href && status.kind === "saved" && <Link href={status.href}>Open the page</Link>}
+          {status.kind === "error" && sha && (
+            <button type="button" className="link-button" onClick={() => void refresh()}>
+              Reload
+            </button>
+          )}
+        </p>
+      )}
+
+      <div className="editor-panes">
+        <textarea
+          className="editor-source"
+          aria-label="Note source (Markdown / MDX)"
+          spellCheck
+          value={source}
+          onChange={(event) => setSource(event.target.value)}
+          disabled={!loaded}
+        />
+        <div className="editor-preview margin-host" aria-label="Preview">
+          <article className="with-margin note">
+            {preview?.title && (
+              <header className="note-header">
+                <h1>{preview.title}</h1>
+              </header>
+            )}
+            {preview?.error ? <p className="editor-status error">{preview.error}</p> : <div className="prose">{preview?.body}</div>}
+          </article>
+        </div>
+      </div>
+    </div>
+  );
+}
