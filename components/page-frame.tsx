@@ -6,9 +6,10 @@ export type Crumb = { label: string; href?: string };
 
 /**
  * Every page inside the gate: the address bar across the top, then three
- * columns — the menu on the left, and the text with its margin on the right.
+ * columns: the menu on the left, and the text with its margin on the right.
+ * Without a menu (the Notes page), the content takes the full width.
  */
-export function PageFrame({ crumbs, menu, children }: { crumbs: Crumb[]; menu: ReactNode; children: ReactNode }) {
+export function PageFrame({ crumbs, menu, children }: { crumbs: Crumb[]; menu?: ReactNode; children: ReactNode }) {
   return (
     <>
       <nav className="address-bar" aria-label="Breadcrumb">
@@ -24,7 +25,7 @@ export function PageFrame({ crumbs, menu, children }: { crumbs: Crumb[]; menu: R
         </ol>
         <CopyLink />
       </nav>
-      <div className="columns">
+      <div className={menu ? "columns" : "columns single"}>
         {menu}
         <div className="margin-host">{children}</div>
       </div>

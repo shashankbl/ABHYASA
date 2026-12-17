@@ -26,7 +26,7 @@ Read `node_modules/next/dist/docs/` before using an API you remember from older 
 - `content/<subject>/[<topic>/…]<note>.{mdx,md,ipynb}` → `/<subject>/<topic>/<note>`. Top-level folders are subjects; deeper folders are topics.
 - `_subject.yml` (title, description, order) is optional. Names starting with `.` or `_` are skipped. `api`, `login` and `download` are reserved subject names.
 - Docs: YAML frontmatter `title`, `author`, `description`, `date`, `tags`. Notebooks: `metadata.abhyasa.{title,author,description,date,tags}`, or Jupyter's `metadata.authors`. The site title (`SITE_TITLE`, "Abhyasa") and the default author (`DEFAULT_AUTHOR`) are in `lib/site.ts`; use `SITE_TITLE` rather than writing the name out.
-- The home page ("Notes") lists subjects as folders with their modified date, from `lib/modified.ts`: the last git commit touching the folder, unless the clone is shallow and that commit is at the cut-off (Vercel clones shallowly), then the newest note `date`. Don't use file mtimes: a fresh clone sets every file's to the clone time.
+- The home page ("Notes") shows subjects as a grid of large folder icons with their modified date, and no left menu (`PageFrame` without `menu`), from `lib/modified.ts`: the last git commit touching the folder, unless the clone is shallow and that commit is at the cut-off (Vercel clones shallowly), then the newest note `date`. Don't use file mtimes: a fresh clone sets every file's to the clone time.
 - A leading `# Title` that repeats the title is dropped from the body (the page header shows it).
 - Notebooks are rendered as saved and never executed.
 

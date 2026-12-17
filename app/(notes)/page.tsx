@@ -1,14 +1,17 @@
 import Link from "next/link";
 import { PageFrame } from "@/components/page-frame";
-import { SideMenu } from "@/components/side-menu";
 import { listSubjects } from "@/lib/content";
 import { subjectModified } from "@/lib/modified";
 
+/** A folder, drawn large: a tab, a body, and the line where the flap folds. */
 function FolderIcon() {
   return (
-    <svg className="dir-icon" viewBox="0 0 24 20" aria-hidden focusable="false">
-      <path d="M1.5 3.5a1.5 1.5 0 0 1 1.5-1.5h5.4l2.2 2.4H21a1.5 1.5 0 0 1 1.5 1.5v10.6A1.5 1.5 0 0 1 21 18H3a1.5 1.5 0 0 1-1.5-1.5Z" />
-      <path d="M1.5 7.5h21" />
+    <svg className="dir-icon" viewBox="0 0 64 52" aria-hidden focusable="false">
+      <path
+        className="dir-icon-body"
+        d="M4 9a4 4 0 0 1 4-4h15l6 6h27a4 4 0 0 1 4 4v29a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4Z"
+      />
+      <path className="dir-icon-flap" d="M4 19h56" />
     </svg>
   );
 }
@@ -16,9 +19,9 @@ function FolderIcon() {
 export default function Home() {
   const folders = listSubjects().map((subject) => ({ ...subject, modified: subjectModified(subject.slug) }));
 
+  // No contents menu here: the folders are the contents.
   return (
-    <PageFrame crumbs={[{ label: "Notes" }]} menu={<SideMenu />}>
-      {/* No margin notes here, so no margin column: menu and listing, two columns. */}
+    <PageFrame crumbs={[{ label: "Notes" }]}>
       <section>
         <h1 className="page-title">Study notes</h1>
         <p className="page-lede">
@@ -32,29 +35,26 @@ export default function Home() {
             and put a <code>.mdx</code> or <code>.ipynb</code> in it.
           </p>
         ) : (
-          <table className="dir-list">
-            <thead>
-              <tr>
-                <th scope="col">Name</th>
-                <th scope="col">Modified</th>
-              </tr>
-            </thead>
-            <tbody>
-              {folders.map((folder) => (
-                <tr key={folder.slug}>
-                  <td>
-                    <Link href={folder.href} className="dir-name">
-                      <FolderIcon />
-                      {folder.title}
-                    </Link>
-                  </td>
-                  <td className="dir-modified">
-                    {folder.modified ? <time dateTime={folder.modified}>{folder.modified}</time> : "—"}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <ul className="dir-grid">
+            {folders.map((folder) => (
+              <li key={folder.slug}>
+                <Link href={folder.href} className="dir-tile">
+                  <FolderIcon />
+                  <span className="dir-tile-name">{folder.title}</span>
+                  <span className="dir-tile-date">
+                    {folder.modified ? (
+                      <>
+                        <span className="sr-only">Modified </span>
+                        <time dateTime={folder.modified}>{folder.modified}</time>
+                      </>
+                    ) : (
+                      "—"
+                    )}
+                  </span>
+                </Link>
+              </li>
+            ))}
+          </ul>
         )}
       </section>
     </PageFrame>

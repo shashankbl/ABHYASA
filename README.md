@@ -82,7 +82,7 @@ content/
         └── linear-regression.ipynb            → /machine-learning/optimization/linear-regression
 ```
 
-- The home page, **Notes**, lists each subject as a folder with a small icon and the date it was last modified. Each subject page lists its notes grouped by topic.
+- The home page, **Notes**, shows the subjects as a grid of large folder icons, each with its name and the date it was last modified. It has no contents menu, since the folders are the contents. Each subject page lists its notes grouped by topic.
 - "Modified" is the date of the last git commit that touched the folder. Vercel clones only recent history, so for a folder untouched in a while the date can be missing from that history. The site then shows the newest `date` among the folder's notes. For exact dates on Vercel, set the environment variable `VERCEL_DEEP_CLONE=true`, which makes Vercel clone the full history.
 - `_subject.yml` is optional. Without it the title comes from the folder name (`machine-learning` → "Machine learning").
 
@@ -278,7 +278,7 @@ Vercel's **Deployment Protection** asks for a Vercel login on preview URLs by de
 ABHYASA/
 ├── app/
 │   ├── (notes)/                      # everything behind the gate
-│   │   ├── page.tsx                  # home (Notes): subject folders and modified dates
+│   │   ├── page.tsx                  # home (Notes): a grid of subject folders, with modified dates
 │   │   ├── [subject]/page.tsx        # one subject, notes grouped by topic
 │   │   └── [subject]/[...slug]/      # one note (document or notebook)
 │   ├── download/[subject]/[...slug]/ # .html / .ipynb downloads
