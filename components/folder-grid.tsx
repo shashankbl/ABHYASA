@@ -118,7 +118,7 @@ function Categories({ folders, categories }: { folders: Folder[]; categories: Fo
   const rows = [
     ...categories,
     ...(rest.length ? [{ title: "Other", description: undefined, subjects: rest.map((f) => f.slug) }] : []),
-  ].filter((row) => row.subjects.length > 0);
+  ];
 
   return (
     <ol className="categories">
@@ -128,12 +128,16 @@ function Categories({ folders, categories }: { folders: Folder[]; categories: Fo
             <h3 className="category-title">{row.title}</h3>
             {row.description && <p className="category-description">{row.description}</p>}
           </div>
-          <ul className="dir-grid">
-            {row.subjects.map((slug) => {
-              const folder = bySlug.get(slug);
-              return folder ? <Tile key={slug} folder={folder} /> : null;
-            })}
-          </ul>
+          {row.subjects.length === 0 ? (
+            <p className="empty">No subjects yet.</p>
+          ) : (
+            <ul className="dir-grid">
+              {row.subjects.map((slug) => {
+                const folder = bySlug.get(slug);
+                return folder ? <Tile key={slug} folder={folder} /> : null;
+              })}
+            </ul>
+          )}
         </li>
       ))}
     </ol>

@@ -11,7 +11,7 @@ flowchart LR
 
 The home page shows every subject as a folder, with the date it last changed.
 
-- **Sort: Categories** (the default) groups the subjects into five titled rows: Mathematics and Science; Computing; AI and Machine Learning; AI in Practice; and Humanities, Business and Life.
+- **Sort: Categories** (the default) groups the subjects into six titled rows: Mathematics and Science; Computing; AI and Machine Learning; AI in Practice; Humanities, Business and Life; and Research.
 - **Blue, stacked folders** are **collections**, such as Mathematics for ML: several related subjects kept together. Open one to see its subjects; the address bar then shows the collection between Notes and the subject.
 - **Sort: Name** lists them alphabetically.
 - The site remembers your choice.
