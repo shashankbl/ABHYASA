@@ -103,7 +103,7 @@ function Marginalia({ note, section }: { note: NoteSummary; section: Section }) 
         </a>
       </p>
       {note.kind === "doc" && editingEnabled() && (
-        <p>
+        <p className="edit-only">
           <Link className="download" href={`/edit?path=${encodeURIComponent(`content/${note.subject}/${note.file.split(path.sep).join("/")}`)}`}>
             Edit
           </Link>

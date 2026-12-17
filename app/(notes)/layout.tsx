@@ -1,5 +1,7 @@
 import Link from "next/link";
+import { EditModeToggle } from "@/components/edit-mode-toggle";
 import { ThemeToggle } from "@/components/theme-toggle";
+import { editingEnabled } from "@/lib/editor";
 import { SITE_OWNER, SITE_TITLE, SITE_TITLE_DEVANAGARI } from "@/lib/site";
 
 export default function NotesLayout({ children }: LayoutProps<"/">) {
@@ -18,6 +20,7 @@ export default function NotesLayout({ children }: LayoutProps<"/">) {
               Sign out
             </button>
           </form>
+          {editingEnabled() && <EditModeToggle />}
           <ThemeToggle />
         </div>
       </header>

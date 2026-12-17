@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { SITE_TITLE } from "@/lib/site";
+import { EDIT_MODE_INIT_SCRIPT } from "@/lib/edit-mode";
 import { DEFAULT_THEME, THEME_INIT_SCRIPT } from "@/lib/theme";
 // Typefaces, bundled with the site. Downloaded HTML loads the same files from
 // jsDelivr (FONT_FILES in lib/fonts.ts); keep the two lists in step.
@@ -33,7 +34,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
     // The init script may switch data-theme before React hydrates, hence suppressHydrationWarning.
     <html lang="en" data-theme={DEFAULT_THEME} suppressHydrationWarning>
       <head>
-        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
+        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT + EDIT_MODE_INIT_SCRIPT }} />
       </head>
       <body>{children}</body>
     </html>

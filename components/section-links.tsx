@@ -12,6 +12,21 @@ function DocumentIcon() {
   );
 }
 
+/** A pencil: open this document in the editor. Shown in edit mode only. */
+function PencilIcon() {
+  return (
+    <svg className="section-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M5 19h3.5L18.5 9a2 2 0 0 0-3.5-3.5L5 15.5V19Z" />
+      <path d="M13.5 7l3.5 3.5" />
+    </svg>
+  );
+}
+
+/** The editor's address for a document, from its file under the subject folder. */
+function editHref(note: NoteSummary): string {
+  return `/edit?path=${encodeURIComponent(`content/${note.subject}/${note.file.replaceAll("\\", "/")}`)}`;
+}
+
 /** A spiral-bound notebook with a code cell on it. */
 function NotebookIcon() {
   return (
@@ -51,7 +66,16 @@ function Missing({ kind }: { kind: "document" | "notebook" }) {
  * Icons next to a section: its document, then each of its notebooks. Each
  * names its note on hover; `currentHref` marks the one being read.
  */
-export function SectionLinks({ section, currentHref }: { section: Section; currentHref?: string }) {
+export function SectionLinks({
+  section,
+  currentHref,
+  editable = false,
+}: {
+  section: Section;
+  currentHref?: string;
+  /** Add a pencil to open the document in the editor (shown only in edit mode). */
+  editable?: boolean;
+}) {
   const many = section.notebooks.length > 1;
   return (
     <span className="section-links">
@@ -65,6 +89,16 @@ export function SectionLinks({ section, currentHref }: { section: Section; curre
           currentHref={currentHref}
         />
       ))}
+      {editable && section.doc && (
+        <Link
+          href={editHref(section.doc)}
+          className="section-link edit-only"
+          title={`Edit ${section.title}`}
+          aria-label={`Edit ${section.title}`}
+        >
+          <PencilIcon />
+        </Link>
+      )}
     </span>
   );
 }

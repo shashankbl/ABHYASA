@@ -60,6 +60,7 @@ CDN versions in downloads (Mermaid, p5, KaTeX, @fontsource fonts) are read from 
 
 - Saving is a commit through GitHub's contents API with `ABHYASA_GITHUB_TOKEN` (fine-grained, Contents read/write on this repo); Vercel redeploys `main`. Without the token, `editingEnabled()` is false (read at build time) and no Edit/New links render. Only `.mdx`/`.md` under `content/` pass `editablePath`; keep every path going through it.
 - Each server action re-checks the session cookie and, when `ABHYASA_EDITOR_PASSCODE` is set, the editor cookie (`EDITOR_COOKIE`, signed like the session in `lib/auth.ts`). Never trust that the UI was shown.
+- View/edit mode: the header's `EditModeToggle` (rendered only when `editingEnabled()`) sets `<html data-edit-mode="on">` and localStorage (`lib/edit-mode.ts`, init script in `app/layout.tsx` beside the theme's). Mark every editing control `.edit-only`; CSS hides it in view mode. This is presentation only, not access control.
 - Saves send the sha the edit started from, so a changed file is refused (409) rather than overwritten.
 - The preview is `renderMarkdown` output returned from a server action. MDX's client components must be imported by `app/(notes)/edit/page.tsx` to be in that route's client manifest; add any new one there too.
 - `ABHYASA_GITHUB_API_URL` points the editor at a stand-in API for local testing.

@@ -59,12 +59,12 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
                       </Link>
                       {section.description && <p className="section-description">{section.description}</p>}
                     </div>
-                    <SectionLinks section={section} />
+                    <SectionLinks section={section} editable={canEdit} />
                   </li>
                 ))}
               </ol>
               {canEdit && (
-                <p className="editor-links">
+                <p className="editor-links edit-only">
                   <Link href={newIn(`content/${subject.slug}${chapter.slug ? `/${chapter.slug}` : ""}`)}>+ New section</Link>
                 </p>
               )}
@@ -72,7 +72,7 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
           );
         })}
         {canEdit && (
-          <p className="editor-links">
+          <p className="editor-links edit-only">
             <Link href={newIn(`content/${subject.slug}`, "&chapter=1")}>+ New chapter</Link>
           </p>
         )}
