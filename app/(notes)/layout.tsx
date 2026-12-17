@@ -17,6 +17,9 @@ export default function NotesLayout({ children }: LayoutProps<"/">) {
         <div className="masthead-actions">
           {editingEnabled() && <EditModeToggle />}
           <ThemeToggle />
+          <Link href="/help" className="help-button" aria-label="User guide" title="User guide">
+            ?
+          </Link>
           <form method="post" action="/api/logout">
             <button type="submit" className="sign-out">
               Sign out

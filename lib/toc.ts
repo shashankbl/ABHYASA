@@ -37,7 +37,8 @@ export function sectionNumbers(headings: Heading[]): string[] {
   });
 }
 
-async function headingsOf(source: string, format: "mdx" | "md"): Promise<Heading[]> {
+/** The h2/h3 headings of a Markdown or MDX text, with the ids the page gives them. */
+export async function headingsOf(source: string, format: "mdx" | "md"): Promise<Heading[]> {
   const processor = unified()
     .use(remarkParse)
     .use(format === "mdx" ? [remarkMdx] : [])

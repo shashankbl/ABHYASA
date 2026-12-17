@@ -1,0 +1,104 @@
+Everything Abhyasa can do, in the order you're likely to need it. Think of the site as a library of books: each **subject** is a book, its **chapters** are folders, and each **section** is a note, with a written document, Jupyter notebooks, or both.
+
+```mermaid
+flowchart LR
+    N["Notes: every subject"] --> S["Subject: chapters and sections"]
+    S --> D["Section: document"]
+    S --> B["Section: notebooks"]
+```
+
+## The Notes page
+
+The home page shows every subject as a folder, with the date it last changed.
+
+- **Sort: Study order** (the default) lays the subjects out as a path. Stages run top to bottom, one after another; the subjects within a stage can be studied side by side. **Alongside** holds subjects that fit at any time.
+- **Sort: Name** lists them alphabetically.
+- The site remembers your choice.
+
+## A subject
+
+A subject's page reads like a book's table of contents: **Chapter 1, 2, …**, each with its numbered sections (1.1, 1.2, …).
+
+- A chapter may open with a short **introduction** under its heading.
+- Beside each section, the icons open its **document** (a page) and each **notebook**. A greyed icon means that part doesn't exist yet. Hover a notebook icon to see its title.
+- The left menu lists the same chapters and sections.
+
+## Reading a note
+
+- **Left menu:** the subject's chapters and sections, with the headings of the note you're reading under it. Click a heading to jump there.
+- **Right margin:** sidenotes, the date, tags, and **Download**.
+- **Address bar:** where you are (Notes / Subject / Chapter / Section); each part is a link. **Copy link** copies the page's address.
+- Diagrams are live, and sketches respond to the mouse.
+- On a phone, sidenotes fold into the text (tap the number), and the menu folds behind **Contents**.
+
+### Downloads
+
+A document downloads as one self-contained HTML file, with its diagrams, sketches and math, that opens anywhere and can be hosted on its own. A notebook downloads as the original `.ipynb`.
+
+## The header
+
+| Button | What it does |
+| --- | --- |
+| **Edit** / **Editing** | Switches between view mode and edit mode (below). |
+| ☀ / ☾ | Switches between the dark and light themes. |
+| **?** | Opens this guide. |
+| **Sign out** | Signs this browser out. |
+
+The header and footer stay on screen while the page scrolls.
+
+## Editing
+
+Editing works only when the site has been given a GitHub token; otherwise there's no **Edit** button.
+
+### View and edit modes
+
+**View mode** is for reading: no editing controls. **Edit mode** shows them:
+
+- **+ Section** and **+ Chapter** at the top of the left menu;
+- a pencil beside each document on a subject page, and **Edit** in a note's margin;
+- **+ Add introduction** or **Edit introduction** under each chapter heading;
+- AI prompts inside notes (see below).
+
+### The editor
+
+The editor shows the note's source on the left and the page as it will look on the right, updating as you type.
+
+- **Save** (or Ctrl/⌘+S) stores the note. The site rebuilds itself, so the change appears a minute or two later.
+- If the note was changed elsewhere since you opened it, saving is refused rather than overwriting it: choose **Reload** and make your change again.
+- A new section starts from a template. Its file name follows the title; the **Chapter** menu picks where it goes.
+- If a second **editor passcode** has been set, the editor asks for it once per browser.
+
+```mermaid
+flowchart LR
+    E["Edit and Save"] --> G["Saved to GitHub"]
+    G --> V["Site rebuilds"]
+    V --> P["Page updated (1–2 min)"]
+```
+
+### Writing notes
+
+Notes are Markdown with extras:
+
+| You write | You get |
+| --- | --- |
+| `## Heading` | A numbered section, listed in the left menu |
+| `[^1]` and `[^1]: text` | A sidenote in the margin |
+| `$x^2$`, or `$$` on lines of its own | Math |
+| a ```` ```mermaid ```` block | A diagram |
+| a ```` ```p5 ```` block | An interactive sketch |
+| a ```` ```python ```` (or other language) block | Highlighted code |
+
+Notebooks are edited in Jupyter and added to the repository; they're shown as saved, never run.
+
+## AI prompts
+
+To leave an instruction for an AI code editor (such as Claude Code), choose **+ AI prompt** in the editor, or write an `agent` block where the result should go:
+
+````markdown
+```agent
+Add a p5 sketch here: a ball rolling down the loss curve,
+with a slider for the learning rate.
+```
+````
+
+Readers never see these: they show, dashed and labelled **AI prompt**, only in edit mode and in the editor's preview, and they're left out of downloads. Later, ask the AI code editor to "work on the AI prompts in the notes"; it replaces each prompt with what it asked for.

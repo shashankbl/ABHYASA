@@ -24,7 +24,7 @@ const nextConfig: NextConfig = {
 
   // Notes are read from disk; make sure they ship with every server function.
   outputFileTracingIncludes: {
-    "/**": ["./content/**/*", "./styles/**/*"],
+    "/**": ["./content/**/*", "./styles/**/*", "./docs/**/*"],
   },
 
   async headers() {
