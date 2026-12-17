@@ -28,7 +28,7 @@ export default function LoginPage() {
             अभ्यास
           </p>
           <h1>{SITE_TITLE}</h1>
-          <p className="login-subtitle">Deep Study of AI</p>
+          <p className="login-subtitle">Deep Study Knowledge Base</p>
         </section>
         <section className="login-access" aria-label="Sign in">
           <Suspense fallback={<LoginFormSkeleton />}>

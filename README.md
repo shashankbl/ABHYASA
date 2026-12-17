@@ -19,7 +19,7 @@ It's laid out like **Edward Tufte's handouts** ([Tufte CSS](https://edwardtufte.
   - Tables use booktabs rules and tabular figures.
   - A single blue marks where you are and what you can act on.
 
-The page is 90% of the window wide. A note has three columns: contents on the left, the text in the centre and sidenotes on the right. An address bar across the top shows where you are. The sign-in page, where every visit starts, has two columns: the name, the subtitle "Deep Study of AI" and the line *विद्याधनं सर्वधनप्रधानम्* ("The wealth of knowledge is the supreme wealth", Chanakya Neeti) on the left, and the passcode on the right.
+The page is 90% of the window wide. A note has three columns: contents on the left, the text in the centre and sidenotes on the right. An address bar across the top shows where you are. The sign-in page, where every visit starts, has two columns: the name, the subtitle "Deep Study Knowledge Base" and the line *विद्याधनं सर्वधनप्रधानम्* ("The wealth of knowledge is the supreme wealth", Chanakya Neeti) on the left, and the passcode on the right.
 
 | Interactive document | Notebook | Downloaded HTML |
 | --- | --- | --- |
