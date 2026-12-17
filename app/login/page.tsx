@@ -12,7 +12,7 @@ export default function LoginPage() {
           अभ्यास
         </p>
         <h1>ABHYASA</h1>
-        <p className="muted">These notes are private. Enter the passcode to continue.</p>
+        <p className="muted">Deep Study of AI</p>
         <Suspense fallback={<LoginFormSkeleton />}>
           <LoginForm />
         </Suspense>
