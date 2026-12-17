@@ -224,7 +224,8 @@ export function listSubjects(): Subject[] {
     .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title));
 }
 
-export type Stage = { title: string; description?: string; subjects: string[] };
+/** `step: false` marks a group outside the sequence ("any time"), shown last and unnumbered. */
+export type Stage = { title: string; description?: string; subjects: string[]; step: boolean };
 
 /**
  * The study path from content/_path.yml: stages taken one after another, the
@@ -257,6 +258,7 @@ export function listStudyPath(): Stage[] {
       title: typeof stage.title === "string" ? stage.title : `Stage ${i + 1}`,
       description: typeof stage.description === "string" ? stage.description : undefined,
       subjects,
+      step: stage.step !== false,
     };
   });
 }

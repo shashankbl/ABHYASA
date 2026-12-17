@@ -7,7 +7,7 @@ import { useSyncExternalStore } from "react";
 export type Folder = { slug: string; href: string; title: string; modified?: string };
 
 /** A stage of the study path: its subjects can be studied side by side. */
-export type PathStage = { title: string; description?: string; subjects: string[] };
+export type PathStage = { title: string; description?: string; subjects: string[]; step: boolean };
 
 type Sort = "path" | "name";
 const SORTS: { value: Sort; label: string }[] = [
@@ -92,14 +92,16 @@ function StudyPath({ folders, stages }: { folders: Folder[]; stages: PathStage[]
   const placed = new Set(stages.flatMap((stage) => stage.subjects));
   const rest = folders.filter((folder) => !placed.has(folder.slug)).sort(byName);
   const rows = [
-    ...stages.map((stage, i) => ({ ...stage, number: `Stage ${i + 1}` })),
+    // Numbered steps first, then groups outside the sequence.
+    ...stages.filter((stage) => stage.step).map((stage, i) => ({ ...stage, number: `Stage ${i + 1}` })),
+    ...stages.filter((stage) => !stage.step).map((stage) => ({ ...stage, number: "" })),
     ...(rest.length ? [{ title: "Not yet placed", number: "", description: undefined, subjects: rest.map((f) => f.slug) }] : []),
   ].filter((row) => row.subjects.length > 0);
 
   return (
     <ol className="study-path">
       {rows.map((row) => (
-        <li key={row.title} className="stage">
+        <li key={row.title} className={row.number ? "stage" : "stage aside"}>
           <div className="stage-label">
             {row.number && <span className="stage-number">{row.number}</span>}
             <span className="stage-title">{row.title}</span>
