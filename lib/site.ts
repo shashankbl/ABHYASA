@@ -1,6 +1,6 @@
 /** Site-wide settings. */
 
-export const SITE_TITLE = "AI Abhyasa";
+export const SITE_TITLE = "Abhyasa";
 export const SITE_TITLE_DEVANAGARI = "अभ्यास";
 
 /**

@@ -2,7 +2,7 @@
 
 > **अभ्यास** (*abhyāsa*): Sanskrit for "steady practice", the repeated effort that turns what you've studied into what you understand.
 
-Shashank's study notes, kept as a small website titled **AI Abhyasa** and organized by subject. ABHYASA holds two kinds of material:
+Shashank's study notes, kept as a small website titled **Abhyasa** and organized by subject. ABHYASA holds two kinds of material:
 
 - **Interactive documents** (`.mdx` / `.md`): explainers with live [Mermaid](https://mermaid.js.org) diagrams, [p5.js](https://p5js.org) sketches, KaTeX math and highlighted code. Each one can be **downloaded as a single, self-contained HTML file** and hosted anywhere.
 - **Jupyter notebooks** (`.ipynb`): shown as readable pages with code, tables, plots and errors as they were saved, and downloadable as the original notebook.
