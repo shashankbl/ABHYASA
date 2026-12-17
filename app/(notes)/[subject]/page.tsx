@@ -29,7 +29,7 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
   const summary = [
     plural(chapters.filter((c) => c.slug).length, "chapter"),
     plural(sections.length, "section"),
-    `${plural(sections.filter((s) => s.doc).length, "document")} and ${plural(sections.filter((s) => s.notebook).length, "notebook")}`,
+    `${plural(sections.filter((s) => s.doc).length, "document")} and ${plural(sections.reduce((n, s) => n + s.notebooks.length, 0), "notebook")}`,
   ].join(", ");
   let chapterNumber = 0;
 

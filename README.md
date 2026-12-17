@@ -71,7 +71,7 @@ Pages and downloads are built once at `next build` (with Cache Components and `"
 
 ## Organizing notes: subjects, chapters and sections
 
-Each subject reads like a book. Every top-level folder in `content/` is a **subject**, each folder inside a subject is a **chapter**, and each note is a **section**. A section can have a **document**, a **notebook**, or both: give them the same file name and they become one section.
+Each subject reads like a book. Every top-level folder in `content/` is a **subject**, each folder inside a subject is a **chapter**, and each note is a **section**. A section can have a **document** and any number of **notebooks**: give them the same file name and they become one section. Extra notebooks add a name after a dot (`gradient-descent.momentum.ipynb`).
 
 ```text
 content/
@@ -80,13 +80,15 @@ content/
     └── optimization/                              Chapter 1
         ├── _chapter.yml                           (optional: title, order)
         ├── gradient-descent.mdx                 → /machine-learning/optimization/gradient-descent           (1.1, document)
-        └── gradient-descent.ipynb               → /machine-learning/optimization/gradient-descent/notebook  (1.1, notebook)
+        ├── gradient-descent.ipynb               → /machine-learning/optimization/gradient-descent/notebook  (1.1, notebook)
+        └── gradient-descent.momentum.ipynb      → …/gradient-descent/notebook/momentum                       (1.1, second notebook)
 ```
 
 - The home page, **Notes**, shows the subjects as a grid of large folder icons, each with its name and the date it was last modified. It has no contents menu, since the folders are the contents.
-- A subject's page lists its chapters in order ("Chapter 1 · Optimization"), each with a numbered list of sections (1.1, 1.2, …). Next to each section title are its **Document** and **Notebook** links; a half the section doesn't have yet is shown greyed. The left menu numbers chapters and sections the same way.
+- A subject's page lists its chapters in order ("Chapter 1 · Optimization"), each with a numbered list of sections (1.1, 1.2, …). Next to each section title are icons: a page for its **document** and one notebook icon per **notebook** (hover for the notebook's title); a missing document or notebook is shown greyed. The left menu numbers chapters and sections the same way.
+- A note's page shows only that note's table of contents in the left menu; the address bar leads back to its chapter and subject.
 - **Order:** chapters follow `order:` in their `_chapter.yml`, then title. Sections follow `order:` in the document's frontmatter (or `metadata.abhyasa.order` in a notebook-only section), then title. A section takes its title, description and order from its document when it has one.
-- A section's address shows its document, or its notebook if it has no document; `…/notebook` always shows the notebook. "notebook" therefore can't be a note's file name.
+- A section's address shows its document, or its first notebook if it has no document; `…/notebook` shows its main notebook and `…/notebook/<name>` the notebook `<section>.<name>.ipynb`. Notebooks are listed main one first, then by `order` and title. "notebook" therefore can't be a note's or folder's name.
 - Notes placed directly in a subject folder are sections without a chapter, listed first.
 - "Modified" is the date of the last git commit that touched the folder. Vercel clones only recent history, so for a folder untouched in a while the date can be missing from that history. The site then shows the newest `date` among the folder's notes. For exact dates on Vercel, set the environment variable `VERCEL_DEEP_CLONE=true`, which makes Vercel clone the full history.
 - `_subject.yml` is optional. Without it the title comes from the folder name (`machine-learning` → "Machine learning").
@@ -152,7 +154,7 @@ theta = theta - lr * grad(theta)  # highlighted with Shiki
 | Sketches | A fenced block tagged `p5`, written as a function body using `p`, `width` and `theme`. `theme` holds the page's colours as `[r, g, b]`: `theme.paper`, `theme.ink`, `theme.soft`, `theme.accent`, plus `theme.dark`. It updates when the reader switches themes, so read it inside `draw()`, as in `p.background(...theme.paper)`. Errors are shown under the sketch. |
 | Math | `$inline$` and `$$display$$` (display delimiters on their own lines), rendered by KaTeX. |
 | Code | Fenced blocks with a language (`python`, `ts`, `bash`, `sql`, `rust`, `cpp`, `verilog`, …). |
-| Sections | `##` and `###` headings are numbered automatically (1, 1.1, …) and listed, with the same numbers, under the note in the left menu. |
+| Sections | `##` and `###` headings are numbered automatically (1, 1.1, …) and listed, with the same numbers, as the note's contents in the left menu. |
 | Tables, task lists, strikethrough | GitHub-flavoured Markdown. |
 | JSX and `{expressions}` | Allowed in `.mdx`. Use `.md` for plain Markdown, where `<` and `{` are just text. |
 
@@ -171,7 +173,7 @@ In a download, plain HTML tags in MDX (`<details>`, `<div className="…">`) are
 
 ## Adding a notebook
 
-Drop the `.ipynb` into a chapter folder. To pair it with a document, give it the same name (`gradient-descent.mdx` and `gradient-descent.ipynb`). **Save it with its outputs**: the site shows the notebook as it was saved and never runs it.
+Drop the `.ipynb` into a chapter folder. To pair it with a document, give it the same name (`gradient-descent.mdx` and `gradient-descent.ipynb`). For more notebooks in the same section, add a name after a dot: `gradient-descent.momentum.ipynb`. **Save it with its outputs**: the site shows the notebook as it was saved and never runs it.
 
 - **Title:** taken from `metadata.abhyasa.title`, else `metadata.title`, else the first `# Heading` in the first Markdown cell, else the file name.
 - **Author, description, date, tags, order:** optional, under `metadata.abhyasa`. Jupyter's own `metadata.authors` list also sets the author; without either, the default in [`lib/site.ts`](lib/site.ts) is used.
@@ -184,7 +186,7 @@ Drop the `.ipynb` into a chapter folder. To pair it with a document, give it the
 
   In JupyterLab, edit these under **Property Inspector → Advanced Tools → Notebook metadata**.
 - **What's shown:** Markdown cells (with math, sidenotes, Mermaid fences and pasted image attachments), highlighted code with `[n]` prompts, stdout and stderr, tracebacks, PNG/JPEG/SVG images, HTML tables (such as pandas DataFrames), and Markdown or LaTeX outputs. Raw cells are skipped. Scripts inside HTML outputs don't run, so interactive widgets such as Plotly charts need a static image saved alongside them.
-- **Download:** the button returns the original `.ipynb`, from `/download/<subject>/<chapter>/<section>/notebook`.
+- **Download:** the button returns the original `.ipynb`, from `/download/<subject>/<chapter>/<section>/notebook` (or `…/notebook/<name>`), under its own file name.
 
 ---
 
@@ -292,7 +294,7 @@ ABHYASA/
 │   └── api/{login,logout}/           # sets / clears the session cookie
 ├── components/
 │   ├── page-frame.tsx                # address bar + the three columns
-│   ├── side-menu.tsx                 # left column: subjects, notes, headings
+│   ├── side-menu.tsx                 # left column: subjects and chapters, or a note's contents
 │   ├── notebook-view.tsx             # renders a saved .ipynb
 │   └── mermaid-diagram.tsx, p5-sketch.tsx, copy-link.tsx
 ├── content/                          # the notes, one folder per subject

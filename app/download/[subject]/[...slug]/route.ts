@@ -1,3 +1,4 @@
+import path from "node:path";
 import { cacheLife } from "next/cache";
 import { getNote, getSubject, notePaths } from "@/lib/content";
 import { exportDocument } from "@/lib/export";
@@ -5,7 +6,8 @@ import { exportDocument } from "@/lib/export";
 /**
  * GET /download/<subject>/<section>           → the document as one self-contained .html file
  *                                                (the notebook, if the section has no document)
- * GET /download/<subject>/<section>/notebook  → the notebook's original .ipynb
+ * GET /download/<subject>/<section>/notebook  → the section's notebook, the original .ipynb
+ * GET /download/<subject>/<section>/notebook/<name> → its notebook <section>.<name>.ipynb
  *
  * Behind the passcode like everything else (see proxy.ts).
  */
@@ -24,7 +26,8 @@ async function buildDownload(subject: string, slug: string[]): Promise<Download 
   const subjectInfo = getSubject(subject);
   if (!note || !subjectInfo) return null;
 
-  const name = note.slug[note.slug.length - 1];
+  // The file's own name: gradient-descent.ipynb, gradient-descent.momentum.ipynb, …
+  const name = path.basename(note.file, path.extname(note.file));
   if (note.kind === "notebook") {
     return { body: note.raw, filename: `${name}.ipynb`, type: "application/x-ipynb+json" };
   }

@@ -23,7 +23,6 @@ export default function Home() {
   return (
     <PageFrame crumbs={[{ label: "Notes" }]}>
       <section>
-        <h1 className="page-title">Study notes</h1>
         <p className="page-lede">
           <em>Abhyāsa</em>, steady practice: interactive documents and Jupyter notebooks, gathered by subject.
         </p>

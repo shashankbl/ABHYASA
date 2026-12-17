@@ -4,14 +4,13 @@ import { cacheLife } from "next/cache";
 import { NotebookView } from "@/components/notebook-view";
 import { PageFrame } from "@/components/page-frame";
 import { SectionLinks } from "@/components/section-links";
-import { SideMenu } from "@/components/side-menu";
+import { NoteContents } from "@/components/side-menu";
 import {
   getNote,
   getSection,
   getSubject,
   humanize,
   listChapters,
-  NOTEBOOK_SEGMENT,
   notePaths,
   type NoteSummary,
   type Section,
@@ -37,27 +36,21 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
   if (!note || !subjectInfo || !section) notFound();
 
   const chapter = listChapters(note.subject).find((c) => c.slug && c.slug === note.topic[0]);
-  // At …/section/notebook (rather than a notebook-only section's own address).
-  const viewingNotebookPage = slug.length > 1 && slug[slug.length - 1] === NOTEBOOK_SEGMENT;
+  // At …/section/notebook[/<name>] (rather than a notebook-only section's own address).
+  const viewingNotebookPage = slug.length > section.slug.length;
   const crumbs = [
     { label: "Notes", href: "/" },
     { label: subjectInfo.title, href: subjectInfo.href },
     ...(chapter ? [{ label: chapter.title ?? humanize(chapter.slug!), href: `${subjectInfo.href}#${chapter.anchor}` }] : []),
     ...note.topic.slice(1).map((part) => ({ label: humanize(part) })),
     { label: section.title, href: section.href },
-    ...(viewingNotebookPage ? [{ label: "Notebook" }] : []),
+    ...(viewingNotebookPage ? [{ label: note.variant ? note.title : "Notebook" }] : []),
   ];
 
   return (
     <PageFrame
       crumbs={crumbs}
-      menu={
-        <SideMenu
-          currentSubject={note.subject}
-          currentHref={section.href}
-          headings={await getHeadings(note.subject, slug)}
-        />
-      }
+      menu={<NoteContents headings={await getHeadings(note.subject, slug)} />}
     >
       <article className="with-margin note">
         <header className="note-header">
@@ -83,7 +76,7 @@ function Marginalia({ note, section }: { note: NoteSummary; section: Section }) 
   return (
     <aside className="marginnote marginalia">
       <p>
-        <SectionLinks section={section} current={note.kind} />
+        <SectionLinks section={section} currentHref={note.href} />
       </p>
       {note.date && (
         <p>
