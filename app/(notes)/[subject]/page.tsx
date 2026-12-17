@@ -35,11 +35,13 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
       menu={<SideMenu currentSubject={subject.slug} />}
     >
       <section className="with-margin">
-        <aside className="marginnote">
-          {docs} {docs === 1 ? "document" : "documents"} and {notes.length - docs}{" "}
-          {notes.length - docs === 1 ? "notebook" : "notebooks"}
-          {topics.size > 1 && `, in ${topics.size} topics`}.
-        </aside>
+        {notes.length > 0 && (
+          <aside className="marginnote">
+            {docs} {docs === 1 ? "document" : "documents"} and {notes.length - docs}{" "}
+            {notes.length - docs === 1 ? "notebook" : "notebooks"}
+            {topics.size > 1 && `, in ${topics.size} topics`}.
+          </aside>
+        )}
         <h1 className="page-title">{subject.title}</h1>
         {subject.description && <p className="page-lede">{subject.description}</p>}
 
