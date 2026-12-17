@@ -366,43 +366,42 @@ export function listSubjects(): Subject[] {
     .sort((a, b) => a.order - b.order || a.title.localeCompare(b.title));
 }
 
-/** `step: false` marks a group outside the sequence ("any time"), shown last and unnumbered. */
-export type Stage = { title: string; description?: string; subjects: string[]; step: boolean };
+/** A category of the Notes page: a titled group of subjects and collections. */
+export type Category = { title: string; description?: string; subjects: string[] };
 
 /**
- * The study path from content/_path.yml: stages taken one after another, the
- * subjects within a stage side by side. Unknown names are skipped with a
- * warning; subjects in no stage are left for the caller to list last.
+ * The categories from content/_categories.yml, each listing subjects and
+ * collections in order. Unknown names are skipped with a warning; subjects in
+ * no category are left for the caller to list last.
  */
-export function listStudyPath(): Stage[] {
-  const file = path.join(CONTENT_ROOT, "_path.yml");
+export function listCategories(): Category[] {
+  const file = path.join(CONTENT_ROOT, "_categories.yml");
   if (!fs.existsSync(file)) return [];
-  // Stages list what the Notes page shows: groups, and subjects outside a group.
+  // Categories list what the Notes page shows: groups, and subjects outside a group.
   const { groups, groupOf } = layout();
   const known = new Set([...groups.keys(), ...subjectDirs().filter((slug) => !groupOf.has(slug))]);
   const placed = new Set<string>();
-  const stages = asRecord(parseYaml(fs.readFileSync(file, "utf8"))).stages;
-  if (!Array.isArray(stages)) return [];
+  const categories = asRecord(parseYaml(fs.readFileSync(file, "utf8"))).categories;
+  if (!Array.isArray(categories)) return [];
 
-  return stages.map((value, i) => {
-    const stage = asRecord(value);
-    const subjects = (Array.isArray(stage.subjects) ? stage.subjects : []).map(String).filter((name) => {
+  return categories.map((value, i) => {
+    const category = asRecord(value);
+    const subjects = (Array.isArray(category.subjects) ? category.subjects : []).map(String).filter((name) => {
       if (!known.has(name)) {
-        console.warn(`[abhyasa] content/_path.yml: stage ${i + 1} names "${name}", which isn't a subject or group on the Notes page.`);
+        console.warn(`[abhyasa] content/_categories.yml: category ${i + 1} names "${name}", which isn't a subject or collection on the Notes page.`);
         return false;
       }
       if (placed.has(name)) {
-        console.warn(`[abhyasa] content/_path.yml: "${name}" is in more than one stage; only the first counts.`);
+        console.warn(`[abhyasa] content/_categories.yml: "${name}" is in more than one category; only the first counts.`);
         return false;
       }
       placed.add(name);
       return true;
     });
     return {
-      title: typeof stage.title === "string" ? stage.title : `Stage ${i + 1}`,
-      description: typeof stage.description === "string" ? stage.description : undefined,
+      title: typeof category.title === "string" ? category.title : `Category ${i + 1}`,
+      description: typeof category.description === "string" ? category.description : undefined,
       subjects,
-      step: stage.step !== false,
     };
   });
 }

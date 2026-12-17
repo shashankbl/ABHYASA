@@ -11,7 +11,7 @@ flowchart LR
 
 The home page shows every subject as a folder, with the date it last changed.
 
-- **Sort: Study order** (the default) lays the subjects out as a path. Stages run top to bottom, one after another; the subjects within a stage can be studied side by side. **Alongside** holds subjects that fit at any time.
+- **Sort: Categories** (the default) groups the subjects into titled rows: Foundations, Learning, Computing systems, AI at scale, and Humanities and life.
 - **Blue, stacked folders** are **collections**, such as Mathematics for ML: several related subjects kept together. Open one to see its subjects; the address bar then shows the collection between Notes and the subject.
 - **Sort: Name** lists them alphabetically.
 - The site remembers your choice.

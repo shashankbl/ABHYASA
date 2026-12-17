@@ -1,6 +1,6 @@
 import { FolderGrid } from "@/components/folder-grid";
 import { PageFrame } from "@/components/page-frame";
-import { listShelf, listStudyPath } from "@/lib/content";
+import { listCategories, listShelf } from "@/lib/content";
 import { groupModified, subjectModified } from "@/lib/modified";
 
 export default function Home() {
@@ -24,7 +24,7 @@ export default function Home() {
             </p>
           </>
         ) : (
-          <FolderGrid folders={folders} stages={listStudyPath()} />
+          <FolderGrid folders={folders} categories={listCategories()} />
         )}
       </section>
     </PageFrame>

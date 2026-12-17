@@ -13,18 +13,18 @@ export type Folder = {
   subjects?: number;
 };
 
-/** A stage of the study path: its subjects can be studied side by side. */
-export type PathStage = { title: string; description?: string; subjects: string[]; step: boolean };
+/** A category of the Notes page: a titled group of subjects and collections. */
+export type FolderCategory = { title: string; description?: string; subjects: string[] };
 
-type Sort = "path" | "name";
+type Sort = "categories" | "name";
 const SORTS: { value: Sort; label: string }[] = [
-  { value: "path", label: "Study order" },
+  { value: "categories", label: "Categories" },
   { value: "name", label: "Name" },
 ];
 
 /** The reader's choice, kept in the browser like the theme. */
 const STORAGE_KEY = "abhyasa-notes-sort";
-const DEFAULT_SORT: Sort = "path";
+const DEFAULT_SORT: Sort = "categories";
 const CHANGE = "abhyasa-notes-sort";
 
 function currentSort(): Sort {
@@ -110,30 +110,23 @@ function Tile({ folder }: { folder: Folder }) {
   );
 }
 
-/**
- * The study path: stages one after another, each a row of folders that can be
- * studied in parallel. Subjects in no stage come last, unplaced.
- */
-function StudyPath({ folders, stages }: { folders: Folder[]; stages: PathStage[] }) {
+/** The folders grouped by category, each category a titled row. Folders in none come last, under "Other". */
+function Categories({ folders, categories }: { folders: Folder[]; categories: FolderCategory[] }) {
   const bySlug = new Map(folders.map((folder) => [folder.slug, folder]));
-  const placed = new Set(stages.flatMap((stage) => stage.subjects));
+  const placed = new Set(categories.flatMap((category) => category.subjects));
   const rest = folders.filter((folder) => !placed.has(folder.slug)).sort(byName);
   const rows = [
-    // Numbered steps first, then groups outside the sequence.
-    ...stages.filter((stage) => stage.step).map((stage, i) => ({ ...stage, number: `Stage ${i + 1}` })),
-    ...stages.filter((stage) => !stage.step).map((stage) => ({ ...stage, number: "" })),
-    ...(rest.length ? [{ title: "Not yet placed", number: "", description: undefined, subjects: rest.map((f) => f.slug) }] : []),
+    ...categories,
+    ...(rest.length ? [{ title: "Other", description: undefined, subjects: rest.map((f) => f.slug) }] : []),
   ].filter((row) => row.subjects.length > 0);
 
   return (
-    <ol className="study-path">
+    <ol className="categories">
       {rows.map((row) => (
-        <li key={row.title} className={row.number ? "stage" : "stage aside"}>
-          <div className="stage-label">
-            {row.number && <span className="stage-number">{row.number}</span>}
-            <span className="stage-title">{row.title}</span>
-            {row.description && <span className="stage-description">{row.description}</span>}
-            {row.number && row.subjects.length > 1 && <span className="stage-parallel">In parallel</span>}
+        <li key={row.title} className="category">
+          <div className="category-label">
+            <h3 className="category-title">{row.title}</h3>
+            {row.description && <p className="category-description">{row.description}</p>}
           </div>
           <ul className="dir-grid">
             {row.subjects.map((slug) => {
@@ -147,8 +140,8 @@ function StudyPath({ folders, stages }: { folders: Folder[]; stages: PathStage[]
   );
 }
 
-/** The "Notes" heading with a Study order / Name switch, and the folders in that order. */
-export function FolderGrid({ folders, stages }: { folders: Folder[]; stages: PathStage[] }) {
+/** The "Notes" heading with a Categories / Name switch, and the folders in that order. */
+export function FolderGrid({ folders, categories }: { folders: Folder[]; categories: FolderCategory[] }) {
   // The server renders the default; the browser applies a saved choice.
   const sort = useSyncExternalStore(subscribeSort, currentSort, () => DEFAULT_SORT);
 
@@ -167,8 +160,8 @@ export function FolderGrid({ folders, stages }: { folders: Folder[]; stages: Pat
           ))}
         </div>
       </div>
-      {sort === "path" ? (
-        <StudyPath folders={folders} stages={stages} />
+      {sort === "categories" ? (
+        <Categories folders={folders} categories={categories} />
       ) : (
         <ul className="dir-grid">
           {[...folders].sort(byName).map((folder) => (
