@@ -24,7 +24,7 @@ export default function NotesLayout({ children }: LayoutProps<"/">) {
       <main>{children}</main>
       <footer className="site-footer">
         <p>
-          <em>Abhyāsa</em>, steady practice: interactive documents and Jupyter notebooks, gathered by subject.
+          <em>Abhyāsa</em>, steady practice: interactive documents and Jupyter notebooks, curated by subject.
         </p>
         <p className="copyright">© {SITE_OWNER}</p>
       </footer>
