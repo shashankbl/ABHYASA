@@ -15,7 +15,7 @@ Shashank's private study notes: a Next.js 16 app (App Router, Cache Components, 
 
 Read `node_modules/next/dist/docs/` before using an API you remember from older versions.
 
-- Middleware is `proxy.ts` (Node runtime). It is the passcode gate for every route except `/login`, `/api/login`, `/api/logout`, `/_next/static`, `favicon.ico`, `robots.txt`.
+- Middleware is `proxy.ts` (Node runtime). It is the passcode gate for every route except `/login`, `/api/login`, `/api/logout`, `/_next/static`, `favicon.ico`, `icon.svg`, `apple-icon.png` (the site icons in `app/`: an open book under a lamp's flame), `robots.txt`.
 - `cacheComponents: true`: async work in a page must be in a `"use cache"` function with `cacheLife("max")` (see `NoteBody` and `getHeadings` in `app/(notes)/[subject]/[...slug]/page.tsx`). Arguments of a cached function are its cache key, so pass plain strings, never components or functions.
 - `generateStaticParams` must return at least one entry, so `content/` must always contain at least one note.
 - Route handlers can't import `react-dom/server` (the build refuses). That's why downloads are built with unified, not React.

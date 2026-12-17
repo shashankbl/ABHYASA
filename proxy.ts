@@ -32,6 +32,6 @@ export async function proxy(request: NextRequest) {
 }
 
 export const config = {
-  // Everything except the framework's own static bundles and the tab icon.
-  matcher: ["/((?!_next/static|favicon.ico|robots.txt).*)"],
+  // Everything except the framework's own static bundles and the site icons (app/favicon.ico, icon.svg, apple-icon.png).
+  matcher: ["/((?!_next/static|favicon.ico|icon.svg|apple-icon.png|robots.txt).*)"],
 };
