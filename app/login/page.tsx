@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Suspense } from "react";
+import { SITE_TITLE } from "@/lib/site";
 import { LoginForm, LoginFormSkeleton } from "./login-form";
 
 export const metadata: Metadata = { title: "Enter passcode" };
@@ -11,7 +12,7 @@ export default function LoginPage() {
         <p className="login-mark" lang="sa" aria-hidden>
           अभ्यास
         </p>
-        <h1>ABHYASA</h1>
+        <h1>{SITE_TITLE}</h1>
         <p className="muted">Deep Study of AI</p>
         <Suspense fallback={<LoginFormSkeleton />}>
           <LoginForm />

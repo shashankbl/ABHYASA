@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import { SITE_TITLE } from "@/lib/site";
 // Typefaces, bundled with the site. Downloaded HTML loads the same files from
 // jsDelivr (FONT_FILES in lib/fonts.ts); keep the two lists in step.
 import "@fontsource/lato/400.css";
@@ -16,7 +17,7 @@ import "katex/dist/katex.min.css";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: { default: "ABHYASA", template: "%s · ABHYASA" },
+  title: { default: SITE_TITLE, template: `%s · ${SITE_TITLE}` },
   description: "Study notes: interactive documents and Jupyter notebooks.",
   robots: { index: false, follow: false },
 };
