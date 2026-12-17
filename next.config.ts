@@ -16,7 +16,8 @@ const nextConfig: NextConfig = {
     ABHYASA_MERMAID_VERSION: installedVersion("mermaid"),
     ABHYASA_P5_VERSION: installedVersion("p5"),
     ABHYASA_KATEX_VERSION: installedVersion("katex"),
-    ABHYASA_GARAMOND_VERSION: installedVersion("@fontsource/eb-garamond"),
+    ABHYASA_TUFTE_CSS_VERSION: installedVersion("tufte-css"),
+    ABHYASA_JETBRAINS_MONO_VERSION: installedVersion("@fontsource/jetbrains-mono"),
     ABHYASA_TIRO_VERSION: installedVersion("@fontsource/tiro-devanagari-sanskrit"),
   },
 

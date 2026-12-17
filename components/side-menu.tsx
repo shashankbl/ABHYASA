@@ -1,21 +1,6 @@
 import Link from "next/link";
 import { humanize, listNotes, listSubjects, type NoteSummary } from "@/lib/content";
-import type { Heading } from "@/lib/toc";
-
-export function roman(n: number): string {
-  const numerals: [number, string][] = [
-    [1000, "m"], [900, "cm"], [500, "d"], [400, "cd"], [100, "c"], [90, "xc"],
-    [50, "l"], [40, "xl"], [10, "x"], [9, "ix"], [5, "v"], [4, "iv"], [1, "i"],
-  ];
-  let out = "";
-  for (const [value, letters] of numerals) {
-    while (n >= value) {
-      out += letters;
-      n -= value;
-    }
-  }
-  return out;
-}
+import { sectionNumbers, type Heading } from "@/lib/toc";
 
 function groupByTopic(notes: NoteSummary[]): [string, NoteSummary[]][] {
   const topics = new Map<string, NoteSummary[]>();
@@ -40,6 +25,7 @@ export function SideMenu({
   headings?: Heading[];
 }) {
   const subjects = listSubjects();
+  const numbers = sectionNumbers(headings);
 
   return (
     <nav className="menu" aria-label="Contents">
@@ -57,7 +43,7 @@ export function SideMenu({
             return (
               <li key={subject.slug} className="menu-subject">
                 <Link href={subject.href} aria-current={open && !currentHref ? "page" : undefined}>
-                  <span className="numeral">{roman(i + 1)}.</span>
+                  <span className="numeral">{i + 1}</span>
                   <span>{subject.title}</span>
                 </Link>
                 {open &&
@@ -74,8 +60,9 @@ export function SideMenu({
                               </Link>
                               {current && headings.length > 0 && (
                                 <ul className="menu-headings" aria-label="On this page">
-                                  {headings.map((heading) => (
+                                  {headings.map((heading, h) => (
                                     <li key={heading.id} className={`depth-${heading.depth}`}>
+                                      <span className="section-number">{numbers[h]}</span>
                                       <a href={`#${heading.id}`}>{heading.text}</a>
                                     </li>
                                   ))}

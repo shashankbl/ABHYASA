@@ -11,18 +11,19 @@ import { unified } from "unified";
 import { visit, SKIP } from "unist-util-visit";
 import type { DocNote, Subject } from "./content";
 import { rehypePlugins, remarkPlugins } from "./markdown-plugins";
+import { etBookFontFaces, fontStylesheetLinks } from "./fonts";
 import { MERMAID_CONFIG } from "./mermaid-theme";
 import { DEFAULT_AUTHOR, SITE_TITLE } from "./site";
-import { noteHeadings, type Heading } from "./toc";
+import { noteHeadings, sectionNumbers, type Heading } from "./toc";
 
 /**
  * Turns one interactive document into a single .html file that can be hosted
  * anywhere (GitHub Pages, S3, any static server) or opened straight from disk.
  *
  * Inlined: the text, highlighted code, rendered math, sidenotes and the
- * manuscript styles. From jsDelivr, pinned to the versions this site runs: the
- * EB Garamond typeface, Mermaid and p5.js (only when the note uses them) and
- * the KaTeX stylesheet (only with math).
+ * styles. From jsDelivr, pinned to the versions this site runs: the ET Book,
+ * JetBrains Mono and Tiro Devanagari typefaces, Mermaid and p5.js (only when
+ * the note uses them) and the KaTeX stylesheet (only with math).
  *
  * Laid out like the site: contents on the left, text in the centre, sidenotes
  * in the right margin.
@@ -37,8 +38,6 @@ import { noteHeadings, type Heading } from "./toc";
 const MERMAID_VERSION = process.env.ABHYASA_MERMAID_VERSION;
 const P5_VERSION = process.env.ABHYASA_P5_VERSION;
 const KATEX_VERSION = process.env.ABHYASA_KATEX_VERSION;
-const GARAMOND_VERSION = process.env.ABHYASA_GARAMOND_VERSION;
-const TIRO_VERSION = process.env.ABHYASA_TIRO_VERSION;
 const CDN = "https://cdn.jsdelivr.net/npm";
 
 /* ----------------------------------------------------------------------- */
@@ -161,14 +160,6 @@ function escapeHtml(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-function fontLinks(): string {
-  const garamond = ["400", "400-italic", "500", "600"].map(
-    (weight) => `${CDN}/@fontsource/eb-garamond@${GARAMOND_VERSION}/${weight}.css`,
-  );
-  const tiro = `${CDN}/@fontsource/tiro-devanagari-sanskrit@${TIRO_VERSION}/400.css`;
-  return [...garamond, tiro].map((href) => `<link rel="stylesheet" href="${href}">`).join("\n");
-}
-
 function liveScript(usesMermaid: boolean, usesP5: boolean): string {
   const parts: string[] = [];
   if (usesMermaid) {
@@ -198,8 +189,12 @@ for (const el of document.querySelectorAll(".p5-sketch")) {
 
 function contentsNav(headings: Heading[]): string {
   if (headings.length === 0) return "";
+  const numbers = sectionNumbers(headings);
   const items = headings
-    .map((h) => `<li class="depth-${h.depth}"><a href="#${escapeHtml(h.id)}">${escapeHtml(h.text)}</a></li>`)
+    .map(
+      (h, i) =>
+        `<li class="depth-${h.depth}"><span class="section-number">${numbers[i]}</span><a href="#${escapeHtml(h.id)}">${escapeHtml(h.text)}</a></li>`,
+    )
     .join("\n");
   return `<nav class="menu" aria-label="Contents">\n<p class="menu-heading">Contents</p>\n<ul>\n${items}\n</ul>\n</nav>`;
 }
@@ -208,22 +203,23 @@ function contentsNav(headings: Heading[]): string {
 const PAGE_STYLES = `
 * { box-sizing: border-box; }
 a { color: inherit; }
-body { margin: 0; background: var(--desk); color: var(--ink); font-family: var(--font-serif); }
-.masthead { text-align: center; padding-bottom: 1rem; margin-bottom: 2rem; border-bottom: 1px solid var(--rule);
-  font-variant: small-caps; letter-spacing: .3em; color: var(--ink-faded); }
-.columns { display: grid; grid-template-columns: minmax(10rem, 15rem) minmax(0, 1fr); gap: clamp(1.5rem, 3vw, 3.25rem); align-items: start; }
+body { margin: 0; background: var(--paper); color: var(--ink); font-family: var(--font-serif); }
+.masthead { padding-bottom: .6rem; margin-bottom: 2.5rem; border-bottom: 1px solid var(--rule);
+  font-size: 1.05rem; font-variant: small-caps; letter-spacing: .08em; color: var(--ink-soft); }
+.columns { display: grid; grid-template-columns: minmax(10rem, 15rem) minmax(0, 1fr); gap: clamp(1.5rem, 3.5vw, 3.75rem); align-items: start; }
 .columns.single { grid-template-columns: minmax(0, 1fr); }
-.menu { position: sticky; top: 1.25rem; padding-right: .5rem; border-right: 1px solid var(--rule); font-size: .95rem; line-height: 1.4; }
-.menu-heading { margin: 0 0 .8rem; font-variant: small-caps; letter-spacing: .12em; color: var(--rubric); }
+.menu { position: sticky; top: 1.25rem; padding-right: .5rem; font-size: 1rem; line-height: 1.35; }
+.menu-heading { margin: 0 0 .8rem; font-variant: small-caps; letter-spacing: .08em; color: var(--ink-soft); }
 .menu ul { list-style: none; margin: 0; padding: 0; }
-.menu li { margin: .3rem 0; }
-.menu .depth-3 { padding-left: .9rem; font-size: .9em; color: var(--ink-faded); }
+.menu li { display: flex; gap: .45rem; margin: .25rem 0; }
+.menu .section-number { flex: none; min-width: 1.6rem; font-family: var(--font-oldstyle); color: var(--ink-soft); }
+.menu .depth-3 { padding-left: .6rem; font-size: .92em; }
 .menu a { text-decoration: none; }
-.menu a:hover { color: var(--rubric); }
-.export-footer { margin-top: 4rem; padding-top: 1rem; border-top: 1px solid var(--rule); color: var(--ink-faded); font-style: italic; font-size: .9rem; text-align: center; }
+.menu a:hover { color: var(--accent); }
+.export-footer { margin-top: 4rem; padding-top: .8rem; border-top: 1px solid var(--rule); color: var(--ink-soft); font-style: italic; font-size: 1rem; }
 @media (max-width: 60rem) {
   .columns { grid-template-columns: minmax(0, 1fr); }
-  .menu { position: static; border-right: 0; border-bottom: 1px solid var(--rule); padding-bottom: .8rem; }
+  .menu { position: static; border-bottom: 1px solid var(--rule); padding-bottom: .8rem; }
 }
 `;
 
@@ -254,8 +250,9 @@ export async function exportDocument(note: DocNote, subject: Subject): Promise<s
 <title>${title}</title>
 <meta name="author" content="${author}">
 ${description ? `<meta name="description" content="${description}">\n` : ""}<meta name="generator" content="${SITE_TITLE}">
-${fontLinks()}
+${fontStylesheetLinks()}
 ${usesMath ? `<link rel="stylesheet" href="${CDN}/katex@${KATEX_VERSION}/dist/katex.min.css" crossorigin="anonymous">\n` : ""}<style>
+${etBookFontFaces()}
 ${styles}
 ${PAGE_STYLES}
 </style>

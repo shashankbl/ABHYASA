@@ -9,11 +9,20 @@ Shashank's study notes, kept as a small website and organized by subject. ABHYAS
 
 The site is a [Next.js](https://nextjs.org) 16 app hosted on **Vercel**. A **passcode** keeps it private, and that passcode lives in a Vercel environment variable, never in the code.
 
-It reads like a **manuscript**: one sheet of warm paper 90% of the window wide, set in EB Garamond, with section headings in red ink, an illuminated first letter, and three columns. The contents are on the left, the text is in the centre, and sidenotes are written in the right margin beside the lines they belong to. An address bar across the top shows where you are.
+It's laid out like **Edward Tufte's handouts** ([Tufte CSS](https://edwardtufte.github.io/tufte-css/)), tuned for engineering notes:
+- **Paper and type:** off-white paper, the ET Book typeface, italic section headings, and almost no colour.
+- **Margin:** sidenotes sit in the right margin beside the lines they explain.
+- **Engineering touches:**
+  - Sections are numbered (1, 1.1, …).
+  - Code is set in JetBrains Mono, with its language labelled.
+  - Tables use booktabs rules and tabular figures.
+  - A single blue marks where you are and what you can act on.
+
+The page is 90% of the window wide, in three columns: contents on the left, the text in the centre and sidenotes on the right. An address bar across the top shows where you are.
 
 | Interactive document | Notebook | Downloaded HTML |
 | --- | --- | --- |
-| ![An interactive document: contents menu on the left, text with a Mermaid flowchart, math, a table and a p5 sketch in the centre, sidenotes in the right margin](docs/screenshots/document.jpg) | ![A notebook page with highlighted code, a pandas table and a matplotlib figure on paper](docs/screenshots/notebook.jpg) | ![The same document opened as a standalone HTML file](docs/screenshots/download-standalone.jpg) |
+| ![An interactive document: contents menu on the left, text with a Mermaid flowchart, math, a table and a p5 sketch in the centre, sidenotes in the right margin](docs/screenshots/document.jpg) | ![A notebook page with highlighted code, a pandas table and a matplotlib figure](docs/screenshots/notebook.jpg) | ![The same document opened as a standalone HTML file](docs/screenshots/download-standalone.jpg) |
 
 ---
 
@@ -131,11 +140,11 @@ theta = theta - lr * grad(theta)  # highlighted with Shiki
 | --- | --- |
 | Sidenotes | Markdown footnotes: `text[^name]` and, anywhere in the file, `[^name]: the note`. Each one is numbered and written in the right margin beside its line; on a phone, tapping the number opens it under the line. Keep them to a paragraph or two of plain text. |
 | Author | `author:` in the frontmatter, shown under the title. Without it, the default in [`lib/site.ts`](lib/site.ts) is used. |
-| Diagrams | A fenced block tagged `mermaid`, drawn in ink on the paper. |
-| Sketches | A fenced block tagged `p5`, written as a function body using `p` and `width`. Errors are shown under the sketch. To match the page, paint the background `246, 238, 219` and draw in ink `43, 33, 24` and red `155, 45, 31`. |
+| Diagrams | A fenced block tagged `mermaid`, drawn with thin black lines and ET Book labels. |
+| Sketches | A fenced block tagged `p5`, written as a function body using `p` and `width`. Errors are shown under the sketch. To match the page, paint the background `255, 255, 248`, draw in ink `17, 17, 17`, and keep the blue `31, 95, 139` for the one thing to watch. |
 | Math | `$inline$` and `$$display$$` (display delimiters on their own lines), rendered by KaTeX. |
 | Code | Fenced blocks with a language (`python`, `ts`, `bash`, `sql`, `rust`, `cpp`, `verilog`, …). |
-| Sections | `##` headings become red small capitals, and with `###` they're listed under the note in the left menu. |
+| Sections | `##` and `###` headings are numbered automatically (1, 1.1, …) and listed, with the same numbers, under the note in the left menu. |
 | Tables, task lists, strikethrough | GitHub-flavoured Markdown. |
 | JSX and `{expressions}` | Allowed in `.mdx`. Use `.md` for plain Markdown, where `<` and `{` are just text. |
 
@@ -145,9 +154,9 @@ The sample note at [`content/machine-learning/optimization/gradient-descent.mdx`
 
 Each document page has a **Download HTML** button, served from `/download/<subject>/<note>`. The file:
 
-- has the same manuscript layout: contents of the document on the left, text in the centre, sidenotes in the margin, author under the title;
+- has the same layout: numbered contents on the left, text in the centre, sidenotes in the margin, author under the title;
 - contains the text, highlighted code, rendered math and the styles, inlined;
-- loads the EB Garamond typeface, Mermaid, p5.js and the KaTeX stylesheet from [jsDelivr](https://www.jsdelivr.com), pinned to the exact versions the site runs, and only the scripts the note uses;
+- loads the ET Book and JetBrains Mono typefaces, Mermaid, p5.js and the KaTeX stylesheet from [jsDelivr](https://www.jsdelivr.com), pinned to the exact versions the site runs, and only the scripts the note uses;
 - works opened from disk, or uploaded as-is to GitHub Pages, S3, Netlify or any static host.
 
 In a download, plain HTML tags in MDX (`<details>`, `<div className="…">`) are kept, custom components keep only their children, and `{expressions}` and `import`/`export` lines are dropped.
@@ -289,8 +298,11 @@ ABHYASA/
 │   ├── sidenotes.ts                  # footnotes → margin sidenotes
 │   ├── toc.ts                        # section headings for the menu
 │   ├── highlight.ts                  # Shiki syntax highlighting
-│   └── mermaid-theme.ts              # Mermaid's ink-on-paper colours
-├── styles/prose.css                  # paper, ink, type, margin layout; shared with downloads
+│   ├── fonts.ts                      # typefaces for downloads (jsDelivr)
+│   └── mermaid-theme.ts              # Mermaid colours, matching the page
+├── styles/
+│   ├── prose.css                     # paper, type, margin layout; shared with downloads
+│   └── et-book.css                   # ET Book, from the tufte-css package
 ├── proxy.ts                          # the passcode gate
 ├── next.config.ts
 └── vercel.json                       # pins the Vercel framework preset to Next.js

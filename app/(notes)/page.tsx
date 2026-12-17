@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { PageFrame } from "@/components/page-frame";
-import { roman, SideMenu } from "@/components/side-menu";
+import { SideMenu } from "@/components/side-menu";
 import { listNotes, listSubjects } from "@/lib/content";
 
 function plural(count: number, noun: string): string {
@@ -42,7 +42,7 @@ export default function Home() {
             {subjects.map((subject, i) => (
               <li key={subject.slug}>
                 <Link href={subject.href} className="contents-line">
-                  <span className="numeral">{roman(i + 1)}.</span>
+                  <span className="numeral">{i + 1}</span>
                   <span className="title">{subject.title}</span>
                   <span className="leader" aria-hidden />
                   <span className="detail">

@@ -1,27 +1,28 @@
 /**
  * Mermaid settings shared by the site (components/mermaid-diagram.tsx) and
- * downloaded HTML (lib/export.ts): ink on paper, in the note's typeface.
- * Colours mirror the variables in styles/prose.css.
+ * downloaded HTML (lib/export.ts): thin ink lines on the page's paper, labels
+ * in ET Book, the one accent kept for notes. Colours mirror the variables in
+ * styles/prose.css.
  */
 export const MERMAID_CONFIG = {
   startOnLoad: false,
   securityLevel: "strict",
   theme: "base",
   themeVariables: {
-    fontFamily: '"EB Garamond", Garamond, Georgia, serif',
+    fontFamily: '"et-book", Palatino, "Palatino Linotype", Georgia, serif',
     fontSize: "17px",
     background: "transparent",
-    primaryColor: "#f8f1e1",
-    primaryTextColor: "#2b2118",
-    primaryBorderColor: "#7a6a52",
-    secondaryColor: "#efe3c7",
-    tertiaryColor: "#f3ead6",
-    lineColor: "#3b2f24",
-    textColor: "#2b2118",
-    edgeLabelBackground: "#f3ead6",
-    clusterBkg: "#efe3c7",
-    clusterBorder: "#7a6a52",
-    noteBkgColor: "#f6ecd2",
-    noteBorderColor: "#9a7425",
+    primaryColor: "#fffff8",
+    primaryTextColor: "#111111",
+    primaryBorderColor: "#111111",
+    secondaryColor: "#f6f6ee",
+    tertiaryColor: "#fffff8",
+    lineColor: "#111111",
+    textColor: "#111111",
+    edgeLabelBackground: "#fffff8",
+    clusterBkg: "#f6f6ee",
+    clusterBorder: "#cccccc",
+    noteBkgColor: "#f6f6ee",
+    noteBorderColor: "#1f5f8b",
   },
 } as const;

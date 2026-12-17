@@ -19,6 +19,24 @@ import { jupyterDisplayMath } from "./notebook";
 
 export type Heading = { id: string; text: string; depth: 2 | 3 };
 
+/**
+ * Section numbers as the page prints them (styles/prose.css counts ## as 1, 2, …
+ * and ### under it as 1.1, 1.2, …).
+ */
+export function sectionNumbers(headings: Heading[]): string[] {
+  let h2 = 0;
+  let h3 = 0;
+  return headings.map((heading) => {
+    if (heading.depth === 2) {
+      h2 += 1;
+      h3 = 0;
+      return String(h2);
+    }
+    h3 += 1;
+    return `${h2}.${h3}`;
+  });
+}
+
 async function headingsOf(source: string, format: "mdx" | "md"): Promise<Heading[]> {
   const processor = unified()
     .use(remarkParse)

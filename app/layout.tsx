@@ -1,11 +1,10 @@
 import type { Metadata, Viewport } from "next";
-// Typefaces, bundled with the site (and loaded from the same packages on
-// jsDelivr by downloaded HTML, see lib/export.ts).
-import "@fontsource/eb-garamond/400.css";
-import "@fontsource/eb-garamond/400-italic.css";
-import "@fontsource/eb-garamond/500.css";
-import "@fontsource/eb-garamond/600.css";
+// Typefaces, bundled with the site. Downloaded HTML loads the same packages
+// from jsDelivr (lib/fonts.ts). ET Book is declared in styles/et-book.css.
+import "@fontsource/jetbrains-mono/400.css";
+import "@fontsource/jetbrains-mono/600.css";
 import "@fontsource/tiro-devanagari-sanskrit/400.css";
+import "../styles/et-book.css";
 import "katex/dist/katex.min.css";
 import "./globals.css";
 
@@ -17,7 +16,7 @@ export const metadata: Metadata = {
 
 export const viewport: Viewport = {
   colorScheme: "light",
-  themeColor: "#e6d9bb",
+  themeColor: "#fffff8",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

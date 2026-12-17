@@ -5,11 +5,11 @@ import { visit } from "unist-util-visit";
 
 /**
  * Syntax highlighting with Shiki, done once on the server at build time.
- * Solarized Light's warm palette sits well on the page's paper colour; the
- * block background itself comes from styles/prose.css.
+ * GitHub's light theme is the colouring most engineers read fastest; the block
+ * background comes from styles/prose.css.
  */
 
-const THEME = "solarized-light";
+const THEME = "github-light";
 
 const LANGUAGES = [
   "python",
@@ -116,12 +116,13 @@ export function rehypeShiki() {
       const lang = codeLanguage(code);
       if (lang && LIVE_LANGUAGES.has(lang)) return;
 
-      const highlighted = shiki.codeToHast(textOf(code).replace(/\n$/, ""), {
-        lang: resolveLanguage(lang, loaded),
-        theme: THEME,
-      });
+      const resolved = resolveLanguage(lang, loaded);
+      const highlighted = shiki.codeToHast(textOf(code).replace(/\n$/, ""), { lang: resolved, theme: THEME });
       const pre = highlighted.children[0];
-      if (pre?.type === "element") parent.children[index] = pre;
+      if (pre?.type !== "element") return;
+      // Labels the block with its language (styles/prose.css shows it in the corner).
+      if (resolved !== "text") pre.properties.dataLanguage = resolved;
+      parent.children[index] = pre;
     });
   };
 }

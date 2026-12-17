@@ -39,15 +39,16 @@ Read `node_modules/next/dist/docs/` before using an API you remember from older 
 
 When you change how Markdown renders, change it in the shared list (or in all three places) and check the site page, a download and the menu links.
 
-CDN versions in downloads (Mermaid, p5, KaTeX, @fontsource fonts) are read from `node_modules` in `next.config.ts` and exposed as `ABHYASA_*_VERSION`, so they always match what the site bundles. Adding a CDN dependency means adding it there too.
+CDN versions in downloads (Mermaid, p5, KaTeX, tufte-css's ET Book, @fontsource fonts) are read from `node_modules` in `next.config.ts` and exposed as `ABHYASA_*_VERSION`, so they always match what the site bundles. Adding a CDN dependency means adding it there too.
 
-## Design: the manuscript
+## Design: Tufte, for engineering
 
-- Light only, by design: no dark mode and no `prefers-color-scheme`. Paper/ink colours are CSS variables at the top of `styles/prose.css`; `lib/mermaid-theme.ts` mirrors them for diagrams (keep them in step).
+- After Tufte's handouts and tufte-css: `#fffff8` paper, `#111` ink, ET Book, italic `h2`/`h3`, sidenotes in the margin, the first line of a note in small caps, booktabs tables, no decoration. The engineering additions are automatic section numbers (CSS counters `h2`/`h3`; `sectionNumbers` in `lib/toc.ts` numbers the menu and downloads the same way), a language label on code blocks (`data-language`, set in `lib/highlight.ts`), JetBrains Mono with ligatures off, and tabular figures in tables. Use the one accent, `--accent` blue, sparingly: the current place, focus, and actions.
+- Light only, by design: no dark mode and no `prefers-color-scheme` (and don't import tufte-css's own stylesheet, which adds one). Colours are CSS variables at the top of `styles/prose.css`; `lib/mermaid-theme.ts` mirrors them for diagrams (keep them in step).
 - `styles/prose.css` is inlined into downloads, so keep it self-contained (no imports, no site navigation). Site-only chrome lives in `app/globals.css`.
 - Layout: `.leaf` (the sheet, 90% of the window) → `PageFrame` (address bar + columns) → left `SideMenu` + `.margin-host` (a size container). Inside it, children of `.with-margin` stop short of a right-hand margin, where `.sidenote` and `.marginnote` float. Below a 42rem container width, notes fold into the text (tap to open); below 60rem of window width, the menu folds behind a "Contents" toggle. Both use CSS only (checkbox toggles), no JS.
 - The sidenote counter is reset on `.with-margin`, not `.margin-host`: a size container has style containment, which hides its own counters from its children.
-- Typefaces: EB Garamond (text), Tiro Devanagari Sanskrit (Devanagari), from `@fontsource/*` imported in `app/layout.tsx`. Code uses the system monospace font with Shiki's `solarized-light` theme.
+- Typefaces: ET Book (text) from the `tufte-css` package, declared in `styles/et-book.css`; JetBrains Mono (code) and Tiro Devanagari Sanskrit (Devanagari) from `@fontsource/*`, imported in `app/layout.tsx`. Downloads load the same files from jsDelivr through `lib/fonts.ts`; keep the three in step. Shiki uses the `github-light` theme.
 
 ## Auth (`lib/auth.ts`, `proxy.ts`, `app/api/*`)
 
