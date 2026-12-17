@@ -15,13 +15,13 @@ export default function NotesLayout({ children }: LayoutProps<"/">) {
           </span>
         </Link>
         <div className="masthead-actions">
+          {editingEnabled() && <EditModeToggle />}
+          <ThemeToggle />
           <form method="post" action="/api/logout">
-            <button type="submit" className="link-button">
+            <button type="submit" className="sign-out">
               Sign out
             </button>
           </form>
-          {editingEnabled() && <EditModeToggle />}
-          <ThemeToggle />
         </div>
       </header>
       <main>{children}</main>

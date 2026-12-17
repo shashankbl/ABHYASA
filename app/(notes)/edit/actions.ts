@@ -67,7 +67,7 @@ export async function unlockEditor(passcode: string): Promise<{ ok: boolean; mes
 
 export type LoadResult =
   | { ok: true; path: string; source: string; sha: string; href: string }
-  | { ok: false; message: string };
+  | { ok: false; message: string; missing?: { path: string; href: string } };
 
 export async function loadNote(rawPath: string): Promise<LoadResult> {
   const state = await access();
@@ -76,7 +76,9 @@ export async function loadNote(rawPath: string): Promise<LoadResult> {
   if (!path) return { ok: false, message: "Only documents (.mdx or .md) under content/ can be edited here." };
   try {
     const file = await readFile(path);
-    if (!file) return { ok: false, message: `${path} isn't on GitHub. It may have been renamed or removed.` };
+    if (!file) {
+      return { ok: false, message: `${path} isn't on GitHub. It may have been renamed or removed.`, missing: { path, href: pageHref(path) } };
+    }
     return { ok: true, path, ...file, href: pageHref(path) };
   } catch (error) {
     return { ok: false, message: error instanceof EditorError ? error.message : "Couldn't read the note from GitHub." };

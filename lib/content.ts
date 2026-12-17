@@ -397,6 +397,27 @@ export function listNotes(subject: string): NoteSummary[] {
   return notes.sort((a, b) => a.topic.join("/").localeCompare(b.topic.join("/")) || byOrderThenTitle(a, b));
 }
 
+/** A chapter's own text, not a section: `_intro.mdx` (or `.md`) in its folder. */
+export const CHAPTER_INTRO = "_intro";
+
+export type ChapterIntro = { body: string; format: "mdx" | "md"; file: string };
+
+/**
+ * The introduction of chapter `chapter` in `subject`, if it has one. Its
+ * frontmatter, if any, is dropped; the chapter heading already names it.
+ */
+export function readChapterIntro(subject: string, chapter: string): ChapterIntro | undefined {
+  const name = decode(chapter);
+  if (!subjectDirs().includes(subject) || !isSafeSegment(name)) return undefined;
+  for (const format of ["mdx", "md"] as const) {
+    const file = path.join(CONTENT_ROOT, subject, name, `${CHAPTER_INTRO}.${format}`);
+    if (fs.existsSync(file)) {
+      return { body: splitFrontmatter(fs.readFileSync(file, "utf8")).body, format, file: `${name}/${CHAPTER_INTRO}.${format}` };
+    }
+  }
+  return undefined;
+}
+
 function readChapter(subject: string, name: string): { title: string; order?: number } {
   const file = path.join(CONTENT_ROOT, subject, name, "_chapter.yml");
   const meta = fs.existsSync(file) ? asRecord(parseYaml(fs.readFileSync(file, "utf8"))) : {};

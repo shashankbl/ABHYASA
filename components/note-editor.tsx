@@ -42,6 +42,13 @@ Write here. Footnotes[^1] become sidenotes; $math$ and fenced \`\`\`mermaid and 
 `;
 }
 
+const INTRO_TEMPLATE = `This chapter's introduction: what it covers, why it matters, and how its sections fit together. It isn't a numbered section; it appears under the chapter's heading on the subject page.
+
+Footnotes[^1] become sidenotes; $math$ and fenced \`\`\`mermaid and \`\`\`p5 blocks work as in notes.
+
+[^1]: Like this one.
+`;
+
 function titleOf(source: string): string | undefined {
   return /^---\r?\n[\s\S]*?^title:\s*(.+?)\s*$/m.exec(source)?.[1]?.replace(/^["']|["']$/g, "");
 }
@@ -95,6 +102,8 @@ export function NoteEditor() {
   const editPath = params.get("path") ?? undefined;
   const newDir = params.get("new") ?? undefined;
   const askChapter = params.get("chapter") === "1";
+  // ?path=…&create=1: start that file if it doesn't exist yet (a chapter's introduction).
+  const createMissing = params.get("create") === "1";
 
   const [state, setState] = useState<EditorState>();
   const [path, setPath] = useState<string | undefined>(editPath);
@@ -138,11 +147,18 @@ export function NoteEditor() {
       setSource(result.source);
       setSaved(result.source);
       setStatus({ kind: "info", text: "Loaded the latest version from GitHub.", href: result.href });
+    } else if (createMissing && result.missing) {
+      const start = INTRO_TEMPLATE;
+      setPath(result.missing.path);
+      setSha(undefined);
+      setSource(start);
+      setSaved("");
+      setStatus({ kind: "info", text: "A new file: write it, then Create." });
     } else {
       setStatus({ kind: "error", text: result.message });
     }
     setLoaded(true);
-  }, [editPath]);
+  }, [editPath, createMissing]);
 
   useEffect(() => {
     // Loading the note from GitHub once, when the editor opens.
@@ -254,7 +270,7 @@ export function NoteEditor() {
         <div className="editor-actions">
           {dirty && <span className="editor-dirty">Unsaved changes</span>}
           <button type="button" className="editor-save" onClick={save} disabled={saving || !targetPath || !loaded || (!dirty && !isNew)}>
-            {saving ? "Saving…" : isNew ? "Create" : "Save"}
+            {saving ? "Saving…" : !sha ? "Create" : "Save"}
           </button>
         </div>
       </div>
