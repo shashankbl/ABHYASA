@@ -12,8 +12,9 @@ import { visit, SKIP } from "unist-util-visit";
 import type { DocNote, Subject } from "./content";
 import { rehypePlugins, remarkPlugins } from "./markdown-plugins";
 import { fontStylesheetLinks } from "./fonts";
-import { MERMAID_CONFIG } from "./mermaid-theme";
+import { mermaidConfig } from "./mermaid-theme";
 import { DEFAULT_AUTHOR, SITE_TITLE } from "./site";
+import { DEFAULT_THEME, SKETCH_PALETTES, THEME_INIT_SCRIPT, THEME_STORAGE_KEY } from "./theme";
 import { noteHeadings, sectionNumbers, type Heading } from "./toc";
 
 /**
@@ -160,22 +161,55 @@ function escapeHtml(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
+/** Flips data-theme on <html> and remembers it, as the site's ThemeToggle does. */
+const THEME_TOGGLE_SCRIPT = `
+document.querySelector(".theme-toggle").addEventListener("click", () => {
+  const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem(${JSON.stringify(THEME_STORAGE_KEY)}, next); } catch (e) {}
+});`;
+
+const THEME_TOGGLE_BUTTON = `<button type="button" class="theme-toggle" aria-label="Switch theme" title="Switch theme">
+<svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
+<svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7Z"/></svg>
+</button>`;
+
 function liveScript(usesMermaid: boolean, usesP5: boolean): string {
-  const parts: string[] = [];
+  const parts: string[] = [
+    `const themeNow = () => (document.documentElement.dataset.theme === "light" ? "light" : "dark");
+const onThemeChange = (fn) =>
+  new MutationObserver(fn).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });`,
+  ];
   if (usesMermaid) {
     parts.push(`
 const { default: mermaid } = await import("${CDN}/mermaid@${MERMAID_VERSION}/dist/mermaid.esm.min.mjs");
-mermaid.initialize(${JSON.stringify(MERMAID_CONFIG)});
+const mermaidConfigs = ${JSON.stringify({ light: mermaidConfig("light"), dark: mermaidConfig("dark") })};
+// Keep each diagram's source, so it can be drawn again in the other theme.
+const diagrams = [...document.querySelectorAll("pre.mermaid")].map((el) => [el, el.textContent]);
+async function drawDiagrams() {
+  mermaid.initialize(mermaidConfigs[themeNow()]);
+  for (const [el, source] of diagrams) {
+    el.removeAttribute("data-processed");
+    el.textContent = source;
+  }
+  await mermaid.run({ nodes: diagrams.map(([el]) => el), suppressErrors: true });
+}
 await document.fonts.ready;
-await mermaid.run({ querySelector: "pre.mermaid", suppressErrors: true });`);
+await drawDiagrams();
+onThemeChange(drawDiagrams);`);
   }
   if (usesP5) {
     parts.push(`
 const { default: p5 } = await import("${CDN}/p5@${P5_VERSION}/lib/p5.esm.min.js");
+const palettes = ${JSON.stringify(SKETCH_PALETTES)};
+const paletteNow = () => ({ dark: themeNow() === "dark", ...structuredClone(palettes[themeNow()]) });
+// Sketches read \`theme\` in draw(), so updating it in place recolours them.
+const theme = paletteNow();
+onThemeChange(() => Object.assign(theme, paletteNow()));
 for (const el of document.querySelectorAll(".p5-sketch")) {
   try {
-    const body = new Function("p", "width", el.dataset.code);
-    new p5((p) => body(p, el.clientWidth), el);
+    const body = new Function("p", "width", "theme", el.dataset.code);
+    new p5((p) => body(p, el.clientWidth, theme), el);
   } catch (err) {
     const note = document.createElement("figcaption");
     note.className = "live-error";
@@ -184,7 +218,7 @@ for (const el of document.querySelectorAll(".p5-sketch")) {
   }
 }`);
   }
-  return parts.length ? `<script type="module">${parts.join("\n")}\n</script>\n` : "";
+  return `<script type="module">${parts.join("\n")}\n</script>\n`;
 }
 
 function contentsNav(headings: Heading[]): string {
@@ -204,8 +238,15 @@ const PAGE_STYLES = `
 * { box-sizing: border-box; }
 a { color: inherit; }
 body { margin: 0; background: var(--paper); color: var(--ink); font-family: var(--font-text); }
-.masthead { padding-bottom: .6rem; margin-bottom: 2.5rem; border-bottom: 1px solid var(--rule);
+.masthead { display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+  padding-bottom: .6rem; margin-bottom: 2.5rem; border-bottom: 1px solid var(--rule);
   font-size: .8rem; text-transform: uppercase; letter-spacing: .08em; color: var(--ink-soft); }
+.theme-toggle { display: inline-grid; place-items: center; width: 2rem; height: 2rem; padding: 0; border: 1px solid transparent;
+  border-radius: 50%; background: none; color: var(--ink-soft); cursor: pointer; }
+.theme-toggle:hover { color: var(--accent); border-color: var(--rule); }
+.theme-toggle svg { width: 1.15rem; height: 1.15rem; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+:root[data-theme="dark"] .icon-moon, :root[data-theme="light"] .icon-sun { display: none; }
+:root[data-theme="dark"] .nb-image { mix-blend-mode: normal; filter: invert(.92) hue-rotate(180deg); }
 .columns { display: grid; grid-template-columns: minmax(10rem, 15rem) minmax(0, 1fr); gap: clamp(1.5rem, 3.5vw, 3.75rem); align-items: start; }
 .columns.single { grid-template-columns: minmax(0, 1fr); }
 .menu { position: sticky; top: 1.25rem; padding-right: .5rem; font-size: 1rem; line-height: 1.35; }
@@ -242,11 +283,12 @@ export async function exportDocument(note: DocNote, subject: Subject): Promise<s
   const nav = contentsNav(headings);
 
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="${DEFAULT_THEME}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
+<meta name="color-scheme" content="dark light">
+<script>${THEME_INIT_SCRIPT}</script>
 <title>${title}</title>
 <meta name="author" content="${author}">
 ${description ? `<meta name="description" content="${description}">\n` : ""}<meta name="generator" content="${SITE_TITLE}">
@@ -258,7 +300,7 @@ ${PAGE_STYLES}
 </head>
 <body>
 <div class="leaf">
-<header class="masthead">${escapeHtml(subject.title)}</header>
+<header class="masthead"><span>${escapeHtml(subject.title)}</span>${THEME_TOGGLE_BUTTON}</header>
 <div class="columns${nav ? "" : " single"}">
 ${nav}
 <div class="margin-host">
@@ -276,6 +318,7 @@ ${body}
 </div>
 </div>
 </div>
+<script>${THEME_TOGGLE_SCRIPT}</script>
 ${liveScript(usesMermaid, usesP5)}</body>
 </html>
 `;

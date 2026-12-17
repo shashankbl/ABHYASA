@@ -10,7 +10,8 @@ Shashank's study notes, kept as a small website titled **Abhyasa** and organized
 The site is a [Next.js](https://nextjs.org) 16 app hosted on **Vercel**. A **passcode** keeps it private, and that passcode lives in a Vercel environment variable, never in the code.
 
 It's laid out like **Edward Tufte's handouts** ([Tufte CSS](https://edwardtufte.github.io/tufte-css/)), tuned for engineering notes:
-- **Paper and type:** off-white paper, the Lato sans-serif typeface, bold section headings, and almost no colour.
+- **Paper and type:** the Lato sans-serif typeface, bold section headings, and almost no colour.
+- **Dark by default:** a sun/moon button in the top-right corner switches to Tufte's off-white paper and back. The browser remembers the choice, and diagrams, code, sketches and plots all follow it.
 - **Margin:** sidenotes sit in the right margin beside the lines they explain.
 - **Engineering touches:**
   - Sections are numbered (1, 1.1, …).
@@ -18,7 +19,7 @@ It's laid out like **Edward Tufte's handouts** ([Tufte CSS](https://edwardtufte.
   - Tables use booktabs rules and tabular figures.
   - A single blue marks where you are and what you can act on.
 
-The page is 90% of the window wide, in three columns: contents on the left, the text in the centre and sidenotes on the right. An address bar across the top shows where you are.
+The page is 90% of the window wide. A note has three columns: contents on the left, the text in the centre and sidenotes on the right. An address bar across the top shows where you are. The sign-in page, where every visit starts, has two columns: the name, the subtitle "Deep Study of AI" and the line *विद्याधनं सर्वधनप्रधानम्* ("The wealth of knowledge is the supreme wealth", Chanakya Neeti) on the left, and the passcode on the right.
 
 | Interactive document | Notebook | Downloaded HTML |
 | --- | --- | --- |
@@ -81,7 +82,8 @@ content/
         └── linear-regression.ipynb            → /machine-learning/optimization/linear-regression
 ```
 
-- The home page shows each subject as a folder: its path, description, the topic folders inside it (each linking to its section) and how many documents and notebooks it holds. Each subject page lists its notes grouped by topic.
+- The home page, **Notes**, lists each subject as a folder with a small icon and the date it was last modified. Each subject page lists its notes grouped by topic.
+- "Modified" is the date of the last git commit that touched the folder. Vercel clones only recent history, so for a folder untouched in a while the date can be missing from that history. The site then shows the newest `date` among the folder's notes. For exact dates on Vercel, set the environment variable `VERCEL_DEEP_CLONE=true`, which makes Vercel clone the full history.
 - `_subject.yml` is optional. Without it the title comes from the folder name (`machine-learning` → "Machine learning").
 
   ```yaml
@@ -141,7 +143,7 @@ theta = theta - lr * grad(theta)  # highlighted with Shiki
 | Sidenotes | Markdown footnotes: `text[^name]` and, anywhere in the file, `[^name]: the note`. Each one is numbered and written in the right margin beside its line; on a phone, tapping the number opens it under the line. Keep them to a paragraph or two of plain text. |
 | Author | `author:` in the frontmatter, shown under the title. Without it, the default in [`lib/site.ts`](lib/site.ts) is used. |
 | Diagrams | A fenced block tagged `mermaid`, drawn with thin black lines and Lato labels. |
-| Sketches | A fenced block tagged `p5`, written as a function body using `p` and `width`. Errors are shown under the sketch. To match the page, paint the background `255, 255, 248`, draw in ink `17, 17, 17`, and keep the blue `31, 95, 139` for the one thing to watch. |
+| Sketches | A fenced block tagged `p5`, written as a function body using `p`, `width` and `theme`. `theme` holds the page's colours as `[r, g, b]`: `theme.paper`, `theme.ink`, `theme.soft`, `theme.accent`, plus `theme.dark`. It updates when the reader switches themes, so read it inside `draw()`, as in `p.background(...theme.paper)`. Errors are shown under the sketch. |
 | Math | `$inline$` and `$$display$$` (display delimiters on their own lines), rendered by KaTeX. |
 | Code | Fenced blocks with a language (`python`, `ts`, `bash`, `sql`, `rust`, `cpp`, `verilog`, …). |
 | Sections | `##` and `###` headings are numbered automatically (1, 1.1, …) and listed, with the same numbers, under the note in the left menu. |
@@ -276,11 +278,11 @@ Vercel's **Deployment Protection** asks for a Vercel login on preview URLs by de
 ABHYASA/
 ├── app/
 │   ├── (notes)/                      # everything behind the gate
-│   │   ├── page.tsx                  # home: subjects
+│   │   ├── page.tsx                  # home (Notes): subject folders and modified dates
 │   │   ├── [subject]/page.tsx        # one subject, notes grouped by topic
 │   │   └── [subject]/[...slug]/      # one note (document or notebook)
 │   ├── download/[subject]/[...slug]/ # .html / .ipynb downloads
-│   ├── login/                        # passcode page
+│   ├── login/                        # landing page: identity and passcode, two columns
 │   └── api/{login,logout}/           # sets / clears the session cookie
 ├── components/
 │   ├── page-frame.tsx                # address bar + the three columns
@@ -290,6 +292,8 @@ ABHYASA/
 ├── content/                          # the notes, one folder per subject
 ├── lib/
 │   ├── site.ts                       # site title and default author
+│   ├── theme.ts                      # light/dark: default, storage, sketch palettes
+│   ├── modified.ts                   # a folder's modified date (git, then note dates)
 │   ├── auth.ts                       # passcode check and signed cookies
 │   ├── content.ts                    # finds subjects and notes on disk
 │   ├── mdx.tsx                       # renders notes on the site

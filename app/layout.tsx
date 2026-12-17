@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { SITE_TITLE } from "@/lib/site";
+import { DEFAULT_THEME, THEME_INIT_SCRIPT } from "@/lib/theme";
 // Typefaces, bundled with the site. Downloaded HTML loads the same files from
 // jsDelivr (FONT_FILES in lib/fonts.ts); keep the two lists in step.
 import "@fontsource/lato/400.css";
@@ -23,13 +24,17 @@ export const metadata: Metadata = {
 };
 
 export const viewport: Viewport = {
-  colorScheme: "light",
-  themeColor: "#fffff8",
+  colorScheme: "dark light",
+  themeColor: "#151515",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
-    <html lang="en">
+    // The init script may switch data-theme before React hydrates, hence suppressHydrationWarning.
+    <html lang="en" data-theme={DEFAULT_THEME} suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
+      </head>
       <body>{children}</body>
     </html>
   );

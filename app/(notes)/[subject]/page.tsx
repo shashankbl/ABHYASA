@@ -31,7 +31,7 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
 
   return (
     <PageFrame
-      crumbs={[{ label: "Subjects", href: "/" }, { label: subject.title }]}
+      crumbs={[{ label: "Notes", href: "/" }, { label: subject.title }]}
       menu={<SideMenu currentSubject={subject.slug} />}
     >
       <section className="with-margin">

@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
-import { MERMAID_CONFIG } from "@/lib/mermaid-theme";
+import { mermaidConfig } from "@/lib/mermaid-theme";
+import { currentTheme, subscribeTheme } from "@/lib/theme";
 
-/** A ```mermaid fence, drawn in the browser. */
+/** A ```mermaid fence, drawn in the browser, and redrawn when the theme switches. */
 export function MermaidDiagram({ chart }: { chart: string }) {
   const id = "mermaid-" + useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const ref = useRef<HTMLDivElement>(null);
@@ -11,25 +12,30 @@ export function MermaidDiagram({ chart }: { chart: string }) {
 
   useEffect(() => {
     let cancelled = false;
+    let run = 0;
 
-    (async () => {
+    async function draw() {
+      const attempt = ++run;
       const { default: mermaid } = await import("mermaid");
-      mermaid.initialize({ ...MERMAID_CONFIG });
+      mermaid.initialize({ ...mermaidConfig(currentTheme()) });
       try {
         // Measure labels in the real typeface, not a fallback.
         await document.fonts.ready;
-        const { svg, bindFunctions } = await mermaid.render(id, chart);
-        if (cancelled || !ref.current) return;
+        const { svg, bindFunctions } = await mermaid.render(`${id}-${attempt}`, chart);
+        if (cancelled || attempt !== run || !ref.current) return;
         ref.current.innerHTML = svg;
         bindFunctions?.(ref.current);
         setError(undefined);
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err));
       }
-    })();
+    }
 
+    draw();
+    const unsubscribe = subscribeTheme(draw);
     return () => {
       cancelled = true;
+      unsubscribe();
     };
   }, [chart, id]);
 

@@ -25,7 +25,7 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
   if (!note || !subjectInfo) notFound();
 
   const crumbs = [
-    { label: "Subjects", href: "/" },
+    { label: "Notes", href: "/" },
     { label: subjectInfo.title, href: subjectInfo.href },
     ...note.topic.map((part) => ({ label: humanize(part) })),
     { label: note.title },

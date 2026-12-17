@@ -1,28 +1,42 @@
+import type { Theme } from "./theme";
+
 /**
  * Mermaid settings shared by the site (components/mermaid-diagram.tsx) and
- * downloaded HTML (lib/export.ts): thin ink lines on the page's paper, labels
- * in Lato, the one accent kept for notes. Colours mirror the variables in
- * styles/prose.css.
+ * downloaded HTML (lib/export.ts): thin lines in the page's ink on its paper,
+ * labels in Lato, the one accent kept for notes. One set per theme; colours
+ * mirror the variables in styles/prose.css.
  */
-export const MERMAID_CONFIG = {
-  startOnLoad: false,
-  securityLevel: "strict",
-  theme: "base",
-  themeVariables: {
-    fontFamily: '"Lato", "Noto Sans", -apple-system, "Segoe UI", Roboto, Arial, sans-serif',
-    fontSize: "17px",
-    background: "transparent",
-    primaryColor: "#fffff8",
-    primaryTextColor: "#111111",
-    primaryBorderColor: "#111111",
-    secondaryColor: "#f6f6ee",
-    tertiaryColor: "#fffff8",
-    lineColor: "#111111",
-    textColor: "#111111",
-    edgeLabelBackground: "#fffff8",
-    clusterBkg: "#f6f6ee",
-    clusterBorder: "#cccccc",
-    noteBkgColor: "#f6f6ee",
-    noteBorderColor: "#1f5f8b",
-  },
+
+const FONT = '"Lato", "Noto Sans", -apple-system, "Segoe UI", Roboto, Arial, sans-serif';
+
+const COLOURS = {
+  light: { paper: "#fffff8", ink: "#111111", inset: "#f6f6ee", rule: "#cccccc", accent: "#1f5f8b" },
+  dark: { paper: "#151515", ink: "#dddddd", inset: "#1d1f22", rule: "#3b3b3b", accent: "#78a9d6" },
 } as const;
+
+export function mermaidConfig(theme: Theme) {
+  const c = COLOURS[theme];
+  return {
+    startOnLoad: false,
+    securityLevel: "strict",
+    theme: "base",
+    themeVariables: {
+      darkMode: theme === "dark",
+      fontFamily: FONT,
+      fontSize: "17px",
+      background: "transparent",
+      primaryColor: c.paper,
+      primaryTextColor: c.ink,
+      primaryBorderColor: c.ink,
+      secondaryColor: c.inset,
+      tertiaryColor: c.paper,
+      lineColor: c.ink,
+      textColor: c.ink,
+      edgeLabelBackground: c.paper,
+      clusterBkg: c.inset,
+      clusterBorder: c.rule,
+      noteBkgColor: c.inset,
+      noteBorderColor: c.accent,
+    },
+  } as const;
+}

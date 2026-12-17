@@ -5,11 +5,14 @@ import { visit } from "unist-util-visit";
 
 /**
  * Syntax highlighting with Shiki, done once on the server at build time.
- * GitHub's light theme is the colouring most engineers read fastest; the block
- * background comes from styles/prose.css.
+ * GitHub's light and dark themes, the colouring most engineers read fastest.
+ * Both are written out as CSS variables (--shiki-light / --shiki-dark) and
+ * styles/prose.css shows the one matching the page's theme; the block
+ * background comes from there too.
  */
 
-const THEME = "github-light";
+const THEMES = { light: "github-light", dark: "github-dark" } as const;
+const THEME_OPTIONS = { themes: THEMES, defaultColor: false } as const;
 
 const LANGUAGES = [
   "python",
@@ -60,7 +63,7 @@ const ALIASES: Record<string, string> = {
 let highlighter: Promise<Highlighter> | undefined;
 
 function getHighlighter(): Promise<Highlighter> {
-  highlighter ??= createHighlighter({ themes: [THEME], langs: [...LANGUAGES] });
+  highlighter ??= createHighlighter({ themes: Object.values(THEMES), langs: [...LANGUAGES] });
   return highlighter;
 }
 
@@ -75,7 +78,7 @@ export async function highlightToHtml(code: string, lang: string | undefined): P
   const shiki = await getHighlighter();
   return shiki.codeToHtml(code.replace(/\n$/, ""), {
     lang: resolveLanguage(lang, shiki.getLoadedLanguages()),
-    theme: THEME,
+    ...THEME_OPTIONS,
   });
 }
 
@@ -117,7 +120,7 @@ export function rehypeShiki() {
       if (lang && LIVE_LANGUAGES.has(lang)) return;
 
       const resolved = resolveLanguage(lang, loaded);
-      const highlighted = shiki.codeToHast(textOf(code).replace(/\n$/, ""), { lang: resolved, theme: THEME });
+      const highlighted = shiki.codeToHast(textOf(code).replace(/\n$/, ""), { lang: resolved, ...THEME_OPTIONS });
       const pre = highlighted.children[0];
       if (pre?.type !== "element") return;
       // Labels the block with its language (styles/prose.css shows it in the corner).

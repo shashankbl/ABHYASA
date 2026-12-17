@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { ThemeToggle } from "@/components/theme-toggle";
 import { SITE_TITLE, SITE_TITLE_DEVANAGARI } from "@/lib/site";
 
 export default function NotesLayout({ children }: LayoutProps<"/">) {
@@ -11,11 +12,14 @@ export default function NotesLayout({ children }: LayoutProps<"/">) {
             {SITE_TITLE_DEVANAGARI}
           </span>
         </Link>
-        <form method="post" action="/api/logout" className="masthead-signout">
-          <button type="submit" className="link-button">
-            Sign out
-          </button>
-        </form>
+        <div className="masthead-actions">
+          <form method="post" action="/api/logout">
+            <button type="submit" className="link-button">
+              Sign out
+            </button>
+          </form>
+          <ThemeToggle />
+        </div>
       </header>
       <main>{children}</main>
     </div>
