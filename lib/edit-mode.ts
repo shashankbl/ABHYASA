@@ -32,3 +32,19 @@ export function subscribeEditMode(onChange: () => void): () => void {
   observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-edit-mode"] });
   return () => observer.disconnect();
 }
+
+/**
+ * Where switching to view mode should take you from the editor (/edit): the
+ * page being edited, and whether there are unsaved changes to warn about.
+ * The editor keeps this up to date; the header's toggle reads it.
+ */
+type EditorExit = { href?: string; dirty: boolean };
+let editorExit: EditorExit | undefined;
+
+export function setEditorExit(exit: EditorExit | undefined) {
+  editorExit = exit;
+}
+
+export function getEditorExit(): EditorExit | undefined {
+  return editorExit;
+}

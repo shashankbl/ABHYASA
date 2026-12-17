@@ -1,7 +1,8 @@
 "use client";
 
+import { usePathname, useRouter } from "next/navigation";
 import { useSyncExternalStore } from "react";
-import { isEditMode, setEditMode, subscribeEditMode } from "@/lib/edit-mode";
+import { getEditorExit, isEditMode, setEditMode, subscribeEditMode } from "@/lib/edit-mode";
 
 /**
  * One button that switches between view mode and edit mode. Pressed (edit
@@ -10,6 +11,22 @@ import { isEditMode, setEditMode, subscribeEditMode } from "@/lib/edit-mode";
 export function EditModeToggle() {
   // The server renders view mode; the browser reads the real choice.
   const editing = useSyncExternalStore(subscribeEditMode, isEditMode, () => false);
+  const pathname = usePathname();
+  const router = useRouter();
+
+  const toggle = () => {
+    if (!editing) return setEditMode(true);
+    // Leaving edit mode from the editor goes back to reading the note.
+    if (pathname === "/edit") {
+      const exit = getEditorExit();
+      if (exit?.dirty && !window.confirm("Discard your unsaved changes and switch to view mode?")) return;
+      setEditMode(false);
+      if (exit?.href) router.push(exit.href);
+      else router.back();
+      return;
+    }
+    setEditMode(false);
+  };
   const label = editing ? "Edit mode is on: switch to view mode" : "Switch to edit mode";
 
   return (
@@ -17,7 +34,7 @@ export function EditModeToggle() {
       type="button"
       className="edit-mode-toggle"
       aria-pressed={editing}
-      onClick={() => setEditMode(!editing)}
+      onClick={toggle}
       aria-label={label}
       title={label}
     >

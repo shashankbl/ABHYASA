@@ -11,6 +11,7 @@ import {
   saveNote,
   unlockEditor,
 } from "@/app/(notes)/edit/actions";
+import { setEditorExit } from "@/lib/edit-mode";
 
 /** "Attention, in brief!" → "attention-in-brief" */
 function slugify(text: string): string {
@@ -154,6 +155,12 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
 
   const isNew = !sha && Boolean(newDir);
   const dirty = source !== saved;
+  // The page this note is read at, for the header's switch back to view mode.
+  const [viewHref, setViewHref] = useState<string>();
+  useEffect(() => {
+    setEditorExit({ href: viewHref, dirty });
+    return () => setEditorExit(undefined);
+  }, [viewHref, dirty]);
   const format = (path ?? "").endsWith(".md") ? "md" : "mdx";
 
   // A new note's file name follows its title until it's edited by hand.
@@ -178,9 +185,11 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
       setSource(result.source);
       setSaved(result.source);
       setStatus({ kind: "info", text: "Loaded the latest version from GitHub.", href: result.href });
+      setViewHref(result.href);
     } else if (createMissing && result.missing) {
       const start = INTRO_TEMPLATE;
       setPath(result.missing.path);
+      setViewHref(result.missing.href);
       setSha(undefined);
       setSource(start);
       setSaved("");
@@ -231,6 +240,7 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
       }
       setSha(result.sha);
       setSaved(source);
+      setViewHref(result.href);
       setPath(targetPath);
       setStatus({
         kind: "saved",

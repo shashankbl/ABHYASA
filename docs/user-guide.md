@@ -53,7 +53,7 @@ Editing works only when the site has been given a GitHub token; otherwise there'
 
 ### View and edit modes
 
-**View mode** is for reading: no editing controls. **Edit mode** shows them:
+**View mode** is for reading: no editing controls. Switching to view mode while in the editor takes you back to the note you were editing (and asks first if there are unsaved changes). **Edit mode** shows them:
 
 - **+ Section** and **+ Chapter** at the top of the left menu;
 - a pencil beside each document on a subject page, and **Edit** in a note's margin;
