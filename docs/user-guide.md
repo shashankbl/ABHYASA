@@ -57,7 +57,7 @@ Editing works only when the site has been given a GitHub token; otherwise there'
 
 - **+ Section** and **+ Chapter** at the top of the left menu;
 - a pencil beside each document on a subject page, and **Edit** in a note's margin;
-- **+ Add introduction** or **Edit introduction** under each chapter heading;
+- **+ Add introduction** or **✎ Edit introduction** right under each chapter heading;
 - AI prompts inside notes (see below).
 
 ### The editor

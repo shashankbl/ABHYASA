@@ -93,12 +93,12 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
                   {chapter.title}
                 </h2>
               )}
-              {chapter.slug && <ChapterIntroText subject={subject.slug} chapter={chapter.slug} />}
+              {/* Right under the heading, where it's easy to find, before the text it edits. */}
               {canEdit && chapter.slug && (
                 <p className="editor-links edit-only">
                   {readChapterIntro(subject.slug, chapter.slug) ? (
                     <Link href={`/edit?path=${encodeURIComponent(readChapterIntro(subject.slug, chapter.slug)!.repoPath)}`}>
-                      Edit introduction
+                      ✎ Edit introduction
                     </Link>
                   ) : (
                     <Link href={`/edit?path=${encodeURIComponent(`${subjectRepoPath(subject.slug)}/${chapter.slug}/${CHAPTER_INTRO}.mdx`)}&create=1`}>
@@ -107,6 +107,7 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
                   )}
                 </p>
               )}
+              {chapter.slug && <ChapterIntroText subject={subject.slug} chapter={chapter.slug} />}
               {chapter.sections.length === 0 && <p className="empty">No sections yet.</p>}
               <ol className="sections">
                 {chapter.sections.map((section, i) => (
