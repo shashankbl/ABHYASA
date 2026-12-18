@@ -99,7 +99,8 @@ Notes are typeset like an academic paper: a serif text face, justified and hyphe
 | a diagram, sketch or image | **Figure 1.**, **Figure 2.**, … under it, numbered through the note; a paragraph `Figure: caption` right after adds the caption |
 | `Table: caption` just before a table | **Table 1.** caption, above it |
 | `> **Definition** (Name). text` | **Definition 1** (Name). text, set apart; also Theorem, Lemma, Proposition, Corollary, Example, Remark, and Proof (ends with ∎) |
-| lines starting `(a) `, `(b) `, `(c) ` | a lettered list |
+| lines starting `(a) `, `(b) `, `(c) ` (or `a.` or `a)`) | a lettered list |
+| a paragraph starting `More in …`, `More on …` or `See also …`, e.g. `More in the notes on [Machine Learning](/machine-learning).` | a margin note with a bulb icon, beside the paragraph before it |
 | `[@key]` in the text, and under a `## References` heading a list of `- [@key] Author. Title. …` | **[1]**, linked to the numbered reference |
 
 Notebooks are edited in Jupyter and added to the repository; they're shown as saved, never run.

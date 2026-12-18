@@ -12,8 +12,12 @@ import { visit } from "unist-util-visit";
  *   Blocks   A quote opening with **Definition**, **Theorem**, **Lemma**,
  *            **Proposition**, **Corollary**, **Example** or **Remark** is
  *            numbered ("Definition 2 (Learning rate). …"); **Proof** ends in ∎.
- *   Lists    Lines starting (a), (b), (c), … in a paragraph become a lettered
+ *   Lists    Lines starting (a), (b), … (or a., b., … or a), b), …) in a
+ *            paragraph become a lettered
  *            list, as in a paper (Markdown itself only numbers or bullets).
+ *   Pointers A paragraph starting "More in …", "More on …" or "See also …"
+ *            moves into the margin beside the paragraph before it, as a
+ *            note with a bulb icon.
  *   Citing   [@key] (or [@a; @b]) becomes [1] (or [1, 2]), linked to the
  *            entry "- [@key] Author, Title, …" in a section headed References,
  *            which is numbered in the order it lists them.
@@ -25,6 +29,7 @@ export function rehypeAcademic() {
   return (tree: Root) => {
     const references = collectReferences(tree);
     letterLists(tree);
+    marginPointers(tree);
     captionFigures(tree);
     numberEnvironments(tree);
     linkCitations(tree, references);
@@ -59,7 +64,8 @@ function elementsOf(parent: Parent): { node: Element; index: number }[] {
 /* Lettered lists                                                           */
 /* ----------------------------------------------------------------------- */
 
-const LETTER = /^\s*\(([a-z])\)\s+/;
+/** "(a) ", "a. " or "a) " at the start of a line. */
+const LETTER = /^\s*(?:\(([a-z])\)|([a-z])[.)])\s+/;
 
 /** A paragraph's inline content, split into its source lines. */
 function linesOf(node: Element): ElementContent[][] {
@@ -86,7 +92,10 @@ function letterLists(tree: Root) {
   visit(tree, "element", (node: Element, index, parent) => {
     if (node.tagName !== "p" || index === undefined || !parent) return;
     const lines = linesOf(node);
-    const letterAt = (line: ElementContent[]) => (line[0]?.type === "text" ? LETTER.exec(line[0].value)?.[1] : undefined);
+    const letterAt = (line: ElementContent[]) => {
+      const match = line[0]?.type === "text" ? LETTER.exec(line[0].value) : null;
+      return match ? (match[1] ?? match[2]) : undefined;
+    };
     const first = lines.findIndex((line) => letterAt(line) === "a");
     if (first < 0 || !lines.slice(first + 1).some((line) => letterAt(line) === "b")) return;
 
@@ -115,6 +124,67 @@ function letterLists(tree: Root) {
     });
     (parent as Parent).children.splice(index, 1, ...(replacement as never[]));
     return index + replacement.length;
+  });
+}
+
+/* ----------------------------------------------------------------------- */
+/* Pointers to other notes, in the margin                                   */
+/* ----------------------------------------------------------------------- */
+
+const POINTER = /^\s*(More in|More on|See also)\b/;
+
+/** A light bulb, drawn in the margin note's colour. */
+function bulbIcon(): Element {
+  const path = (d: string): Element => ({ type: "element", tagName: "path", properties: { d }, children: [] });
+  return {
+    type: "element",
+    tagName: "svg",
+    properties: {
+      className: ["pointer-icon"],
+      viewBox: "0 0 24 24",
+      ariaHidden: "true",
+      fill: "none",
+      stroke: "currentColor",
+      strokeWidth: "1.6",
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+    },
+    children: [
+      path("M9 18h6M10 21h4"),
+      path("M12 3a6 6 0 0 0-3.6 10.8c.7.5 1.1 1.3 1.1 2.2V16h5v-.1c0-.9.4-1.7 1.1-2.2A6 6 0 0 0 12 3z"),
+    ],
+  };
+}
+
+/**
+ * "More in the notes on [AI](…)." becomes a margin note with a bulb, placed
+ * at the start of the paragraph before it (past any list, table or figure in
+ * between) so the two sit side by side. With no paragraph before it, it
+ * stays where it is.
+ */
+function marginPointers(tree: Root) {
+  visit(tree, "element", (node: Element, index, parent) => {
+    if (node.tagName !== "p" || index === undefined || !parent) return;
+    const first = node.children[0];
+    if (first?.type !== "text" || !POINTER.test(first.value)) return;
+    const note: Element = {
+      type: "element",
+      tagName: "span",
+      properties: { className: ["marginnote", "pointer"] },
+      children: [bulbIcon(), { type: "element", tagName: "span", properties: {}, children: node.children }],
+    };
+    const siblings = (parent as Parent).children;
+    // The paragraph it's about: the nearest one before it, reaching back past
+    // a list, table or figure that belongs to that paragraph.
+    let before = index - 1;
+    while (before >= 0 && (isBlank(siblings[before] as RootContent) || (isElement(siblings[before] as RootContent) && ["ol", "ul", "table", "figure", "pre", "div"].includes((siblings[before] as Element).tagName)))) before--;
+    const target = siblings[before];
+    if (isElement(target as RootContent, "p")) {
+      (target as Element).children.unshift(note);
+      siblings.splice(index, 1);
+      return index;
+    }
+    node.children = [note];
   });
 }
 
