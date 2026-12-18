@@ -96,7 +96,7 @@ Notes are typeset like an academic paper: a serif text face, justified and hyphe
 | You write | You get |
 | --- | --- |
 | `$$ … $$` (a display equation) | numbered (1), (2), … at the right; `\tag{…}` sets your own |
-| a diagram, sketch or image, then a paragraph `Figure: caption` | **Figure 1.** caption, under it |
+| a diagram, sketch or image | **Figure 1.**, **Figure 2.**, … under it, numbered through the note; a paragraph `Figure: caption` right after adds the caption |
 | `Table: caption` just before a table | **Table 1.** caption, above it |
 | `> **Definition** (Name). text` | **Definition 1** (Name). text, set apart; also Theorem, Lemma, Proposition, Corollary, Example, Remark, and Proof (ends with ∎) |
 | lines starting `(a) `, `(b) `, `(c) ` | a lettered list |

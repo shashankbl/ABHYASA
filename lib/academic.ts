@@ -4,8 +4,9 @@ import { visit } from "unist-util-visit";
 /**
  * rehype: the apparatus of an academic paper, written in plain Markdown.
  *
- *   Figures  A diagram (```mermaid, ```p5) or an image, followed by a paragraph
- *            starting "Figure:", becomes "Figure N. caption" under it.
+ *   Figures  Every diagram (```mermaid, ```p5) and image is labelled
+ *            "Figure N." underneath, numbered through the note; a paragraph
+ *            starting "Figure:" right after it adds its caption.
  *   Tables   A paragraph starting "Table:" just before (or after) a table
  *            becomes "Table N. caption" above it.
  *   Blocks   A quote opening with **Definition**, **Theorem**, **Lemma**,
@@ -171,18 +172,22 @@ function captionFigures(tree: Root) {
     for (let i = 0; i < items.length; i++) {
       const { node: current, index } = items[i];
       const next = items[i + 1]?.node;
-      const figureCaption = isFigureBody(current) ? captionText(next, "Figure") : undefined;
+      const isFigure = isFigureBody(current);
+      const figureCaption = isFigure ? captionText(next, "Figure") : undefined;
       const tableBefore = captionText(current, "Table") && isElement(next, "table") ? captionText(current, "Table") : undefined;
       const tableAfter = current.tagName === "table" ? captionText(next, "Table") : undefined;
 
       let figure: Element | undefined;
-      if (figureCaption) {
+      let replaces = 2;
+      if (isFigure) {
+        // Every figure gets its number; a "Figure:" paragraph after it, its caption.
         figure = {
           type: "element",
           tagName: "figure",
           properties: { className: ["captioned"] },
-          children: [current, caption("Figure", ++figures, figureCaption, "below")],
+          children: [current, caption("Figure", ++figures, figureCaption ?? [], "below")],
         };
+        if (!figureCaption) replaces = 1;
       } else if (tableBefore || tableAfter) {
         const table = tableBefore ? next! : current;
         figure = {
@@ -193,8 +198,8 @@ function captionFigures(tree: Root) {
         };
       }
       if (figure) {
-        // Replace the pair (body + caption paragraph) with the one figure.
-        const end = items[i + 1].index;
+        // Replace the body (and its caption paragraph, if any) with the one figure.
+        const end = replaces === 2 ? items[i + 1].index : index;
         parent.children.splice(index, end - index + 1, figure as never);
         items = elementsOf(parent);
       }
