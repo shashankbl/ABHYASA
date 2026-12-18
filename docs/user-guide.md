@@ -89,6 +89,19 @@ Notes are Markdown with extras:
 | a ```` ```p5 ```` block | An interactive sketch |
 | a ```` ```python ```` (or other language) block | Highlighted code |
 
+### Writing like a paper
+
+Notes are typeset like an academic paper: a serif text face, justified and hyphenated, with indented paragraphs. A note's description becomes its **Abstract**, and a **Cite as** line closes it. In addition:
+
+| You write | You get |
+| --- | --- |
+| `$$ … $$` (a display equation) | numbered (1), (2), … at the right; `\tag{…}` sets your own |
+| a diagram, sketch or image, then a paragraph `Figure: caption` | **Figure 1.** caption, under it |
+| `Table: caption` just before a table | **Table 1.** caption, above it |
+| `> **Definition** (Name). text` | **Definition 1** (Name). text, set apart; also Theorem, Lemma, Proposition, Corollary, Example, Remark, and Proof (ends with ∎) |
+| lines starting `(a) `, `(b) `, `(c) ` | a lettered list |
+| `[@key]` in the text, and under a `## References` heading a list of `- [@key] Author. Title. …` | **[1]**, linked to the numbered reference |
+
 Notebooks are edited in Jupyter and added to the repository; they're shown as saved, never run.
 
 ## AI prompts

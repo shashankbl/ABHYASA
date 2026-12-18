@@ -13,7 +13,7 @@ import type { DocNote, Subject } from "./content";
 import { rehypePlugins, remarkPlugins } from "./markdown-plugins";
 import { fontStylesheetLinks } from "./fonts";
 import { mermaidConfig } from "./mermaid-theme";
-import { DEFAULT_AUTHOR, SITE_TITLE } from "./site";
+import { citation, DEFAULT_AUTHOR, SITE_TITLE } from "./site";
 import { DEFAULT_THEME, SKETCH_PALETTES, THEME_INIT_SCRIPT, THEME_STORAGE_KEY } from "./theme";
 import { noteHeadings, sectionNumbers, type Heading } from "./toc";
 
@@ -313,10 +313,11 @@ ${nav}
 <aside class="marginnote marginalia">${marginalia}</aside>
 <h1>${title}</h1>
 <p class="byline">by <span class="author">${author}</span></p>
-${description ? `<p class="note-description">${description}</p>\n` : ""}</header>
+${description ? `<p class="note-description"><span class="abstract-label">Abstract.</span>${description}</p>\n` : ""}</header>
 <div class="prose">
 ${body}
 </div>
+<p class="cite-as"><span class="cite-label">Cite as</span>${escapeHtml(citation(note))}</p>
 <footer class="export-footer">From the study notes of ${author}.</footer>
 </article>
 </div>

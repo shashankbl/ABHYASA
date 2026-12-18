@@ -175,6 +175,10 @@ Each document page has a **Download HTML** button, served from `/download/<subje
 
 In a download, plain HTML tags in MDX (`<details>`, `<div className="…">`) are kept, custom components keep only their children, and `{expressions}` and `import`/`export` lines are dropped.
 
+## Academic typesetting
+
+Notes are set like a paper: Source Serif 4 for the text (Lato stays for menus and labels), justified and hyphenated, indented paragraphs, old-style numerals, the description as an **Abstract**, and a **Cite as** line at the end. In the text you can write numbered figures (`Figure: …` after a diagram or image), tables (`Table: …` before a table), definitions and theorems (`> **Definition** (Name). …`), lettered lists (`(a) …` lines) and citations (`[@key]`, resolved from a `## References` list of `- [@key] …` entries); display equations are numbered automatically. The user guide has the full table; [`lib/academic.ts`](lib/academic.ts) does the work.
+
 ## User guide
 
 The **?** button in the header opens the user guide, a tour of reading, sorting, editing, chapter introductions and AI prompts. Its text is [`docs/user-guide.md`](docs/user-guide.md).

@@ -18,6 +18,7 @@ import {
 } from "@/lib/content";
 import { editingEnabled } from "@/lib/editor";
 import { renderMarkdown } from "@/lib/mdx";
+import { citation } from "@/lib/site";
 import { noteHeadings } from "@/lib/toc";
 
 export async function generateStaticParams() {
@@ -64,10 +65,19 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
           <p className="byline">
             by <span className="author">{note.author}</span>
           </p>
-          {note.description && <p className="note-description">{note.description}</p>}
+          {note.description && (
+            <p className="note-description">
+              <span className="abstract-label">Abstract.</span>
+              {note.description}
+            </p>
+          )}
         </header>
         {/* The URL path, not the section's: …/notebook must render the notebook. */}
         <NoteBody subject={note.subject} slug={slug} />
+        <p className="cite-as">
+          <span className="cite-label">Cite as</span>
+          {citation(note)}
+        </p>
       </article>
     </PageFrame>
   );

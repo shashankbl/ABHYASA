@@ -1,0 +1,305 @@
+import type { Element, ElementContent, Root, RootContent, Text } from "hast";
+import { visit } from "unist-util-visit";
+
+/**
+ * rehype: the apparatus of an academic paper, written in plain Markdown.
+ *
+ *   Figures  A diagram (```mermaid, ```p5) or an image, followed by a paragraph
+ *            starting "Figure:", becomes "Figure N. caption" under it.
+ *   Tables   A paragraph starting "Table:" just before (or after) a table
+ *            becomes "Table N. caption" above it.
+ *   Blocks   A quote opening with **Definition**, **Theorem**, **Lemma**,
+ *            **Proposition**, **Corollary**, **Example** or **Remark** is
+ *            numbered ("Definition 2 (Learning rate). …"); **Proof** ends in ∎.
+ *   Lists    Lines starting (a), (b), (c), … in a paragraph become a lettered
+ *            list, as in a paper (Markdown itself only numbers or bullets).
+ *   Citing   [@key] (or [@a; @b]) becomes [1] (or [1, 2]), linked to the
+ *            entry "- [@key] Author, Title, …" in a section headed References,
+ *            which is numbered in the order it lists them.
+ *
+ * Display equations are numbered by CSS (styles/prose.css). Numbers count
+ * through one rendered text: a whole document, or one notebook cell.
+ */
+export function rehypeAcademic() {
+  return (tree: Root) => {
+    const references = collectReferences(tree);
+    letterLists(tree);
+    captionFigures(tree);
+    numberEnvironments(tree);
+    linkCitations(tree, references);
+  };
+}
+
+type Parent = Root | Element;
+
+const isElement = (node: RootContent | ElementContent | undefined, tag?: string): node is Element =>
+  node?.type === "element" && (tag === undefined || node.tagName === tag);
+
+const isBlank = (node: RootContent | ElementContent) => node.type === "text" && node.value.trim() === "";
+
+function classes(node: Element): string[] {
+  const value: unknown = node.properties?.className;
+  if (Array.isArray(value)) return value.map(String);
+  return typeof value === "string" ? value.split(" ") : [];
+}
+
+function textOf(node: RootContent | ElementContent): string {
+  if (node.type === "text") return node.value;
+  if (node.type === "element") return node.children.map(textOf).join("");
+  return "";
+}
+
+/** The element children of `parent`, with the indexes they sit at. */
+function elementsOf(parent: Parent): { node: Element; index: number }[] {
+  return parent.children.flatMap((node, index) => (isElement(node) ? [{ node, index }] : []));
+}
+
+/* ----------------------------------------------------------------------- */
+/* Lettered lists                                                           */
+/* ----------------------------------------------------------------------- */
+
+const LETTER = /^\s*\(([a-z])\)\s+/;
+
+/** A paragraph's inline content, split into its source lines. */
+function linesOf(node: Element): ElementContent[][] {
+  const lines: ElementContent[][] = [[]];
+  for (const child of node.children) {
+    if (child.type !== "text" || !child.value.includes("\n")) {
+      lines[lines.length - 1].push(child);
+      continue;
+    }
+    child.value.split("\n").forEach((part, i) => {
+      if (i > 0) lines.push([]);
+      if (part) lines[lines.length - 1].push({ type: "text", value: part });
+    });
+  }
+  return lines;
+}
+
+/**
+ * "ML takes three approaches:\n(a) Supervised …\n(b) …" becomes the opening
+ * line as a paragraph, then an ordered list shown (a), (b), (c). Lines that
+ * don't start with a letter continue the item above.
+ */
+function letterLists(tree: Root) {
+  visit(tree, "element", (node: Element, index, parent) => {
+    if (node.tagName !== "p" || index === undefined || !parent) return;
+    const lines = linesOf(node);
+    const letterAt = (line: ElementContent[]) => (line[0]?.type === "text" ? LETTER.exec(line[0].value)?.[1] : undefined);
+    const first = lines.findIndex((line) => letterAt(line) === "a");
+    if (first < 0 || !lines.slice(first + 1).some((line) => letterAt(line) === "b")) return;
+
+    const items: ElementContent[][] = [];
+    let expected = "a".charCodeAt(0);
+    for (const line of lines.slice(first)) {
+      const letter = letterAt(line);
+      if (letter && letter.charCodeAt(0) === expected) {
+        const head = line[0] as Text;
+        items.push([{ type: "text", value: head.value.replace(LETTER, "") }, ...line.slice(1)]);
+        expected++;
+      } else if (items.length) {
+        items[items.length - 1].push({ type: "text", value: "\n" }, ...line);
+      }
+    }
+    const intro = lines.slice(0, first);
+    const replacement: Element[] = [];
+    if (intro.some((line) => line.length)) {
+      replacement.push({ ...node, children: intro.flatMap((line, i) => (i ? [{ type: "text", value: "\n" } as Text, ...line] : line)) });
+    }
+    replacement.push({
+      type: "element",
+      tagName: "ol",
+      properties: { className: ["lettered"] },
+      children: items.map((children) => ({ type: "element", tagName: "li", properties: {}, children }) as Element),
+    });
+    (parent as Parent).children.splice(index, 1, ...(replacement as never[]));
+    return index + replacement.length;
+  });
+}
+
+/* ----------------------------------------------------------------------- */
+/* Figures and tables                                                       */
+/* ----------------------------------------------------------------------- */
+
+/** A diagram, a sketch, or a paragraph holding only an image. */
+function isFigureBody(node: Element): boolean {
+  // Downloads have already turned diagrams and sketches into <figure class="live-block">.
+  if (node.tagName === "figure" && classes(node).includes("live-block")) return true;
+  if (node.tagName === "pre") {
+    const code = node.children.find((child): child is Element => isElement(child, "code"));
+    return Boolean(code && classes(code).some((c) => c === "language-mermaid" || c === "language-p5"));
+  }
+  if (node.tagName === "p") {
+    const content = node.children.filter((child) => !isBlank(child));
+    return content.length === 1 && isElement(content[0], "img");
+  }
+  return false;
+}
+
+/** If `node` is a paragraph starting "Figure:" (or "Table:"), its content without that word. */
+function captionText(node: Element | undefined, word: "Figure" | "Table"): ElementContent[] | undefined {
+  if (!node || node.tagName !== "p") return undefined;
+  const first = node.children[0];
+  if (first?.type !== "text") return undefined;
+  const match = new RegExp(`^\\s*${word}:\\s*`).exec(first.value);
+  if (!match) return undefined;
+  const rest = first.value.slice(match[0].length);
+  return [...(rest ? [{ type: "text", value: rest } as Text] : []), ...node.children.slice(1)];
+}
+
+function caption(word: string, n: number, content: ElementContent[], placement: "above" | "below"): Element {
+  return {
+    type: "element",
+    tagName: "figcaption",
+    properties: { className: [`caption-${placement}`] },
+    children: [
+      { type: "element", tagName: "span", properties: { className: ["caption-label"] }, children: [{ type: "text", value: `${word} ${n}.` }] },
+      { type: "text", value: " " },
+      ...content,
+    ],
+  };
+}
+
+function captionFigures(tree: Root) {
+  let figures = 0;
+  let tables = 0;
+  visit(tree, (node) => {
+    if (node.type !== "root" && node.type !== "element") return;
+    const parent = node as Parent;
+    if (isElement(parent as RootContent, "figure")) return;
+    let items = elementsOf(parent);
+    for (let i = 0; i < items.length; i++) {
+      const { node: current, index } = items[i];
+      const next = items[i + 1]?.node;
+      const figureCaption = isFigureBody(current) ? captionText(next, "Figure") : undefined;
+      const tableBefore = captionText(current, "Table") && isElement(next, "table") ? captionText(current, "Table") : undefined;
+      const tableAfter = current.tagName === "table" ? captionText(next, "Table") : undefined;
+
+      let figure: Element | undefined;
+      if (figureCaption) {
+        figure = {
+          type: "element",
+          tagName: "figure",
+          properties: { className: ["captioned"] },
+          children: [current, caption("Figure", ++figures, figureCaption, "below")],
+        };
+      } else if (tableBefore || tableAfter) {
+        const table = tableBefore ? next! : current;
+        figure = {
+          type: "element",
+          tagName: "figure",
+          properties: { className: ["captioned", "table-figure"] },
+          children: [caption("Table", ++tables, (tableBefore ?? tableAfter)!, "above"), table],
+        };
+      }
+      if (figure) {
+        // Replace the pair (body + caption paragraph) with the one figure.
+        const end = items[i + 1].index;
+        parent.children.splice(index, end - index + 1, figure as never);
+        items = elementsOf(parent);
+      }
+    }
+  });
+}
+
+/* ----------------------------------------------------------------------- */
+/* Definitions, theorems, …                                                 */
+/* ----------------------------------------------------------------------- */
+
+const ENVIRONMENTS = ["Definition", "Theorem", "Lemma", "Proposition", "Corollary", "Example", "Remark", "Proof"];
+
+function numberEnvironments(tree: Root) {
+  const counts = new Map<string, number>();
+  visit(tree, "element", (node: Element) => {
+    if (node.tagName !== "blockquote") return;
+    const first = elementsOf(node)[0]?.node;
+    if (!first || first.tagName !== "p") return;
+    const strong = first.children.find((child) => !isBlank(child));
+    if (!isElement(strong, "strong")) return;
+    const match = /^\s*([A-Z][a-z]+)(\.?)\s*$/.exec(textOf(strong));
+    if (!match || !ENVIRONMENTS.includes(match[1])) return;
+
+    const kind = match[1];
+    const label = kind === "Proof" ? `${kind}${match[2]}` : `${kind} ${(counts.set(kind, (counts.get(kind) ?? 0) + 1), counts.get(kind))}${match[2]}`;
+    const index = first.children.indexOf(strong);
+    first.children[index] = {
+      type: "element",
+      tagName: "span",
+      properties: { className: ["env-label"] },
+      children: [{ type: "text", value: label }],
+    };
+    node.tagName = "div";
+    node.properties = { ...node.properties, className: ["env", `env-${kind.toLowerCase()}`] };
+  });
+}
+
+/* ----------------------------------------------------------------------- */
+/* Citations and references                                                 */
+/* ----------------------------------------------------------------------- */
+
+const ENTRY = /^\s*\[@([\w:.-]+)\]\s*/;
+const CITE = /\[@[\w:.-]+(?:\s*;\s*@[\w:.-]+)*\]/g;
+
+/**
+ * Number the entries of the list under a "References" heading, give each an
+ * id to link to, and drop the [@key] that starts it. Returns key → number.
+ */
+function collectReferences(tree: Root): Map<string, number> {
+  const numbers = new Map<string, number>();
+  visit(tree, (node) => {
+    if (node.type !== "root" && node.type !== "element") return;
+    const items = elementsOf(node as Parent);
+    items.forEach(({ node: heading }, i) => {
+      if (!/^h[2-4]$/.test(heading.tagName) || textOf(heading).trim().toLowerCase() !== "references") return;
+      const list = items[i + 1]?.node;
+      if (!list || (list.tagName !== "ul" && list.tagName !== "ol")) return;
+      list.tagName = "ol";
+      list.properties = { ...list.properties, className: ["references"] };
+      for (const item of list.children) {
+        if (!isElement(item, "li")) continue;
+        // The [@key] may sit in the item itself or in its first paragraph.
+        const holder = isElement(elementsOf(item)[0]?.node, "p") && item.children.findIndex((c) => !isBlank(c)) === elementsOf(item)[0].index ? elementsOf(item)[0].node : item;
+        const first = holder.children.find((child) => !isBlank(child));
+        if (first?.type !== "text") continue;
+        const match = ENTRY.exec(first.value);
+        if (!match) continue;
+        first.value = first.value.slice(match[0].length);
+        const n = numbers.size + 1;
+        numbers.set(match[1], n);
+        item.properties = { ...item.properties, id: `ref-${match[1]}`, dataN: String(n) };
+      }
+    });
+  });
+  return numbers;
+}
+
+/** Turn each [@key] in the text into a numbered link to its reference. */
+function linkCitations(tree: Root, numbers: Map<string, number>) {
+  visit(tree, "text", (node: Text, index, parent) => {
+    if (index === undefined || !parent || !node.value.includes("[@")) return;
+    if (isElement(parent as RootContent, "code") || isElement(parent as RootContent, "pre") || isElement(parent as RootContent, "a")) return;
+    const parts: ElementContent[] = [];
+    let last = 0;
+    for (const match of node.value.matchAll(CITE)) {
+      const keys = [...match[0].matchAll(/@([\w:.-]+)/g)].map((m) => m[1]);
+      parts.push({ type: "text", value: node.value.slice(last, match.index) });
+      const shown = keys.map((key) => (numbers.has(key) ? String(numbers.get(key)) : "?")).join(", ");
+      const target = keys.find((key) => numbers.has(key));
+      parts.push({
+        type: "element",
+        tagName: "a",
+        properties: {
+          className: ["citation"],
+          href: target ? `#ref-${target}` : undefined,
+          title: keys.filter((key) => !numbers.has(key)).length ? `No reference for ${keys.filter((key) => !numbers.has(key)).join(", ")}` : undefined,
+        },
+        children: [{ type: "text", value: `[${shown}]` }],
+      });
+      last = match.index! + match[0].length;
+    }
+    if (!parts.length) return;
+    parts.push({ type: "text", value: node.value.slice(last) });
+    (parent as Parent).children.splice(index, 1, ...(parts as never[]));
+    return index + parts.length;
+  });
+}

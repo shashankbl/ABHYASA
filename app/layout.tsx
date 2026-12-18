@@ -12,6 +12,11 @@ import "@fontsource/lato/700-italic.css";
 import "@fontsource/noto-sans/greek-400.css";
 import "@fontsource/noto-sans/greek-400-italic.css";
 import "@fontsource/noto-sans/greek-700.css";
+// Source Serif 4: the text of notes (with Greek), set like a paper.
+import "@fontsource/source-serif-4/400.css";
+import "@fontsource/source-serif-4/400-italic.css";
+import "@fontsource/source-serif-4/700.css";
+import "@fontsource/source-serif-4/700-italic.css";
 import "@fontsource/jetbrains-mono/400.css";
 import "@fontsource/jetbrains-mono/600.css";
 import "@fontsource/noto-sans-devanagari/400.css";
