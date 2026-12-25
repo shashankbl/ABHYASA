@@ -41,11 +41,9 @@ async function ChapterIntroText({ subject, chapter }: { subject: string; chapter
  * a chapter's handouts into one booklet: every section keeps its own numbering
  * (figures, equations, sidenotes), and lib/slides.ts cuts the whole into slides.
  */
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
-
 /**
  * The cover of the notes as a whole (a subject): its title and description,
- * the author, the newest date, and what it holds. The first slide of the
+ * the author and the newest date. The first slide of the
  * subject's page, like the title page of a bound set of lecture notes.
  */
 function NotesCover({ subject }: { subject: string }) {
@@ -53,17 +51,11 @@ function NotesCover({ subject }: { subject: string }) {
   const chapters = listChapters(subject);
   const sections = chapters.flatMap((c) => c.sections);
   const documents = sections.filter((section) => section.doc);
-  const notebooks = sections.flatMap((section) => section.notebooks);
   const updated = documents
     .map((section) => section.doc?.date)
     .filter((date): date is string => Boolean(date))
     .sort()
     .at(-1);
-  const counts = [
-    plural(chapters.filter((c) => c.slug).length, "chapter"),
-    plural(documents.length, "section"),
-    ...(notebooks.length > 0 ? [plural(notebooks.length, "notebook")] : []),
-  ].join(" · ");
   return (
     <div className="with-margin deck-part" data-slide-crumbs={info.title}>
       <header className="note-header deck-cover notes-cover">
@@ -79,7 +71,6 @@ function NotesCover({ subject }: { subject: string }) {
             </>
           )}
         </p>
-        <p className="deck-cover-counts">{counts}</p>
       </header>
     </div>
   );
@@ -108,11 +99,6 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
   const canEdit = editingEnabled();
   const intro = chapter.slug ? readChapterIntro(subject, chapter.slug) : undefined;
   const documents = chapter.sections.filter((section) => section.doc);
-  const notebooks = chapter.sections.flatMap((section) => section.notebooks);
-  const counts = [
-    `${documents.length} ${documents.length === 1 ? "section" : "sections"}`,
-    ...(notebooks.length > 0 ? [`${notebooks.length} ${notebooks.length === 1 ? "notebook" : "notebooks"}`] : []),
-  ].join(" · ");
   // The newest date among the chapter's documents, for the cover.
   const updated = documents
     .map((section) => section.doc?.date)
@@ -138,8 +124,7 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
               </>
             )}
           </p>
-          <p className="deck-cover-counts">{counts}</p>
-        </header>
+          </header>
       </div>
       {/* Then an overview: the chapter's title, followed by the introduction (no lists of
           sections or notebooks: the menu and each section's header link to them).
