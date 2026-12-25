@@ -186,26 +186,26 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
       {documents.map((section) => {
         const note = getNote(subject, section.slug);
         if (!note || note.kind !== "doc") return null;
+        // Text before the first heading (besides a leading "# Title")?
+        const opening = note.body.replace(/^\s*#\s.*$/m, "").split(/^#{2,3}\s/m)[0].trim() !== "";
         return (
           <article
             key={section.href}
             id={sectionAnchor(section)}
             className="with-margin note deck-part"
             data-slide-crumbs={`${info.title} · ${chapter.title ?? ""} · ${note.title}`}
-            data-edit-targets={canEdit ? JSON.stringify(editHrefs(note)) : undefined}
+            data-edit-targets={
+              // Without its title slide, the section's first slide is its first part after the title.
+              canEdit ? JSON.stringify(opening ? editHrefs(note) : editHrefs(note).slice(1)) : undefined
+            }
           >
-            <header className="note-header">
+            {/* No title slide in a deck: the overview leads straight into each
+                section's content. The header keeps only the section's icons,
+                date and download, in the margin of its first slide (and its
+                title, when text comes before the first heading). */}
+            <header className={opening ? "note-header deck-section-head" : "note-header deck-section-head bare"}>
               <Marginalia note={note} section={section} />
-              <h1>{note.title}</h1>
-              <p className="byline">
-                by <span className="author">{note.author}</span>
-              </p>
-              {note.description && (
-                <p className="note-description">
-                  <span className="abstract-label">Abstract.</span>
-                  {note.description}
-                </p>
-              )}
+              {opening && <h1>{note.title}</h1>}
             </header>
             <NoteBody subject={subject} slug={section.slug} />
           </article>
