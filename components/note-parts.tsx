@@ -2,7 +2,7 @@ import Link from "next/link";
 import { cacheLife } from "next/cache";
 import { NotebookView } from "@/components/notebook-view";
 import { SectionLinks } from "@/components/section-links";
-import { editHrefs, getChapter, getNote, readChapterIntro, type NoteSummary, type Section } from "@/lib/content";
+import { editHrefs, getChapter, getNote, listChapters, readChapterIntro, sectionDeckHref, type NoteSummary, type Section } from "@/lib/content";
 import { editingEnabled } from "@/lib/editor";
 import { renderMarkdown } from "@/lib/mdx";
 import { headingsOf, noteHeadings, type Heading } from "@/lib/toc";
@@ -13,11 +13,17 @@ import { headingsOf, noteHeadings, type Heading } from "@/lib/toc";
  * In the margin beside the title: the section's document and notebook (the
  * one being read marked), then date, tags and the download link.
  */
+/** Where a section's document is read: its place in its chapter's deck. */
+function readHref(note: NoteSummary, section: Section): string | undefined {
+  const chapter = listChapters(note.subject).find((c) => c.slug && c.slug === note.topic[0]);
+  return chapter ? sectionDeckHref(note.subject, chapter, section) : undefined;
+}
+
 export function Marginalia({ note, section }: { note: NoteSummary; section: Section }) {
   return (
     <aside className="marginnote marginalia">
       <p>
-        <SectionLinks section={section} currentHref={note.href} />
+        <SectionLinks section={section} currentHref={note.href} docHref={readHref(note, section)} />
       </p>
       {note.date && (
         <p>

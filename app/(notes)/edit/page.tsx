@@ -5,7 +5,7 @@ import { EditCrumbs, type CrumbPlaces } from "@/components/edit-crumbs";
 import { NoteEditor } from "@/components/note-editor";
 import { P5Sketch } from "@/components/p5-sketch";
 import { PageFrame } from "@/components/page-frame";
-import { chapterHref, listChapters, listGroups, listSubjects, SLIDES_SUFFIX, subjectRepoPath } from "@/lib/content";
+import { chapterHref, listChapters, listGroups, listSubjects, sectionDeckHref, SLIDES_SUFFIX, subjectRepoPath } from "@/lib/content";
 
 export const metadata: Metadata = { title: "Edit" };
 
@@ -47,7 +47,9 @@ function crumbPlaces(): CrumbPlaces {
         for (const note of [section.doc, ...section.notebooks]) {
           if (!note) continue;
           const key = note.repoPath.replace(/\.(mdx|md|ipynb)$/, "").replace(new RegExp(`\\${SLIDES_SUFFIX}$`), "");
-          places[key] ??= { label: section.title, href: section.href };
+          // A section is read in its chapter's deck (it has no page of its own); a notebook on its page.
+          const href = note.kind === "doc" && chapter.slug ? sectionDeckHref(subject.slug, chapter, section) : note.href;
+          places[key] ??= { label: section.title, href };
         }
       }
     }

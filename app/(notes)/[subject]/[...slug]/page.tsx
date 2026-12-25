@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
 import { ChapterDeck } from "@/components/chapter-deck";
 import { getDeckHeadings, getHeadings, Marginalia, NoteBody } from "@/components/note-parts";
 import { PageFrame } from "@/components/page-frame";
@@ -15,6 +15,7 @@ import {
   humanize,
   listChapters,
   notePaths,
+  sectionDeckHref,
   slideCrumbs,
 } from "@/lib/content";
 import { editingEnabled } from "@/lib/editor";
@@ -46,13 +47,17 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
   const chapter = listChapters(note.subject).find((c) => c.slug && c.slug === note.topic[0]);
   // At …/section/notebook[/<name>] (rather than a notebook-only section's own address).
   const viewingNotebookPage = slug.length > section.slug.length;
+  // A section has no page of its own: its document is read in its chapter's
+  // deck, so its address opens the deck at its divider slide. (Notebooks, and
+  // documents outside any chapter, keep their pages.)
+  if (note.kind === "doc" && !viewingNotebookPage && chapter?.slug) redirect(sectionDeckHref(note.subject, chapter, section));
   const crumbs = [
     { label: "Notes", href: "/" },
     ...(subjectInfo.group ? [{ label: subjectInfo.group.title, href: subjectInfo.group.href }] : []),
     { label: subjectInfo.title, href: subjectInfo.href },
     ...(chapter ? [{ label: chapter.title ?? humanize(chapter.slug!), href: chapterHref(note.subject, chapter.slug!) }] : []),
     ...note.topic.slice(1).map((part) => ({ label: humanize(part) })),
-    { label: section.title, href: section.href },
+    { label: section.title, href: chapter ? sectionDeckHref(note.subject, chapter, section) : section.href },
     ...(viewingNotebookPage ? [{ label: note.variant ? note.title : "Notebook" }] : []),
   ];
 

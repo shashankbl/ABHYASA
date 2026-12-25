@@ -316,6 +316,10 @@ export function hrefForRepoPath(repoPath: string): string {
   if (folder >= 0) parts = [...parts.slice(0, folder), parts[folder].slice(0, -SLIDES_SUFFIX.length)];
   if (layout().groups.has(parts[0])) parts = parts.slice(1);
   if (parts[parts.length - 1] === CHAPTER_INTRO && parts.length === 3) return urlPath([parts[0], parts[1]]);
+  // A section has no page of its own: it is read at its place in its chapter's deck.
+  if (parts.length === 3 && getChapter(parts[0], parts[1])) {
+    return `${urlPath([parts[0], parts[1]])}#${sectionAnchor({ slug: [parts[1], parts[2]] })}`;
+  }
   return urlPath(parts);
 }
 

@@ -38,10 +38,10 @@ function NotebookIcon() {
   );
 }
 
-function NoteLink({ note, label, currentHref }: { note: NoteSummary; label: string; currentHref?: string }) {
+function NoteLink({ note, label, currentHref, href }: { note: NoteSummary; label: string; currentHref?: string; href?: string }) {
   return (
     <Link
-      href={note.href}
+      href={href ?? note.href}
       className="section-link"
       title={label}
       aria-label={label}
@@ -69,17 +69,20 @@ function Missing({ kind }: { kind: "document" | "notebook" }) {
 export function SectionLinks({
   section,
   currentHref,
+  docHref,
   editable = false,
 }: {
   section: Section;
   currentHref?: string;
+  /** Where the document is read (its place in the chapter's deck; sections have no page of their own). */
+  docHref?: string;
   /** Add a pencil to open the document in the editor (shown only in edit mode). */
   editable?: boolean;
 }) {
   const many = section.notebooks.length > 1;
   return (
     <span className="section-links">
-      {section.doc ? <NoteLink note={section.doc} label="Document" currentHref={currentHref} /> : <Missing kind="document" />}
+      {section.doc ? <NoteLink note={section.doc} label="Document" currentHref={currentHref} href={docHref} /> : <Missing kind="document" />}
       {section.notebooks.length === 0 && <Missing kind="notebook" />}
       {section.notebooks.map((notebook) => (
         <NoteLink
@@ -98,6 +101,42 @@ export function SectionLinks({
         >
           <PencilIcon />
         </Link>
+      )}
+    </span>
+  );
+}
+
+/** An arrow into a tray: download. */
+function DownloadIcon() {
+  return (
+    <svg className="section-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M12 3.5v11M7.5 10l4.5 4.5 4.5-4.5" />
+      <path d="M4.5 15.5v4.75h15V15.5" />
+    </svg>
+  );
+}
+
+/**
+ * Beside a section in the left menu: its notebooks (each its own page) and
+ * the download of its document, since a section has no page of its own.
+ */
+export function SectionTools({ section, currentHref }: { section: Section; currentHref?: string }) {
+  if (section.notebooks.length === 0 && !section.doc) return null;
+  const many = section.notebooks.length > 1;
+  return (
+    <span className="section-links menu-section-tools">
+      {section.notebooks.map((notebook) => (
+        <NoteLink
+          key={notebook.href}
+          note={notebook}
+          label={many || notebook.variant ? `Notebook: ${notebook.title}` : "Notebook"}
+          currentHref={currentHref}
+        />
+      ))}
+      {section.doc && (
+        <a className="section-link" href={section.doc.downloadHref} download title="Download HTML" aria-label="Download HTML">
+          <DownloadIcon />
+        </a>
       )}
     </span>
   );

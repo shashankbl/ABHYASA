@@ -9,6 +9,7 @@ import {
   subjectRepoPath,
 } from "@/lib/content";
 import { PresentButtons } from "@/components/present-buttons";
+import { SectionTools } from "@/components/section-links";
 import { editingEnabled } from "@/lib/editor";
 import { sectionNumbers, type Heading } from "@/lib/toc";
 
@@ -136,15 +137,18 @@ export function SideMenu({
               const current = section.href === currentHref;
               return (
                 <li key={section.href}>
-                  <Link
-                    href={sectionDeckHref(subject, chapter, section)}
-                    aria-current={current ? "page" : undefined}
-                  >
-                    <span className="section-number">
-                      {number ? `${number}.${i + 1}` : i + 1}
-                    </span>
-                    {section.title}
-                  </Link>
+                  <div className="menu-section-row">
+                    <Link
+                      href={sectionDeckHref(subject, chapter, section)}
+                      aria-current={current ? "page" : undefined}
+                    >
+                      <span className="section-number">
+                        {number ? `${number}.${i + 1}` : i + 1}
+                      </span>
+                      {section.title}
+                    </Link>
+                    <SectionTools section={section} currentHref={currentHref} />
+                  </div>
                   {current && headings.length > 0 && <HeadingList headings={headings} />}
                   {inDeck && (inDeck.sections[section.href]?.length ?? 0) > 0 && (
                     <HeadingList headings={inDeck.sections[section.href]} base={deckHref} />
