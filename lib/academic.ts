@@ -113,13 +113,22 @@ function letterLists(tree: Root) {
     }
     const intro = lines.slice(0, first);
     const replacement: Element[] = [];
-    if (intro.some((line) => line.length)) {
-      replacement.push({ ...node, children: intro.flatMap((line, i) => (i ? [{ type: "text", value: "\n" } as Text, ...line] : line)) });
+    // A list written straight under its sentence (no blank line) stays with
+    // it: the sentence is a lead-in, and the list follows it closely instead
+    // of starting a new paragraph.
+    const leadIn = intro.some((line) => line.length);
+    if (leadIn) {
+      const className = [...((node.properties?.className as string[] | undefined) ?? []), "lead-in"];
+      replacement.push({
+        ...node,
+        properties: { ...node.properties, className },
+        children: intro.flatMap((line, i) => (i ? [{ type: "text", value: "\n" } as Text, ...line] : line)),
+      });
     }
     replacement.push({
       type: "element",
       tagName: "ol",
-      properties: { className: ["lettered"] },
+      properties: { className: leadIn ? ["lettered", "continues"] : ["lettered"] },
       children: items.map((children) => ({ type: "element", tagName: "li", properties: {}, children }) as Element),
     });
     (parent as Parent).children.splice(index, 1, ...(replacement as never[]));
