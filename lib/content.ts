@@ -672,9 +672,12 @@ export function sectionAnchor(section: { slug: string[] }): string {
   return "section-" + section.slug.slice(1).join("-").toLowerCase().replace(/[^a-z0-9]+/g, "-");
 }
 
-/** Where a section is read: its place in the chapter's deck (or its own page, outside a chapter). */
+/**
+ * Where a section is read: its place in the chapter's deck, or its own page
+ * (outside a chapter, or a section that is only notebooks).
+ */
 export function sectionDeckHref(subject: string, chapter: Chapter, section: Section): string {
-  return chapter.slug ? `${chapterHref(subject, chapter.slug)}#${sectionAnchor(section)}` : section.href;
+  return chapter.slug && section.doc ? `${chapterHref(subject, chapter.slug)}#${sectionAnchor(section)}` : section.href;
 }
 
 /** The chapter `chapter` of `subject`, unless a section has that address. */

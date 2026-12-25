@@ -19,6 +19,7 @@ const nextConfig: NextConfig = {
     ABHYASA_LATO_VERSION: installedVersion("@fontsource/lato"),
     ABHYASA_NOTO_SANS_VERSION: installedVersion("@fontsource/noto-sans"),
     ABHYASA_SOURCE_SERIF_VERSION: installedVersion("@fontsource/source-serif-4"),
+    ABHYASA_GOOGLE_SANS_VERSION: installedVersion("@fontsource/google-sans"),
     ABHYASA_JETBRAINS_MONO_VERSION: installedVersion("@fontsource/jetbrains-mono"),
     ABHYASA_NOTO_DEVANAGARI_VERSION: installedVersion("@fontsource/noto-sans-devanagari"),
   },

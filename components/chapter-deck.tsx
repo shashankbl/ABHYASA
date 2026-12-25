@@ -33,8 +33,10 @@ async function ChapterIntroText({ subject, chapter }: { subject: string; chapter
 }
 
 /**
- * A chapter as one slide deck: a title slide, the chapter's introduction, then
- * each section in order (its title and abstract, then its text). Like binding
+ * A chapter as one slide deck and its notebooks: a title slide (listing the
+ * sections and the notebooks that go with them), the chapter's introduction,
+ * then each section's document in order (its title and abstract, then its
+ * text). Notebooks stay pages of their own, linked from the title slide. Like binding
  * a chapter's handouts into one booklet: every section keeps its own numbering
  * (figures, equations, sidenotes), and lib/slides.ts cuts the whole into slides.
  */
@@ -43,6 +45,8 @@ export function ChapterDeck({ subject, chapter }: { subject: string; chapter: Ch
   const number = listChapters(subject).filter((c) => c.slug).findIndex((c) => c.slug === chapter.slug) + 1;
   const canEdit = editingEnabled();
   const intro = chapter.slug ? readChapterIntro(subject, chapter.slug) : undefined;
+  const documents = chapter.sections.filter((section) => section.doc);
+  const notebooks = chapter.sections.flatMap((section) => section.notebooks);
 
   return (
     <div className="deck" data-slides>
@@ -53,7 +57,8 @@ export function ChapterDeck({ subject, chapter }: { subject: string; chapter: Ch
               <PresentButtons />
             </p>
             <p>
-              {chapter.sections.length} {chapter.sections.length === 1 ? "section" : "sections"}
+              {documents.length} {documents.length === 1 ? "section" : "sections"}
+              {notebooks.length > 0 && `, ${notebooks.length} ${notebooks.length === 1 ? "notebook" : "notebooks"}`}
             </p>
             {canEdit && chapter.slug && (
               <p className="edit-only">
@@ -74,32 +79,44 @@ export function ChapterDeck({ subject, chapter }: { subject: string; chapter: Ch
             {info.title} · Chapter {number}
           </p>
           <h1>{chapter.title}</h1>
-          {chapter.sections.length > 0 && (
+          {documents.length > 0 && (
             <ol className="deck-sections">
-              {chapter.sections.map((section) => (
+              {documents.map((section) => (
                 <li key={section.href}>
                   <a href={`#${sectionAnchor(section)}`}>{section.title}</a>
                 </li>
               ))}
             </ol>
           )}
+          {notebooks.length > 0 && (
+            <div className="deck-notebooks">
+              <p className="deck-kind">Notebooks</p>
+              <ul>
+                {notebooks.map((notebook) => (
+                  <li key={notebook.href}>
+                    <Link href={notebook.href}>{notebook.title}</Link>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </header>
       </div>
       {chapter.slug && <ChapterIntroText subject={subject} chapter={chapter.slug} />}
-      {chapter.sections.length === 0 && (
+      {documents.length === 0 && (
         <div className="with-margin deck-part">
           <p className="empty">No sections yet.</p>
         </div>
       )}
-      {chapter.sections.map((section) => {
+      {documents.map((section) => {
         const note = getNote(subject, section.slug);
-        if (!note) return null;
+        if (!note || note.kind !== "doc") return null;
         return (
           <article
             key={section.href}
             id={sectionAnchor(section)}
             className="with-margin note deck-part"
-            data-edit-path={note.kind === "doc" && canEdit ? note.repoPath : undefined}
+            data-edit-path={canEdit ? note.repoPath : undefined}
           >
             <header className="note-header">
               <Marginalia note={note} section={section} present={false} />

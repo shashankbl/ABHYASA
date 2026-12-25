@@ -44,3 +44,15 @@ export function subscribeTheme(onChange: () => void): () => void {
   observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   return () => observer.disconnect();
 }
+
+/** Slide themes (styles/prose.css, "Slide themes"); the first is the default. */
+export const SLIDE_THEMES = [
+  { id: "paper", label: "Paper" },
+  { id: "seminar", label: "Seminar" },
+  { id: "journal", label: "Journal" },
+] as const;
+export type SlideTheme = (typeof SLIDE_THEMES)[number]["id"];
+export const SLIDE_THEME_STORAGE_KEY = "abhyasa-slide-theme";
+
+/** Sets <html data-slide-theme> from localStorage before paint. */
+export const SLIDE_THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem(${JSON.stringify(SLIDE_THEME_STORAGE_KEY)});if(${JSON.stringify(SLIDE_THEMES.map((t) => t.id))}.indexOf(t)>=0)document.documentElement.dataset.slideTheme=t;}catch(e){}})();`;

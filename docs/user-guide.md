@@ -34,7 +34,7 @@ A subject's page reads like a book's table of contents: **Chapter 1, 2, …**, e
 
 ### Slides
 
-A subject is a collection of chapters, and **each chapter is one slide deck**, at its own address (`/subject/chapter`): a title slide with the chapter's sections, the chapter's introduction, then every section in order (its title and abstract, then its text). Open a deck from the chapter's title on the subject page or in the left menu; a section's title there opens the deck at that section. A section's own page (with its notebooks and download) is still there, from the icons beside it.
+A subject is a collection of chapters, and **each chapter is one slide deck plus its Jupyter notebooks**. The deck has its own address (`/subject/chapter`): a title slide listing the chapter's sections and its notebooks, the chapter's introduction, then every section's document in order (its title and abstract, then its text). Notebooks stay pages of their own, linked from the title slide and from the icons beside each section. Open a deck from the chapter's title on the subject page or in the left menu; a section's title there opens the deck at that section. A section's own page (with its notebooks and download) is still there, from the icons beside it.
 
 Every note (documents and notebooks) opens as slides too. Think of the note as a scroll and the slides as a window you move along it: nothing is copied, so diagrams stay live, sketches still answer the mouse, and every number (sections, figures, equations, sidenotes) is the same as on the page.
 
@@ -44,6 +44,8 @@ Every note (documents and notebooks) opens as slides too. Think of the note as a
 - A note's title and abstract are the first slide. A new slide starts at every `##` and `###` heading (a heading with nothing under it yet shares the next slide), and wherever you put a `---` line.
 - Citation and footnote links go to the slide that holds them.
 - Downloaded HTML files show their slides the same way.
+- Slides are set in **Google Sans**; code and notebook cells stay in a monospace font, and math in its own.
+- **Themes:** the menu beside **Present** picks one of three academic looks, remembered by the browser (downloads too): **Paper** (the default: off-white sheet, hairline frame, blue accent), **Seminar** (a lecture-hall look: navy band across the top, navy headings and footer) and **Journal** (a printed-journal look: cream paper, burgundy accents, double rules at the head and foot). Each works in light and dark.
 
 ### Downloads
 
