@@ -1,7 +1,7 @@
 /**
  * Light and dark themes. The theme lives on <html data-theme="…">, so every
  * colour in styles/prose.css follows it; the choice is remembered in
- * localStorage. Dark is the default.
+ * localStorage. Light is the default.
  *
  * Used by the site (app/layout.tsx, components/*) and, as plain strings, by
  * downloaded HTML (lib/export.ts).
@@ -9,7 +9,7 @@
 
 export type Theme = "light" | "dark";
 
-export const DEFAULT_THEME: Theme = "dark";
+export const DEFAULT_THEME: Theme = "light";
 export const THEME_STORAGE_KEY = "abhyasa-theme";
 
 /**

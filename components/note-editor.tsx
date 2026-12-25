@@ -12,6 +12,7 @@ import {
   unlockEditor,
 } from "@/app/(notes)/edit/actions";
 import { setEditorExit } from "@/lib/edit-mode";
+import { footnoteDefinitions, type SourceRange, sourceSlides } from "@/lib/slide-source";
 
 /** "Attention, in brief!" → "attention-in-brief" */
 function slugify(text: string): string {
@@ -94,6 +95,7 @@ function Unlock({ onUnlocked }: { onUnlocked: () => void }) {
  * Edit a document's source with a live preview, and save it to GitHub.
  *
  *   /edit?path=content/<subject>/<chapter>/<section>.mdx   edit that note
+ *   /edit?path=…&slide=N                                    edit only its slide N (from 0)
  *   /edit?new=content/<subject>/<chapter>                    a new section in that chapter
  *   /edit?new=content/<subject>&chapter=1                    a new section in a new chapter
  */
@@ -116,6 +118,9 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
   const askChapter = params.get("chapter") === "1";
   // ?path=…&create=1: start that file if it doesn't exist yet (a chapter's introduction).
   const createMissing = params.get("create") === "1";
+  // ?slide=N: edit one slide's part of the file (lib/slide-source.ts), not the whole file.
+  const slideParam = params.get("slide");
+  const startSlide = slideParam !== null && /^\d+$/.test(slideParam) ? Number(slideParam) : undefined;
 
   const [state, setState] = useState<EditorState>();
   const [path, setPath] = useState<string | undefined>(editPath);
@@ -133,19 +138,45 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
   // After creating a note the address changes to ?path=…; that note is already loaded.
   const justCreated = useRef<string>(undefined);
   const textarea = useRef<HTMLTextAreaElement>(null);
+  // Slide editing: which slide, and where its text is in `source` (kept as the text grows or shrinks).
+  const [slide, setSlide] = useState<number | undefined>(startSlide);
+  const [range, setRange] = useState<SourceRange>();
+  const slidesOf = (text: string, file?: string) => sourceSlides(text, !/\/_intro\.mdx?$/.test(file ?? ""));
+  const shown = range ? source.slice(range.start, range.end) : source;
+  const setShown = (text: string) => {
+    if (!range) return setSource(text);
+    setSource(source.slice(0, range.start) + text + source.slice(range.end));
+    setRange({ start: range.start, end: range.start + text.length });
+  };
+  const goToSlide = (next: number | undefined) => {
+    let at: number | undefined;
+    if (next === undefined) {
+      setRange(undefined);
+    } else {
+      const all = slidesOf(source, path);
+      at = Math.max(0, Math.min(all.length - 1, next));
+      setRange(all[at]);
+    }
+    setSlide(at);
+    if (path) {
+      const query = `/edit?path=${encodeURIComponent(path)}${at === undefined ? "" : `&slide=${at}`}`;
+      window.history.replaceState(window.history.state, "", query);
+    }
+  };
+  const slideCount = slide !== undefined ? slidesOf(source, path).length : 0;
 
   // Put a ```agent block at the cursor, on lines of its own, and select its placeholder.
   const insertPrompt = () => {
     const el = textarea.current;
     if (!el) return;
-    const at = el.selectionStart ?? source.length;
-    const before = source.slice(0, at);
+    const at = el.selectionStart ?? shown.length;
+    const before = shown.slice(0, at);
     const lead = before === "" || before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
     const placeholder = "Describe what to add here: a code snippet, a p5 sketch, a Mermaid diagram…";
     const block = `${lead}\`\`\`agent\n${placeholder}\n\`\`\`\n\n`;
     // Keep focus in the text, so typing replaces the placeholder (not the button).
     el.focus();
-    setSource(before + block + source.slice(at));
+    setShown(before + block + shown.slice(at));
     requestAnimationFrame(() => {
       const start = at + lead.length + "```agent\n".length;
       el.focus();
@@ -184,6 +215,12 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
       setSha(result.sha);
       setSource(result.source);
       setSaved(result.source);
+      if (startSlide !== undefined) {
+        const all = sourceSlides(result.source, !/\/_intro\.mdx?$/.test(result.path));
+        const at = Math.min(all.length - 1, startSlide);
+        setSlide(at);
+        setRange(all[at]);
+      }
       setStatus({ kind: "info", text: "Loaded the latest version from GitHub.", href: result.href });
       setViewHref(result.href);
     } else if (createMissing && result.missing) {
@@ -198,7 +235,7 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
       setStatus({ kind: "error", text: result.message });
     }
     setLoaded(true);
-  }, [editPath, createMissing]);
+  }, [editPath, createMissing, startSlide]);
 
   useEffect(() => {
     // Loading the note from GitHub once, when the editor opens.
@@ -211,11 +248,13 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
     if (state?.access !== "ok" || !loaded) return;
     clearTimeout(previewTimer.current);
     previewTimer.current = setTimeout(async () => {
-      const result = await previewNote(source, format);
+      // One slide: its text, plus the footnotes it cites from elsewhere in the file.
+      const text = range ? `${source.slice(range.start, range.end)}\n\n${footnoteDefinitions(source, range)}` : source;
+      const result = await previewNote(text, format);
       setPreview(result.ok ? { title: result.title, body: result.body } : { error: result.message });
     }, 600);
     return () => clearTimeout(previewTimer.current);
-  }, [source, format, state?.access, loaded]);
+  }, [source, range, format, state?.access, loaded]);
 
   // Warn before leaving with unsaved changes.
   useEffect(() => {
@@ -324,6 +363,32 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
             <>
               <span className="editor-label">Editing</span>
               <code>{path}</code>
+              {slide !== undefined && (
+                <span className="editor-slides" role="group" aria-label="Slide">
+                  <button type="button" onClick={() => goToSlide(slide - 1)} disabled={slide === 0} aria-label="Previous slide">
+                    ‹
+                  </button>
+                  <span>
+                    Slide {slide + 1} of {slideCount}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => goToSlide(slide + 1)}
+                    disabled={slide >= slideCount - 1}
+                    aria-label="Next slide"
+                  >
+                    ›
+                  </button>
+                  <button type="button" className="link-button" onClick={() => goToSlide(undefined)}>
+                    Whole note
+                  </button>
+                </span>
+              )}
+              {slide === undefined && sha && (
+                <button type="button" className="link-button editor-by-slide" onClick={() => goToSlide(0)}>
+                  By slide
+                </button>
+              )}
             </>
           )}
         </div>
@@ -362,8 +427,8 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
           className="editor-source"
           aria-label="Note source (Markdown / MDX)"
           spellCheck
-          value={source}
-          onChange={(event) => setSource(event.target.value)}
+          value={shown}
+          onChange={(event) => setShown(event.target.value)}
           disabled={!loaded}
         />
         <div className="editor-preview margin-host" aria-label="Preview">

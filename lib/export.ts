@@ -14,7 +14,7 @@ import { rehypePlugins, remarkPlugins } from "./markdown-plugins";
 import { fontStylesheetLinks } from "./fonts";
 import { mermaidConfig } from "./mermaid-theme";
 import { citation, DEFAULT_AUTHOR, SITE_OWNER, SITE_TITLE } from "./site";
-import { startPresentation } from "./slides";
+import { SLIDES_STORAGE_KEY, startPresentation } from "./slides";
 import { DEFAULT_THEME, SKETCH_PALETTES, THEME_INIT_SCRIPT, THEME_STORAGE_KEY } from "./theme";
 import { noteHeadings, sectionNumbers, type Heading } from "./toc";
 
@@ -175,13 +175,30 @@ document.querySelector(".theme-toggle").addEventListener("click", () => {
 });`;
 
 /** Slides, as on the site: the same presenter (lib/slides.ts), inlined. */
-const PRESENT_BUTTONS = `<p><span class="present-buttons"><button type="button" data-present="window" title="Show as slides in this window">Slides</button><button type="button" data-present="full" title="Show as slides, full screen">Full screen</button></span></p>`;
+const PRESENT_BUTTONS = `<p><span class="present-buttons"><button type="button" data-present="page" title="Show the note as slides">Slides</button><button type="button" data-present="one-page" title="Show the whole note as one page" hidden>One page</button><button type="button" data-present="window" title="Present in this window">Present</button><button type="button" data-present="full" title="Present full screen">Full screen</button></span></p>`;
 
+/** Opens as slides on the page unless the reader chose one page, as on the site. */
 const PRESENT_SCRIPT = `
 const startPresentation = ${String(startPresentation)};
-for (const button of document.querySelectorAll("[data-present]")) {
-  button.addEventListener("click", () => startPresentation(button.closest(".margin-host"), button.dataset.present === "full", ${JSON.stringify(SITE_OWNER)}));
-}`;
+const host = document.querySelector(".margin-host");
+const owner = ${JSON.stringify(SITE_OWNER)};
+const viewKey = ${JSON.stringify(SLIDES_STORAGE_KEY)};
+const saveView = (v) => { try { localStorage.setItem(viewKey, v); } catch (e) {} };
+host.addEventListener("abhyasa-slides", (event) => {
+  host.querySelector('[data-present="page"]').hidden = event.detail !== null;
+  host.querySelector('[data-present="one-page"]').hidden = event.detail === null;
+});
+for (const button of host.querySelectorAll("[data-present]")) {
+  button.addEventListener("click", () => {
+    const mode = button.dataset.present;
+    if (mode === "one-page") { saveView("one-page"); host.abhyasaSlides && host.abhyasaSlides.stop(); return; }
+    if (mode === "page") saveView("slides");
+    startPresentation(host, mode, owner);
+  });
+}
+let view = "slides";
+try { view = localStorage.getItem(viewKey) || "slides"; } catch (e) {}
+if (view !== "one-page") startPresentation(host, "page", owner);`;
 
 const THEME_TOGGLE_BUTTON = `<button type="button" class="theme-toggle" aria-label="Switch theme" title="Switch theme">
 <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
@@ -321,7 +338,7 @@ ${PAGE_STYLES}
 <div class="columns${nav ? "" : " single"}">
 ${nav}
 <div class="margin-host">
-<article class="with-margin">
+<article class="with-margin" data-slides>
 <header class="note-header">
 <aside class="marginnote marginalia">${marginalia}</aside>
 <h1>${title}</h1>

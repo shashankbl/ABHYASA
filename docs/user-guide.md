@@ -34,15 +34,15 @@ A subject's page reads like a book's table of contents: **Chapter 1, 2, …**, e
 
 ### Slides
 
-Every note (documents and notebooks) can be shown as slides. Think of the note as a scroll and the slides as a window you move along it: nothing is copied, so diagrams stay live, sketches still answer the mouse, and every number (sections, figures, equations, sidenotes) is the same as on the page.
+Every note (documents and notebooks) and every subject page opens as slides. Think of the note as a scroll and the slides as a window you move along it: nothing is copied, so diagrams stay live, sketches still answer the mouse, and every number (sections, figures, equations, sidenotes) is the same as on the page.
 
-- **Slides** shows them in the browser window; **Full screen** fills the screen. Press **F** to switch between the two.
-- The title and abstract are the first slide. A new slide starts at every `##` and `###` heading (a `###` right after a `##` stays with it), and wherever you put a `---` line.
-- **→**, **Space**, **Page Down** or **N**: next. **←**, **Page Up** or **P**: previous. **Home** / **End**: first / last. On a phone, swipe.
+- **On the page** (the default): one slide at a time between the header and footer, with a bar under it. **←** / **→** or the arrows in the bar turn slides; on a phone, swipe. Links in the menu (a heading, a chapter) go to their slide.
+- **Present** covers the browser window; **Full screen** fills the screen (press **F** to switch). There **Space**, **Page Down** or **N** is next, **Page Up** or **P** previous, **Home** / **End** first / last, and **Esc** goes back to the page.
+- **One page** shows the whole note as one long page, and the browser remembers it; **Slides** (beside the title) brings the slides back.
+- A note's title and abstract are the first slide. A new slide starts at every `##` and `###` heading (a heading with nothing under it yet shares the next slide), and wherever you put a `---` line.
+- On a subject page the title is the first slide, then each chapter with its introduction (split the same way), then its list of sections.
 - A tall slide scrolls. Citation and footnote links go to the slide that holds them.
-- **Esc** leaves full screen, then the slides. You come back to the page at the slide you were on.
-- Every slide carries © Shashank Bangalore Lakshman in its bottom-left corner and its number in the bottom-right one.
-- It starts at the part of the note you were reading. Downloaded HTML files have the same buttons.
+- Every slide carries © Shashank Bangalore Lakshman bottom left and its number bottom right. Downloaded HTML files open as slides too.
 
 ### Downloads
 
@@ -53,7 +53,7 @@ A document downloads as one self-contained HTML file, with its diagrams, sketche
 | Button | What it does |
 | --- | --- |
 | **Edit** / **Editing** | Switches between view mode and edit mode (below). |
-| ☀ / ☾ | Switches between the dark and light themes. |
+| ☀ / ☾ | Switches between the light (default) and dark themes. |
 | **?** | Opens this guide. |
 | **Sign out** | Signs this browser out. |
 
@@ -76,6 +76,7 @@ Editing works only when the site has been given a GitHub token; otherwise there'
 
 The editor shows the note's source on the left and the page as it will look on the right, updating as you type.
 
+- **Slide by slide:** in edit mode the bar under each slide has **✎ Edit slide**. It opens the editor on just that slide's part of the file (a note, or a chapter's introduction), with **‹ ›** to move to the next or previous slide and **Whole note** for the full file. **By slide** switches back. Saving stores the whole file with only that part changed.
 - **Save** (or Ctrl/⌘+S) stores the note. The site rebuilds itself, so the change appears a minute or two later.
 - If the note was changed elsewhere since you opened it, saving is refused rather than overwriting it: choose **Reload** and make your change again.
 - A new section starts from a template. Its file name follows the title; the **Chapter** menu picks where it goes.

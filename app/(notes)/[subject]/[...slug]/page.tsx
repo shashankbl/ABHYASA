@@ -59,7 +59,11 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
         <SideMenu subject={note.subject} currentHref={section.href} headings={await getHeadings(note.subject, slug)} />
       }
     >
-      <article className="with-margin note">
+      <article
+        className="with-margin note"
+        data-slides
+        data-edit-path={note.kind === "doc" && editingEnabled() ? note.repoPath : undefined}
+      >
         <header className="note-header">
           <Marginalia note={note} section={section} />
           <h1>{note.title}</h1>

@@ -4,14 +4,14 @@
 
 Shashank's study notes, kept as a small website titled **Abhyasa** and organized by subject. ABHYASA holds two kinds of material:
 
-- **Interactive documents** (`.mdx` / `.md`): explainers with live [Mermaid](https://mermaid.js.org) diagrams, [p5.js](https://p5js.org) sketches, KaTeX math and highlighted code. Each one can be **shown as slides** (in the window or full screen) and **downloaded as a single, self-contained HTML file** and hosted anywhere.
+- **Interactive documents** (`.mdx` / `.md`): explainers with live [Mermaid](https://mermaid.js.org) diagrams, [p5.js](https://p5js.org) sketches, KaTeX math and highlighted code. Each one opens **as slides** (on the page, in the window or full screen, editable slide by slide) and **downloaded as a single, self-contained HTML file** and hosted anywhere.
 - **Jupyter notebooks** (`.ipynb`): shown as readable pages with code, tables, plots and errors as they were saved, and downloadable as the original notebook.
 
 The site is a [Next.js](https://nextjs.org) 16 app hosted on **Vercel**. A **passcode** keeps it private, and that passcode lives in a Vercel environment variable, never in the code.
 
 It's laid out like **Edward Tufte's handouts** ([Tufte CSS](https://edwardtufte.github.io/tufte-css/)), tuned for engineering notes:
 - **Paper and type:** the Lato sans-serif typeface, bold section headings, and almost no colour.
-- **Dark by default:** a sun/moon button in the top-right corner switches to Tufte's off-white paper and back. The browser remembers the choice, and diagrams, code, sketches and plots all follow it.
+- **Light by default:** Tufte's off-white paper; a sun/moon button in the top-right corner switches to dark and back. The browser remembers the choice, and diagrams, code, sketches and plots all follow it.
 - **Margin:** sidenotes sit in the right margin beside the lines they explain.
 - **Engineering touches:**
   - Sections are numbered (1, 1.1, …).

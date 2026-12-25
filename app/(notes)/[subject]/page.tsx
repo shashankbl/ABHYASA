@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { PageFrame } from "@/components/page-frame";
+import { PresentButtons } from "@/components/present-buttons";
 import { SectionLinks } from "@/components/section-links";
 import { SideMenu } from "@/components/side-menu";
 import { cacheLife } from "next/cache";
@@ -31,7 +32,7 @@ async function ChapterIntroText({ subject, chapter }: { subject: string; chapter
   const intro = readChapterIntro(subject, chapter);
   if (!intro) return null;
   return (
-    <div className="chapter-intro with-margin">
+    <div className="chapter-intro with-margin" data-edit-path={editingEnabled() ? intro.repoPath : undefined}>
       <div className="prose">{await renderMarkdown(intro.body, intro.format)}</div>
     </div>
   );
@@ -77,9 +78,14 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
       menu={<SideMenu subject={subject.slug} />}
     >
       {/* No right-hand margin here: the table of contents takes the full width. */}
-      <section className="subject-contents">
+      <section className="subject-contents" data-slides>
         <h1 className="page-title">{subject.title}</h1>
         {subject.description && <p className="page-lede">{subject.description}</p>}
+        {chapters.length > 0 && (
+          <p className="present-row">
+            <PresentButtons />
+          </p>
+        )}
 
         {chapters.length === 0 && <p className="empty">No notes in this subject yet.</p>}
 
