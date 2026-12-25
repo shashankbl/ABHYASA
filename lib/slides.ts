@@ -3,8 +3,9 @@
  * The element marked `data-slides` inside `host` (a `.margin-host`) is what's
  * shown. Three modes:
  *
- * - "page": the default view. Slides in place, inside the page, between the
- *   site's header and footer, with a bar of controls under them.
+ * - "page": the default view. Every slide in its own frame, one after another
+ *   down the page; each frame fills the window between the site's header and
+ *   footer, so scrolling goes slide by slide.
  * - "window": the slides cover the browser window.
  * - "full": the slides fill the screen.
  *
@@ -18,7 +19,8 @@
  *
  * The note isn't rebuilt: its own blocks (the title header, then each
  * paragraph, figure, table, heading, notebook cell) are grouped into slides,
- * and all but the current slide's blocks are hidden. Diagrams and sketches are
+ * and placed in frames (on the page) or shown one at a time (presenting, with
+ * the other slides' blocks hidden). Diagrams and sketches are
  * the same live elements as on the page, so they stay interactive, and
  * numbering (sections, sidenotes, equations, figures) matches the page.
  *
@@ -122,11 +124,139 @@ export function startPresentation(
   const base: Mode = mode;
   let now: Mode = mode;
 
-  // The height a slide may take, in the same (zoomed, on-screen) pixels as
-  // getBoundingClientRect.
+  /* The stack (page mode): every slide in its own frame, one after another */
+
+  // Frames are drawn behind the text (`back`), their footers in front
+  // (`front`); spacers push each slide's first block down to its frame.
+  // Nothing is moved: the note's blocks stay where React put them.
+  const GAP = 16; // between frames, and above the first
+  const PAD_TOP = 24;
+  const PAD_BOTTOM = 8;
+  const FOOT = 34; // a frame's footer: copyright, actions, number
+  const back = doc.createElement("div");
+  back.className = "slide-frames";
+  back.setAttribute("aria-hidden", "true");
+  const front = doc.createElement("div");
+  front.className = "slide-frames front";
+  let frames: { top: number; el: HTMLElement }[] = [];
+  let spacers: HTMLElement[] = [];
+  let laidHeight = 0;
+
+  // A frame fills the window between the site's sticky header and footer.
+  const frameHeight = () => {
+    const chrome = doc.querySelector(".address-bar");
+    const sticky = chrome && win.getComputedStyle(chrome).position === "sticky";
+    const top = sticky ? Math.max(0, chrome.getBoundingClientRect().bottom) : 0;
+    const footer = doc.querySelector(".site-footer");
+    const below = footer ? footer.getBoundingClientRect().height : 0;
+    return Math.max(320, win.innerHeight - top - below - 2 * GAP);
+  };
+  const scrollTop = () => {
+    const chrome = doc.querySelector(".address-bar");
+    const sticky = chrome && win.getComputedStyle(chrome).position === "sticky";
+    return sticky ? Math.max(0, chrome.getBoundingClientRect().bottom) : 0;
+  };
+
+  const clearStack = () => {
+    for (const spacer of spacers) spacer.remove();
+    spacers = [];
+    frames = [];
+    back.replaceChildren();
+    front.replaceChildren();
+    back.remove();
+    front.remove();
+  };
+
+  const layoutStack = () => {
+    clearStack();
+    render(new Set(slides.flatMap((slide) => slide.units)));
+    host.prepend(back);
+    host.append(front);
+    const height = frameHeight();
+    const y = (el: Element) => el.getBoundingClientRect().top - host.getBoundingClientRect().top;
+    slides.forEach((slide, i) => {
+      const first = slide.units[0];
+      if (i > 0) {
+        // Push this slide's first block below the previous frame.
+        const want = frames[i - 1].top + height + GAP + PAD_TOP;
+        const short = want - y(first);
+        if (short > 0.5) {
+          const spacer = doc.createElement("div");
+          spacer.className = "slide-gap";
+          spacer.setAttribute("aria-hidden", "true");
+          spacer.style.height = `${short}px`;
+          first.before(spacer);
+          spacers.push(spacer);
+          // Margins no longer collapse across the spacer: correct once.
+          const off = want - y(first);
+          if (Math.abs(off) > 0.5) spacer.style.height = `${Math.max(0, short + off)}px`;
+        }
+      }
+      const top = y(first) - PAD_TOP;
+      const frame = doc.createElement("div");
+      frame.className = "slide-frame";
+      frame.style.top = `${top}px`;
+      frame.style.height = `${height}px`;
+      back.append(frame);
+      const foot = doc.createElement("div");
+      foot.className = "slide-foot";
+      foot.style.top = `${top + height - FOOT}px`;
+      foot.style.height = `${FOOT}px`;
+      const edit = editHrefs[slide.part];
+      foot.innerHTML =
+        `<span class="slide-copyright">© ${owner.replace(/</g, "&lt;")}</span>` +
+        `<span class="slide-end">` +
+        button("window", "Present from this slide", "Present from this slide", ICONS.window) +
+        (doc.fullscreenEnabled ? button("full", "Full screen from this slide", "Full screen from this slide", ICONS.expand) : "") +
+        (edit ? `<a class="slide-edit edit-only" href="${edit}">✎ Edit slide</a>` : "") +
+        `<span class="slide-number">${i + 1}</span></span>`;
+      foot.dataset.slide = String(i);
+      front.append(foot);
+      frames.push({ top, el: frame });
+    });
+    // Room under the last frame.
+    const last = frames[frames.length - 1];
+    const end = doc.createElement("div");
+    end.className = "slide-gap";
+    end.setAttribute("aria-hidden", "true");
+    const rootBottom = root.getBoundingClientRect().bottom - host.getBoundingClientRect().top;
+    end.style.height = `${Math.max(0, last.top + height + GAP - rootBottom)}px`;
+    root.after(end);
+    spacers.push(end);
+    laidHeight = root.getBoundingClientRect().height;
+  };
+
+  // A slide in the stack that has grown past its frame, or the stack out of line.
+  const stackOff = () =>
+    Math.abs(root.getBoundingClientRect().height - laidHeight) > 1 ||
+    slides.some((slide, i) => {
+      const lastUnit = slide.units[slide.units.length - 1];
+      const bottom = lastUnit.getBoundingClientRect().bottom - host.getBoundingClientRect().top;
+      return frames[i] && bottom > frames[i].top + frameHeight() - FOOT - PAD_BOTTOM + 1;
+    });
+
+  // The slide nearest the top of the window, in the stack.
+  const currentInStack = () => {
+    const line = scrollTop() + frameHeight() / 3 - host.getBoundingClientRect().top;
+    let at = 0;
+    frames.forEach((frame, i) => {
+      if (frame.top <= line) at = i;
+    });
+    return at;
+  };
+  const scrollToSlide = (i: number, smooth = true) => {
+    index = Math.max(0, Math.min(slides.length - 1, i));
+    const frame = frames[index];
+    if (!frame) return;
+    const top = host.getBoundingClientRect().top + win.scrollY + frame.top - scrollTop() - GAP;
+    win.scrollTo({ top, behavior: smooth ? "smooth" : "auto" });
+  };
+
+  // The height a slide's blocks may take, in the same (zoomed, on-screen)
+  // pixels as getBoundingClientRect.
   const available = () => {
+    if (now === "page") return frameHeight() - PAD_TOP - PAD_BOTTOM - FOOT;
     const box = host.getBoundingClientRect();
-    if (now === "page") return box.bottom - bar.getBoundingClientRect().height - 20 - root.getBoundingClientRect().top;
     const style = win.getComputedStyle(host);
     const zoom = parseFloat(host.style.getPropertyValue("zoom")) || 1;
     return box.height - (parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)) * zoom;
@@ -137,10 +267,12 @@ export function startPresentation(
   // When the slides were last cut: a re-cut that something else asks for
   // (a slide that grew) waits a moment, so cutting can never loop.
   let cutAt = 0;
-  const regrown = () => !paginating && !stopped && Date.now() - cutAt > 400 && tall() > available() + 1;
+  const regrown = () =>
+    !paginating && !stopped && Date.now() - cutAt > 400 && (now === "page" ? stackOff() : tall() > available() + 1);
   const paginate = () => {
     paginating = true;
     const anchor = slides[index]?.units[0];
+    clearStack();
     for (const unit of units) unit.style.removeProperty("zoom");
     render(new Set());
     const room = available();
@@ -177,7 +309,13 @@ export function startPresentation(
     slides = next;
     const at = anchor ? slides.findIndex((slide) => slide.units.includes(anchor)) : -1;
     index = Math.max(0, at);
-    show(index, false);
+    if (now === "page") {
+      layoutStack();
+      // Keep the reader's place (but don't move a page that's just opened).
+      if (index > 0 || win.scrollY > 0) scrollToSlide(index, false);
+    } else {
+      show(index, false);
+    }
     paginating = false;
     cutAt = Date.now();
   };
@@ -225,7 +363,9 @@ export function startPresentation(
 
   /* Showing a slide ------------------------------------------------------- */
 
+  // One slide at a time (presenting); in the stack, scroll to it instead.
   function show(i: number, scroll = true) {
+    if (now === "page") return scrollToSlide(i, scroll);
     index = Math.max(0, Math.min(slides.length - 1, i));
     render(new Set(slides[index].units));
     count.textContent = `${index + 1} / ${slides.length}`;
@@ -234,19 +374,9 @@ export function startPresentation(
     editLink.hidden = !edit;
     if (edit) editLink.href = edit;
     progress.style.width = `${((index + 1) / slides.length) * 100}%`;
-    if (now === "page" && scroll && host.getBoundingClientRect().top < 0) host.scrollIntoView({ block: "start" });
     // Something grew since the slides were cut (a diagram drawn, an image loaded): cut again.
     if (regrown()) paginate();
   }
-
-  // Page mode: the slide and its bar fill the window between the site's header and footer.
-  const sizePage = () => {
-    if (now !== "page") return host.style.removeProperty("height");
-    const top = host.getBoundingClientRect().top + win.scrollY;
-    const footer = doc.querySelector(".site-footer");
-    const below = footer ? footer.getBoundingClientRect().height : 0;
-    host.style.height = `${Math.max(320, win.innerHeight - top - below - 16)}px`;
-  };
 
   // Larger type on large screens when presenting: lay the slide out as on a
   // window about 1150 by 650 pixels, then scale it to fill the screen.
@@ -262,14 +392,27 @@ export function startPresentation(
     resizeTimer = setTimeout(() => {
       if (stopped) return;
       zoomHost();
-      sizePage();
       paginate();
     }, 120);
   };
-  // The shown slide changing size (fonts, a diagram, an image) may need new cuts.
+  // The note changing size (fonts, a diagram drawn, an image loaded) may need
+  // new cuts: checked once things have been quiet for a moment.
+  let checkTimer: ReturnType<typeof setTimeout> | undefined;
   const watcher = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
-    if (regrown()) paginate();
+    clearTimeout(checkTimer);
+    checkTimer = setTimeout(() => {
+      if (!stopped && !paginating && (now === "page" ? stackOff() : tall() > available() + 1)) paginate();
+    }, 450);
   });
+  // In the stack, the slide being read follows the scroll.
+  let scrollFrame = 0;
+  const onScroll = () => {
+    if (now !== "page" || scrollFrame) return;
+    scrollFrame = win.requestAnimationFrame(() => {
+      scrollFrame = 0;
+      if (!paginating && frames.length > 0) index = currentInStack();
+    });
+  };
 
   const paintFullButton = () => {
     if (!fullButton) return;
@@ -286,24 +429,27 @@ export function startPresentation(
 
   const html = doc.documentElement;
   const overflow = html.style.overflow;
+  const snap = html.style.scrollSnapType;
 
   function setMode(next: Mode) {
     const was = now;
+    // Leaving the stack: present from the slide being read.
+    if (was === "page" && frames.length > 0) index = currentInStack();
     now = next;
     const presenting = next !== "page";
     host.classList.add("slides");
     host.classList.toggle("presenting", presenting);
     host.classList.toggle("slides-page", !presenting);
     html.style.overflow = presenting ? "hidden" : overflow;
+    // In the stack, scrolling settles on a slide's frame.
+    html.style.scrollSnapType = presenting ? snap : "y proximity";
     zoomHost();
-    sizePage();
     if (next === "full" && doc.fullscreenElement !== host && doc.fullscreenEnabled) {
       void host.requestFullscreen().catch(() => setMode("window"));
     } else if (next !== "full" && doc.fullscreenElement === host) {
       void doc.exitFullscreen().catch(() => {});
     }
     paginate();
-    if (was !== "page" && next === "page") host.scrollIntoView({ block: "start" });
     host.dispatchEvent(new CustomEvent("abhyasa-slides", { detail: next }));
   }
 
@@ -319,9 +465,9 @@ export function startPresentation(
     if (target?.closest("input, textarea, select, [contenteditable]")) return;
     const key = event.key;
     if (now === "page") {
-      // On the page only the arrow keys turn slides.
-      if (key === "ArrowRight") show(index + 1);
-      else if (key === "ArrowLeft") show(index - 1);
+      // In the stack the page scrolls as usual; the arrow keys go slide by slide.
+      if (key === "ArrowRight") show(currentInStack() + 1);
+      else if (key === "ArrowLeft") show(currentInStack() - 1);
       else return;
     } else if (key === "ArrowRight" || key === "PageDown" || key === " " || key === "n") show(index + 1);
     else if (key === "ArrowLeft" || key === "PageUp" || key === "Backspace" || key === "p") show(index - 1);
@@ -336,8 +482,12 @@ export function startPresentation(
   const onClick = (event: MouseEvent) => {
     if (!host.isConnected) return stop();
     const target = event.target as HTMLElement;
-    const act = host.contains(target) ? target.closest<HTMLElement>(".slide-bar [data-act]")?.dataset.act : undefined;
+    const control = host.contains(target) ? target.closest<HTMLElement>(".slide-bar [data-act], .slide-foot [data-act]") : null;
+    const act = control?.dataset.act;
     if (act) {
+      // A frame's own buttons present from that frame's slide.
+      const foot = control.closest<HTMLElement>(".slide-foot");
+      if (foot) index = Number(foot.dataset.slide);
       if (act === "prev") show(index - 1);
       else if (act === "next") show(index + 1);
       else if (act === "window") setMode("window");
@@ -350,11 +500,11 @@ export function startPresentation(
     const url = new URL(link.href, win.location.href);
     const samePage = url.origin === win.location.origin && url.pathname === win.location.pathname;
     const destination = samePage && url.hash ? targetOf(url.hash) : null;
-    if (destination) {
-      // A citation, footnote, heading or chapter link (here or in the menu): go to its slide.
+    if (destination && now !== "page") {
+      // A citation, footnote, heading or chapter link: go to its slide. (In the
+      // stack every slide is on the page, so the browser just scrolls there.)
       event.preventDefault();
       show(slideOf(destination), false);
-      if (now === "page") win.history.replaceState(win.history.state, "", url.hash);
     } else if (now !== "page" && host.contains(link) && !link.hasAttribute("download") && link.target !== "_blank") {
       // Leaving the page from a presentation: put the page back first.
       leave();
@@ -370,7 +520,7 @@ export function startPresentation(
         : null;
   };
   const onTouchEnd = (event: TouchEvent) => {
-    if (!touch) return;
+    if (!touch || now === "page") return;
     const t = event.changedTouches[0];
     const dx = t.clientX - touch.x;
     const dy = t.clientY - touch.y;
@@ -393,15 +543,18 @@ export function startPresentation(
     doc.removeEventListener("fullscreenchange", syncFullscreen);
     win.removeEventListener("resize", onResize);
     clearTimeout(resizeTimer);
+    clearTimeout(checkTimer);
+    win.removeEventListener("scroll", onScroll);
     watcher?.disconnect();
+    clearStack();
     bar.remove();
     host.classList.remove("slides", "presenting", "slides-page");
     host.style.removeProperty("zoom");
-    host.style.removeProperty("height");
     host.removeAttribute("aria-roledescription");
     for (const el of [...units, ...containers]) el.classList.remove("slide-off");
     for (const unit of units) unit.style.removeProperty("zoom");
     html.style.overflow = overflow;
+    html.style.scrollSnapType = snap;
   }
 
   const controller: Controller = { setMode, stop };
@@ -414,12 +567,13 @@ export function startPresentation(
   host.addEventListener("touchend", onTouchEnd);
   doc.addEventListener("fullscreenchange", syncFullscreen);
   win.addEventListener("resize", onResize);
+  win.addEventListener("scroll", onScroll, { passive: true });
   paintFullButton();
   setMode(mode);
   if (mode === "page") {
     // Open at the part a link points to (…#chapter, …#heading).
     const target = targetOf(win.location.hash);
-    if (target) show(Math.max(0, slideOf(target)), false);
+    if (target) target.scrollIntoView({ block: "start" });
   }
   watcher?.observe(root);
   // Text set in the web fonts is a different size: cut again once they're in.

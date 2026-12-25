@@ -255,6 +255,7 @@ function contentsNav(headings: Heading[]): string {
 const PAGE_STYLES = `
 * { box-sizing: border-box; }
 a { color: inherit; }
+html { scroll-padding-top: 16px; }
 body { margin: 0; background: var(--paper); color: var(--ink); font-family: var(--font-text); }
 .masthead { display: flex; align-items: center; justify-content: space-between; gap: 1rem;
   padding-bottom: .6rem; margin-bottom: 2.5rem; border-bottom: 1px solid var(--rule);
