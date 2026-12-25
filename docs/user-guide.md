@@ -47,7 +47,7 @@ Every document opens as slides too. **Notebooks are not slides:** they read as n
 - Citation and footnote links go to the slide that holds them.
 - Downloaded HTML files show their slides the same way.
 - Slides are set in **Google Sans**; code and notebook cells stay in a monospace font, and math in its own.
-- **Covers** have a faint background of field lines, like a force field around a few charges.
+- **Covers** have a faint flow-field background: smooth streamlines, like wind or a current made visible.
 - **Look:** slides are blue: cool blue-white paper, deep blue headings and accents, and a hairline edge round every slide (in light and dark). Sketches and diagrams use the same colours.
 
 ### Downloads
