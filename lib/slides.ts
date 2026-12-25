@@ -163,12 +163,12 @@ export function startPresentation(
   let spacers: HTMLElement[] = [];
   let laidHeight = 0;
 
-  // Small screens don't reflow the slides: they are laid out at a fixed size,
-  // SMALL_W by SMALL_H, and scaled down whole, like a slide on a phone.
-  const SMALL_SCREEN = 960;
-  const SMALL_W = 800;
-  const SMALL_H = 500;
-  const small = () => win.innerWidth < SMALL_SCREEN;
+  // Every slide is 16:9 widescreen at one fixed size, SLIDE_W by SLIDE_H in
+  // the host's own pixels, and the host is scaled (CSS zoom) so a slide fits
+  // the space: the same slides, cut the same way, on every screen. Like a
+  // projector: the picture keeps its shape and only gets bigger or smaller.
+  const SLIDE_W = 1024;
+  const SLIDE_H = (SLIDE_W * 9) / 16;
   // The host's zoom in the stack: frame sizes and positions are in its own
   // (unzoomed) pixels, getBoundingClientRect in on-screen ones.
   const pz = () => parseFloat(host.style.getPropertyValue("zoom")) || 1;
@@ -178,14 +178,16 @@ export function startPresentation(
   let frozenHeight: number | undefined;
   const frameHeight = () => {
     // Presenting keeps the page's frames exactly, whatever the window does.
-    if (frozenHeight !== undefined) return frozenHeight;
-    if (small()) return SMALL_H;
+    return frozenHeight ?? SLIDE_H;
+  };
+  // The on-screen room for a frame: the window between the site's sticky header and footer.
+  const roomOnScreen = () => {
     const chrome = doc.querySelector(".address-bar");
     const sticky = chrome && win.getComputedStyle(chrome).position === "sticky";
     const top = sticky ? Math.max(0, chrome.getBoundingClientRect().bottom) : 0;
     const footer = doc.querySelector(".site-footer");
     const below = footer ? footer.getBoundingClientRect().height : 0;
-    return Math.max(320, (win.innerHeight - top - below) / pz() - 2 * GAP);
+    return Math.max(200, win.innerHeight - top - below - 2 * GAP);
   };
   const scrollTop = () => {
     const chrome = doc.querySelector(".address-bar");
@@ -447,12 +449,11 @@ export function startPresentation(
   };
   const freeze = () => {
     frozenHeight = frameHeight();
-    host.style.width = win.getComputedStyle(host).width;
     doc.body.append(backdrop);
   };
   const unfreeze = () => {
     frozenHeight = undefined;
-    for (const property of ["width", "transform", "transform-origin", "clip-path"]) host.style.removeProperty(property);
+    for (const property of ["transform", "transform-origin", "clip-path"]) host.style.removeProperty(property);
     backdrop.remove();
   };
 
@@ -465,15 +466,16 @@ export function startPresentation(
     if (regrown()) paginate();
   }
 
-  // Small screens: lay the slides out at SMALL_W by SMALL_H and scale them
-  // down to fit. (Presenting keeps the page's scale.)
+  // The host is SLIDE_W wide in its own pixels, scaled to fit both the
+  // column's width and the window's height. (Presenting keeps the page's scale.)
   const zoomHost = () => {
     if (now !== "page") return;
     host.style.removeProperty("zoom");
-    if (!small()) return;
-    // The host's own width becomes SMALL_W.
-    const width = host.getBoundingClientRect().width;
-    host.style.setProperty("zoom", String(Math.floor((width / (SMALL_W + 2 * 24)) * 1000) / 1000));
+    host.style.removeProperty("width");
+    const column = host.getBoundingClientRect().width;
+    const zoom = Math.min(column / SLIDE_W, roomOnScreen() / SLIDE_H);
+    host.style.width = `${SLIDE_W}px`;
+    host.style.setProperty("zoom", String(Math.floor(zoom * 1000) / 1000));
   };
 
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -664,6 +666,7 @@ export function startPresentation(
     clearStack();
     host.classList.remove("slides", "presenting", "slides-page");
     host.style.removeProperty("zoom");
+    host.style.removeProperty("width");
     host.removeAttribute("aria-roledescription");
     clearTitles();
     for (const el of [...units, ...containers]) el.classList.remove("slide-off");
