@@ -3,7 +3,7 @@ import { cacheLife } from "next/cache";
 import { NotebookView } from "@/components/notebook-view";
 import { PresentButtons } from "@/components/present-buttons";
 import { SectionLinks } from "@/components/section-links";
-import { getNote, type NoteSummary, type Section } from "@/lib/content";
+import { editHrefs, getNote, type NoteSummary, type Section } from "@/lib/content";
 import { editingEnabled } from "@/lib/editor";
 import { renderMarkdown } from "@/lib/mdx";
 import { noteHeadings } from "@/lib/toc";
@@ -47,7 +47,8 @@ export function Marginalia({ note, section, present = true }: { note: NoteSummar
       </p>
       {note.kind === "doc" && editingEnabled() && (
         <p className="edit-only">
-          <Link className="download" href={`/edit?path=${encodeURIComponent(note.repoPath)}`}>
+          {/* A .slides folder opens at its first slide file. */}
+          <Link className="download" href={editHrefs(note)[0]?.replace(/&slide=\d+$/, "") ?? `/edit?path=${encodeURIComponent(note.repoPath)}`}>
             Edit
           </Link>
         </p>

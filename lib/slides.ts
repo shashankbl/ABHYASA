@@ -97,13 +97,21 @@ export function startPresentation(
   if (parts.length === 0) return null;
 
   // In edit mode each slide links to the editor on its part of the file: the
-  // nearest `data-edit-path` box (a note's article, a chapter's introduction),
-  // and which of that file's parts it is.
+  // nearest `data-edit-path` box (a chapter's introduction) or
+  // `data-edit-targets` box (a note's article: the editor's address for each
+  // of its parts, one file per slide for a `.slides` folder), and which of
+  // that box's parts it is.
   const editHrefs = parts.map((part, i) => {
-    const holder = part.map((unit) => unit.closest<HTMLElement>("[data-edit-path]")).find((el) => el && root.contains(el));
-    if (!holder?.dataset.editPath) return null;
+    const holder = part
+      .map((unit) => unit.closest<HTMLElement>("[data-edit-path], [data-edit-targets]"))
+      .find((el) => el && root.contains(el));
+    if (!holder) return null;
     const n = parts.slice(0, i).filter((earlier) => earlier.some((unit) => holder.contains(unit))).length;
-    return `/edit?path=${encodeURIComponent(holder.dataset.editPath)}&slide=${n}`;
+    if (holder.dataset.editTargets) {
+      const targets = JSON.parse(holder.dataset.editTargets) as string[];
+      return targets[Math.min(n, targets.length - 1)] ?? null;
+    }
+    return holder.dataset.editPath ? `/edit?path=${encodeURIComponent(holder.dataset.editPath)}&slide=${n}` : null;
   });
 
   /* Slides: parts cut to the space ------------------------------------------ */

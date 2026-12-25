@@ -7,6 +7,7 @@ import { SideMenu } from "@/components/side-menu";
 import {
   chapterHref,
   chapterPaths,
+  editHrefs,
   getChapter,
   getNote,
   getSection,
@@ -65,7 +66,7 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
       <article
         className="with-margin note"
         data-slides
-        data-edit-path={note.kind === "doc" && editingEnabled() ? note.repoPath : undefined}
+        data-edit-targets={note.kind === "doc" && editingEnabled() ? JSON.stringify(editHrefs(note)) : undefined}
       >
         <header className="note-header">
           <Marginalia note={note} section={section} />

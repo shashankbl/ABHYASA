@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import type { Notebook } from "./notebook";
+import { sourceSlides } from "./slide-source";
 import { DEFAULT_AUTHOR } from "./site";
 
 /**
@@ -38,6 +39,16 @@ const EXTENSIONS: Record<string, NoteKind> = {
   ".md": "doc",
   ".ipynb": "notebook",
 };
+
+/**
+ * A document split into one file per slide: the folder `<section>.slides/`
+ * holds `.mdx`/`.md` files, read in name order (`00-title.mdx`,
+ * `01-the-idea.mdx`, …) and joined into one document, so it renders, numbers
+ * and downloads exactly like a single file. The first file has the
+ * frontmatter. Like loose-leaf pages in a binder: one page to take out and
+ * edit, one book to read.
+ */
+export const SLIDES_SUFFIX = ".slides";
 
 export type NoteKind = "doc" | "notebook";
 
@@ -136,7 +147,7 @@ function walk(dir: string): string[] {
     // Skips hidden entries (such as Jupyter's .ipynb_checkpoints) and _drafts.
     if (isHidden(entry.name)) continue;
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) files.push(...walk(full));
+    if (entry.isDirectory()) files.push(...(entry.name.endsWith(SLIDES_SUFFIX) ? [full] : walk(full)));
     else if (path.extname(entry.name) in EXTENSIONS) files.push(full);
   }
   return files.sort();
@@ -293,6 +304,9 @@ export function subjectRepoPath(slug: string): string {
  */
 export function hrefForRepoPath(repoPath: string): string {
   let parts = repoPath.replace(/^content\//, "").replace(/\.(mdx|md)$/, "").split("/");
+  // A slide file (…/section.slides/02-name.mdx) is read on its section's page.
+  const folder = parts.findIndex((part) => part.endsWith(SLIDES_SUFFIX));
+  if (folder >= 0) parts = [...parts.slice(0, folder), parts[folder].slice(0, -SLIDES_SUFFIX.length)];
   if (layout().groups.has(parts[0])) parts = parts.slice(1);
   if (parts[parts.length - 1] === CHAPTER_INTRO && parts.length === 3) return urlPath([parts[0], parts[1]]);
   return urlPath(parts);
@@ -434,11 +448,61 @@ export function joinSource(source: string | string[] | undefined): string {
   return Array.isArray(source) ? source.join("") : (source ?? "");
 }
 
+/** The slide files of a `<section>.slides/` folder, in order. */
+function slideFileNames(dir: string): string[] {
+  return fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && !isHidden(entry.name) && /\.(mdx|md)$/.test(entry.name))
+    .map((entry) => entry.name)
+    .sort();
+}
+
+/** A slide that doesn't open with a heading or a rule gets a rule, so each file starts a slide. */
+function opensSlide(text: string): boolean {
+  return /^(?:#{2,3}\s|(?:-{3,}|\*{3,}|_{3,})[ \t]*(?:\r?\n|$))/.test(text);
+}
+
+/** A slides folder's files joined into one source: the first whole, the rest without frontmatter. */
+function joinSlides(dir: string): { raw: string; format: "mdx" | "md"; files: { name: string; text: string }[] } {
+  const files = slideFileNames(dir).map((name, i) => {
+    const source = fs.readFileSync(path.join(dir, name), "utf8");
+    const text = i === 0 ? source : splitFrontmatter(source).body.replace(/^\s+/, "");
+    return { name, text: i === 0 || opensSlide(text) ? text : `---\n\n${text}` };
+  });
+  const raw = files.map((f) => f.text.replace(/\s+$/, "")).join("\n\n") + "\n";
+  return { raw, format: files.some((f) => f.name.endsWith(".mdx")) ? "mdx" : "md", files };
+}
+
+/**
+ * Where each of a document's slides is edited (in order, matching the parts
+ * lib/slides.ts cuts): `{ path, slide }` for a part of a single file, or just
+ * `{ path }` for a slide file in a `.slides` folder that is one slide.
+ */
+export function editTargets(note: Pick<NoteSummary, "subject" | "file" | "repoPath">): { path: string; slide?: number }[] {
+  const full = path.join(subjectRoot(note.subject), note.file);
+  if (!note.file.endsWith(SLIDES_SUFFIX)) {
+    const raw = fs.readFileSync(full, "utf8");
+    return sourceSlides(raw, true).map((_, slide) => ({ path: note.repoPath, slide }));
+  }
+  return joinSlides(full).files.flatMap(({ name, text }, i) => {
+    const count = sourceSlides(text, i === 0).length;
+    const file = `${note.repoPath}/${name}`;
+    return count <= 1 ? [{ path: file }] : Array.from({ length: count }, (_, slide) => ({ path: file, slide }));
+  });
+}
+
+/** The editor's address for each slide of a document (see editTargets). */
+export function editHrefs(note: Pick<NoteSummary, "subject" | "file" | "repoPath">): string[] {
+  return editTargets(note).map(
+    ({ path: file, slide }) => `/edit?path=${encodeURIComponent(file)}${slide === undefined ? "" : `&slide=${slide}`}`,
+  );
+}
+
 function readNote(subject: string, file: string): Note {
   const relative = path.relative(subjectRoot(subject), file);
-  const extension = path.extname(relative);
+  const extension = relative.endsWith(SLIDES_SUFFIX) ? SLIDES_SUFFIX : path.extname(relative);
   const parts = relative.slice(0, -extension.length).split(path.sep);
-  const kind = EXTENSIONS[extension];
+  const kind = extension === SLIDES_SUFFIX ? "doc" : EXTENSIONS[extension];
   // `section.extra.ipynb` is one more notebook of `section`.
   let name = parts[parts.length - 1];
   let variant: string | undefined;
@@ -467,7 +531,8 @@ function readNote(subject: string, file: string): Note {
     topic: slug.slice(0, -1),
   };
   const fallbackTitle = humanize(variant ?? name);
-  const raw = fs.readFileSync(file, "utf8");
+  const slides = extension === SLIDES_SUFFIX ? joinSlides(file) : undefined;
+  const raw = slides ? slides.raw : fs.readFileSync(file, "utf8");
 
   if (kind === "notebook") {
     const notebook = JSON.parse(raw) as Notebook;
@@ -496,7 +561,7 @@ function readNote(subject: string, file: string): Note {
   return {
     ...base,
     kind: "doc",
-    format: extension === ".md" ? "md" : "mdx",
+    format: slides ? slides.format : extension === ".md" ? "md" : "mdx",
     title,
     author: asAuthor(data.author),
     description: typeof data.description === "string" ? data.description : undefined,

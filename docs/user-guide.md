@@ -95,6 +95,8 @@ flowchart LR
 
 ### Writing notes
 
+**One file per slide.** A section's document can be a folder of slide files instead of one long file, like loose-leaf pages in a binder: `gradient-descent.slides/` holds `00-title.mdx` (the frontmatter: title, abstract, date, tags), then `01-the-idea.mdx`, `02-the-update-rule.mdx`, … each starting with its `## Heading`. The files are read in name order and joined, so the note reads, numbers and downloads exactly as one document. In edit mode, **✎ Edit slide** opens that slide's own file. To add a slide, add a file (its number sets its place); a file that doesn't start with a heading starts a new slide anyway. Keep a sidenote's definition (`[^name]: …`) in the slide that uses it, so the slide previews on its own. A single `.mdx` file still works too.
+
 Notes are Markdown with extras:
 
 | You write | You get |

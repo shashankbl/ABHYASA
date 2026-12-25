@@ -4,6 +4,7 @@ import { Marginalia, NoteBody } from "@/components/note-parts";
 import { PresentButtons } from "@/components/present-buttons";
 import {
   type Chapter,
+  editHrefs,
   CHAPTER_INTRO,
   subjectRepoPath,
   getNote,
@@ -116,7 +117,7 @@ export function ChapterDeck({ subject, chapter }: { subject: string; chapter: Ch
             key={section.href}
             id={sectionAnchor(section)}
             className="with-margin note deck-part"
-            data-edit-path={canEdit ? note.repoPath : undefined}
+            data-edit-targets={canEdit ? JSON.stringify(editHrefs(note)) : undefined}
           >
             <header className="note-header">
               <Marginalia note={note} section={section} present={false} />
