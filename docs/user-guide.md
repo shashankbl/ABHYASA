@@ -104,7 +104,7 @@ Notes are Markdown with extras:
 | You write | You get |
 | --- | --- |
 | `## Heading` | A sub-section, lettered a, b, c, … within its section (`###` under it: a.1, a.2), listed in the left menu |
-| `[^1]` and `[^1]: text` | A sidenote in the margin |
+| `[^1]` and `[^1]: text` | A sidenote in the margin; on a slide, its notes are listed from the top of the margin in order, and pointing at a number highlights its note (and the other way round) |
 | `$x^2$`, or `$$` on lines of its own | Math |
 | a ```` ```mermaid ```` block | A diagram |
 | a ```` ```p5 ```` block | An interactive sketch |

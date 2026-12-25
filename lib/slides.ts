@@ -194,7 +194,14 @@ export function startPresentation(
     return sticky ? Math.max(0, chrome.getBoundingClientRect().bottom) : 0;
   };
 
+  // Side notes and margin notes, put back beside their lines.
+  const marginNotes = () => Array.from(root.querySelectorAll<HTMLElement>(".sidenote, .marginnote"));
+  const unstackNotes = () => {
+    for (const note of marginNotes()) note.style.removeProperty("top");
+  };
+
   const clearStack = () => {
+    unstackNotes();
     for (const spacer of spacers) spacer.remove();
     spacers = [];
     frames = [];
@@ -282,7 +289,30 @@ export function startPresentation(
     end.style.height = `${Math.max(0, last.top + height + GAP - rootBottom)}px`;
     root.after(end);
     spacers.push(end);
+    stackNotes(y);
     laidHeight = root.getBoundingClientRect().height;
+  };
+
+  // A slide's side notes (and margin notes) are listed from the top of its
+  // margin, in the order they're referenced, rather than each beside its
+  // line: like a column of footnotes beside the slide. Each note keeps its
+  // place in the text; it's only drawn higher (relative top), so nothing
+  // reflows and the cut is unchanged. Folded notes (narrow screens) stay put.
+  const stackNotes = (y: (el: Element) => number) => {
+    const zoom = pz();
+    slides.forEach((slide, i) => {
+      const frame = frames[i];
+      if (!frame) return;
+      const notes = slide.units
+        .flatMap((unit) => (unit.matches(".sidenote, .marginnote") ? [unit] : Array.from(unit.querySelectorAll<HTMLElement>(".sidenote, .marginnote"))))
+        .filter((note) => win.getComputedStyle(note).float !== "none");
+      let cursor = frame.top + PAD_TOP;
+      for (const note of notes) {
+        const at = y(note) - (parseFloat(note.style.top) || 0);
+        note.style.top = `${cursor - at}px`;
+        cursor += note.getBoundingClientRect().height / zoom + 6;
+      }
+    });
   };
 
   // A slide in the stack that has grown past its frame, or the stack out of line.
