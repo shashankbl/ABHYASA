@@ -790,7 +790,7 @@ export function sectionNumber(subject: string, chapter: Chapter | undefined, sec
   return c ? `${c}.${n}` : String(n);
 }
 
-/** A slide's header line: notes · "<n>. chapter" · "<n.m> section", numbered as in the menu. */
+/** A slide's header line: notes | "<n>. chapter" | "<n.m> section", numbered as in the menu. */
 export function slideCrumbs(
   subject: string,
   chapter: Chapter | undefined,
@@ -805,7 +805,7 @@ export function slideCrumbs(
     const n = sectionNumber(subject, chapter, section.href);
     sectionPart = n ? `${n} ${section.title}` : section.title;
   }
-  return [info?.title, chapterPart, sectionPart].filter(Boolean).join(" · ");
+  return [info?.title, chapterPart, sectionPart].filter(Boolean).join(" | ");
 }
 
 /** Anchors in a chapter's deck for its cover and overview slides (the menu links to them). */

@@ -1,6 +1,6 @@
 import { cacheLife } from "next/cache";
 import Link from "next/link";
-import { Marginalia, NoteBody } from "@/components/note-parts";
+import { NoteBody } from "@/components/note-parts";
 import {
   type Chapter,
   editHrefs,
@@ -201,13 +201,14 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
             }
           >
             {/* No title slide in a deck: the overview leads straight into each
-                section's content. The header keeps only the section's icons,
-                date and download, in the margin of its first slide (and its
-                title, when text comes before the first heading). */}
-            <header className={opening ? "note-header deck-section-head" : "note-header deck-section-head bare"}>
-              <Marginalia note={note} section={section} />
-              {opening && <h1>{note.title}</h1>}
-            </header>
+                section's content, with no margin block (icons, date, tags,
+                download stay on the section's own page). Only when text comes
+                before the first heading does a header give that text its title. */}
+            {opening && (
+              <header className="note-header deck-section-head">
+                <h1>{note.title}</h1>
+              </header>
+            )}
             <NoteBody subject={subject} slug={section.slug} />
           </article>
         );

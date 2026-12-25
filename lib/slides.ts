@@ -72,9 +72,7 @@ export function startPresentation(
   collect(root);
 
   // Headings, and what readers don't see (edit-mode links, the Present buttons).
-  // A deck section's bare header (only its margin icons) is minor too: it shares the section's first slide.
-  const minor = (el: HTMLElement) =>
-    /^H[1-6]$/.test(el.tagName) || el.matches(".edit-only, .present-row, header.deck-section-head.bare");
+  const minor = (el: HTMLElement) => /^H[1-6]$/.test(el.tagName) || el.matches(".edit-only, .present-row");
   // Parts follow the source (lib/slide-source.ts cuts the file at the same places).
   const parts: HTMLElement[][] = [];
   let current: HTMLElement[] = [];
@@ -331,10 +329,7 @@ export function startPresentation(
   // note's title block) has one; any other gets "<the heading it continues>
   // (continued)", added in front of its first block while the slides are cut.
   const titles: HTMLElement[] = [];
-  const isTitle = (el: HTMLElement): boolean =>
-    el.matches("header.note-header:not(.bare), h1, h2, h3, h4, .slide-title-gen") ||
-    // A bare section header is followed by the slide's real title.
-    (el.matches("header.bare") && !!units[units.indexOf(el) + 1] && isTitle(units[units.indexOf(el) + 1]));
+  const isTitle = (el: HTMLElement) => el.matches("header.note-header, h1, h2, h3, h4, .slide-title-gen");
   const unseen = (el: HTMLElement) => el.matches(".edit-only, .present-row");
   const continuedTitle = (unit: HTMLElement, part: HTMLElement[]) => {
     const before = part.slice(0, part.indexOf(unit)).reverse();
