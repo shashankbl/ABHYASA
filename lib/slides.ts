@@ -131,7 +131,8 @@ export function startPresentation(
   };
 
   const base: Mode = mode;
-  let now: Mode = mode;
+  // Always laid out on the page first; presenting shows that layout's frames.
+  let now: Mode = "page";
 
   /* The stack (page mode): every slide in its own frame, one after another */
 
@@ -159,11 +160,14 @@ export function startPresentation(
   const small = () => win.innerWidth < SMALL_SCREEN;
   // The host's zoom in the stack: frame sizes and positions are in its own
   // (unzoomed) pixels, getBoundingClientRect in on-screen ones.
-  const pz = () => (now === "page" ? parseFloat(host.style.getPropertyValue("zoom")) || 1 : 1);
+  const pz = () => parseFloat(host.style.getPropertyValue("zoom")) || 1;
 
   // A frame fills the window between the site's sticky header and footer, in
   // the host's own pixels (a fixed height on small screens).
+  let frozenHeight: number | undefined;
   const frameHeight = () => {
+    // Presenting keeps the page's frames exactly, whatever the window does.
+    if (frozenHeight !== undefined) return frozenHeight;
     if (small()) return SMALL_H;
     const chrome = doc.querySelector(".address-bar");
     const sticky = chrome && win.getComputedStyle(chrome).position === "sticky";
@@ -280,11 +284,7 @@ export function startPresentation(
   // The height a slide's blocks may take, in the same (zoomed, on-screen)
   // pixels as getBoundingClientRect.
   const available = () => {
-    if (now === "page") return (frameHeight() - PAD_TOP - PAD_BOTTOM - FOOT) * pz();
-    const box = host.getBoundingClientRect();
-    const style = win.getComputedStyle(host);
-    const zoom = parseFloat(host.style.getPropertyValue("zoom")) || 1;
-    return box.height - (parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)) * zoom;
+    return (frameHeight() - PAD_TOP - PAD_BOTTOM - FOOT) * pz();
   };
   const tall = () => root.getBoundingClientRect().height;
 
@@ -293,7 +293,7 @@ export function startPresentation(
   // (a slide that grew) waits a moment, so cutting can never loop.
   let cutAt = 0;
   const regrown = () =>
-    !paginating && !stopped && Date.now() - cutAt > 400 && (now === "page" ? stackOff() : tall() > available() + 1);
+    !paginating && !stopped && Date.now() - cutAt > 400 && stackOff();
   // Every slide opens with a title. A slide that starts with a heading (or a
   // note's title block) has one; any other gets "<the heading it continues>
   // (continued)", added in front of its first block while the slides are cut.
@@ -372,12 +372,13 @@ export function startPresentation(
     slides = next;
     const at = anchor ? slides.findIndex((slide) => slide.units.includes(anchor)) : -1;
     index = Math.max(0, at);
+    // The page and the presentation share one layout: the stack of frames.
+    layoutStack();
     if (now === "page") {
-      layoutStack();
       // Keep the reader's place (but don't move a page that's just opened).
       if (index > 0 || win.scrollY > 0) scrollToSlide(index, false);
     } else {
-      show(index, false);
+      stage();
     }
     paginating = false;
     cutAt = Date.now();
@@ -404,59 +405,56 @@ export function startPresentation(
   const button = (act: string, label: string, title: string, svg: string) =>
     `<button type="button" data-act="${act}" aria-label="${label}" title="${title}">${svg}</button>`;
 
-  const bar = doc.createElement("div");
-  bar.className = "slide-bar";
-  bar.innerHTML =
-    `<div class="slide-progress" aria-hidden="true"></div>` +
-    `<p class="slide-copyright">© ${owner.replace(/</g, "&lt;")}</p>` +
-    `<div class="slide-controls" role="toolbar" aria-label="Slides">` +
-    button("prev", "Previous slide", "Previous (←)", ICONS.prev) +
-    `<span class="slide-count" aria-live="polite"></span>` +
-    button("next", "Next slide", "Next (→)", ICONS.next) +
-    button("window", "Present in the window", "Present in the window", ICONS.window) +
-    (doc.fullscreenEnabled ? `<button type="button" data-act="full"></button>` : "") +
-    button("close", "Back to the page", "Back to the page (Esc)", ICONS.close) +
-    `</div>` +
-    `<p class="slide-end"><a class="slide-edit edit-only" hidden>✎ Edit slide</a><span class="slide-number" aria-hidden="true"></span></p>`;
-  const progress = bar.querySelector<HTMLElement>(".slide-progress")!;
-  const count = bar.querySelector<HTMLElement>(".slide-count")!;
-  const number = bar.querySelector<HTMLElement>(".slide-number")!;
-  const fullButton = bar.querySelector<HTMLButtonElement>('[data-act="full"]');
-  const editLink = bar.querySelector<HTMLAnchorElement>(".slide-edit")!;
-
   /* Showing a slide ------------------------------------------------------- */
 
-  // One slide at a time (presenting); in the stack, scroll to it instead.
+  // Presenting shows one frame of the stack, exactly as it is on the page: the
+  // host keeps its width (so nothing reflows) and is pinned over a plain
+  // backdrop, moved so the frame sits in the middle of the window, and
+  // clipped to that frame. Like holding one slide of the strip up to the light.
+  const backdrop = doc.createElement("div");
+  backdrop.className = "slide-stage";
+  backdrop.setAttribute("aria-hidden", "true");
+  const stage = () => {
+    const frame = frames[index];
+    if (!frame) return;
+    const zoom = pz();
+    const height = frameHeight();
+    const width = host.getBoundingClientRect().width;
+    const x = (win.innerWidth - width) / 2 / zoom;
+    const y = (win.innerHeight - height * zoom) / 2 / zoom - frame.top;
+    const own = parseFloat(win.getComputedStyle(host).height) || 0;
+    host.style.transform = `translate(${x}px, ${y}px)`;
+    host.style.clipPath = `inset(${frame.top}px 0 ${Math.max(0, own - frame.top - height)}px 0)`;
+  };
+  const freeze = () => {
+    frozenHeight = frameHeight();
+    host.style.width = win.getComputedStyle(host).width;
+    doc.body.append(backdrop);
+  };
+  const unfreeze = () => {
+    frozenHeight = undefined;
+    for (const property of ["width", "transform", "clip-path"]) host.style.removeProperty(property);
+    backdrop.remove();
+  };
+
+  // On the page, scroll to a slide; presenting, show its frame.
   function show(i: number, scroll = true) {
     if (now === "page") return scrollToSlide(i, scroll);
     index = Math.max(0, Math.min(slides.length - 1, i));
-    render(new Set(slides[index].units));
-    count.textContent = `${index + 1} / ${slides.length}`;
-    number.textContent = String(index + 1);
-    const edit = editHrefs[slides[index].part];
-    editLink.hidden = !edit;
-    if (edit) editLink.href = edit.edit;
-    progress.style.width = `${((index + 1) / slides.length) * 100}%`;
+    stage();
     // Something grew since the slides were cut (a diagram drawn, an image loaded): cut again.
     if (regrown()) paginate();
   }
 
-  // Presenting: lay the slide out as on a window about 1150 by 650 pixels,
-  // then scale it to fill the screen (larger type on large screens). Small
-  // screens: lay it out at SMALL_W by SMALL_H and scale it down to fit.
+  // Small screens: lay the slides out at SMALL_W by SMALL_H and scale them
+  // down to fit. (Presenting keeps the page's scale.)
   const zoomHost = () => {
+    if (now !== "page") return;
     host.style.removeProperty("zoom");
-    if (now === "page") {
-      if (!small()) return;
-      // The host's own width becomes SMALL_W.
-      const width = host.getBoundingClientRect().width;
-      host.style.setProperty("zoom", String(Math.floor((width / (SMALL_W + 2 * 24)) * 1000) / 1000));
-      return;
-    }
-    const zoom = small()
-      ? Math.min(win.innerWidth / SMALL_W, win.innerHeight / (SMALL_H + 80))
-      : Math.min(2.4, Math.max(1, Math.min(win.innerWidth / 1150, win.innerHeight / 650)));
-    host.style.setProperty("zoom", String(Math.round(zoom * 100) / 100));
+    if (!small()) return;
+    // The host's own width becomes SMALL_W.
+    const width = host.getBoundingClientRect().width;
+    host.style.setProperty("zoom", String(Math.floor((width / (SMALL_W + 2 * 24)) * 1000) / 1000));
   };
 
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -464,6 +462,8 @@ export function startPresentation(
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       if (stopped) return;
+      // Presenting: the same frame, re-centred. On the page: cut again.
+      if (now !== "page") return stage();
       zoomHost();
       paginate();
     }, 120);
@@ -474,7 +474,7 @@ export function startPresentation(
   const watcher = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
     clearTimeout(checkTimer);
     checkTimer = setTimeout(() => {
-      if (!stopped && !paginating && (now === "page" ? stackOff() : tall() > available() + 1)) paginate();
+      if (!stopped && !paginating && stackOff()) paginate();
     }, 450);
   });
   // In the stack, the slide being read follows the scroll.
@@ -487,22 +487,17 @@ export function startPresentation(
     });
   };
 
-  const paintFullButton = () => {
-    if (!fullButton) return;
-    const on = doc.fullscreenElement === host;
-    fullButton.innerHTML = on ? ICONS.shrink : ICONS.expand;
-    fullButton.setAttribute("aria-label", on ? "Leave full screen" : "Full screen");
-    fullButton.title = on ? "Leave full screen (F)" : "Full screen (F)";
-  };
+  // Full screen is the whole page's (so the host keeps its width); the browser's
+  // own Esc leaves it, and the slides carry on in the window.
   const syncFullscreen = () => {
-    // The browser's own Esc leaves full screen: carry on in the window, or on the page.
-    if (doc.fullscreenElement !== host && now === "full") setMode(base === "full" ? "window" : base);
-    paintFullButton();
+    if (!doc.fullscreenElement && now === "full") setMode("window");
+    else if (now !== "page") stage();
   };
 
   const html = doc.documentElement;
   const overflow = html.style.overflow;
   const snap = html.style.scrollSnapType;
+  let started = false;
 
   function setMode(next: Mode) {
     const was = now;
@@ -510,19 +505,28 @@ export function startPresentation(
     if (was === "page" && frames.length > 0) index = currentInStack();
     now = next;
     const presenting = next !== "page";
-    host.classList.add("slides");
+    // Measure the page's frame and width before the host is pinned.
+    if (started && presenting && was === "page") freeze();
+    host.classList.add("slides", "slides-page");
     host.classList.toggle("presenting", presenting);
-    host.classList.toggle("slides-page", !presenting);
     html.style.overflow = presenting ? "hidden" : overflow;
     // In the stack, scrolling settles on a slide's frame.
     html.style.scrollSnapType = presenting ? snap : "y proximity";
-    zoomHost();
-    if (next === "full" && doc.fullscreenElement !== host && doc.fullscreenEnabled) {
-      void host.requestFullscreen().catch(() => setMode("window"));
-    } else if (next !== "full" && doc.fullscreenElement === host) {
+    if (next === "full" && !doc.fullscreenElement && doc.fullscreenEnabled) {
+      void html.requestFullscreen().catch(() => setMode("window"));
+    } else if (next !== "full" && doc.fullscreenElement) {
       void doc.exitFullscreen().catch(() => {});
     }
-    paginate();
+    if (!started) {
+      started = true;
+      zoomHost();
+      paginate();
+    } else if (presenting) {
+      stage();
+    } else if (was !== "page") {
+      unfreeze();
+      scrollToSlide(index, false);
+    }
     host.dispatchEvent(new CustomEvent("abhyasa-slides", { detail: next }));
   }
 
@@ -546,7 +550,7 @@ export function startPresentation(
     else if (key === "ArrowLeft" || key === "PageUp" || key === "Backspace" || key === "p") show(index - 1);
     else if (key === "Home") show(0);
     else if (key === "End") show(slides.length - 1);
-    else if (key === "f" && fullButton) setMode(now === "full" ? "window" : "full");
+    else if (key === "f" && doc.fullscreenEnabled) setMode(now === "full" ? "window" : "full");
     else if (key === "Escape" && !doc.fullscreenElement) leave();
     else return;
     event.preventDefault();
@@ -555,17 +559,17 @@ export function startPresentation(
   const onClick = (event: MouseEvent) => {
     if (!host.isConnected) return stop();
     const target = event.target as HTMLElement;
-    const control = host.contains(target) ? target.closest<HTMLElement>(".slide-bar [data-act], .slide-foot [data-act]") : null;
+    const control = host.contains(target) ? target.closest<HTMLElement>(".slide-foot [data-act]") : null;
     const act = control?.dataset.act;
     if (act) {
       // A frame's own buttons present from that frame's slide.
       const foot = control.closest<HTMLElement>(".slide-foot");
       if (foot) index = Number(foot.dataset.slide);
-      if (act === "prev") show(index - 1);
-      else if (act === "next") show(index + 1);
-      else if (act === "window") setMode("window");
-      else if (act === "full") setMode(now === "full" ? "window" : "full");
-      else if (act === "close") leave();
+      // On the page they present from this slide; presenting, the first goes back to the page.
+      if (act === "window") {
+        if (now === "page") setMode("window");
+        else leave();
+      } else if (act === "full") setMode(now === "full" ? "window" : "full");
       return;
     }
     const link = target.closest<HTMLAnchorElement>("a[href]");
@@ -608,7 +612,8 @@ export function startPresentation(
     if (stopped) return;
     stopped = true;
     delete (host as HTMLElement & { abhyasaSlides?: Controller }).abhyasaSlides;
-    if (doc.fullscreenElement === host) void doc.exitFullscreen().catch(() => {});
+    if (doc.fullscreenElement) void doc.exitFullscreen().catch(() => {});
+    unfreeze();
     doc.removeEventListener("keydown", onKey);
     doc.removeEventListener("click", onClick, true);
     host.removeEventListener("touchstart", onTouchStart);
@@ -620,7 +625,6 @@ export function startPresentation(
     win.removeEventListener("scroll", onScroll);
     watcher?.disconnect();
     clearStack();
-    bar.remove();
     host.classList.remove("slides", "presenting", "slides-page");
     host.style.removeProperty("zoom");
     host.removeAttribute("aria-roledescription");
@@ -634,7 +638,6 @@ export function startPresentation(
   const controller: Controller = { setMode, stop };
   (host as HTMLElement & { abhyasaSlides?: Controller }).abhyasaSlides = controller;
   host.setAttribute("aria-roledescription", "slides");
-  host.append(bar);
   doc.addEventListener("keydown", onKey);
   doc.addEventListener("click", onClick, true);
   host.addEventListener("touchstart", onTouchStart, { passive: true });
@@ -642,8 +645,8 @@ export function startPresentation(
   doc.addEventListener("fullscreenchange", syncFullscreen);
   win.addEventListener("resize", onResize);
   win.addEventListener("scroll", onScroll, { passive: true });
-  paintFullButton();
-  setMode(mode);
+  setMode("page");
+  if (mode !== "page") setMode(mode);
   if (mode === "page") {
     // Open at the part a link points to (…#chapter, …#heading).
     const target = targetOf(win.location.hash);
