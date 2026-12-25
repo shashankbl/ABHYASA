@@ -147,7 +147,6 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
       <div className="with-margin deck-part" data-slide-crumbs={`${info.title} · ${chapter.title ?? ""} · Overview`}>
         <header className="note-header deck-title">
           <aside className="marginnote marginalia">
-            <p>{counts}</p>
             {canEdit && chapter.slug && (
               <p className="edit-only">
                 <Link
