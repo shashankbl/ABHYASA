@@ -106,22 +106,11 @@ export function SectionLinks({
   );
 }
 
-/** An arrow into a tray: download. */
-function DownloadIcon() {
-  return (
-    <svg className="section-icon" viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M12 3.5v11M7.5 10l4.5 4.5 4.5-4.5" />
-      <path d="M4.5 15.5v4.75h15V15.5" />
-    </svg>
-  );
-}
-
 /**
- * Beside a section in the left menu: its notebooks (each its own page) and
- * the download of its document, since a section has no page of its own.
+ * Beside a section in the left menu: its notebooks, each its own page.
  */
 export function SectionTools({ section, currentHref }: { section: Section; currentHref?: string }) {
-  if (section.notebooks.length === 0 && !section.doc) return null;
+  if (section.notebooks.length === 0) return null;
   const many = section.notebooks.length > 1;
   return (
     <span className="section-links menu-section-tools">
@@ -133,11 +122,6 @@ export function SectionTools({ section, currentHref }: { section: Section; curre
           currentHref={currentHref}
         />
       ))}
-      {section.doc && (
-        <a className="section-link" href={section.doc.downloadHref} download title="Download HTML" aria-label="Download HTML">
-          <DownloadIcon />
-        </a>
-      )}
     </span>
   );
 }
