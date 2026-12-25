@@ -107,7 +107,7 @@ function ChapterPage({ subject, chapterSlug }: { subject: string; chapterSlug: s
   ];
   return (
     <PageFrame crumbs={crumbs} menu={<SideMenu subject={subject} currentChapter={chapterSlug} present />}>
-      <ChapterDeck subject={subject} chapter={chapter} />
+      <ChapterDeck subject={subject} chapter={chapter} notesCover />
     </PageFrame>
   );
 }

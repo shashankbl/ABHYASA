@@ -91,7 +91,8 @@ function NotesCover({ subject }: { subject: string }) {
 
 /**
  * A subject's page: the notes' cover, then the deck of the chapter that is
- * open in the menu (the first). Other chapters are their own pages.
+ * open in the menu (the first). Other chapters are their own pages, and every
+ * chapter's deck opens with the notes' cover too.
  */
 export function SubjectDeck({ subject }: { subject: string }) {
   const first = listChapters(subject).find((c) => c.slug) ?? listChapters(subject)[0];
