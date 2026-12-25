@@ -41,7 +41,68 @@ async function ChapterIntroText({ subject, chapter }: { subject: string; chapter
  * a chapter's handouts into one booklet: every section keeps its own numbering
  * (figures, equations, sidenotes), and lib/slides.ts cuts the whole into slides.
  */
-export function ChapterDeck({ subject, chapter }: { subject: string; chapter: Chapter }) {
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/**
+ * The cover of the notes as a whole (a subject): its title and description,
+ * the author, the newest date, and what it holds. The first slide of the
+ * subject's page, like the title page of a bound set of lecture notes.
+ */
+function NotesCover({ subject }: { subject: string }) {
+  const info = getSubject(subject)!;
+  const chapters = listChapters(subject);
+  const sections = chapters.flatMap((c) => c.sections);
+  const documents = sections.filter((section) => section.doc);
+  const notebooks = sections.flatMap((section) => section.notebooks);
+  const updated = documents
+    .map((section) => section.doc?.date)
+    .filter((date): date is string => Boolean(date))
+    .sort()
+    .at(-1);
+  const counts = [
+    plural(chapters.filter((c) => c.slug).length, "chapter"),
+    plural(documents.length, "section"),
+    ...(notebooks.length > 0 ? [plural(notebooks.length, "notebook")] : []),
+  ].join(" · ");
+  return (
+    <div className="with-margin deck-part" data-slide-crumbs={info.title}>
+      <header className="note-header deck-cover notes-cover">
+        <p className="deck-cover-subject">Notes</p>
+        <h1>{info.title}</h1>
+        {info.description && <p className="deck-cover-lede">{info.description}</p>}
+        <p className="deck-cover-meta">
+          <span className="author">{DEFAULT_AUTHOR}</span>
+          {updated && (
+            <>
+              {" · "}
+              <time dateTime={updated}>{updated}</time>
+            </>
+          )}
+        </p>
+        <p className="deck-cover-counts">{counts}</p>
+      </header>
+    </div>
+  );
+}
+
+/**
+ * A subject's page: the notes' cover, then the deck of the chapter that is
+ * open in the menu (the first). Other chapters are their own pages.
+ */
+export function SubjectDeck({ subject }: { subject: string }) {
+  const first = listChapters(subject).find((c) => c.slug) ?? listChapters(subject)[0];
+  if (first) return <ChapterDeck subject={subject} chapter={first} notesCover />;
+  return (
+    <div className="deck" data-slides>
+      <NotesCover subject={subject} />
+      <div className="with-margin deck-part">
+        <p className="empty">No notes in this subject yet.</p>
+      </div>
+    </div>
+  );
+}
+
+export function ChapterDeck({ subject, chapter, notesCover = false }: { subject: string; chapter: Chapter; notesCover?: boolean }) {
   const info = getSubject(subject)!;
   const number = listChapters(subject).filter((c) => c.slug).findIndex((c) => c.slug === chapter.slug) + 1;
   const canEdit = editingEnabled();
@@ -61,6 +122,7 @@ export function ChapterDeck({ subject, chapter }: { subject: string; chapter: Ch
 
   return (
     <div className="deck" data-slides data-slide-crumbs={`${info.title} · ${chapter.title ?? ""}`}>
+      {notesCover && <NotesCover subject={subject} />}
       {/* The cover: the deck's first slide, like the front of a printed lecture handout. */}
       <div className="with-margin deck-part">
         <header className="note-header deck-cover">

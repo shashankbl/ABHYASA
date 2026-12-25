@@ -1,12 +1,26 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
-import { chapterHref, getSubject, listChapters, sectionDeckHref, subjectRepoPath } from "@/lib/content";
+import {
+  chapterHref,
+  getSubject,
+  listChapters,
+  sectionDeckHref,
+  subjectRepoPath,
+} from "@/lib/content";
 import { PresentButtons } from "@/components/present-buttons";
 import { editingEnabled } from "@/lib/editor";
 import { sectionNumbers, type Heading } from "@/lib/toc";
 
 /** The left column's shell: a "Contents" heading that folds away on narrow screens. */
-function MenuShell({ children, actions, present }: { children: ReactNode; actions?: ReactNode; present?: boolean }) {
+function MenuShell({
+  children,
+  actions,
+  present,
+}: {
+  children: ReactNode;
+  actions?: ReactNode;
+  present?: boolean;
+}) {
   return (
     <nav className="menu" aria-label="Contents">
       {/* Present / Full screen for the page's slides (and starts them), above the contents. */}
@@ -52,16 +66,27 @@ export function SideMenu({
   // directly in the subject; the editor lets you pick another.
   const named = chapters.filter((chapter) => chapter.slug);
   const here = chapters.find(
-    (chapter) => (currentChapter && chapter.slug === currentChapter) || chapter.sections.some((section) => section.href === currentHref),
+    (chapter) =>
+      (currentChapter && chapter.slug === currentChapter) ||
+      chapter.sections.some((section) => section.href === currentHref),
   );
   const target = (here?.slug ? here : named[named.length - 1])?.slug;
-  const newIn = (dir: string, extra = "") => `/edit?new=${encodeURIComponent(dir)}${extra}`;
+  const newIn = (dir: string, extra = "") =>
+    `/edit?new=${encodeURIComponent(dir)}${extra}`;
   const actions = editingEnabled() ? (
     <div className="menu-actions edit-only">
-      <Link className="menu-button" href={newIn(`${subjectRepoPath(subject)}${target ? `/${target}` : ""}`)} title="New section">
+      <Link
+        className="menu-button"
+        href={newIn(`${subjectRepoPath(subject)}${target ? `/${target}` : ""}`)}
+        title="New section"
+      >
         + Section
       </Link>
-      <Link className="menu-button" href={newIn(subjectRepoPath(subject), "&chapter=1")} title="New chapter">
+      <Link
+        className="menu-button"
+        href={newIn(subjectRepoPath(subject), "&chapter=1")}
+        title="New chapter"
+      >
         + Chapter
       </Link>
     </div>
@@ -71,51 +96,81 @@ export function SideMenu({
     <MenuShell actions={actions} present={present}>
       {info && (
         <p className="menu-subject-title">
-          <Link href={info.href} aria-current={currentHref || currentChapter ? undefined : "page"}>
+          <Link
+            href={info.href}
+            aria-current={currentHref || currentChapter ? undefined : "page"}
+          >
             {info.title}
           </Link>
         </p>
       )}
       {chapters.length === 0 && <p className="menu-empty">No chapters yet.</p>}
-      {chapters.map((chapter) => {
+      {chapters.map((chapter, c) => {
         const number = chapter.slug ? ++chapterNumber : undefined;
-        return (
-          <div key={chapter.anchor}>
-            {chapter.title && (
-              <p className="menu-topic">
-                {chapter.slug ? (
-                  <Link href={chapterHref(subject, chapter.slug)} aria-current={chapter.slug === currentChapter ? "page" : undefined}>
-                    {number}. {chapter.title}
+        const sections = (
+          <ol className="menu-notes">
+            {chapter.sections.map((section, i) => {
+              const current = section.href === currentHref;
+              return (
+                <li key={section.href}>
+                  <Link
+                    href={sectionDeckHref(subject, chapter, section)}
+                    aria-current={current ? "page" : undefined}
+                  >
+                    <span className="section-number">
+                      {number ? `${number}.${i + 1}` : i + 1}
+                    </span>
+                    {section.title}
                   </Link>
-                ) : (
-                  <span>{chapter.title}</span>
-                )}
-              </p>
-            )}
-            <ol className="menu-notes">
-              {chapter.sections.map((section, i) => {
-                const current = section.href === currentHref;
-                return (
-                  <li key={section.href}>
-                    <Link href={sectionDeckHref(subject, chapter, section)} aria-current={current ? "page" : undefined}>
-                      <span className="section-number">{number ? `${number}.${i + 1}` : i + 1}</span>
-                      {section.title}
-                    </Link>
-                    {current && headings.length > 0 && (
-                      <ul className="menu-toc" aria-label="On this page">
-                        {headings.map((heading, h) => (
-                          <li key={heading.id} className={`depth-${heading.depth}`}>
-                            <span className="section-number">{numbers[h]}</span>
-                            <a href={`#${heading.id}`}>{heading.text}</a>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </li>
-                );
-              })}
-            </ol>
-          </div>
+                  {current && headings.length > 0 && (
+                    <ul className="menu-toc" aria-label="On this page">
+                      {headings.map((heading, h) => (
+                        <li
+                          key={heading.id}
+                          className={`depth-${heading.depth}`}
+                        >
+                          <span className="section-number">{numbers[h]}</span>
+                          <a href={`#${heading.id}`}>{heading.text}</a>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </li>
+              );
+            })}
+          </ol>
+        );
+        // Sections outside any chapter are always shown.
+        if (!chapter.title) return <div key={chapter.anchor}>{sections}</div>;
+        // One chapter open at a time: <details> sharing a name close each other
+        // when one opens (like an accordion). The chapter being read starts
+        // open; on the subject page, the first.
+        const open = here
+          ? chapter === here
+          : c === chapters.findIndex((other) => other.title);
+        return (
+          <details
+            key={chapter.anchor}
+            name="menu-chapters"
+            className="menu-chapter"
+            open={open}
+          >
+            <summary className="menu-topic">
+              {chapter.slug ? (
+                <Link
+                  href={chapterHref(subject, chapter.slug)}
+                  aria-current={
+                    chapter.slug === currentChapter ? "page" : undefined
+                  }
+                >
+                  {number}. {chapter.title}
+                </Link>
+              ) : (
+                <span>{chapter.title}</span>
+              )}
+            </summary>
+            {sections}
+          </details>
         );
       })}
     </MenuShell>
@@ -123,7 +178,13 @@ export function SideMenu({
 }
 
 /** A left menu that lists only one page's headings, numbered (the user guide). */
-export function HeadingsMenu({ title, headings }: { title: string; headings: Heading[] }) {
+export function HeadingsMenu({
+  title,
+  headings,
+}: {
+  title: string;
+  headings: Heading[];
+}) {
   const numbers = sectionNumbers(headings);
   return (
     <MenuShell>
