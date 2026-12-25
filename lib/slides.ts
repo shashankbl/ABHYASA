@@ -438,8 +438,8 @@ export function startPresentation(
     const height = frameHeight();
     // The host's on-screen width, before any scaling of ours.
     const width = (parseFloat(win.getComputedStyle(host).width) || 0) * zoom;
-    // Full screen: the same slide, scaled up whole to fill the screen.
-    const scale = now === "full" ? Math.min(win.innerWidth / width, win.innerHeight / (height * zoom)) : 1;
+    // The same slide, scaled whole to fit the window (or, full screen, the screen).
+    const scale = Math.min(win.innerWidth / width, win.innerHeight / (height * zoom));
     const x = (win.innerWidth - width * scale) / 2 / zoom;
     const y = (win.innerHeight - height * zoom * scale) / 2 / zoom - frame.top * scale;
     const own = parseFloat(win.getComputedStyle(host).height) || 0;
