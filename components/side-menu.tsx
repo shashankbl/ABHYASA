@@ -3,7 +3,6 @@ import Link from "next/link";
 import {
   chapterHref,
   DECK_COVER,
-  DECK_OVERVIEW,
   getSubject,
   listChapters,
   sectionDeckHref,
@@ -59,7 +58,7 @@ function HeadingList({ headings, base = "" }: { headings: Heading[]; base?: stri
  * their sections, numbered as on the subject page. Chapters link to their
  * decks and sections to their place in the deck. On a note's page its section
  * is marked, with that note's headings under it; on a deck (`deck`: its
- * headings), its chapter lists the overview, every section and their headings,
+ * headings), its chapter lists every section and their headings,
  * each linking to its own slide (lib/slides.ts brings the slide into view).
  */
 export function SideMenu({
@@ -133,15 +132,6 @@ export function SideMenu({
         const deckHref = chapter.slug ? chapterHref(subject, chapter.slug) : "";
         const sections = (
           <ol className="menu-notes">
-            {inDeck && (
-              <li>
-                <a href={`${deckHref}#${DECK_OVERVIEW}`}>
-                  <span className="section-number" />
-                  Overview
-                </a>
-                {inDeck.intro.length > 0 && <HeadingList headings={inDeck.intro} base={deckHref} />}
-              </li>
-            )}
             {chapter.sections.map((section, i) => {
               const current = section.href === currentHref;
               return (
