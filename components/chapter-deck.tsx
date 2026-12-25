@@ -141,7 +141,8 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
           <p className="deck-cover-counts">{counts}</p>
         </header>
       </div>
-      {/* Then an overview: the sections and notebooks, followed by the introduction.
+      {/* Then an overview: the chapter's title and notebooks, followed by the introduction
+          (no list of sections: the menu has it).
           Its header line says so ("… · Overview"), so it needs no label of its own. */}
       <div className="with-margin deck-part" data-slide-crumbs={`${info.title} · ${chapter.title ?? ""} · Overview`}>
         <header className="note-header deck-title">
@@ -163,15 +164,6 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
             )}
           </aside>
           <h1>{chapter.title}</h1>
-          {documents.length > 0 && (
-            <ol className="deck-sections">
-              {documents.map((section) => (
-                <li key={section.href}>
-                  <a href={`#${sectionAnchor(section)}`}>{section.title}</a>
-                </li>
-              ))}
-            </ol>
-          )}
           {notebooks.length > 0 && (
             <div className="deck-notebooks">
               <p className="deck-kind">Notebooks</p>
