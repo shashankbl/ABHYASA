@@ -27,10 +27,21 @@ A subject's page reads like a book's table of contents: **Chapter 1, 2, …**, e
 ## Reading a note
 
 - **Left menu:** the subject's chapters and sections, with the headings of the note you're reading under it. Click a heading to jump there.
-- **Right margin:** sidenotes, the date, tags, and **Download**.
+- **Right margin:** sidenotes, **Slides** and **Full screen**, the date, tags, and **Download**.
 - **Address bar:** where you are (Notes / Subject / Chapter / Section); each part is a link. **Copy link** copies the page's address.
 - Diagrams are live, and sketches respond to the mouse.
 - On a phone, sidenotes fold into the text (tap the number), and the menu folds behind **Contents**.
+
+### Slides
+
+Every note (documents and notebooks) can be shown as slides. Think of the note as a scroll and the slides as a window you move along it: nothing is copied, so diagrams stay live, sketches still answer the mouse, and every number (sections, figures, equations, sidenotes) is the same as on the page.
+
+- **Slides** shows them in the browser window; **Full screen** fills the screen. Press **F** to switch between the two.
+- The title and abstract are the first slide. A new slide starts at every `##` and `###` heading (a `###` right after a `##` stays with it), and wherever you put a `---` line.
+- **→**, **Space**, **Page Down** or **N**: next. **←**, **Page Up** or **P**: previous. **Home** / **End**: first / last. On a phone, swipe.
+- A tall slide scrolls. Citation and footnote links go to the slide that holds them.
+- **Esc** leaves full screen, then the slides. You come back to the page at the slide you were on.
+- It starts at the part of the note you were reading. Downloaded HTML files have the same buttons.
 
 ### Downloads
 

@@ -4,6 +4,7 @@ import { notFound } from "next/navigation";
 import { cacheLife } from "next/cache";
 import { NotebookView } from "@/components/notebook-view";
 import { PageFrame } from "@/components/page-frame";
+import { PresentButtons } from "@/components/present-buttons";
 import { SectionLinks } from "@/components/section-links";
 import { SideMenu } from "@/components/side-menu";
 import {
@@ -107,6 +108,9 @@ function Marginalia({ note, section }: { note: NoteSummary; section: Section }) 
           ))}
         </p>
       )}
+      <p>
+        <PresentButtons />
+      </p>
       <p>
         <a className="download" href={note.downloadHref} download>
           {note.kind === "doc" ? "Download HTML" : "Download .ipynb"}

@@ -14,6 +14,7 @@ import { rehypePlugins, remarkPlugins } from "./markdown-plugins";
 import { fontStylesheetLinks } from "./fonts";
 import { mermaidConfig } from "./mermaid-theme";
 import { citation, DEFAULT_AUTHOR, SITE_TITLE } from "./site";
+import { startPresentation } from "./slides";
 import { DEFAULT_THEME, SKETCH_PALETTES, THEME_INIT_SCRIPT, THEME_STORAGE_KEY } from "./theme";
 import { noteHeadings, sectionNumbers, type Heading } from "./toc";
 
@@ -173,6 +174,15 @@ document.querySelector(".theme-toggle").addEventListener("click", () => {
   try { localStorage.setItem(${JSON.stringify(THEME_STORAGE_KEY)}, next); } catch (e) {}
 });`;
 
+/** Slides, as on the site: the same presenter (lib/slides.ts), inlined. */
+const PRESENT_BUTTONS = `<p><span class="present-buttons"><button type="button" data-present="window" title="Show as slides in this window">Slides</button><button type="button" data-present="full" title="Show as slides, full screen">Full screen</button></span></p>`;
+
+const PRESENT_SCRIPT = `
+const startPresentation = ${String(startPresentation)};
+for (const button of document.querySelectorAll("[data-present]")) {
+  button.addEventListener("click", () => startPresentation(button.closest(".margin-host"), button.dataset.present === "full"));
+}`;
+
 const THEME_TOGGLE_BUTTON = `<button type="button" class="theme-toggle" aria-label="Switch theme" title="Switch theme">
 <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
 <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7Z"/></svg>
@@ -261,6 +271,8 @@ body { margin: 0; background: var(--paper); color: var(--ink); font-family: var(
 .menu .depth-3 { padding-left: .6rem; font-size: .92em; }
 .menu a { text-decoration: none; }
 .menu a:hover { color: var(--accent); }
+.present-buttons button { color: var(--accent); text-transform: uppercase; letter-spacing: .07em; font-size: .78em; }
+.present-buttons button:hover { text-decoration: underline; }
 .export-footer { margin-top: 4rem; padding-top: .8rem; border-top: 1px solid var(--rule); color: var(--ink-soft); font-style: italic; font-size: 1rem; }
 @media (max-width: 60rem) {
   .columns { grid-template-columns: minmax(0, 1fr); }
@@ -279,6 +291,7 @@ export async function exportDocument(note: DocNote, subject: Subject): Promise<s
   const author = escapeHtml(note.author || DEFAULT_AUTHOR);
   const description = note.description ? escapeHtml(note.description) : undefined;
   const marginalia = [
+    PRESENT_BUTTONS,
     `<p><span class="label">${escapeHtml(subject.title)}</span>${note.date ? `, <time datetime="${escapeHtml(note.date)}">${escapeHtml(note.date)}</time>` : ""}</p>`,
     note.tags.length
       ? `<p class="tags">${note.tags.map((t) => `<span class="tag">${escapeHtml(t)}</span>`).join("")}</p>`
@@ -323,7 +336,7 @@ ${body}
 </div>
 </div>
 </div>
-<script>${THEME_TOGGLE_SCRIPT}</script>
+<script>${THEME_TOGGLE_SCRIPT}${PRESENT_SCRIPT}</script>
 ${liveScript(usesMermaid, usesP5)}</body>
 </html>
 `;
