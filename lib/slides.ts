@@ -10,21 +10,24 @@
  *
  * Leaving "window" or "full" goes back to the mode the slides started in.
  *
+ * Nothing in a slide scrolls. A part that is too tall for the space is split
+ * between blocks into more slides (a heading never ends a slide), and a single
+ * block that is still too tall (a long table, a big figure) is shrunk to fit.
+ * Like cutting a long scroll into pages: the cut marks move with the window
+ * size, so slides are worked out again when it changes.
+ *
  * The note isn't rebuilt: its own blocks (the title header, then each
  * paragraph, figure, table, heading, notebook cell) are grouped into slides,
  * and all but the current slide's blocks are hidden. Diagrams and sketches are
  * the same live elements as on the page, so they stay interactive, and
  * numbering (sections, sidenotes, equations, figures) matches the page.
  *
- * A slide starts at the title, at every `##` and `###` heading and at a `---`
+ * A part (and so a slide) starts at the title, at every `##` and `###` heading and at a `---`
  * rule; on a subject page also at every chapter and at its list of sections.
  * A heading with nothing under it yet keeps the next block on its slide.
  *
  * Every slide carries "© <owner>" in its bottom-left corner and its number in
  * the bottom-right one.
- *
- * The host fires `abhyasa-slides` (detail: the mode, or null when the slides
- * stop) so buttons elsewhere can follow along.
  *
  * Downloads run this same function: lib/export.ts inlines its source with
  * `String(startPresentation)`. So it must stay self-contained: no imports and
@@ -47,7 +50,7 @@ export function startPresentation(
   const doc = host.ownerDocument;
   const win = doc.defaultView ?? window;
 
-  /* Blocks and slides ------------------------------------------------------ */
+  /* Blocks and parts ------------------------------------------------------- */
 
   // Boxes whose children are the blocks: a note's text and notebook cells, a
   // subject page's chapters and their introductions.
@@ -66,61 +69,125 @@ export function startPresentation(
   };
   collect(root);
 
-  // Headings, and what readers don't see (edit-mode links, the Slides buttons).
+  // Headings, and what readers don't see (edit-mode links, the Present buttons).
   const minor = (el: HTMLElement) => /^H[1-6]$/.test(el.tagName) || el.matches(".edit-only, .present-row");
-  const slides: HTMLElement[][] = [];
+  // Parts follow the source (lib/slide-source.ts cuts the file at the same places).
+  const parts: HTMLElement[][] = [];
   let current: HTMLElement[] = [];
   for (const unit of units) {
     if (unit.matches("hr, ol:empty, ul:empty")) {
       if (unit.tagName === "HR" && current.length > 0) {
-        slides.push(current);
+        parts.push(current);
         current = [];
       }
       continue;
     }
     const starts = unit.matches("header.note-header, h2, h3, ol.sections");
-    // A chapter always opens a slide; other breaks wait for something to show.
+    // A chapter always opens a part; other breaks wait for something to show.
     const hard = unit.matches("h2.chapter-heading");
     if (starts && current.length > 0 && (hard || !current.every(minor))) {
-      slides.push(current);
+      parts.push(current);
       current = [];
     }
     current.push(unit);
   }
-  if (current.length > 0) slides.push(current);
-  if (slides.length === 0) return null;
+  if (current.length > 0) parts.push(current);
+  if (parts.length === 0) return null;
 
-  // In edit mode each slide links to the editor on its own part of the file:
-  // the nearest `data-edit-path` box (a note's article, a chapter's
-  // introduction), and which of that file's slides it is (lib/slide-source.ts
-  // cuts the source the same way).
-  const editHrefs = slides.map((slide, i) => {
-    const holder = slide.map((unit) => unit.closest<HTMLElement>("[data-edit-path]")).find((el) => el && root.contains(el));
+  // In edit mode each slide links to the editor on its part of the file: the
+  // nearest `data-edit-path` box (a note's article, a chapter's introduction),
+  // and which of that file's parts it is.
+  const editHrefs = parts.map((part, i) => {
+    const holder = part.map((unit) => unit.closest<HTMLElement>("[data-edit-path]")).find((el) => el && root.contains(el));
     if (!holder?.dataset.editPath) return null;
-    const part = slides.slice(0, i).filter((earlier) => earlier.some((unit) => holder.contains(unit))).length;
-    return `/edit?path=${encodeURIComponent(holder.dataset.editPath)}&slide=${part}`;
+    const n = parts.slice(0, i).filter((earlier) => earlier.some((unit) => holder.contains(unit))).length;
+    return `/edit?path=${encodeURIComponent(holder.dataset.editPath)}&slide=${n}`;
   });
 
-  const slideOf = (el: Element) => slides.findIndex((slide) => slide.some((unit) => unit.contains(el)));
+  /* Slides: parts cut to the space ------------------------------------------ */
+
+  type Slide = { part: number; units: HTMLElement[] };
+  let slides: Slide[] = parts.map((part, i) => ({ part: i, units: part }));
+  let index = 0;
+
+  const render = (on: Set<HTMLElement>) => {
+    for (const unit of units) unit.classList.toggle("slide-off", !on.has(unit));
+    for (const box of containers) {
+      let any = false;
+      for (const unit of on) if (box.contains(unit)) any = true;
+      box.classList.toggle("slide-off", !any);
+    }
+  };
+
+  const base: Mode = mode;
+  let now: Mode = mode;
+
+  // The height a slide may take, in the same (zoomed, on-screen) pixels as
+  // getBoundingClientRect.
+  const available = () => {
+    const box = host.getBoundingClientRect();
+    if (now === "page") return box.bottom - bar.getBoundingClientRect().height - 20 - root.getBoundingClientRect().top;
+    const style = win.getComputedStyle(host);
+    const zoom = parseFloat(host.style.getPropertyValue("zoom")) || 1;
+    return box.height - (parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)) * zoom;
+  };
+  const tall = () => root.getBoundingClientRect().height;
+
+  let paginating = false;
+  // When the slides were last cut: a re-cut that something else asks for
+  // (a slide that grew) waits a moment, so cutting can never loop.
+  let cutAt = 0;
+  const regrown = () => !paginating && !stopped && Date.now() - cutAt > 400 && tall() > available() + 1;
+  const paginate = () => {
+    paginating = true;
+    const anchor = slides[index]?.units[0];
+    for (const unit of units) unit.style.removeProperty("zoom");
+    render(new Set());
+    const room = available();
+    const next: Slide[] = [];
+    parts.forEach((part, p) => {
+      let page: HTMLElement[] = [];
+      const on = new Set<HTMLElement>();
+      for (const unit of part) {
+        on.add(unit);
+        render(on);
+        // (A slide of headings only takes the next block whatever its size.)
+        if (page.length > 0 && !page.every(minor) && tall() > room) {
+          // Doesn't fit: close the slide, but don't leave its headings behind.
+          const carried: HTMLElement[] = [];
+          while (page.length > 1 && minor(page[page.length - 1])) carried.unshift(page.pop()!);
+          next.push({ part: p, units: page });
+          page = [...carried, unit];
+          on.clear();
+          for (const kept of page) on.add(kept);
+          render(on);
+        } else {
+          page.push(unit);
+        }
+        // One block (under its headings) taller than the space: shrink it to fit.
+        if (page.filter((kept) => !minor(kept)).length === 1 && !minor(unit) && tall() > room) {
+          for (let tries = 0; tries < 4 && tall() > room; tries++) {
+            const zoom = (parseFloat(unit.style.getPropertyValue("zoom")) || 1) * (room / tall()) * 0.98;
+            unit.style.setProperty("zoom", String(Math.max(0.2, zoom)));
+          }
+        }
+      }
+      if (page.length > 0) next.push({ part: p, units: page });
+    });
+    slides = next;
+    const at = anchor ? slides.findIndex((slide) => slide.units.includes(anchor)) : -1;
+    index = Math.max(0, at);
+    show(index, false);
+    paginating = false;
+    cutAt = Date.now();
+  };
+
+  const slideOf = (el: Element) => slides.findIndex((slide) => slide.units.some((unit) => unit.contains(el)));
   const targetOf = (hash: string) => {
     const id = decodeURIComponent(hash.replace(/^#/, ""));
     const el = id ? doc.getElementById(id) : null;
     return el && root.contains(el) ? el : null;
   };
-
-  let index = 0;
-  const base: Mode = mode;
-  let now: Mode = mode;
-  if (mode === "page") {
-    // Open at the part a link points to (…#chapter, …#heading).
-    const target = targetOf(win.location.hash);
-    if (target) index = Math.max(0, slideOf(target));
-  } else if (win.scrollY > 0) {
-    // Begin where the reader is: the last slide that starts above a third of the window.
-    slides.forEach((slide, i) => {
-      if (slide[0].getBoundingClientRect().top <= win.innerHeight / 3) index = i;
-    });
-  }
 
   /* Controls ------------------------------------------------------------- */
 
@@ -131,7 +198,6 @@ export function startPresentation(
     window: icon('<rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M8 20h8M12 16v4"/>'),
     expand: icon('<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>'),
     shrink: icon('<path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/>'),
-    page: icon('<path d="M6 3h8l4 4v14H6z"/><path d="M9 11h6M9 14h6M9 17h4"/>'),
     close: icon('<path d="M6 6l12 12M18 6L6 18"/>'),
   };
   const button = (act: string, label: string, title: string, svg: string) =>
@@ -148,7 +214,6 @@ export function startPresentation(
     button("next", "Next slide", "Next (→)", ICONS.next) +
     button("window", "Present in the window", "Present in the window", ICONS.window) +
     (doc.fullscreenEnabled ? `<button type="button" data-act="full"></button>` : "") +
-    button("page", "Show as one page", "Show as one page", ICONS.page) +
     button("close", "Back to the page", "Back to the page (Esc)", ICONS.close) +
     `</div>` +
     `<p class="slide-end"><a class="slide-edit edit-only" hidden>✎ Edit slide</a><span class="slide-number" aria-hidden="true"></span></p>`;
@@ -160,30 +225,51 @@ export function startPresentation(
 
   /* Showing a slide ------------------------------------------------------- */
 
-  const show = (i: number, scroll = true) => {
+  function show(i: number, scroll = true) {
     index = Math.max(0, Math.min(slides.length - 1, i));
-    const on = new Set(slides[index]);
-    for (const unit of units) unit.classList.toggle("slide-off", !on.has(unit));
-    for (const box of containers) {
-      box.classList.toggle("slide-off", !slides[index].some((unit) => box.contains(unit)));
-    }
+    render(new Set(slides[index].units));
     count.textContent = `${index + 1} / ${slides.length}`;
     number.textContent = String(index + 1);
-    const edit = editHrefs[index];
+    const edit = editHrefs[slides[index].part];
     editLink.hidden = !edit;
     if (edit) editLink.href = edit;
     progress.style.width = `${((index + 1) / slides.length) * 100}%`;
-    if (now !== "page") host.scrollTop = 0;
-    else if (scroll && host.getBoundingClientRect().top < 0) host.scrollIntoView({ block: "start" });
+    if (now === "page" && scroll && host.getBoundingClientRect().top < 0) host.scrollIntoView({ block: "start" });
+    // Something grew since the slides were cut (a diagram drawn, an image loaded): cut again.
+    if (regrown()) paginate();
+  }
+
+  // Page mode: the slide and its bar fill the window between the site's header and footer.
+  const sizePage = () => {
+    if (now !== "page") return host.style.removeProperty("height");
+    const top = host.getBoundingClientRect().top + win.scrollY;
+    const footer = doc.querySelector(".site-footer");
+    const below = footer ? footer.getBoundingClientRect().height : 0;
+    host.style.height = `${Math.max(320, win.innerHeight - top - below - 16)}px`;
   };
 
   // Larger type on large screens when presenting: lay the slide out as on a
   // window about 1150 by 650 pixels, then scale it to fill the screen.
-  const fit = () => {
-    if (now === "page") return;
+  const zoomHost = () => {
+    if (now === "page") return host.style.removeProperty("zoom");
     const zoom = Math.min(2.4, Math.max(1, Math.min(win.innerWidth / 1150, win.innerHeight / 650)));
     host.style.setProperty("zoom", String(Math.round(zoom * 100) / 100));
   };
+
+  let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+  const onResize = () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (stopped) return;
+      zoomHost();
+      sizePage();
+      paginate();
+    }, 120);
+  };
+  // The shown slide changing size (fonts, a diagram, an image) may need new cuts.
+  const watcher = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
+    if (regrown()) paginate();
+  });
 
   const paintFullButton = () => {
     if (!fullButton) return;
@@ -209,14 +295,14 @@ export function startPresentation(
     host.classList.toggle("presenting", presenting);
     host.classList.toggle("slides-page", !presenting);
     html.style.overflow = presenting ? "hidden" : overflow;
-    if (presenting) fit();
-    else host.style.removeProperty("zoom");
+    zoomHost();
+    sizePage();
     if (next === "full" && doc.fullscreenElement !== host && doc.fullscreenEnabled) {
       void host.requestFullscreen().catch(() => setMode("window"));
     } else if (next !== "full" && doc.fullscreenElement === host) {
       void doc.exitFullscreen().catch(() => {});
     }
-    show(index, false);
+    paginate();
     if (was !== "page" && next === "page") host.scrollIntoView({ block: "start" });
     host.dispatchEvent(new CustomEvent("abhyasa-slides", { detail: next }));
   }
@@ -233,7 +319,7 @@ export function startPresentation(
     if (target?.closest("input, textarea, select, [contenteditable]")) return;
     const key = event.key;
     if (now === "page") {
-      // On the page only the arrow keys turn slides; the rest scroll as usual.
+      // On the page only the arrow keys turn slides.
       if (key === "ArrowRight") show(index + 1);
       else if (key === "ArrowLeft") show(index - 1);
       else return;
@@ -256,13 +342,6 @@ export function startPresentation(
       else if (act === "next") show(index + 1);
       else if (act === "window") setMode("window");
       else if (act === "full") setMode(now === "full" ? "window" : "full");
-      else if (act === "page") {
-        // Remembered, as SLIDES_STORAGE_KEY (a literal here: this function can't import).
-        try {
-          win.localStorage.setItem("abhyasa-view", "one-page");
-        } catch {}
-        stop();
-      }
       else if (act === "close") leave();
       return;
     }
@@ -276,7 +355,6 @@ export function startPresentation(
       event.preventDefault();
       show(slideOf(destination), false);
       if (now === "page") win.history.replaceState(win.history.state, "", url.hash);
-      destination.scrollIntoView({ block: now === "page" ? "start" : "center" });
     } else if (now !== "page" && host.contains(link) && !link.hasAttribute("download") && link.target !== "_blank") {
       // Leaving the page from a presentation: put the page back first.
       leave();
@@ -313,18 +391,17 @@ export function startPresentation(
     host.removeEventListener("touchstart", onTouchStart);
     host.removeEventListener("touchend", onTouchEnd);
     doc.removeEventListener("fullscreenchange", syncFullscreen);
-    win.removeEventListener("resize", fit);
+    win.removeEventListener("resize", onResize);
+    clearTimeout(resizeTimer);
+    watcher?.disconnect();
     bar.remove();
     host.classList.remove("slides", "presenting", "slides-page");
     host.style.removeProperty("zoom");
+    host.style.removeProperty("height");
     host.removeAttribute("aria-roledescription");
     for (const el of [...units, ...containers]) el.classList.remove("slide-off");
+    for (const unit of units) unit.style.removeProperty("zoom");
     html.style.overflow = overflow;
-    // Back on the whole page, at the slide that was showing.
-    if (host.isConnected) {
-      slides[index][0].scrollIntoView({ block: "start" });
-      host.dispatchEvent(new CustomEvent("abhyasa-slides", { detail: null }));
-    }
   }
 
   const controller: Controller = { setMode, stop };
@@ -336,11 +413,18 @@ export function startPresentation(
   host.addEventListener("touchstart", onTouchStart, { passive: true });
   host.addEventListener("touchend", onTouchEnd);
   doc.addEventListener("fullscreenchange", syncFullscreen);
-  win.addEventListener("resize", fit);
+  win.addEventListener("resize", onResize);
   paintFullButton();
   setMode(mode);
+  if (mode === "page") {
+    // Open at the part a link points to (…#chapter, …#heading).
+    const target = targetOf(win.location.hash);
+    if (target) show(Math.max(0, slideOf(target)), false);
+  }
+  watcher?.observe(root);
+  // Text set in the web fonts is a different size: cut again once they're in.
+  void doc.fonts?.ready.then(() => {
+    if (!stopped) paginate();
+  });
   return controller;
 }
-
-/** localStorage: "one-page" when the reader chose to read notes as one page. */
-export const SLIDES_STORAGE_KEY = "abhyasa-view";

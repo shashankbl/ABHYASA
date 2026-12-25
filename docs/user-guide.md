@@ -36,12 +36,12 @@ A subject's page reads like a book's table of contents: **Chapter 1, 2, …**, e
 
 Every note (documents and notebooks) and every subject page opens as slides. Think of the note as a scroll and the slides as a window you move along it: nothing is copied, so diagrams stay live, sketches still answer the mouse, and every number (sections, figures, equations, sidenotes) is the same as on the page.
 
-- **On the page** (the default): one slide at a time between the header and footer, with a bar under it. **←** / **→** or the arrows in the bar turn slides; on a phone, swipe. Links in the menu (a heading, a chapter) go to their slide.
+- **On the page** (always the view): one slide at a time, filling the space between the header and footer, with a bar under it. **←** / **→** or the arrows in the bar turn slides; on a phone, swipe. Links in the menu (a heading, a chapter) go to their slide.
 - **Present** covers the browser window; **Full screen** fills the screen (press **F** to switch). There **Space**, **Page Down** or **N** is next, **Page Up** or **P** previous, **Home** / **End** first / last, and **Esc** goes back to the page.
-- **One page** shows the whole note as one long page, and the browser remembers it; **Slides** (beside the title) brings the slides back.
+- Nothing inside a slide scrolls. Content that doesn't fit the space goes on to the next slide, split between paragraphs, figures or tables (a heading always stays with what follows it). A single table or figure that is too tall on its own is shrunk to fit. So the number of slides depends on the window: a phone shows more, shorter slides.
 - A note's title and abstract are the first slide. A new slide starts at every `##` and `###` heading (a heading with nothing under it yet shares the next slide), and wherever you put a `---` line.
 - On a subject page the title is the first slide, then each chapter with its introduction (split the same way), then its list of sections.
-- A tall slide scrolls. Citation and footnote links go to the slide that holds them.
+- Citation and footnote links go to the slide that holds them.
 - Every slide carries © Shashank Bangalore Lakshman bottom left and its number bottom right. Downloaded HTML files open as slides too.
 
 ### Downloads
