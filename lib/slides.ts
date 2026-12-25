@@ -293,7 +293,8 @@ export function startPresentation(
   // (a slide that grew) waits a moment, so cutting can never loop.
   let cutAt = 0;
   const regrown = () =>
-    !paginating && !stopped && Date.now() - cutAt > 400 && stackOff();
+    // (Not while presenting: the shown frame is moved and scaled, and its cuts stay as they were.)
+    !paginating && !stopped && now === "page" && Date.now() - cutAt > 400 && stackOff();
   // Every slide opens with a title. A slide that starts with a heading (or a
   // note's title block) has one; any other gets "<the heading it continues>
   // (continued)", added in front of its first block while the slides are cut.
@@ -327,6 +328,8 @@ export function startPresentation(
     const anchor = slides[index]?.units.find((unit) => !unit.matches(".slide-title-gen"));
     clearStack();
     clearTitles();
+    // Measure the slides as they are on the page, not as moved and scaled for presenting.
+    for (const property of ["transform", "clip-path"]) host.style.removeProperty(property);
     for (const unit of units) unit.style.removeProperty("zoom");
     render(new Set());
     const room = available();
@@ -419,11 +422,15 @@ export function startPresentation(
     if (!frame) return;
     const zoom = pz();
     const height = frameHeight();
-    const width = host.getBoundingClientRect().width;
-    const x = (win.innerWidth - width) / 2 / zoom;
-    const y = (win.innerHeight - height * zoom) / 2 / zoom - frame.top;
+    // The host's on-screen width, before any scaling of ours.
+    const width = (parseFloat(win.getComputedStyle(host).width) || 0) * zoom;
+    // Full screen: the same slide, scaled up whole to fill the screen.
+    const scale = now === "full" ? Math.min(win.innerWidth / width, win.innerHeight / (height * zoom)) : 1;
+    const x = (win.innerWidth - width * scale) / 2 / zoom;
+    const y = (win.innerHeight - height * zoom * scale) / 2 / zoom - frame.top * scale;
     const own = parseFloat(win.getComputedStyle(host).height) || 0;
-    host.style.transform = `translate(${x}px, ${y}px)`;
+    host.style.transformOrigin = "0 0";
+    host.style.transform = `translate(${x}px, ${y}px) scale(${scale})`;
     host.style.clipPath = `inset(${frame.top}px 0 ${Math.max(0, own - frame.top - height)}px 0)`;
   };
   const freeze = () => {
@@ -433,7 +440,7 @@ export function startPresentation(
   };
   const unfreeze = () => {
     frozenHeight = undefined;
-    for (const property of ["width", "transform", "clip-path"]) host.style.removeProperty(property);
+    for (const property of ["width", "transform", "transform-origin", "clip-path"]) host.style.removeProperty(property);
     backdrop.remove();
   };
 
@@ -474,7 +481,7 @@ export function startPresentation(
   const watcher = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
     clearTimeout(checkTimer);
     checkTimer = setTimeout(() => {
-      if (!stopped && !paginating && stackOff()) paginate();
+      if (!stopped && !paginating && now === "page" && stackOff()) paginate();
     }, 450);
   });
   // In the stack, the slide being read follows the scroll.
