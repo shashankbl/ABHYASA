@@ -112,7 +112,9 @@ export function startPresentation(
       const targets = JSON.parse(holder.dataset.editTargets) as EditLinks[];
       return targets[Math.min(n, targets.length - 1)] ?? null;
     }
-    return holder.dataset.editPath ? { edit: `/edit?path=${encodeURIComponent(holder.dataset.editPath)}&slide=${n}` } : null;
+    if (!holder.dataset.editPath) return null;
+    const file = encodeURIComponent(holder.dataset.editPath);
+    return { edit: `/edit?path=${file}&slide=${n}`, add: `/edit?path=${file}&insert=${n}` };
   });
 
   /* Slides: parts cut to the space ------------------------------------------ */
@@ -149,6 +151,15 @@ export function startPresentation(
   const front = doc.createElement("div");
   front.className = "slide-frames front";
   let frames: { top: number; el: HTMLElement }[] = [];
+  // The slide the reader picked on the page (by its first block), to present
+  // from; and a slide a frame's own button asked for.
+  let selected: HTMLElement | null = null;
+  let pick: number | undefined;
+  const selectedIndex = () => (selected ? slides.findIndex((slide) => slide.units.includes(selected!)) : -1);
+  const select = (i: number) => {
+    selected = slides[i]?.units.find((unit) => !unit.matches(".slide-title-gen")) ?? null;
+    frames.forEach((frame, k) => frame.el.classList.toggle("selected", k === i));
+  };
   let spacers: HTMLElement[] = [];
   let laidHeight = 0;
 
@@ -242,6 +253,7 @@ export function startPresentation(
       foot.dataset.slide = String(i);
       front.append(foot);
       frames.push({ top, el: frame });
+      if (selected && slide.units.includes(selected)) frame.classList.add("selected");
     });
     // Room under the last frame.
     const last = frames[frames.length - 1];
@@ -509,7 +521,13 @@ export function startPresentation(
   function setMode(next: Mode) {
     const was = now;
     // Leaving the stack: present from the slide being read.
-    if (was === "page" && frames.length > 0) index = currentInStack();
+    // Leaving the stack: present from the slide a frame's button asked for, else
+    // the selected slide, else the one being read.
+    if (was === "page" && frames.length > 0) {
+      const chosen = selectedIndex();
+      index = pick ?? (chosen >= 0 ? chosen : currentInStack());
+    }
+    pick = undefined;
     now = next;
     const presenting = next !== "page";
     // Measure the page's frame and width before the host is pinned.
@@ -571,7 +589,10 @@ export function startPresentation(
     if (act) {
       // A frame's own buttons present from that frame's slide.
       const foot = control.closest<HTMLElement>(".slide-foot");
-      if (foot) index = Number(foot.dataset.slide);
+      if (foot) {
+        index = Number(foot.dataset.slide);
+        if (now === "page") pick = index;
+      }
       // On the page they present from this slide; presenting, the first goes back to the page.
       if (act === "window") {
         if (now === "page") setMode("window");
@@ -580,7 +601,16 @@ export function startPresentation(
       return;
     }
     const link = target.closest<HTMLAnchorElement>("a[href]");
-    if (!link) return;
+    if (!link) {
+      // A click on a slide (not on a link or a control) selects it: Present and
+      // Full screen then start there.
+      if (now === "page" && host.contains(target) && !target.closest("button, input, select, textarea, label, summary")) {
+        const y = (event.clientY - host.getBoundingClientRect().top) / pz();
+        const at = frames.findIndex((frame) => y >= frame.top && y < frame.top + frameHeight());
+        if (at >= 0) select(at);
+      }
+      return;
+    }
     const url = new URL(link.href, win.location.href);
     const samePage = url.origin === win.location.origin && url.pathname === win.location.pathname;
     const destination = samePage && url.hash ? targetOf(url.hash) : null;

@@ -60,12 +60,13 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
     <PageFrame
       crumbs={crumbs}
       menu={
-        <SideMenu subject={note.subject} currentHref={section.href} headings={await getHeadings(note.subject, slug)} present />
+        <SideMenu subject={note.subject} currentHref={section.href} headings={await getHeadings(note.subject, slug)} present={note.kind === "doc"} />
       }
     >
       <article
         className="with-margin note"
-        data-slides
+        // Documents are slides; a notebook reads as a notebook.
+        data-slides={note.kind === "doc" ? "" : undefined}
         data-edit-targets={note.kind === "doc" && editingEnabled() ? JSON.stringify(editHrefs(note)) : undefined}
       >
         <header className="note-header">

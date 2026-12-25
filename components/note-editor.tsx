@@ -51,6 +51,12 @@ Footnotes[^1] become sidenotes; $math$ and fenced \`\`\`mermaid and \`\`\`p5 blo
 [^1]: Like this one.
 `;
 
+// A slide added inside a single file (a note or a chapter's introduction).
+const NEW_SLIDE = `## New slide
+
+Write here.
+`;
+
 // A new slide in a `.slides` folder: one heading and its text, no frontmatter.
 const SLIDE_TEMPLATE = `## New slide
 
@@ -137,6 +143,13 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
   // ?slide=N: edit one slide's part of the file (lib/slide-source.ts), not the whole file.
   const slideParam = params.get("slide");
   const startSlide = slideParam !== null && /^\d+$/.test(slideParam) ? Number(slideParam) : undefined;
+  // ?path=…&insert=N: add a new slide after the file's slide N (a single file:
+  // a note or a chapter's introduction) and edit it.
+  const insertParam = params.get("insert");
+  const insertAfter = insertParam !== null && /^\d+$/.test(insertParam) ? Number(insertParam) : undefined;
+  // Read once: moving between slides changes the address, which mustn't reload the file.
+  const openAt = useRef(insertAfter !== undefined ? insertAfter + 1 : startSlide);
+  const insertAt = useRef(insertAfter);
 
   const [state, setState] = useState<EditorState>();
   const [path, setPath] = useState<string | undefined>(editPath);
@@ -174,6 +187,7 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
       setRange(all[at]);
     }
     setSlide(at);
+    openAt.current = at;
     if (path) {
       const query = `/edit?path=${encodeURIComponent(path)}${at === undefined ? "" : `&slide=${at}`}`;
       window.history.replaceState(window.history.state, "", query);
@@ -233,15 +247,35 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
     if (result.ok) {
       setPath(result.path);
       setSha(result.sha);
-      setSource(result.source);
+      const titleSlide = !/\/_intro\.mdx?$/.test(result.path);
+      let text = result.source;
+      let added = false;
+      if (insertAt.current !== undefined) {
+        // The new slide goes right after slide N: a heading to rename, and room to write.
+        const parts = sourceSlides(text, titleSlide);
+        const end = parts[Math.min(parts.length - 1, insertAt.current)]?.end ?? text.length;
+        const before = text.slice(0, end);
+        const lead = before === "" || before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
+        const tail = end < text.length ? "\n" : "";
+        text = `${before}${lead}${NEW_SLIDE}${tail}${text.slice(end)}`;
+        openAt.current = Math.min(parts.length - 1, insertAt.current) + 1;
+        insertAt.current = undefined;
+        added = true;
+      }
+      setSource(text);
       setSaved(result.source);
-      if (startSlide !== undefined) {
-        const all = sourceSlides(result.source, !/\/_intro\.mdx?$/.test(result.path));
-        const at = Math.min(all.length - 1, startSlide);
+      if (openAt.current !== undefined) {
+        const all = sourceSlides(text, titleSlide);
+        const at = Math.min(all.length - 1, openAt.current);
         setSlide(at);
         setRange(all[at]);
+        window.history.replaceState(window.history.state, "", `/edit?path=${encodeURIComponent(result.path)}&slide=${at}`);
       }
-      setStatus({ kind: "info", text: "Loaded the latest version from GitHub.", href: result.href });
+      setStatus({
+        kind: "info",
+        text: added ? "A new slide, added after the one you were on: rename its heading, write it, then Save." : "Loaded the latest version from GitHub.",
+        href: result.href,
+      });
       setViewHref(result.href);
     } else if (createMissing && result.missing) {
       const start = INTRO_TEMPLATE;
@@ -255,7 +289,7 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
       setStatus({ kind: "error", text: result.message });
     }
     setLoaded(true);
-  }, [editPath, createMissing, startSlide]);
+  }, [editPath, createMissing]);
 
   useEffect(() => {
     // Loading the note from GitHub once, when the editor opens.

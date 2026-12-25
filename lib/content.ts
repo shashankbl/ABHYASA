@@ -518,14 +518,19 @@ function slotAfter(name: string, names: string[]): string | undefined {
 
 /**
  * The editor's addresses for each slide of a document (see editTargets): `edit`
- * opens the slide, and `add` (in a `.slides` folder) starts a new slide file
- * right after it.
+ * opens the slide, and `add` adds a slide right after it (in a `.slides`
+ * folder a new file; in a single file a new `##` part, `&insert=N`).
  */
 export function editHrefs(note: Pick<NoteSummary, "subject" | "file" | "repoPath">): { edit: string; add?: string }[] {
   const folder = note.file.endsWith(SLIDES_SUFFIX) ? note.repoPath : undefined;
   return editTargets(note).map(({ path: file, slide, after }) => ({
     edit: `/edit?path=${encodeURIComponent(file)}${slide === undefined ? "" : `&slide=${slide}`}`,
-    ...(folder && after ? { add: `/edit?new=${encodeURIComponent(folder)}&prefix=${after}` } : {}),
+    // A slides folder gets a new file; a single file gets a new slide inside it.
+    ...(folder
+      ? after
+        ? { add: `/edit?new=${encodeURIComponent(folder)}&prefix=${after}` }
+        : {}
+      : { add: `/edit?path=${encodeURIComponent(file)}&insert=${slide ?? 0}` }),
   }));
 }
 
