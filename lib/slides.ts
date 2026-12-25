@@ -282,10 +282,39 @@ export function startPresentation(
   let cutAt = 0;
   const regrown = () =>
     !paginating && !stopped && Date.now() - cutAt > 400 && (now === "page" ? stackOff() : tall() > available() + 1);
+  // Every slide opens with a title. A slide that starts with a heading (or a
+  // note's title block) has one; any other gets "<the heading it continues>
+  // (continued)", added in front of its first block while the slides are cut.
+  const titles: HTMLElement[] = [];
+  const isTitle = (el: HTMLElement) => el.matches("header.note-header, h1, h2, h3, h4, .slide-title-gen");
+  const unseen = (el: HTMLElement) => el.matches(".edit-only, .present-row");
+  const continuedTitle = (unit: HTMLElement, part: HTMLElement[]) => {
+    const before = part.slice(0, part.indexOf(unit)).reverse();
+    const heading = before.find((el) => /^H[2-4]$/.test(el.tagName));
+    const text = (heading ?? unit.closest(".deck-part, [data-slides]")?.querySelector("h1"))?.textContent?.trim() ?? "";
+    // A div, not a p: the paragraph rules (indent after a paragraph) mustn't touch it.
+    const title = doc.createElement("div");
+    title.className = "slide-title-gen";
+    title.setAttribute("aria-hidden", "true");
+    title.innerHTML = `${text.replace(/</g, "&lt;")} <span class="slide-title-cont">(continued)</span>`;
+    unit.before(title);
+    titles.push(title);
+    units.push(title);
+    return title;
+  };
+  const clearTitles = () => {
+    for (const title of titles) {
+      title.remove();
+      units.splice(units.indexOf(title), 1);
+    }
+    titles.length = 0;
+  };
+
   const paginate = () => {
     paginating = true;
-    const anchor = slides[index]?.units[0];
+    const anchor = slides[index]?.units.find((unit) => !unit.matches(".slide-title-gen"));
     clearStack();
+    clearTitles();
     for (const unit of units) unit.style.removeProperty("zoom");
     render(new Set());
     const room = available();
@@ -303,10 +332,19 @@ export function startPresentation(
           while (page.length > 1 && minor(page[page.length - 1])) carried.unshift(page.pop()!);
           next.push({ part: p, units: page });
           page = [...carried, unit];
+          // A slide that doesn't start with a heading continues one: title it so.
+          if (carried.length === 0 && !isTitle(unit) && !unseen(unit)) page.unshift(continuedTitle(unit, part));
           on.clear();
           for (const kept of page) on.add(kept);
           render(on);
         } else {
+          // The first block that shows on a new slide: is there a title above it?
+          if (!unseen(unit) && !isTitle(unit) && page.every(unseen)) {
+            const title = continuedTitle(page[0] ?? unit, part);
+            page.unshift(title);
+            on.add(title);
+            render(on);
+          }
           page.push(unit);
         }
         // One block (under its headings) taller than the space: shrink it to fit.
@@ -574,6 +612,7 @@ export function startPresentation(
     host.classList.remove("slides", "presenting", "slides-page");
     host.style.removeProperty("zoom");
     host.removeAttribute("aria-roledescription");
+    clearTitles();
     for (const el of [...units, ...containers]) el.classList.remove("slide-off");
     for (const unit of units) unit.style.removeProperty("zoom");
     html.style.overflow = overflow;
