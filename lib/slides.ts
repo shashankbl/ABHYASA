@@ -250,7 +250,7 @@ export function startPresentation(
         `<span class="slide-end">` +
         (edit ? `<a class="slide-edit edit-only" href="${edit.edit}">✎ Edit slide</a>` : "") +
         (add ? `<a class="slide-edit slide-add edit-only" href="${add}" title="Add a slide after this one">+ Slide</a>` : "") +
-        `<span class="slide-number">${i + 1}</span></span>`;
+        `<span class="slide-number">${i + 1}/${slides.length}</span></span>`;
       foot.dataset.slide = String(i);
       // The header line: notes · chapter · section, from the nearest
       // `data-slide-crumbs` box (a note's article, a deck section, the deck).
