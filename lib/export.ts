@@ -9,7 +9,7 @@ import remarkParse from "remark-parse";
 import remarkRehype from "remark-rehype";
 import { unified } from "unified";
 import { visit, SKIP } from "unist-util-visit";
-import { type DocNote, listChapters, type Subject } from "./content";
+import { type DocNote, getSection, listChapters, slideCrumbs, type Subject } from "./content";
 import { rehypePlugins, remarkPlugins } from "./markdown-plugins";
 import { fontStylesheetLinks } from "./fonts";
 import { mermaidConfig } from "./mermaid-theme";
@@ -303,7 +303,8 @@ export async function exportDocument(note: DocNote, subject: Subject): Promise<s
   const nav = contentsNav(headings);
   // Each slide's header line: notes · chapter · section, as on the site.
   const chapter = listChapters(note.subject).find((c) => c.slug && c.slug === note.topic[0]);
-  const crumbs = [subject.title, chapter?.title, note.title].filter(Boolean).join(" · ");
+  const section = getSection(note.subject, note.slug);
+  const crumbs = slideCrumbs(note.subject, chapter, { href: section?.href ?? note.href, title: note.title });
   const marginalia = [
     // Present / Full screen sit at the top of the contents, or here when there are none.
     nav ? "" : PRESENT_BUTTONS,

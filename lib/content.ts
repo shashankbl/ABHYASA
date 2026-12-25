@@ -776,6 +776,38 @@ export function chapterHref(subject: string, chapter: string): string {
 }
 
 /** A section's id in its chapter's deck, e.g. "section-gradient-descent". */
+/** A chapter's number in its subject (1, 2, …; 0 for sections outside any chapter), as the menu shows it. */
+export function chapterNumber(subject: string, chapterSlug: string | undefined): number {
+  if (!chapterSlug) return 0;
+  return listChapters(subject).filter((c) => c.slug).findIndex((c) => c.slug === chapterSlug) + 1;
+}
+
+/** A section's number as the menu shows it: "<chapter>.<n>" (or "<n>" outside a chapter). */
+export function sectionNumber(subject: string, chapter: Chapter | undefined, sectionHref: string): string {
+  const n = (chapter?.sections.findIndex((s) => s.href === sectionHref) ?? -1) + 1;
+  if (n === 0) return "";
+  const c = chapterNumber(subject, chapter?.slug);
+  return c ? `${c}.${n}` : String(n);
+}
+
+/** A slide's header line: notes · "<n>. chapter" · "<n.m> section", numbered as in the menu. */
+export function slideCrumbs(
+  subject: string,
+  chapter: Chapter | undefined,
+  section?: { href: string; title: string } | string,
+): string {
+  const info = getSubject(subject);
+  const c = chapterNumber(subject, chapter?.slug);
+  const chapterPart = chapter?.title ? (c ? `${c}. ${chapter.title}` : chapter.title) : undefined;
+  let sectionPart: string | undefined;
+  if (typeof section === "string") sectionPart = section;
+  else if (section) {
+    const n = sectionNumber(subject, chapter, section.href);
+    sectionPart = n ? `${n} ${section.title}` : section.title;
+  }
+  return [info?.title, chapterPart, sectionPart].filter(Boolean).join(" · ");
+}
+
 /** Anchors in a chapter's deck for its cover and overview slides (the menu links to them). */
 export const DECK_COVER = "deck-cover";
 export const DECK_OVERVIEW = "deck-overview";

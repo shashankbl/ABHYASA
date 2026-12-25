@@ -15,6 +15,7 @@ import {
   humanize,
   listChapters,
   notePaths,
+  slideCrumbs,
 } from "@/lib/content";
 import { editingEnabled } from "@/lib/editor";
 import { citation } from "@/lib/site";
@@ -65,7 +66,7 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
     >
       <article
         className="with-margin note"
-        data-slide-crumbs={[subjectInfo.title, chapter?.title ?? (chapter?.slug ? humanize(chapter.slug) : undefined), note.title].filter(Boolean).join(" · ")}
+        data-slide-crumbs={slideCrumbs(note.subject, chapter, { href: section.href, title: note.title })}
         // Documents are slides; a notebook reads as a notebook.
         data-slides={note.kind === "doc" ? "" : undefined}
         data-edit-targets={note.kind === "doc" && editingEnabled() ? JSON.stringify(editHrefs(note)) : undefined}

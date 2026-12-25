@@ -19,9 +19,21 @@ import { jupyterDisplayMath } from "./notebook";
 
 export type Heading = { id: string; text: string; depth: 2 | 3 };
 
+/** a, b, …, z, aa, ab, … (CSS's lower-alpha). */
+export function letter(n: number): string {
+  let out = "";
+  while (n > 0) {
+    n -= 1;
+    out = String.fromCharCode(97 + (n % 26)) + out;
+    n = Math.floor(n / 26);
+  }
+  return out;
+}
+
 /**
- * Section numbers as the page prints them (styles/prose.css counts ## as 1, 2, …
- * and ### under it as 1.1, 1.2, …).
+ * Sub-section labels as the page prints them (styles/prose.css letters ## as
+ * a, b, … and numbers ### under it a.1, a.2, …): within a section, which the
+ * menu numbers 1.1, 1.2, …
  */
 export function sectionNumbers(headings: Heading[]): string[] {
   let h2 = 0;
@@ -30,10 +42,10 @@ export function sectionNumbers(headings: Heading[]): string[] {
     if (heading.depth === 2) {
       h2 += 1;
       h3 = 0;
-      return String(h2);
+      return letter(h2);
     }
     h3 += 1;
-    return `${h2}.${h3}`;
+    return `${letter(h2)}.${h3}`;
   });
 }
 

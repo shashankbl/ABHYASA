@@ -11,6 +11,7 @@ import {
   listChapters,
   readChapterIntro,
   sectionAnchor,
+  slideCrumbs,
   chapterHref,
   DECK_COVER,
   DECK_OVERVIEW,
@@ -127,7 +128,7 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
     .at(-1);
 
   return (
-    <div className="deck" data-slides data-slide-crumbs={`${info.title} · ${chapter.title ?? ""}`}>
+    <div className="deck" data-slides data-slide-crumbs={slideCrumbs(subject, chapter)}>
       {notesCover && <NotesCover subject={subject} />}
       {/* The cover: the deck's first slide, like the front of a printed lecture handout. */}
       <div
@@ -156,7 +157,7 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
       {/* Then an overview: the chapter's title, followed by the introduction (no lists of
           sections or notebooks: the menu and each section's header link to them).
           Its header line says so ("… · Overview"), so it needs no label of its own. */}
-      <div className="with-margin deck-part" data-slide-crumbs={`${info.title} · ${chapter.title ?? ""} · Overview`}>
+      <div className="with-margin deck-part" data-slide-crumbs={slideCrumbs(subject, chapter, "Overview")}>
         <header id={DECK_OVERVIEW} className="note-header deck-title">
           <aside className="marginnote marginalia">
             {canEdit && chapter.slug && (
@@ -193,7 +194,7 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
             key={section.href}
             id={sectionAnchor(section)}
             className="with-margin note deck-part"
-            data-slide-crumbs={`${info.title} · ${chapter.title ?? ""} · ${note.title}`}
+            data-slide-crumbs={slideCrumbs(subject, chapter, { href: section.href, title: note.title })}
             data-edit-targets={
               // Without its title slide, the section's first slide is its first part after the title.
               canEdit ? JSON.stringify(opening ? editHrefs(note) : editHrefs(note).slice(1)) : undefined
@@ -212,7 +213,7 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
         );
       })}
       {/* The closing slide: set like the notes' cover (centred, opposite theme, flow field). */}
-      <div className="with-margin deck-part" data-slide-crumbs={`${info.title} · ${chapter.title ?? ""}`}>
+      <div className="with-margin deck-part" data-slide-crumbs={slideCrumbs(subject, chapter)}>
         <header className="note-header deck-cover notes-cover deck-end">
           <p className="deck-cover-subject">{number > 0 ? `End of chapter ${number}` : "End"}</p>
           <h1>Thank you</h1>
