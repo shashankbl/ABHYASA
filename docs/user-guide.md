@@ -114,7 +114,7 @@ Text in another language can be marked, so browsers and screen readers know: `<s
 
 ### Writing like a paper
 
-Notes are typeset like an academic paper: a serif text face, justified and hyphenated, with indented paragraphs. A note's description becomes its **Abstract**, and a **Cite as** line closes it. In addition:
+Notes are typeset like an academic paper: a serif text face, justified and hyphenated, with indented paragraphs. A note's description becomes its **Abstract**. In addition:
 
 | You write | You get |
 | --- | --- |

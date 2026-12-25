@@ -13,7 +13,7 @@ import { type DocNote, getSection, listChapters, slideCrumbs, type Subject } fro
 import { rehypePlugins, remarkPlugins } from "./markdown-plugins";
 import { fontStylesheetLinks } from "./fonts";
 import { mermaidConfig } from "./mermaid-theme";
-import { citation, DEFAULT_AUTHOR, SITE_OWNER, SITE_TITLE } from "./site";
+import { DEFAULT_AUTHOR, SITE_OWNER, SITE_TITLE } from "./site";
 import { startPresentation } from "./slides";
 import {
   DEFAULT_THEME,
@@ -346,7 +346,6 @@ ${description ? `<p class="note-description"><span class="abstract-label">Abstra
 <div class="prose">
 ${body}
 </div>
-<p class="cite-as"><span class="cite-label">Cite as</span>${escapeHtml(citation(note, subject.title))}</p>
 <footer class="export-footer">From the study notes of ${author}.</footer>
 </article>
 </div>

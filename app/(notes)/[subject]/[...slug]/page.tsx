@@ -18,7 +18,6 @@ import {
   slideCrumbs,
 } from "@/lib/content";
 import { editingEnabled } from "@/lib/editor";
-import { citation } from "@/lib/site";
 
 export async function generateStaticParams() {
   // Every section's page, and every chapter's deck (/<subject>/<chapter>).
@@ -86,10 +85,6 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
         </header>
         {/* The URL path, not the section's: …/notebook must render the notebook. */}
         <NoteBody subject={note.subject} slug={slug} />
-        <p className="cite-as">
-          <span className="cite-label">Cite as</span>
-          {citation(note, subjectInfo.title)}
-        </p>
       </article>
     </PageFrame>
   );
