@@ -9,7 +9,7 @@ import remarkParse from "remark-parse";
 import remarkRehype from "remark-rehype";
 import { unified } from "unified";
 import { visit, SKIP } from "unist-util-visit";
-import type { DocNote, Subject } from "./content";
+import { type DocNote, listChapters, type Subject } from "./content";
 import { rehypePlugins, remarkPlugins } from "./markdown-plugins";
 import { fontStylesheetLinks } from "./fonts";
 import { mermaidConfig } from "./mermaid-theme";
@@ -301,6 +301,9 @@ export async function exportDocument(note: DocNote, subject: Subject): Promise<s
   const author = escapeHtml(note.author || DEFAULT_AUTHOR);
   const description = note.description ? escapeHtml(note.description) : undefined;
   const nav = contentsNav(headings);
+  // Each slide's header line: notes · chapter · section, as on the site.
+  const chapter = listChapters(note.subject).find((c) => c.slug && c.slug === note.topic[0]);
+  const crumbs = [subject.title, chapter?.title, note.title].filter(Boolean).join(" · ");
   const marginalia = [
     // Present / Full screen sit at the top of the contents, or here when there are none.
     nav ? "" : PRESENT_BUTTONS,
@@ -332,7 +335,7 @@ ${PAGE_STYLES}
 <div class="columns${nav ? "" : " single"}">
 ${nav}
 <div class="margin-host">
-<article class="with-margin" data-slides>
+<article class="with-margin" data-slides data-slide-crumbs="${escapeHtml(crumbs)}">
 <header class="note-header">
 <aside class="marginnote marginalia">${marginalia}</aside>
 <h1>${title}</h1>
@@ -341,7 +344,7 @@ ${description ? `<p class="note-description"><span class="abstract-label">Abstra
 <div class="prose">
 ${body}
 </div>
-<p class="cite-as"><span class="cite-label">Cite as</span>${escapeHtml(citation(note))}</p>
+<p class="cite-as"><span class="cite-label">Cite as</span>${escapeHtml(citation(note, subject.title))}</p>
 <footer class="export-footer">From the study notes of ${author}.</footer>
 </article>
 </div>

@@ -142,7 +142,8 @@ export function startPresentation(
   // (`front`); spacers push each slide's first block down to its frame.
   // Nothing is moved: the note's blocks stay where React put them.
   const GAP = 16; // between frames, and above the first
-  const PAD_TOP = 24;
+  const PAD_TOP = 36; // room for the slide's header line
+  const HEAD = 26;
   const PAD_BOTTOM = 8;
   const FOOT = 34; // a frame's footer: copyright, actions, number
   const back = doc.createElement("div");
@@ -253,6 +254,19 @@ export function startPresentation(
         (add ? `<a class="slide-edit slide-add edit-only" href="${add}" title="Add a slide after this one">+ Slide</a>` : "") +
         `<span class="slide-number">${i + 1}</span></span>`;
       foot.dataset.slide = String(i);
+      // The header line: notes · chapter · section, from the nearest
+      // `data-slide-crumbs` box (a note's article, a deck section, the deck).
+      const crumbs = slide.units
+        .find((unit) => !unit.matches(".slide-title-gen"))
+        ?.closest<HTMLElement>("[data-slide-crumbs]")?.dataset.slideCrumbs;
+      if (crumbs) {
+        const head = doc.createElement("div");
+        head.className = "slide-head";
+        head.style.top = `${top}px`;
+        head.style.height = `${HEAD}px`;
+        head.textContent = crumbs;
+        front.append(head);
+      }
       front.append(foot);
       frames.push({ top, el: frame });
       if (selected && slide.units.includes(selected)) frame.classList.add("selected");

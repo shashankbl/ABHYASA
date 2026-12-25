@@ -65,6 +65,7 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
     >
       <article
         className="with-margin note"
+        data-slide-crumbs={[subjectInfo.title, chapter?.title ?? (chapter?.slug ? humanize(chapter.slug) : undefined), note.title].filter(Boolean).join(" · ")}
         // Documents are slides; a notebook reads as a notebook.
         data-slides={note.kind === "doc" ? "" : undefined}
         data-edit-targets={note.kind === "doc" && editingEnabled() ? JSON.stringify(editHrefs(note)) : undefined}
@@ -86,7 +87,7 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
         <NoteBody subject={note.subject} slug={slug} />
         <p className="cite-as">
           <span className="cite-label">Cite as</span>
-          {citation(note)}
+          {citation(note, subjectInfo.title)}
         </p>
       </article>
     </PageFrame>

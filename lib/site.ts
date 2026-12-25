@@ -10,9 +10,12 @@ export const SITE_TITLE_DEVANAGARI = "अभ्यास";
  */
 export const DEFAULT_AUTHOR = "Shashank Bangalore Lakshman";
 
-/** How to cite a note, as at the end of a paper: Author. “Title.” Abhyasa notes, date. */
-export function citation(note: { author: string; title: string; date?: string }): string {
-  return `${note.author}. \u201c${note.title}.\u201d ${SITE_TITLE} notes${note.date ? `, ${note.date}` : ""}.`;
+/**
+ * How to cite a note, as at the end of a paper: Author. “Title.” <Subject>
+ * notes, date. (The site's name stays off the slides.)
+ */
+export function citation(note: { author: string; title: string; date?: string }, subject: string): string {
+  return `${note.author}. \u201c${note.title}.\u201d ${subject} notes${note.date ? `, ${note.date}` : ""}.`;
 }
 
 /** The copyright holder named in the footer. */

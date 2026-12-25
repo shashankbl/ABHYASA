@@ -13,7 +13,7 @@ import {
   sectionAnchor,
 } from "@/lib/content";
 import { editingEnabled } from "@/lib/editor";
-import { DEFAULT_AUTHOR, SITE_TITLE } from "@/lib/site";
+import { DEFAULT_AUTHOR } from "@/lib/site";
 import { renderMarkdown } from "@/lib/mdx";
 
 
@@ -60,7 +60,7 @@ export function ChapterDeck({ subject, chapter }: { subject: string; chapter: Ch
     .at(-1);
 
   return (
-    <div className="deck" data-slides>
+    <div className="deck" data-slides data-slide-crumbs={`${info.title} · ${chapter.title ?? ""}`}>
       {/* The cover: the deck's first slide, like the front of a printed lecture handout. */}
       <div className="with-margin deck-part">
         <header className="note-header deck-cover">
@@ -77,11 +77,6 @@ export function ChapterDeck({ subject, chapter }: { subject: string; chapter: Ch
             )}
           </p>
           <p className="deck-cover-counts">{counts}</p>
-          <p className="deck-cover-mark">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src="/icon.svg" alt="" width={18} height={18} />
-            {SITE_TITLE}
-          </p>
         </header>
       </div>
       {/* Then an overview: the sections and notebooks, followed by the introduction. */}
@@ -145,6 +140,7 @@ export function ChapterDeck({ subject, chapter }: { subject: string; chapter: Ch
             key={section.href}
             id={sectionAnchor(section)}
             className="with-margin note deck-part"
+            data-slide-crumbs={`${info.title} · ${chapter.title ?? ""} · ${note.title}`}
             data-edit-targets={canEdit ? JSON.stringify(editHrefs(note)) : undefined}
           >
             <header className="note-header">
