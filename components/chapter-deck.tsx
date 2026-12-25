@@ -13,6 +13,7 @@ import {
   sectionAnchor,
 } from "@/lib/content";
 import { editingEnabled } from "@/lib/editor";
+import { DEFAULT_AUTHOR, SITE_TITLE } from "@/lib/site";
 import { renderMarkdown } from "@/lib/mdx";
 
 
@@ -33,8 +34,8 @@ async function ChapterIntroText({ subject, chapter }: { subject: string; chapter
 }
 
 /**
- * A chapter as one slide deck and its notebooks: a title slide (listing the
- * sections and the notebooks that go with them), the chapter's introduction,
+ * A chapter as one slide deck and its notebooks: a cover slide, an overview
+ * (listing the sections and the notebooks that go with them), the chapter's introduction,
  * then each section's document in order (its title and abstract, then its
  * text). Notebooks stay pages of their own, linked from the title slide. Like binding
  * a chapter's handouts into one booklet: every section keeps its own numbering
@@ -47,16 +48,47 @@ export function ChapterDeck({ subject, chapter }: { subject: string; chapter: Ch
   const intro = chapter.slug ? readChapterIntro(subject, chapter.slug) : undefined;
   const documents = chapter.sections.filter((section) => section.doc);
   const notebooks = chapter.sections.flatMap((section) => section.notebooks);
+  const counts = [
+    `${documents.length} ${documents.length === 1 ? "section" : "sections"}`,
+    ...(notebooks.length > 0 ? [`${notebooks.length} ${notebooks.length === 1 ? "notebook" : "notebooks"}`] : []),
+  ].join(" · ");
+  // The newest date among the chapter's documents, for the cover.
+  const updated = documents
+    .map((section) => section.doc?.date)
+    .filter((date): date is string => Boolean(date))
+    .sort()
+    .at(-1);
 
   return (
     <div className="deck" data-slides>
+      {/* The cover: the deck's first slide, like the front of a printed lecture handout. */}
+      <div className="with-margin deck-part">
+        <header className="note-header deck-cover">
+          <p className="deck-cover-subject">{info.title}</p>
+          <p className="deck-cover-chapter">Chapter {number}</p>
+          <h1>{chapter.title}</h1>
+          <p className="deck-cover-meta">
+            <span className="author">{DEFAULT_AUTHOR}</span>
+            {updated && (
+              <>
+                {" · "}
+                <time dateTime={updated}>{updated}</time>
+              </>
+            )}
+          </p>
+          <p className="deck-cover-counts">{counts}</p>
+          <p className="deck-cover-mark">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/icon.svg" alt="" width={18} height={18} />
+            {SITE_TITLE}
+          </p>
+        </header>
+      </div>
+      {/* Then an overview: the sections and notebooks, followed by the introduction. */}
       <div className="with-margin deck-part">
         <header className="note-header deck-title">
           <aside className="marginnote marginalia">
-            <p>
-              {documents.length} {documents.length === 1 ? "section" : "sections"}
-              {notebooks.length > 0 && `, ${notebooks.length} ${notebooks.length === 1 ? "notebook" : "notebooks"}`}
-            </p>
+            <p>{counts}</p>
             {canEdit && chapter.slug && (
               <p className="edit-only">
                 <Link
@@ -73,7 +105,7 @@ export function ChapterDeck({ subject, chapter }: { subject: string; chapter: Ch
             )}
           </aside>
           <p className="deck-kind">
-            {info.title} · Chapter {number}
+            Chapter {number} · Overview
           </p>
           <h1>{chapter.title}</h1>
           {documents.length > 0 && (
