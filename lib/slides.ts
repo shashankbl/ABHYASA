@@ -10,11 +10,13 @@
  * A slide starts at the title, at every `##` and `###` heading (a `###` right
  * after a `##` stays with it) and at a `---` rule.
  *
+ * Every slide carries "© <owner>" in its bottom-left corner.
+ *
  * Downloads run this same function: lib/export.ts inlines its source with
  * `String(startPresentation)`. So it must stay self-contained: no imports and
  * nothing from outside its own body.
  */
-export function startPresentation(host: HTMLElement, fullscreen: boolean): void {
+export function startPresentation(host: HTMLElement, fullscreen: boolean, owner: string): void {
   const article = host.querySelector<HTMLElement>(".with-margin");
   if (!article || host.classList.contains("presenting")) return;
   const doc = host.ownerDocument;
@@ -86,6 +88,9 @@ export function startPresentation(host: HTMLElement, fullscreen: boolean): void 
   const progress = doc.createElement("div");
   progress.className = "slide-progress";
   progress.setAttribute("aria-hidden", "true");
+  const copyright = doc.createElement("p");
+  copyright.className = "slide-copyright";
+  copyright.textContent = `© ${owner}`;
   const count = controls.querySelector<HTMLElement>(".slide-count")!;
   const fullButton = controls.querySelector<HTMLButtonElement>('[data-act="full"]');
 
@@ -199,6 +204,7 @@ export function startPresentation(host: HTMLElement, fullscreen: boolean): void 
     win.removeEventListener("resize", fit);
     controls.remove();
     progress.remove();
+    copyright.remove();
     host.classList.remove("presenting");
     host.style.removeProperty("zoom");
     host.removeAttribute("aria-roledescription");
@@ -212,7 +218,7 @@ export function startPresentation(host: HTMLElement, fullscreen: boolean): void 
   html.style.overflow = "hidden";
   host.classList.add("presenting");
   host.setAttribute("aria-roledescription", "slides");
-  host.append(progress, controls);
+  host.append(progress, copyright, controls);
   doc.addEventListener("keydown", onKey);
   host.addEventListener("click", onClick, true);
   host.addEventListener("touchstart", onTouchStart, { passive: true });

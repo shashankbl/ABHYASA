@@ -13,7 +13,7 @@ import type { DocNote, Subject } from "./content";
 import { rehypePlugins, remarkPlugins } from "./markdown-plugins";
 import { fontStylesheetLinks } from "./fonts";
 import { mermaidConfig } from "./mermaid-theme";
-import { citation, DEFAULT_AUTHOR, SITE_TITLE } from "./site";
+import { citation, DEFAULT_AUTHOR, SITE_OWNER, SITE_TITLE } from "./site";
 import { startPresentation } from "./slides";
 import { DEFAULT_THEME, SKETCH_PALETTES, THEME_INIT_SCRIPT, THEME_STORAGE_KEY } from "./theme";
 import { noteHeadings, sectionNumbers, type Heading } from "./toc";
@@ -180,7 +180,7 @@ const PRESENT_BUTTONS = `<p><span class="present-buttons"><button type="button" 
 const PRESENT_SCRIPT = `
 const startPresentation = ${String(startPresentation)};
 for (const button of document.querySelectorAll("[data-present]")) {
-  button.addEventListener("click", () => startPresentation(button.closest(".margin-host"), button.dataset.present === "full"));
+  button.addEventListener("click", () => startPresentation(button.closest(".margin-host"), button.dataset.present === "full", ${JSON.stringify(SITE_OWNER)}));
 }`;
 
 const THEME_TOGGLE_BUTTON = `<button type="button" class="theme-toggle" aria-label="Switch theme" title="Switch theme">
