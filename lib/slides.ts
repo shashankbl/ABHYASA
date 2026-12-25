@@ -152,10 +152,8 @@ export function startPresentation(
   const front = doc.createElement("div");
   front.className = "slide-frames front";
   let frames: { top: number; el: HTMLElement }[] = [];
-  // The slide the reader picked on the page (by its first block), to present
-  // from; and a slide a frame's own button asked for.
+  // The slide the reader picked on the page (by its first block), to present from.
   let selected: HTMLElement | null = null;
-  let pick: number | undefined;
   const selectedIndex = () => (selected ? slides.findIndex((slide) => slide.units.includes(selected!)) : -1);
   const select = (i: number) => {
     selected = slides[i]?.units.find((unit) => !unit.matches(".slide-title-gen")) ?? null;
@@ -248,8 +246,6 @@ export function startPresentation(
       foot.innerHTML =
         `<span class="slide-copyright">© ${owner.replace(/</g, "&lt;")}</span>` +
         `<span class="slide-end">` +
-        button("window", "Present from this slide", "Present from this slide", ICONS.window) +
-        (doc.fullscreenEnabled ? button("full", "Full screen from this slide", "Full screen from this slide", ICONS.expand) : "") +
         (edit ? `<a class="slide-edit edit-only" href="${edit.edit}">✎ Edit slide</a>` : "") +
         (add ? `<a class="slide-edit slide-add edit-only" href="${add}" title="Add a slide after this one">+ Slide</a>` : "") +
         `<span class="slide-number">${i + 1}</span></span>`;
@@ -422,20 +418,6 @@ export function startPresentation(
     return el && root.contains(el) ? el : null;
   };
 
-  /* Controls ------------------------------------------------------------- */
-
-  const icon = (paths: string) => `<svg viewBox="0 0 24 24" aria-hidden="true">${paths}</svg>`;
-  const ICONS = {
-    prev: icon('<path d="M15 5l-7 7 7 7"/>'),
-    next: icon('<path d="M9 5l7 7-7 7"/>'),
-    window: icon('<rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M8 20h8M12 16v4"/>'),
-    expand: icon('<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>'),
-    shrink: icon('<path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/>'),
-    close: icon('<path d="M6 6l12 12M18 6L6 18"/>'),
-  };
-  const button = (act: string, label: string, title: string, svg: string) =>
-    `<button type="button" data-act="${act}" aria-label="${label}" title="${title}">${svg}</button>`;
-
   /* Showing a slide ------------------------------------------------------- */
 
   // Presenting shows one frame of the stack, exactly as it is on the page: the
@@ -445,6 +427,8 @@ export function startPresentation(
   const backdrop = doc.createElement("div");
   backdrop.className = "slide-stage";
   backdrop.setAttribute("aria-hidden", "true");
+  // Presenting has no buttons of its own: Esc, or a click or tap beside the slide, goes back.
+  backdrop.addEventListener("click", () => leave());
   const stage = () => {
     const frame = frames[index];
     if (!frame) return;
@@ -537,13 +521,11 @@ export function startPresentation(
   function setMode(next: Mode) {
     const was = now;
     // Leaving the stack: present from the slide being read.
-    // Leaving the stack: present from the slide a frame's button asked for, else
-    // the selected slide, else the one being read.
+    // Leaving the stack: present from the selected slide, else the one being read.
     if (was === "page" && frames.length > 0) {
       const chosen = selectedIndex();
-      index = pick ?? (chosen >= 0 ? chosen : currentInStack());
+      index = chosen >= 0 ? chosen : currentInStack();
     }
-    pick = undefined;
     now = next;
     const presenting = next !== "page";
     // Measure the page's frame and width before the host is pinned.
@@ -600,22 +582,6 @@ export function startPresentation(
   const onClick = (event: MouseEvent) => {
     if (!host.isConnected) return stop();
     const target = event.target as HTMLElement;
-    const control = host.contains(target) ? target.closest<HTMLElement>(".slide-foot [data-act]") : null;
-    const act = control?.dataset.act;
-    if (act) {
-      // A frame's own buttons present from that frame's slide.
-      const foot = control.closest<HTMLElement>(".slide-foot");
-      if (foot) {
-        index = Number(foot.dataset.slide);
-        if (now === "page") pick = index;
-      }
-      // On the page they present from this slide; presenting, the first goes back to the page.
-      if (act === "window") {
-        if (now === "page") setMode("window");
-        else leave();
-      } else if (act === "full") setMode(now === "full" ? "window" : "full");
-      return;
-    }
     const link = target.closest<HTMLAnchorElement>("a[href]");
     if (!link) {
       // A click on a slide (not on a link or a control) selects it: Present and

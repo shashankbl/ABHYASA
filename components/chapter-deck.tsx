@@ -79,8 +79,9 @@ export function ChapterDeck({ subject, chapter }: { subject: string; chapter: Ch
           <p className="deck-cover-counts">{counts}</p>
         </header>
       </div>
-      {/* Then an overview: the sections and notebooks, followed by the introduction. */}
-      <div className="with-margin deck-part">
+      {/* Then an overview: the sections and notebooks, followed by the introduction.
+          Its header line says so ("… · Overview"), so it needs no label of its own. */}
+      <div className="with-margin deck-part" data-slide-crumbs={`${info.title} · ${chapter.title ?? ""} · Overview`}>
         <header className="note-header deck-title">
           <aside className="marginnote marginalia">
             <p>{counts}</p>
@@ -99,9 +100,6 @@ export function ChapterDeck({ subject, chapter }: { subject: string; chapter: Ch
               </p>
             )}
           </aside>
-          <p className="deck-kind">
-            Chapter {number} · Overview
-          </p>
           <h1>{chapter.title}</h1>
           {documents.length > 0 && (
             <ol className="deck-sections">
