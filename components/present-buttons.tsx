@@ -3,7 +3,7 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { SITE_OWNER } from "@/lib/site";
 import { startPresentation } from "@/lib/slides";
-import { SLIDE_THEME_STORAGE_KEY, SLIDE_THEMES, type SlideTheme } from "@/lib/theme";
+import { DEFAULT_SLIDE_THEME, SLIDE_THEME_STORAGE_KEY, SLIDE_THEMES, type SlideTheme } from "@/lib/theme";
 
 // The slide theme lives on <html data-slide-theme> (set before paint by
 // SLIDE_THEME_INIT_SCRIPT); this follows it.
@@ -13,7 +13,7 @@ const subscribe = (onChange: () => void) => {
   return () => window.removeEventListener(THEME_EVENT, onChange);
 };
 const currentSlideTheme = (): SlideTheme =>
-  (document.documentElement.dataset.slideTheme as SlideTheme | undefined) ?? SLIDE_THEMES[0].id;
+  (document.documentElement.dataset.slideTheme as SlideTheme | undefined) ?? DEFAULT_SLIDE_THEME;
 
 function setSlideTheme(theme: SlideTheme) {
   document.documentElement.dataset.slideTheme = theme;
@@ -32,7 +32,7 @@ function setSlideTheme(theme: SlideTheme) {
  */
 export function PresentButtons() {
   const ref = useRef<HTMLSpanElement>(null);
-  const theme = useSyncExternalStore(subscribe, currentSlideTheme, () => SLIDE_THEMES[0].id);
+  const theme = useSyncExternalStore(subscribe, currentSlideTheme, () => DEFAULT_SLIDE_THEME);
 
   useEffect(() => {
     const host = ref.current?.closest<HTMLElement>(".margin-host");

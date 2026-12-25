@@ -16,6 +16,7 @@ import { mermaidConfig } from "./mermaid-theme";
 import { citation, DEFAULT_AUTHOR, SITE_OWNER, SITE_TITLE } from "./site";
 import { startPresentation } from "./slides";
 import {
+  DEFAULT_SLIDE_THEME,
   DEFAULT_THEME,
   SKETCH_PALETTES,
   SLIDE_THEME_INIT_SCRIPT,
@@ -197,7 +198,7 @@ for (const button of host.querySelectorAll("[data-present]")) {
 }
 startPresentation(host, "page", owner);
 const picker = host.querySelector(".slide-theme-picker");
-picker.value = document.documentElement.dataset.slideTheme || ${JSON.stringify(SLIDE_THEMES[0].id)};
+picker.value = document.documentElement.dataset.slideTheme || ${JSON.stringify(DEFAULT_SLIDE_THEME)};
 picker.addEventListener("change", () => {
   document.documentElement.dataset.slideTheme = picker.value;
   try { localStorage.setItem(${JSON.stringify(SLIDE_THEME_STORAGE_KEY)}, picker.value); } catch (e) {}
@@ -322,7 +323,7 @@ export async function exportDocument(note: DocNote, subject: Subject): Promise<s
   const nav = contentsNav(headings);
 
   return `<!DOCTYPE html>
-<html lang="en" data-theme="${DEFAULT_THEME}">
+<html lang="en" data-theme="${DEFAULT_THEME}" data-slide-theme="${DEFAULT_SLIDE_THEME}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
