@@ -10,8 +10,9 @@ import type { Theme } from "./theme";
 const FONT = '"Lato", "Noto Sans", -apple-system, "Segoe UI", Roboto, Arial, sans-serif';
 
 const COLOURS = {
-  light: { paper: "#fffff8", ink: "#111111", inset: "#f6f6ee", rule: "#cccccc", accent: "#1f5f8b" },
-  dark: { paper: "#151515", ink: "#dddddd", inset: "#1d1f22", rule: "#3b3b3b", accent: "#78a9d6" },
+  // Paper is the slides' (--slide-paper in styles/prose.css), so diagrams sit on the slide.
+  light: { paper: "#fbf6ea", ink: "#111111", inset: "#f3ecdc", rule: "#cccccc", accent: "#1f5f8b" },
+  dark: { paper: "#1c1813", ink: "#dddddd", inset: "#25201a", rule: "#3b3b3b", accent: "#78a9d6" },
 } as const;
 
 export function mermaidConfig(theme: Theme) {

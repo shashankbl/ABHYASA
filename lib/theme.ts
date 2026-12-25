@@ -19,9 +19,11 @@ export const THEME_STORAGE_KEY = "abhyasa-theme";
 export const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem(${JSON.stringify(THEME_STORAGE_KEY)});if(t==="light"||t==="dark")document.documentElement.dataset.theme=t;}catch(e){}})();`;
 
 /** Colours for p5 sketches, as [r, g, b]; they mirror styles/prose.css. */
+// `paper` is the slides' paper (--slide-paper in styles/prose.css), so a sketch's
+// background matches the slide it sits on.
 export const SKETCH_PALETTES = {
-  light: { paper: [255, 255, 248], ink: [17, 17, 17], soft: [85, 85, 85], accent: [31, 95, 139] },
-  dark: { paper: [21, 21, 21], ink: [221, 221, 221], soft: [155, 155, 149], accent: [120, 169, 214] },
+  light: { paper: [251, 246, 234], ink: [17, 17, 17], soft: [85, 85, 85], accent: [31, 95, 139] },
+  dark: { paper: [28, 24, 19], ink: [221, 221, 221], soft: [155, 155, 149], accent: [120, 169, 214] },
 } as const;
 
 export function currentTheme(): Theme {
