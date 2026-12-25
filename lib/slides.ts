@@ -334,7 +334,10 @@ export function startPresentation(
   const continuedTitle = (unit: HTMLElement, part: HTMLElement[]) => {
     const before = part.slice(0, part.indexOf(unit)).reverse();
     const heading = before.find((el) => /^H[2-4]$/.test(el.tagName));
-    const text = (heading ?? unit.closest(".deck-part, [data-slides]")?.querySelector("h1"))?.textContent?.trim() ?? "";
+    // Else the part's own title: a chapter's introduction continues its overview.
+    const box = unit.closest(".deck-part, .chapter-intro, [data-slides]");
+    const h1 = box?.matches(".chapter-intro") ? root.querySelector(".deck-title h1") : box?.querySelector("h1");
+    const text = (heading ?? h1)?.textContent?.trim() ?? "";
     // A div, not a p: the paragraph rules (indent after a paragraph) mustn't touch it.
     const title = doc.createElement("div");
     title.className = "slide-title-gen";
