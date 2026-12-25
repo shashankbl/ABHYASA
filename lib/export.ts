@@ -16,12 +16,8 @@ import { mermaidConfig } from "./mermaid-theme";
 import { citation, DEFAULT_AUTHOR, SITE_OWNER, SITE_TITLE } from "./site";
 import { startPresentation } from "./slides";
 import {
-  DEFAULT_SLIDE_THEME,
   DEFAULT_THEME,
   SKETCH_PALETTES,
-  SLIDE_THEME_INIT_SCRIPT,
-  SLIDE_THEME_STORAGE_KEY,
-  SLIDE_THEMES,
   THEME_INIT_SCRIPT,
   THEME_STORAGE_KEY,
 } from "./theme";
@@ -184,9 +180,7 @@ document.querySelector(".theme-toggle").addEventListener("click", () => {
 });`;
 
 /** Slides, as on the site: the same presenter (lib/slides.ts), inlined. */
-const SLIDE_THEME_SELECT = `<select class="slide-theme-picker" aria-label="Slide theme" title="Slide theme">${SLIDE_THEMES.map((t) => `<option value="${t.id}">${t.label}</option>`).join("")}</select>`;
-
-const PRESENT_BUTTONS = `<p><span class="present-buttons"><button type="button" data-present="window" title="Present in this window">Present</button><button type="button" data-present="full" title="Present full screen">Full screen</button>${SLIDE_THEME_SELECT}</span></p>`;
+const PRESENT_BUTTONS = `<p><span class="present-buttons"><button type="button" data-present="window" title="Present in this window">Present</button><button type="button" data-present="full" title="Present full screen">Full screen</button></span></p>`;
 
 /** Opens as slides on the page, as on the site. */
 const PRESENT_SCRIPT = `
@@ -196,14 +190,7 @@ const owner = ${JSON.stringify(SITE_OWNER)};
 for (const button of host.querySelectorAll("[data-present]")) {
   button.addEventListener("click", () => startPresentation(host, button.dataset.present, owner));
 }
-startPresentation(host, "page", owner);
-const picker = host.querySelector(".slide-theme-picker");
-picker.value = document.documentElement.dataset.slideTheme || ${JSON.stringify(DEFAULT_SLIDE_THEME)};
-picker.addEventListener("change", () => {
-  document.documentElement.dataset.slideTheme = picker.value;
-  try { localStorage.setItem(${JSON.stringify(SLIDE_THEME_STORAGE_KEY)}, picker.value); } catch (e) {}
-  window.dispatchEvent(new Event("resize"));
-});`;
+startPresentation(host, "page", owner);`;
 
 const THEME_TOGGLE_BUTTON = `<button type="button" class="theme-toggle" aria-label="Switch theme" title="Switch theme">
 <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg>
@@ -323,12 +310,12 @@ export async function exportDocument(note: DocNote, subject: Subject): Promise<s
   const nav = contentsNav(headings);
 
   return `<!DOCTYPE html>
-<html lang="en" data-theme="${DEFAULT_THEME}" data-slide-theme="${DEFAULT_SLIDE_THEME}">
+<html lang="en" data-theme="${DEFAULT_THEME}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
-<script>${THEME_INIT_SCRIPT}${SLIDE_THEME_INIT_SCRIPT}</script>
+<script>${THEME_INIT_SCRIPT}</script>
 <title>${title}</title>
 <meta name="author" content="${author}">
 ${description ? `<meta name="description" content="${description}">\n` : ""}<meta name="generator" content="${SITE_TITLE}">

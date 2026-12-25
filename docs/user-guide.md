@@ -45,7 +45,7 @@ Every note (documents and notebooks) opens as slides too. Think of the note as a
 - Citation and footnote links go to the slide that holds them.
 - Downloaded HTML files show their slides the same way.
 - Slides are set in **Google Sans**; code and notebook cells stay in a monospace font, and math in its own.
-- **Themes:** the menu beside **Present** picks one of three academic looks, remembered by the browser (downloads too): **Journal** (the default: a printed-journal look, with cream paper, burgundy accents and double rules at the head and foot), **Paper** (off-white sheet, hairline frame, blue accent) and **Seminar** (a lecture-hall look: navy band across the top, navy headings and footer). Each works in light and dark.
+- **Look:** slides are styled like a printed journal: cream paper, burgundy headings and accents, and a double rule at the head and foot of every slide (in light and dark).
 
 ### Downloads
 
