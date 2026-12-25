@@ -1,0 +1,105 @@
+# Agent instructions in notes (```agent blocks, see CLAUDE.md "AI prompts in
+# notes"): when a save from the site's editor (or any push to main) touches
+# content/ and some note holds such a block, Claude Code carries out the
+# instructions in place, removes the blocks, and this workflow commits the
+# result once the site still builds. Vercel then redeploys.
+#
+# Needs one repository secret (Settings → Secrets and variables → Actions):
+# ANTHROPIC_API_KEY, or CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`).
+name: Agent instructions
+
+on:
+  push:
+    branches: [main]
+    paths: ["content/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# One run at a time; a save made during a run gets its own run after it.
+concurrency:
+  group: agent-prompts
+  cancel-in-progress: false
+
+jobs:
+  act:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Find agent instructions
+        id: find
+        run: |
+          files=$(grep -rlE '^\s*```agent' content/ --include='*.mdx' --include='*.md' --include='*.ipynb' || true)
+          echo "$files"
+          {
+            echo "files<<EOF"
+            echo "$files"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          if [ -n "$files" ]; then echo "found=true" >> "$GITHUB_OUTPUT"; else echo "found=false" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: actions/setup-node@v4
+        if: steps.find.outputs.found == 'true'
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        if: steps.find.outputs.found == 'true'
+        run: |
+          npm ci
+          npm install -g @anthropic-ai/claude-code
+
+      - name: Act on the instructions
+        if: steps.find.outputs.found == 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          FILES: ${{ steps.find.outputs.files }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+            echo "::error::Add the ANTHROPIC_API_KEY (or CLAUDE_CODE_OAUTH_TOKEN) repository secret."
+            exit 1
+          fi
+          claude -p "These notes contain \`\`\`agent blocks, the owner's instructions to you:
+          $FILES
+          Work on them as CLAUDE.md's section \"AI prompts in notes\" says: do what each block asks at that place in the note, in the note's own voice and with CLAUDE.md's conventions (every figure gets a 'Figure: …' title line), replace the block with the result and delete the prompt unless it says to keep it. Change nothing else, and edit only files under content/. Then run npm run build and fix your changes until it passes. Don't commit; the workflow does." \
+            --permission-mode acceptEdits \
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(npm run build),Bash(grep:*),Bash(ls:*),Bash(cat:*)" \
+            --max-turns 60
+
+      - name: Check the site still builds
+        if: steps.find.outputs.found == 'true'
+        run: npm run build
+
+      - name: Commit
+        if: steps.find.outputs.found == 'true'
+        env:
+          FILES: ${{ steps.find.outputs.files }}
+          AUTHOR_NAME: ${{ github.event.head_commit.author.name || github.actor }}
+          AUTHOR_EMAIL: ${{ github.event.head_commit.author.email || format('{0}@users.noreply.github.com', github.actor) }}
+        run: |
+          # Only notes are committed, whatever else the run touched.
+          git checkout -- . ':!content' 2>/dev/null || true
+          git add -A content
+          if git diff --cached --quiet; then
+            echo "Nothing changed."
+            exit 0
+          fi
+          # Committed as whoever made the save (Vercel may not deploy commits
+          # by authors outside the project), with Claude as co-author.
+          git config user.name "$AUTHOR_NAME"
+          git config user.email "$AUTHOR_EMAIL"
+          git commit -m "Act on agent instructions" -m "In: $(echo $FILES | tr '\n' ' ')" \
+            -m "Co-Authored-By: Claude <noreply@anthropic.com>"
+          for i in 1 2 3; do
+            git push origin HEAD:main && exit 0
+            git pull --rebase origin main
+          done
+          exit 1

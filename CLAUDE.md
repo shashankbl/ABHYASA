@@ -88,6 +88,8 @@ Slide-level editing: in edit mode, a slide inside a `data-edit-targets` box (a n
 
 A note (an `.mdx`/`.md` document, a chapter's `_intro.mdx`, or a notebook's Markdown cell) can contain fenced blocks whose language is `agent`. They are the owner's instructions to an AI code editor (you), placed where the result should go: "add a p5 sketch of …", "show this in Python", "draw the pipeline as a Mermaid flowchart". Readers never see them: the site shows them only in edit mode (`.agent-prompt.edit-only`, from `lib/mdx.tsx`), downloads drop them (`lib/export.ts`), and Shiki skips them (`LIVE_LANGUAGES`).
 
+They are also acted on automatically: `.github/workflows/agent-prompts.yml` runs on every push to `main` that touches `content/` (so on every save from the editor, whose status line then says so). If any note holds an ```` ```agent ```` block, it runs the Claude Code CLI with the steps below (edits only, `content/` only), checks `npm run build`, and commits the notes as the author of the triggering save, with Claude as co-author; Vercel redeploys. It needs the repository secret `ANTHROPIC_API_KEY` (or `CLAUDE_CODE_OAUTH_TOKEN`). Its own commit doesn't re-trigger it (pushes made with `GITHUB_TOKEN` start no workflows); it can also be run by hand (`workflow_dispatch`). The `claude-code-action` isn't used because it doesn't accept `push` events.
+
 When asked to work on the prompts:
 
 1. Find them: `grep -rn '^```agent' content/` (notebooks too: `grep -rln '```agent' content/ --include=*.ipynb`).

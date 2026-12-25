@@ -139,4 +139,4 @@ with a slider for the learning rate.
 ```
 ````
 
-Readers never see these: they show, dashed and labelled **AI prompt**, only in edit mode and in the editor's preview, and they're left out of downloads. Later, ask the AI code editor to "work on the AI prompts in the notes"; it replaces each prompt with what it asked for.
+Readers never see these: they show, dashed and labelled **AI prompt**, only in edit mode and in the editor's preview, and they're left out of downloads. **They're acted on when you save.** Saving a slide that has an AI prompt starts Claude on GitHub (the status line under the editor says so). Claude does what each prompt asks at that place, removes the prompt, checks the site still builds, and commits the result; the page shows it a few minutes later. You can watch or rerun it under the repository's **Actions** tab ("Agent instructions"). It needs an Anthropic API key saved once as the repository secret `ANTHROPIC_API_KEY` (or a Claude subscription token as `CLAUDE_CODE_OAUTH_TOKEN`). You can still ask an AI code editor to "work on the AI prompts in the notes" yourself.

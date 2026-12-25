@@ -351,7 +351,9 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
       setPath(targetPath);
       setStatus({
         kind: "saved",
-        text: "Saved to GitHub. Vercel is rebuilding the site; the page shows the change in a minute or two.",
+        text: /^\s*```agent\b/m.test(source)
+          ? "Saved to GitHub. Claude is now acting on the agent instructions (a GitHub Action, .github/workflows/agent-prompts.yml); it commits the result and the page shows it in a few minutes."
+          : "Saved to GitHub. Vercel is rebuilding the site; the page shows the change in a minute or two.",
         href: result.href,
       });
       if (isNew) {
