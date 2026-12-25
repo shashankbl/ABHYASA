@@ -175,7 +175,7 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
               </p>
             )}
           </aside>
-          <h1>Overview</h1>
+          <h1>Chapter Overview</h1>
         </header>
       </div>
       {chapter.slug && <ChapterIntroText subject={subject} chapter={chapter.slug} />}
