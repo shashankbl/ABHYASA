@@ -41,7 +41,7 @@ Every note (documents and notebooks) can be shown as slides. Think of the note a
 - **→**, **Space**, **Page Down** or **N**: next. **←**, **Page Up** or **P**: previous. **Home** / **End**: first / last. On a phone, swipe.
 - A tall slide scrolls. Citation and footnote links go to the slide that holds them.
 - **Esc** leaves full screen, then the slides. You come back to the page at the slide you were on.
-- Every slide carries © Shashank Bangalore Lakshman in its bottom-left corner.
+- Every slide carries © Shashank Bangalore Lakshman in its bottom-left corner and its number in the bottom-right one.
 - It starts at the part of the note you were reading. Downloaded HTML files have the same buttons.
 
 ### Downloads
