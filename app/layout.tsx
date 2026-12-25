@@ -33,6 +33,9 @@ export const metadata: Metadata = {
   title: { default: SITE_TITLE, template: `%s · ${SITE_TITLE}` },
   description: "Study notes: interactive documents and Jupyter notebooks.",
   robots: { index: false, follow: false },
+  // The notes are in English; a French reference or Sanskrit quote shouldn't
+  // make Chrome offer to translate the page. (<meta name="google" content="notranslate">)
+  other: { google: "notranslate" },
 };
 
 export const viewport: Viewport = {
@@ -43,7 +46,7 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     // The init script may switch data-theme before React hydrates, hence suppressHydrationWarning.
-    <html lang="en" data-theme={DEFAULT_THEME} suppressHydrationWarning>
+    <html lang="en" translate="no" data-theme={DEFAULT_THEME} suppressHydrationWarning>
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT + EDIT_MODE_INIT_SCRIPT }} />
       </head>

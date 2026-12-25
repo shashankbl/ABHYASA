@@ -109,6 +109,8 @@ Notes are Markdown with extras:
 | a ```` ```p5 ```` block | An interactive sketch |
 | a ```` ```python ```` (or other language) block | Highlighted code |
 
+Text in another language can be marked, so browsers and screen readers know: `<span lang="fr">Méthode générale…</span>`.
+
 ### Writing like a paper
 
 Notes are typeset like an academic paper: a serif text face, justified and hyphenated, with indented paragraphs. A note's description becomes its **Abstract**, and a **Cite as** line closes it. In addition:

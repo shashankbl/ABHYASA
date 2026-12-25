@@ -314,9 +314,10 @@ export async function exportDocument(note: DocNote, subject: Subject): Promise<s
   ].join("");
 
   return `<!DOCTYPE html>
-<html lang="en" data-theme="${DEFAULT_THEME}">
+<html lang="en" translate="no" data-theme="${DEFAULT_THEME}">
 <head>
 <meta charset="utf-8">
+<meta name="google" content="notranslate">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
 <script>${THEME_INIT_SCRIPT}</script>
