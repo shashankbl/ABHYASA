@@ -142,14 +142,26 @@ export function startPresentation(
   let spacers: HTMLElement[] = [];
   let laidHeight = 0;
 
-  // A frame fills the window between the site's sticky header and footer.
+  // Small screens don't reflow the slides: they are laid out at a fixed size,
+  // SMALL_W by SMALL_H, and scaled down whole, like a slide on a phone.
+  const SMALL_SCREEN = 960;
+  const SMALL_W = 800;
+  const SMALL_H = 500;
+  const small = () => win.innerWidth < SMALL_SCREEN;
+  // The host's zoom in the stack: frame sizes and positions are in its own
+  // (unzoomed) pixels, getBoundingClientRect in on-screen ones.
+  const pz = () => (now === "page" ? parseFloat(host.style.getPropertyValue("zoom")) || 1 : 1);
+
+  // A frame fills the window between the site's sticky header and footer, in
+  // the host's own pixels (a fixed height on small screens).
   const frameHeight = () => {
+    if (small()) return SMALL_H;
     const chrome = doc.querySelector(".address-bar");
     const sticky = chrome && win.getComputedStyle(chrome).position === "sticky";
     const top = sticky ? Math.max(0, chrome.getBoundingClientRect().bottom) : 0;
     const footer = doc.querySelector(".site-footer");
     const below = footer ? footer.getBoundingClientRect().height : 0;
-    return Math.max(320, win.innerHeight - top - below - 2 * GAP);
+    return Math.max(320, (win.innerHeight - top - below) / pz() - 2 * GAP);
   };
   const scrollTop = () => {
     const chrome = doc.querySelector(".address-bar");
@@ -173,7 +185,8 @@ export function startPresentation(
     host.prepend(back);
     host.append(front);
     const height = frameHeight();
-    const y = (el: Element) => el.getBoundingClientRect().top - host.getBoundingClientRect().top;
+    const zoom = pz();
+    const y = (el: Element) => (el.getBoundingClientRect().top - host.getBoundingClientRect().top) / zoom;
     slides.forEach((slide, i) => {
       const first = slide.units[0];
       if (i > 0) {
@@ -219,7 +232,7 @@ export function startPresentation(
     const end = doc.createElement("div");
     end.className = "slide-gap";
     end.setAttribute("aria-hidden", "true");
-    const rootBottom = root.getBoundingClientRect().bottom - host.getBoundingClientRect().top;
+    const rootBottom = (root.getBoundingClientRect().bottom - host.getBoundingClientRect().top) / zoom;
     end.style.height = `${Math.max(0, last.top + height + GAP - rootBottom)}px`;
     root.after(end);
     spacers.push(end);
@@ -231,13 +244,13 @@ export function startPresentation(
     Math.abs(root.getBoundingClientRect().height - laidHeight) > 1 ||
     slides.some((slide, i) => {
       const lastUnit = slide.units[slide.units.length - 1];
-      const bottom = lastUnit.getBoundingClientRect().bottom - host.getBoundingClientRect().top;
+      const bottom = (lastUnit.getBoundingClientRect().bottom - host.getBoundingClientRect().top) / pz();
       return frames[i] && bottom > frames[i].top + frameHeight() - FOOT - PAD_BOTTOM + 1;
     });
 
   // The slide nearest the top of the window, in the stack.
   const currentInStack = () => {
-    const line = scrollTop() + frameHeight() / 3 - host.getBoundingClientRect().top;
+    const line = (scrollTop() - host.getBoundingClientRect().top) / pz() + frameHeight() / 3;
     let at = 0;
     frames.forEach((frame, i) => {
       if (frame.top <= line) at = i;
@@ -248,14 +261,14 @@ export function startPresentation(
     index = Math.max(0, Math.min(slides.length - 1, i));
     const frame = frames[index];
     if (!frame) return;
-    const top = host.getBoundingClientRect().top + win.scrollY + frame.top - scrollTop() - GAP;
+    const top = host.getBoundingClientRect().top + win.scrollY + (frame.top - GAP) * pz() - scrollTop();
     win.scrollTo({ top, behavior: smooth ? "smooth" : "auto" });
   };
 
   // The height a slide's blocks may take, in the same (zoomed, on-screen)
   // pixels as getBoundingClientRect.
   const available = () => {
-    if (now === "page") return frameHeight() - PAD_TOP - PAD_BOTTOM - FOOT;
+    if (now === "page") return (frameHeight() - PAD_TOP - PAD_BOTTOM - FOOT) * pz();
     const box = host.getBoundingClientRect();
     const style = win.getComputedStyle(host);
     const zoom = parseFloat(host.style.getPropertyValue("zoom")) || 1;
@@ -378,11 +391,21 @@ export function startPresentation(
     if (regrown()) paginate();
   }
 
-  // Larger type on large screens when presenting: lay the slide out as on a
-  // window about 1150 by 650 pixels, then scale it to fill the screen.
+  // Presenting: lay the slide out as on a window about 1150 by 650 pixels,
+  // then scale it to fill the screen (larger type on large screens). Small
+  // screens: lay it out at SMALL_W by SMALL_H and scale it down to fit.
   const zoomHost = () => {
-    if (now === "page") return host.style.removeProperty("zoom");
-    const zoom = Math.min(2.4, Math.max(1, Math.min(win.innerWidth / 1150, win.innerHeight / 650)));
+    host.style.removeProperty("zoom");
+    if (now === "page") {
+      if (!small()) return;
+      // The host's own width becomes SMALL_W.
+      const width = host.getBoundingClientRect().width;
+      host.style.setProperty("zoom", String(Math.floor((width / (SMALL_W + 2 * 24)) * 1000) / 1000));
+      return;
+    }
+    const zoom = small()
+      ? Math.min(win.innerWidth / SMALL_W, win.innerHeight / (SMALL_H + 80))
+      : Math.min(2.4, Math.max(1, Math.min(win.innerWidth / 1150, win.innerHeight / 650)));
     host.style.setProperty("zoom", String(Math.round(zoom * 100) / 100));
   };
 
