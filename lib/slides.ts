@@ -235,11 +235,15 @@ export function startPresentation(
       frame.className = "slide-frame";
       // A cover slide's frame gets the cover's background pattern (styles in app/globals.css).
       if (slide.units.some((unit) => unit.matches(".deck-cover"))) frame.classList.add("cover");
+      // The notes' own cover is set in the opposite theme: its frame, header
+      // line and footer get `inverse` (colours in app/globals.css).
+      const inverse = slide.units.some((unit) => unit.matches(".notes-cover"));
+      if (inverse) frame.classList.add("inverse");
       frame.style.top = `${top}px`;
       frame.style.height = `${height}px`;
       back.append(frame);
       const foot = doc.createElement("div");
-      foot.className = "slide-foot";
+      foot.className = inverse ? "slide-foot inverse" : "slide-foot";
       foot.style.top = `${top + height - FOOT}px`;
       foot.style.height = `${FOOT}px`;
       const edit = editHrefs[slide.part];
@@ -259,7 +263,7 @@ export function startPresentation(
         ?.closest<HTMLElement>("[data-slide-crumbs]")?.dataset.slideCrumbs;
       if (crumbs) {
         const head = doc.createElement("div");
-        head.className = "slide-head";
+        head.className = inverse ? "slide-head inverse" : "slide-head";
         head.style.top = `${top}px`;
         head.style.height = `${HEAD}px`;
         head.textContent = crumbs;
