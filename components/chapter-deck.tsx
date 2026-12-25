@@ -42,6 +42,15 @@ async function ChapterIntroText({ subject, chapter }: { subject: string; chapter
  * (figures, equations, sidenotes), and lib/slides.ts cuts the whole into slides.
  */
 /**
+ * A cover's ✎ Edit slide (lib/slides.ts reads `data-edit-targets`): its
+ * settings file, `_subject.yml` or `_chapter.yml`, started from the title the
+ * cover shows if it doesn't exist yet.
+ */
+function coverEdit(file: string, title: string): string {
+  return JSON.stringify([{ edit: `/edit?path=${encodeURIComponent(file)}&create=1&title=${encodeURIComponent(title)}` }]);
+}
+
+/**
  * The cover of the notes as a whole (a subject): its title and description,
  * the author and the newest date. The first slide of the
  * subject's page, like the title page of a bound set of lecture notes.
@@ -57,7 +66,11 @@ function NotesCover({ subject }: { subject: string }) {
     .sort()
     .at(-1);
   return (
-    <div className="with-margin deck-part" data-slide-crumbs={info.title}>
+    <div
+      className="with-margin deck-part"
+      data-slide-crumbs={info.title}
+      data-edit-targets={editingEnabled() ? coverEdit(`${subjectRepoPath(subject)}/_subject.yml`, info.title) : undefined}
+    >
       <header className="note-header deck-cover notes-cover">
         <p className="deck-cover-subject">Notes</p>
         <h1>{info.title}</h1>
@@ -110,7 +123,14 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
     <div className="deck" data-slides data-slide-crumbs={`${info.title} · ${chapter.title ?? ""}`}>
       {notesCover && <NotesCover subject={subject} />}
       {/* The cover: the deck's first slide, like the front of a printed lecture handout. */}
-      <div className="with-margin deck-part">
+      <div
+        className="with-margin deck-part"
+        data-edit-targets={
+          canEdit && chapter.slug
+            ? coverEdit(`${subjectRepoPath(subject)}/${chapter.slug}/_chapter.yml`, chapter.title ?? "")
+            : undefined
+        }
+      >
         <header className="note-header deck-cover">
           <p className="deck-cover-subject">{info.title}</p>
           <p className="deck-cover-chapter">Chapter {number}</p>

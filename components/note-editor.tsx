@@ -150,6 +150,8 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
   // Read once: moving between slides changes the address, which mustn't reload the file.
   const openAt = useRef(insertAfter !== undefined ? insertAfter + 1 : startSlide);
   const insertAt = useRef(insertAfter);
+  // ?title=…: the title a cover shows, to start a missing _subject.yml/_chapter.yml from.
+  const coverTitle = useRef(params.get("title") ?? "");
 
   const [state, setState] = useState<EditorState>();
   const [path, setPath] = useState<string | undefined>(editPath);
@@ -223,6 +225,8 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
     return () => setEditorExit(undefined);
   }, [viewHref, dirty]);
   const format = (path ?? "").endsWith(".md") ? "md" : "mdx";
+  // A cover's settings file (_subject.yml / _chapter.yml): YAML, not a note.
+  const isSettings = (path ?? "").endsWith(".yml");
 
   // A new note's file name follows its title until it's edited by hand.
   const fileName = slidePrefix
@@ -278,7 +282,13 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
       });
       setViewHref(result.href);
     } else if (createMissing && result.missing) {
-      const start = INTRO_TEMPLATE;
+      // A missing cover settings file starts from the title the cover shows (?title=).
+      const shownTitle = coverTitle.current;
+      const start = result.missing.path.endsWith("_subject.yml")
+        ? `title: ${shownTitle}\ndescription: \n`
+        : result.missing.path.endsWith("_chapter.yml")
+          ? `title: ${shownTitle}\n`
+          : INTRO_TEMPLATE;
       setPath(result.missing.path);
       setViewHref(result.missing.href);
       setSha(undefined);
@@ -303,12 +313,16 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
     clearTimeout(previewTimer.current);
     previewTimer.current = setTimeout(async () => {
       // One slide: its text, plus the footnotes it cites from elsewhere in the file.
-      const text = range ? `${source.slice(range.start, range.end)}\n\n${footnoteDefinitions(source, range)}` : source;
+      const text = isSettings
+        ? `\`\`\`yaml\n${source}\n\`\`\``
+        : range
+          ? `${source.slice(range.start, range.end)}\n\n${footnoteDefinitions(source, range)}`
+          : source;
       const result = await previewNote(text, format);
       setPreview(result.ok ? { title: result.title, body: result.body } : { error: result.message });
     }, 600);
     return () => clearTimeout(previewTimer.current);
-  }, [source, range, format, state?.access, loaded]);
+  }, [source, range, format, isSettings, state?.access, loaded]);
 
   // Warn before leaving with unsaved changes.
   useEffect(() => {
@@ -441,7 +455,7 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
                   </button>
                 </span>
               )}
-              {slide === undefined && sha && (
+              {slide === undefined && sha && !isSettings && (
                 <button type="button" className="link-button editor-by-slide" onClick={() => goToSlide(0)}>
                   By slide
                 </button>

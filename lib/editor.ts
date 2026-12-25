@@ -56,6 +56,11 @@ export function editablePath(value: unknown): string | undefined {
   const rest = parts.slice(1);
   // A chapter's introduction: content/[<group>/]<subject>/<chapter>/_intro.mdx (or .md).
   const last = rest[rest.length - 1];
+  // A cover's settings: content/[<group>/]<subject>/_subject.yml (the notes'
+  // title and description) and …/<chapter>/_chapter.yml (a chapter's title).
+  if ((last === "_subject.yml" && rest.length >= 2) || (last === "_chapter.yml" && rest.length >= 3)) {
+    return rest.slice(0, -1).every((part) => SEGMENT.test(part) && part !== NOTEBOOK_SEGMENT) ? parts.join("/") : undefined;
+  }
   if (rest.length >= 3 && /^_intro\.(mdx|md)$/.test(last)) {
     return rest.slice(0, -1).every((part) => SEGMENT.test(part) && part !== NOTEBOOK_SEGMENT) ? parts.join("/") : undefined;
   }

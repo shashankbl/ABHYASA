@@ -81,7 +81,7 @@ Editing works only when the site has been given a GitHub token; otherwise there'
 
 The editor shows the note's source on the left and the page as it will look on the right, updating as you type.
 
-- **Slide by slide:** in edit mode each slide's footer has **✎ Edit slide**. It opens the editor on just that slide's part of the file (a note, or a chapter's introduction), with **‹ ›** to move to the next or previous slide and **Whole note** for the full file. **By slide** switches back. Saving stores the whole file with only that part changed.
+- **Slide by slide:** in edit mode each slide's footer has **✎ Edit slide**. On the cover slides it opens the cover's settings: the notes cover's `_subject.yml` (title, description) and a chapter cover's `_chapter.yml` (title), created from the shown title if missing. It opens the editor on just that slide's part of the file (a note, or a chapter's introduction), with **‹ ›** to move to the next or previous slide and **Whole note** for the full file. **By slide** switches back. Saving stores the whole file with only that part changed.
 - **Save** (or Ctrl/⌘+S) stores the note. The site rebuilds itself, so the change appears a minute or two later.
 - If the note was changed elsewhere since you opened it, saving is refused rather than overwriting it: choose **Reload** and make your change again.
 - A new section starts from a template. Its file name follows the title; the **Chapter** menu picks where it goes.

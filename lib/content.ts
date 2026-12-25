@@ -303,6 +303,13 @@ export function subjectRepoPath(slug: string): string {
  *   content/[group/]subject/chapter/_intro.mdx  → /subject/chapter
  */
 export function hrefForRepoPath(repoPath: string): string {
+  // A cover's settings: _subject.yml is read on the subject's page, _chapter.yml on the chapter's deck.
+  const cover = /^content\/(.+)\/_(subject|chapter)\.yml$/.exec(repoPath);
+  if (cover) {
+    let folders = cover[1].split("/");
+    if (layout().groups.has(folders[0])) folders = folders.slice(1);
+    return urlPath(folders);
+  }
   let parts = repoPath.replace(/^content\//, "").replace(/\.(mdx|md)$/, "").split("/");
   // A slide file (…/section.slides/02-name.mdx) is read on its section's page.
   const folder = parts.findIndex((part) => part.endsWith(SLIDES_SUFFIX));
