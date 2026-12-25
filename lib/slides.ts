@@ -233,6 +233,8 @@ export function startPresentation(
       const top = y(first) - PAD_TOP;
       const frame = doc.createElement("div");
       frame.className = "slide-frame";
+      // A cover slide's frame gets the cover's background pattern (styles in app/globals.css).
+      if (slide.units.some((unit) => unit.matches(".deck-cover"))) frame.classList.add("cover");
       frame.style.top = `${top}px`;
       frame.style.height = `${height}px`;
       back.append(frame);
