@@ -23,6 +23,8 @@ export function PresentButtons() {
   }, []);
 
   const present = (mode: "window" | "full") => {
+    // Presenting is for reading; in edit mode the buttons are greyed out and do nothing.
+    if (document.documentElement.dataset.editMode === "on") return;
     const host = slidesHost();
     if (host) startPresentation(host, mode, SITE_OWNER);
   };
