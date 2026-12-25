@@ -2,15 +2,12 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { PageFrame } from "@/components/page-frame";
-import { PresentButtons } from "@/components/present-buttons";
 import { SectionLinks } from "@/components/section-links";
 import { SideMenu } from "@/components/side-menu";
-import { cacheLife } from "next/cache";
 import { DirGrid } from "@/components/folder-grid";
-import { CHAPTER_INTRO, getGroup, getSubject, listChapters, listGroups, listSubjects, readChapterIntro, subjectRepoPath } from "@/lib/content";
+import { CHAPTER_INTRO, chapterHref, getGroup, sectionDeckHref, getSubject, listChapters, listGroups, listSubjects, readChapterIntro, subjectRepoPath } from "@/lib/content";
 import { subjectModified } from "@/lib/modified";
 import { editingEnabled } from "@/lib/editor";
-import { renderMarkdown } from "@/lib/mdx";
 
 export async function generateStaticParams() {
   return [...listSubjects(), ...listGroups()].map(({ slug }) => ({ subject: slug }));
@@ -20,22 +17,6 @@ export async function generateMetadata({ params }: PageProps<"/[subject]">): Pro
   const { subject: slug } = await params;
   const found = getSubject(slug) ?? getGroup(slug);
   return found ? { title: found.title, description: found.description } : {};
-}
-
-/**
- * A chapter's introduction (`_intro.mdx` in its folder): text that belongs to
- * the chapter, not to any section. Rendered once at build time, like notes.
- */
-async function ChapterIntroText({ subject, chapter }: { subject: string; chapter: string }) {
-  "use cache";
-  cacheLife("max");
-  const intro = readChapterIntro(subject, chapter);
-  if (!intro) return null;
-  return (
-    <div className="chapter-intro with-margin" data-edit-path={editingEnabled() ? intro.repoPath : undefined}>
-      <div className="prose">{await renderMarkdown(intro.body, intro.format)}</div>
-    </div>
-  );
 }
 
 /** A collection of subjects: its own folder grid, like the Notes page. */
@@ -78,14 +59,10 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
       menu={<SideMenu subject={subject.slug} />}
     >
       {/* No right-hand margin here: the table of contents takes the full width. */}
-      <section className="subject-contents" data-slides>
+      {/* A subject is a collection of slide decks, one per chapter. */}
+      <section className="subject-contents">
         <h1 className="page-title">{subject.title}</h1>
         {subject.description && <p className="page-lede">{subject.description}</p>}
-        {chapters.length > 0 && (
-          <p className="present-row">
-            <PresentButtons />
-          </p>
-        )}
 
         {chapters.length === 0 && <p className="empty">No notes in this subject yet.</p>}
 
@@ -96,7 +73,13 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
               {chapter.title && (
                 <h2 className="chapter-heading">
                   <span className="chapter-number">Chapter {number}</span>
-                  {chapter.title}
+                  {chapter.slug ? (
+                    <Link href={chapterHref(subject.slug, chapter.slug)} className="chapter-deck-link" title="Open the chapter's slides">
+                      {chapter.title}
+                    </Link>
+                  ) : (
+                    chapter.title
+                  )}
                 </h2>
               )}
               {/* Right under the heading, where it's easy to find, before the text it edits. */}
@@ -113,14 +96,13 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
                   )}
                 </p>
               )}
-              {chapter.slug && <ChapterIntroText subject={subject.slug} chapter={chapter.slug} />}
               {chapter.sections.length === 0 && <p className="empty">No sections yet.</p>}
               <ol className="sections">
                 {chapter.sections.map((section, i) => (
                   <li key={section.href} className="section-row">
                     <span className="section-number">{number ? `${number}.${i + 1}` : i + 1}</span>
                     <div className="section-main">
-                      <Link href={section.href} className="section-title">
+                      <Link href={sectionDeckHref(subject.slug, chapter, section)} className="section-title">
                         {section.title}
                       </Link>
                       {section.description && <p className="section-description">{section.description}</p>}

@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
-import { getSubject, listChapters, subjectRepoPath } from "@/lib/content";
+import { chapterHref, getSubject, listChapters, sectionDeckHref, subjectRepoPath } from "@/lib/content";
 import { editingEnabled } from "@/lib/editor";
 import { sectionNumbers, type Heading } from "@/lib/toc";
 
@@ -21,17 +21,20 @@ function MenuShell({ children, actions }: { children: ReactNode; actions?: React
 }
 
 /**
- * The left column: only the open subject's chapters and their sections,
- * numbered as on the subject page. On a note's page its section is marked,
- * with that note's headings under it.
+ * The left column: only the open subject's chapters (each a slide deck) and
+ * their sections, numbered as on the subject page. Chapters link to their
+ * decks and sections to their place in the deck. On a note's page its section
+ * is marked, with that note's headings under it; on a deck, its chapter.
  */
 export function SideMenu({
   subject,
   currentHref,
+  currentChapter,
   headings = [],
 }: {
   subject: string;
   currentHref?: string;
+  currentChapter?: string;
   headings?: Heading[];
 }) {
   const info = getSubject(subject);
@@ -42,7 +45,9 @@ export function SideMenu({
   // New sections go in the chapter being read, else the last chapter, else
   // directly in the subject; the editor lets you pick another.
   const named = chapters.filter((chapter) => chapter.slug);
-  const here = chapters.find((chapter) => chapter.sections.some((section) => section.href === currentHref));
+  const here = chapters.find(
+    (chapter) => (currentChapter && chapter.slug === currentChapter) || chapter.sections.some((section) => section.href === currentHref),
+  );
   const target = (here?.slug ? here : named[named.length - 1])?.slug;
   const newIn = (dir: string, extra = "") => `/edit?new=${encodeURIComponent(dir)}${extra}`;
   const actions = editingEnabled() ? (
@@ -60,7 +65,7 @@ export function SideMenu({
     <MenuShell actions={actions}>
       {info && (
         <p className="menu-subject-title">
-          <Link href={info.href} aria-current={currentHref ? undefined : "page"}>
+          <Link href={info.href} aria-current={currentHref || currentChapter ? undefined : "page"}>
             {info.title}
           </Link>
         </p>
@@ -72,9 +77,13 @@ export function SideMenu({
           <div key={chapter.anchor}>
             {chapter.title && (
               <p className="menu-topic">
-                <a href={`${info?.href ?? ""}#${chapter.anchor}`}>
-                  {number}. {chapter.title}
-                </a>
+                {chapter.slug ? (
+                  <Link href={chapterHref(subject, chapter.slug)} aria-current={chapter.slug === currentChapter ? "page" : undefined}>
+                    {number}. {chapter.title}
+                  </Link>
+                ) : (
+                  <span>{chapter.title}</span>
+                )}
               </p>
             )}
             <ol className="menu-notes">
@@ -82,7 +91,7 @@ export function SideMenu({
                 const current = section.href === currentHref;
                 return (
                   <li key={section.href}>
-                    <Link href={section.href} aria-current={current ? "page" : undefined}>
+                    <Link href={sectionDeckHref(subject, chapter, section)} aria-current={current ? "page" : undefined}>
                       <span className="section-number">{number ? `${number}.${i + 1}` : i + 1}</span>
                       {section.title}
                     </Link>

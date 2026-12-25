@@ -56,7 +56,7 @@ export function startPresentation(
 
   // Boxes whose children are the blocks: a note's text and notebook cells, a
   // subject page's chapters and their introductions.
-  const CONTAINERS = ".prose, .notebook, .nb-markdown, section.chapter, .chapter-intro";
+  const CONTAINERS = ".prose, .notebook, .nb-markdown, section.chapter, .chapter-intro, .deck-part";
   const units: HTMLElement[] = [];
   const containers: HTMLElement[] = [];
   const collect = (parent: HTMLElement) => {

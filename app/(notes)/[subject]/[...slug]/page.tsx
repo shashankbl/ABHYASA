@@ -1,41 +1,44 @@
-import Link from "next/link";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { cacheLife } from "next/cache";
-import { NotebookView } from "@/components/notebook-view";
+import { ChapterDeck } from "@/components/chapter-deck";
+import { getHeadings, Marginalia, NoteBody } from "@/components/note-parts";
 import { PageFrame } from "@/components/page-frame";
-import { PresentButtons } from "@/components/present-buttons";
-import { SectionLinks } from "@/components/section-links";
 import { SideMenu } from "@/components/side-menu";
 import {
+  chapterHref,
+  chapterPaths,
+  getChapter,
   getNote,
   getSection,
   getSubject,
   humanize,
   listChapters,
   notePaths,
-  type NoteSummary,
-  type Section,
 } from "@/lib/content";
 import { editingEnabled } from "@/lib/editor";
-import { renderMarkdown } from "@/lib/mdx";
 import { citation } from "@/lib/site";
-import { noteHeadings } from "@/lib/toc";
 
 export async function generateStaticParams() {
-  return notePaths();
+  // Every section's page, and every chapter's deck (/<subject>/<chapter>).
+  return [...notePaths(), ...chapterPaths()];
 }
 
 export async function generateMetadata({ params }: PageProps<"/[subject]/[...slug]">): Promise<Metadata> {
   const { subject, slug } = await params;
   const note = getNote(subject, slug);
-  return note ? { title: note.title, description: note.description, authors: [{ name: note.author }] } : {};
+  if (note) return { title: note.title, description: note.description, authors: [{ name: note.author }] };
+  const chapter = slug.length === 1 ? getChapter(subject, slug[0]) : undefined;
+  return chapter ? { title: chapter.title ?? humanize(chapter.slug!) } : {};
 }
 
 export default async function NotePage({ params }: PageProps<"/[subject]/[...slug]">) {
   const { subject, slug } = await params;
   const note = getNote(subject, slug);
   const subjectInfo = getSubject(subject);
+  if (!note && subjectInfo && slug.length === 1) {
+    const deck = getChapter(subject, slug[0]);
+    if (deck) return <ChapterPage subject={subjectInfo.slug} chapterSlug={deck.slug!} />;
+  }
   const section = note && getSection(note.subject, note.slug);
   if (!note || !subjectInfo || !section) notFound();
 
@@ -46,7 +49,7 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
     { label: "Notes", href: "/" },
     ...(subjectInfo.group ? [{ label: subjectInfo.group.title, href: subjectInfo.group.href }] : []),
     { label: subjectInfo.title, href: subjectInfo.href },
-    ...(chapter ? [{ label: chapter.title ?? humanize(chapter.slug!), href: `${subjectInfo.href}#${chapter.anchor}` }] : []),
+    ...(chapter ? [{ label: chapter.title ?? humanize(chapter.slug!), href: chapterHref(note.subject, chapter.slug!) }] : []),
     ...note.topic.slice(1).map((part) => ({ label: humanize(part) })),
     { label: section.title, href: section.href },
     ...(viewingNotebookPage ? [{ label: note.variant ? note.title : "Notebook" }] : []),
@@ -88,65 +91,20 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
   );
 }
 
-/**
- * In the margin beside the title: the section's document and notebook (the
- * one being read marked), then date, tags and the download link.
- */
-function Marginalia({ note, section }: { note: NoteSummary; section: Section }) {
+
+/** A chapter's deck: its introduction and all its sections, as one set of slides. */
+function ChapterPage({ subject, chapterSlug }: { subject: string; chapterSlug: string }) {
+  const info = getSubject(subject)!;
+  const chapter = getChapter(subject, chapterSlug)!;
+  const crumbs = [
+    { label: "Notes", href: "/" },
+    ...(info.group ? [{ label: info.group.title, href: info.group.href }] : []),
+    { label: info.title, href: info.href },
+    { label: chapter.title ?? humanize(chapterSlug) },
+  ];
   return (
-    <aside className="marginnote marginalia">
-      <p>
-        <SectionLinks section={section} currentHref={note.href} />
-      </p>
-      {note.date && (
-        <p>
-          <time dateTime={note.date}>{note.date}</time>
-        </p>
-      )}
-      {note.tags.length > 0 && (
-        <p className="tags">
-          {note.tags.map((tag) => (
-            <span key={tag} className="tag">
-              {tag}
-            </span>
-          ))}
-        </p>
-      )}
-      <p>
-        <PresentButtons />
-      </p>
-      <p>
-        <a className="download" href={note.downloadHref} download>
-          {note.kind === "doc" ? "Download HTML" : "Download .ipynb"}
-        </a>
-      </p>
-      {note.kind === "doc" && editingEnabled() && (
-        <p className="edit-only">
-          <Link className="download" href={`/edit?path=${encodeURIComponent(note.repoPath)}`}>
-            Edit
-          </Link>
-        </p>
-      )}
-    </aside>
+    <PageFrame crumbs={crumbs} menu={<SideMenu subject={subject} currentChapter={chapterSlug} />}>
+      <ChapterDeck subject={subject} chapter={chapter} />
+    </PageFrame>
   );
-}
-
-async function getHeadings(subject: string, slug: string[]) {
-  "use cache";
-  cacheLife("max");
-  const note = getNote(subject, slug);
-  return note ? noteHeadings(note) : [];
-}
-
-/** The rendered note. Compiled once at build time and kept. */
-async function NoteBody({ subject, slug }: { subject: string; slug: string[] }) {
-  "use cache";
-  cacheLife("max");
-
-  const note = getNote(subject, slug);
-  if (!note) return null;
-  if (note.kind === "notebook") {
-    return <NotebookView notebook={note.notebook} title={note.title} />;
-  }
-  return <div className="prose">{await renderMarkdown(note.body, note.format)}</div>;
 }

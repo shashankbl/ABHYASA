@@ -287,14 +287,14 @@ export function subjectRepoPath(slug: string): string {
 
 /**
  * The site address of a file given by its repository path, or of the
- * subject page for a chapter's introduction:
+ * chapter's deck for its introduction:
  *   content/[group/]subject/chapter/section.mdx → /subject/chapter/section
- *   content/[group/]subject/chapter/_intro.mdx  → /subject#chapter-chapter
+ *   content/[group/]subject/chapter/_intro.mdx  → /subject/chapter
  */
 export function hrefForRepoPath(repoPath: string): string {
   let parts = repoPath.replace(/^content\//, "").replace(/\.(mdx|md)$/, "").split("/");
   if (layout().groups.has(parts[0])) parts = parts.slice(1);
-  if (parts[parts.length - 1] === CHAPTER_INTRO && parts.length === 3) return `${urlPath([parts[0]])}#${chapterAnchor(parts[1])}`;
+  if (parts[parts.length - 1] === CHAPTER_INTRO && parts.length === 3) return urlPath([parts[0], parts[1]]);
   return urlPath(parts);
 }
 
@@ -658,6 +658,42 @@ function notePath(note: NoteSummary): string[] {
 }
 
 /** Every URL path (under its subject) that shows a note: each section, and each notebook. */
+/**
+ * A chapter is a slide deck: its introduction, then every section's document
+ * (or first notebook), at /<subject>/<chapter>. A subject is a collection of
+ * decks.
+ */
+export function chapterHref(subject: string, chapter: string): string {
+  return urlPath([subject, chapter]);
+}
+
+/** A section's id in its chapter's deck, e.g. "section-gradient-descent". */
+export function sectionAnchor(section: { slug: string[] }): string {
+  return "section-" + section.slug.slice(1).join("-").toLowerCase().replace(/[^a-z0-9]+/g, "-");
+}
+
+/** Where a section is read: its place in the chapter's deck (or its own page, outside a chapter). */
+export function sectionDeckHref(subject: string, chapter: Chapter, section: Section): string {
+  return chapter.slug ? `${chapterHref(subject, chapter.slug)}#${sectionAnchor(section)}` : section.href;
+}
+
+/** The chapter `chapter` of `subject`, unless a section has that address. */
+export function getChapter(subject: string, chapter: string): Chapter | undefined {
+  const name = decode(subject);
+  const slug = decode(chapter);
+  if (!subjectDirs().includes(name) || !isSafeSegment(slug) || findSection(name, slug)) return undefined;
+  return listChapters(name).find((c) => c.slug === slug);
+}
+
+/** Every chapter deck, for generateStaticParams. */
+export function chapterPaths(): { subject: string; slug: string[] }[] {
+  return listSubjects().flatMap(({ slug: subject }) =>
+    listChapters(subject)
+      .filter((chapter) => chapter.slug && getChapter(subject, chapter.slug))
+      .map((chapter) => ({ subject, slug: [chapter.slug!] })),
+  );
+}
+
 export function notePaths(): { subject: string; slug: string[] }[] {
   return listSubjects().flatMap(({ slug: subject }) =>
     listChapters(subject).flatMap((chapter) =>
