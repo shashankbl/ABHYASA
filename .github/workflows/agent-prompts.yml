@@ -4,8 +4,11 @@
 # instructions in place, removes the blocks, and this workflow commits the
 # result once the site still builds. Vercel then redeploys.
 #
-# Needs one repository secret (Settings → Secrets and variables → Actions):
-# ANTHROPIC_API_KEY, or CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`).
+# Signs in to Anthropic without a stored key, by workload identity federation:
+# GitHub's OIDC token for this run is exchanged for a short-lived Anthropic
+# access token (the federation rule, organization, service account and
+# workspace below are identifiers, not secrets). If that fails, a repository
+# secret ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN is used instead.
 name: Agent instructions
 
 on:
@@ -16,6 +19,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write # for the OIDC token exchanged with Anthropic
 
 # One run at a time; a save made during a run gets its own run after it.
 concurrency:
@@ -26,6 +30,11 @@ jobs:
   act:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      ANTHROPIC_FEDERATION_RULE_ID: fdrl_01E1sdDcUL4PWMJTvPQDBMmq
+      ANTHROPIC_ORGANIZATION_ID: 48fb5838-11bd-49ed-a4ad-db46048fa253
+      ANTHROPIC_SERVICE_ACCOUNT_ID: svac_01RdRFSvfSs4JPoNpbrjTEy4
+      ANTHROPIC_WORKSPACE_ID: wrkspc_018NoV2Y6aWLetWRJrFpaVEr
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,6 +65,35 @@ jobs:
           npm ci
           npm install -g @anthropic-ai/claude-code
 
+      - name: Fetch GitHub's OIDC token
+        id: oidc
+        if: steps.find.outputs.found == 'true'
+        continue-on-error: true
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const token = await core.getIDToken('https://api.anthropic.com');
+            core.setSecret(token);
+            core.exportVariable('JWT', token);
+
+      - name: Exchange it for an Anthropic access token
+        if: steps.find.outputs.found == 'true' && steps.oidc.outcome == 'success'
+        continue-on-error: true
+        run: |
+          body=$(jq -n --arg jwt "$JWT" '{
+            grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            assertion: $jwt,
+            federation_rule_id: env.ANTHROPIC_FEDERATION_RULE_ID,
+            organization_id: env.ANTHROPIC_ORGANIZATION_ID,
+            service_account_id: env.ANTHROPIC_SERVICE_ACCOUNT_ID,
+            workspace_id: env.ANTHROPIC_WORKSPACE_ID
+          }')
+          token=$(curl -sS https://api.anthropic.com/v1/oauth/token -H "content-type: application/json" --data "$body" \
+            | jq -er '.access_token // error(tojson)')
+          echo "::add-mask::$token"
+          # Claude Code sends it as "Authorization: Bearer …".
+          echo "ANTHROPIC_AUTH_TOKEN=$token" >> "$GITHUB_ENV"
+
       - name: Act on the instructions
         if: steps.find.outputs.found == 'true'
         env:
@@ -63,8 +101,11 @@ jobs:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           FILES: ${{ steps.find.outputs.files }}
         run: |
-          if [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
-            echo "::error::Add the ANTHROPIC_API_KEY (or CLAUDE_CODE_OAUTH_TOKEN) repository secret."
+          if [ -n "$ANTHROPIC_AUTH_TOKEN" ]; then
+            # The federated token; a key would outrank it.
+            unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
+          elif [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+            echo "::error::No Anthropic credentials: the workload identity exchange failed and no ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN secret is set."
             exit 1
           fi
           claude -p "These notes contain \`\`\`agent blocks, the owner's instructions to you:
