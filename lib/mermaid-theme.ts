@@ -11,8 +11,8 @@ const FONT = '"Lato", "Noto Sans", -apple-system, "Segoe UI", Roboto, Arial, san
 
 const COLOURS = {
   // Paper and accent are the slides' (--slide-paper, --slide-accent in styles/prose.css).
-  light: { paper: "#fbf6ea", ink: "#111111", inset: "#f3ecdc", rule: "#cccccc", accent: "#8c2531" },
-  dark: { paper: "#1c1813", ink: "#dddddd", inset: "#25201a", rule: "#3b3b3b", accent: "#e08d94" },
+  light: { paper: "#f5f8fc", ink: "#111111", inset: "#e9eff7", rule: "#c5d0de", accent: "#1f5fa8" },
+  dark: { paper: "#121822", ink: "#dddddd", inset: "#1a2230", rule: "#33415a", accent: "#7fb0ea" },
 } as const;
 
 export function mermaidConfig(theme: Theme) {

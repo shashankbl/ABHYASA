@@ -22,8 +22,8 @@ export const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem(${J
 // `paper` and `accent` are the slides' (--slide-paper, --slide-accent in
 // styles/prose.css), so a sketch sits on the slide in its colours.
 export const SKETCH_PALETTES = {
-  light: { paper: [251, 246, 234], ink: [17, 17, 17], soft: [85, 85, 85], accent: [140, 37, 49] },
-  dark: { paper: [28, 24, 19], ink: [221, 221, 221], soft: [155, 155, 149], accent: [224, 141, 148] },
+  light: { paper: [245, 248, 252], ink: [17, 17, 17], soft: [85, 85, 85], accent: [31, 95, 168] },
+  dark: { paper: [18, 24, 34], ink: [221, 221, 221], soft: [155, 155, 149], accent: [127, 176, 234] },
 } as const;
 
 export function currentTheme(): Theme {
