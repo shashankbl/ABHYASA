@@ -12,6 +12,7 @@ import {
   readChapterIntro,
   sectionAnchor,
   slideCrumbs,
+  sectionNumber,
   chapterHref,
   DECK_COVER,
   DECK_OVERVIEW,
@@ -187,28 +188,21 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
       {documents.map((section) => {
         const note = getNote(subject, section.slug);
         if (!note || note.kind !== "doc") return null;
-        // Text before the first heading (besides a leading "# Title")?
-        const opening = note.body.replace(/^\s*#\s.*$/m, "").split(/^#{2,3}\s/m)[0].trim() !== "";
         return (
           <article
             key={section.href}
             id={sectionAnchor(section)}
             className="with-margin note deck-part"
             data-slide-crumbs={slideCrumbs(subject, chapter, { href: section.href, title: note.title })}
-            data-edit-targets={
-              // Without its title slide, the section's first slide is its first part after the title.
-              canEdit ? JSON.stringify(opening ? editHrefs(note) : editHrefs(note).slice(1)) : undefined
-            }
+            data-edit-targets={canEdit ? JSON.stringify(editHrefs(note)) : undefined}
           >
-            {/* No title slide in a deck: the overview leads straight into each
-                section's content, with no margin block (icons, date, tags,
-                download stay on the section's own page). Only when text comes
-                before the first heading does a header give that text its title. */}
-            {opening && (
-              <header className="note-header deck-section-head">
-                <h1>{note.title}</h1>
-              </header>
-            )}
+            {/* Each section opens with a divider slide, set like the chapter's
+                cover: its number and title, and its abstract when it has one. */}
+            <header className="note-header deck-cover deck-section">
+              <p className="deck-cover-chapter">Section {sectionNumber(subject, chapter, section.href)}</p>
+              <h1>{note.title}</h1>
+              {note.description && <p className="deck-cover-lede">{note.description}</p>}
+            </header>
             <NoteBody subject={subject} slug={section.slug} />
           </article>
         );
