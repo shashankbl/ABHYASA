@@ -4,6 +4,7 @@ import { PageFrame } from "@/components/page-frame";
 import { SideMenu } from "@/components/side-menu";
 import { DirGrid } from "@/components/folder-grid";
 import { SubjectDeck } from "@/components/chapter-deck";
+import { getDeckHeadings } from "@/components/note-parts";
 import { getGroup, getSubject, listChapters, listGroups, listSubjects } from "@/lib/content";
 import { subjectModified } from "@/lib/modified";
 
@@ -42,7 +43,7 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
   if (getGroup(slug)) return <GroupPage slug={decodeURIComponent(slug)} />;
   const subject = getSubject(slug);
   if (!subject) notFound();
-
+  const firstChapter = listChapters(subject.slug).find((c) => c.slug)?.slug;
 
   return (
     <PageFrame
@@ -51,7 +52,7 @@ export default async function SubjectPage({ params }: PageProps<"/[subject]">) {
         ...(subject.group ? [{ label: subject.group.title, href: subject.group.href }] : []),
         { label: subject.title },
       ]}
-      menu={<SideMenu subject={subject.slug} currentChapter={listChapters(subject.slug).find((c) => c.slug)?.slug} present />}
+      menu={<SideMenu subject={subject.slug} currentChapter={firstChapter} deck={firstChapter ? await getDeckHeadings(subject.slug, firstChapter) : undefined} present />}
     >
       {/* The notes' cover, then the slides of the chapter open in the menu (the first). */}
       <SubjectDeck subject={subject.slug} />

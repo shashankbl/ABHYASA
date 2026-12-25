@@ -2,6 +2,8 @@ import type { ReactNode } from "react";
 import Link from "next/link";
 import {
   chapterHref,
+  DECK_COVER,
+  DECK_OVERVIEW,
   getSubject,
   listChapters,
   sectionDeckHref,
@@ -37,29 +39,48 @@ function MenuShell({
   );
 }
 
+/** Headings under a menu entry, numbered, each linking to `base#id`. */
+function HeadingList({ headings, base = "" }: { headings: Heading[]; base?: string }) {
+  const numbers = sectionNumbers(headings);
+  return (
+    <ul className="menu-toc" aria-label="On this page">
+      {headings.map((heading, h) => (
+        <li key={heading.id} className={`depth-${heading.depth}`}>
+          <span className="section-number">{numbers[h]}</span>
+          <a href={`${base}#${heading.id}`}>{heading.text}</a>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 /**
  * The left column: only the open subject's chapters (each a slide deck) and
  * their sections, numbered as on the subject page. Chapters link to their
  * decks and sections to their place in the deck. On a note's page its section
- * is marked, with that note's headings under it; on a deck, its chapter.
+ * is marked, with that note's headings under it; on a deck (`deck`: its
+ * headings), its chapter lists the overview, every section and their headings,
+ * each linking to its own slide (lib/slides.ts brings the slide into view).
  */
 export function SideMenu({
   subject,
   currentHref,
   currentChapter,
   headings = [],
+  deck,
   present = false,
 }: {
   subject: string;
   currentHref?: string;
   currentChapter?: string;
   headings?: Heading[];
+  /** On a deck page: the open chapter's headings (introduction, and per section address). */
+  deck?: { intro: Heading[]; sections: Record<string, Heading[]> };
   /** The page shows slides (a note or a chapter's deck): offer Present and Full screen. */
   present?: boolean;
 }) {
   const info = getSubject(subject);
   const chapters = listChapters(subject);
-  const numbers = sectionNumbers(headings);
   let chapterNumber = 0;
 
   // New sections go in the chapter being read, else the last chapter, else
@@ -107,8 +128,20 @@ export function SideMenu({
       {chapters.length === 0 && <p className="menu-empty">No chapters yet.</p>}
       {chapters.map((chapter, c) => {
         const number = chapter.slug ? ++chapterNumber : undefined;
+        // The deck being shown: every entry links to its own slide.
+        const inDeck = deck && chapter.slug && chapter.slug === currentChapter ? deck : undefined;
+        const deckHref = chapter.slug ? chapterHref(subject, chapter.slug) : "";
         const sections = (
           <ol className="menu-notes">
+            {inDeck && (
+              <li>
+                <a href={`${deckHref}#${DECK_OVERVIEW}`}>
+                  <span className="section-number" />
+                  Overview
+                </a>
+                {inDeck.intro.length > 0 && <HeadingList headings={inDeck.intro} base={deckHref} />}
+              </li>
+            )}
             {chapter.sections.map((section, i) => {
               const current = section.href === currentHref;
               return (
@@ -122,18 +155,9 @@ export function SideMenu({
                     </span>
                     {section.title}
                   </Link>
-                  {current && headings.length > 0 && (
-                    <ul className="menu-toc" aria-label="On this page">
-                      {headings.map((heading, h) => (
-                        <li
-                          key={heading.id}
-                          className={`depth-${heading.depth}`}
-                        >
-                          <span className="section-number">{numbers[h]}</span>
-                          <a href={`#${heading.id}`}>{heading.text}</a>
-                        </li>
-                      ))}
-                    </ul>
+                  {current && headings.length > 0 && <HeadingList headings={headings} />}
+                  {inDeck && (inDeck.sections[section.href]?.length ?? 0) > 0 && (
+                    <HeadingList headings={inDeck.sections[section.href]} base={deckHref} />
                   )}
                 </li>
               );
@@ -158,7 +182,7 @@ export function SideMenu({
             <summary className="menu-topic">
               {chapter.slug ? (
                 <Link
-                  href={chapterHref(subject, chapter.slug)}
+                  href={`${chapterHref(subject, chapter.slug)}#${DECK_COVER}`}
                   aria-current={
                     chapter.slug === currentChapter ? "page" : undefined
                   }

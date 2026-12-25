@@ -417,7 +417,9 @@ export function startPresentation(
     cutAt = Date.now();
   };
 
-  const slideOf = (el: Element) => slides.findIndex((slide) => slide.units.some((unit) => unit.contains(el)));
+  // The slide holding an element, or the first slide inside it (a deck's section article).
+  const slideOf = (el: Element) =>
+    slides.findIndex((slide) => slide.units.some((unit) => unit.contains(el) || el.contains(unit)));
   const targetOf = (hash: string) => {
     const id = decodeURIComponent(hash.replace(/^#/, ""));
     const el = id ? doc.getElementById(id) : null;
@@ -602,9 +604,19 @@ export function startPresentation(
     const url = new URL(link.href, win.location.href);
     const samePage = url.origin === win.location.origin && url.pathname === win.location.pathname;
     const destination = samePage && url.hash ? targetOf(url.hash) : null;
-    if (destination && now !== "page") {
-      // A citation, footnote, heading or chapter link: go to its slide. (In the
-      // stack every slide is on the page, so the browser just scrolls there.)
+    if (destination && now === "page") {
+      // A menu entry, heading, citation or footnote link on the page: bring its
+      // whole slide into view (frame and all, not just the line), select it so
+      // Present starts there, and keep the address.
+      const at = slideOf(destination);
+      if (at >= 0) {
+        event.preventDefault();
+        if (win.location.hash !== url.hash) win.history.pushState(null, "", url.hash);
+        select(at);
+        show(at);
+      }
+    } else if (destination) {
+      // Presenting: go to its slide.
       event.preventDefault();
       show(slideOf(destination), false);
     } else if (now !== "page" && host.contains(link) && !link.hasAttribute("download") && link.target !== "_blank") {
@@ -645,6 +657,7 @@ export function startPresentation(
     host.removeEventListener("touchend", onTouchEnd);
     doc.removeEventListener("fullscreenchange", syncFullscreen);
     win.removeEventListener("resize", onResize);
+    win.removeEventListener("hashchange", openAtHash);
     clearTimeout(resizeTimer);
     clearTimeout(checkTimer);
     win.removeEventListener("scroll", onScroll);
@@ -673,15 +686,25 @@ export function startPresentation(
   win.addEventListener("scroll", onScroll, { passive: true });
   setMode("page");
   if (mode !== "page") setMode(mode);
-  if (mode === "page") {
-    // Open at the part a link points to (…#chapter, …#heading).
-    const target = targetOf(win.location.hash);
-    if (target) target.scrollIntoView({ block: "start" });
-  }
+  // Open at the slide a link points to (…#section-…, …#heading), and come back
+  // to it on Back and Forward.
+  const openAtHash = () => {
+    const target = now === "page" ? targetOf(win.location.hash) : null;
+    const at = target ? slideOf(target) : -1;
+    if (at < 0) return;
+    select(at);
+    show(at, false);
+  };
+  const openedAt = Date.now();
+  if (mode === "page") openAtHash();
+  win.addEventListener("hashchange", openAtHash);
   watcher?.observe(root);
   // Text set in the web fonts is a different size: cut again once they're in.
   void doc.fonts?.ready.then(() => {
-    if (!stopped) paginate();
+    if (stopped) return;
+    paginate();
+    // The cut moved the slides: land on the linked one again, if the page just opened.
+    if (Date.now() - openedAt < 3000) openAtHash();
   });
   return controller;
 }

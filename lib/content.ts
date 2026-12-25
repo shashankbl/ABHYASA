@@ -776,6 +776,10 @@ export function chapterHref(subject: string, chapter: string): string {
 }
 
 /** A section's id in its chapter's deck, e.g. "section-gradient-descent". */
+/** Anchors in a chapter's deck for its cover and overview slides (the menu links to them). */
+export const DECK_COVER = "deck-cover";
+export const DECK_OVERVIEW = "deck-overview";
+
 export function sectionAnchor(section: { slug: string[] }): string {
   return "section-" + section.slug.slice(1).join("-").toLowerCase().replace(/[^a-z0-9]+/g, "-");
 }

@@ -2,10 +2,10 @@ import Link from "next/link";
 import { cacheLife } from "next/cache";
 import { NotebookView } from "@/components/notebook-view";
 import { SectionLinks } from "@/components/section-links";
-import { editHrefs, getNote, type NoteSummary, type Section } from "@/lib/content";
+import { editHrefs, getChapter, getNote, readChapterIntro, type NoteSummary, type Section } from "@/lib/content";
 import { editingEnabled } from "@/lib/editor";
 import { renderMarkdown } from "@/lib/mdx";
-import { noteHeadings } from "@/lib/toc";
+import { headingsOf, noteHeadings, type Heading } from "@/lib/toc";
 
 /* The parts of a note page, shared by a section's own page and its chapter's deck. */
 
@@ -55,6 +55,26 @@ export async function getHeadings(subject: string, slug: string[]) {
   cacheLife("max");
   const note = getNote(subject, slug);
   return note ? noteHeadings(note) : [];
+}
+
+/**
+ * The headings of a chapter's deck, for the left menu: its introduction's, and
+ * each section document's (keyed by the section's address), so every entry can
+ * link to its own slide.
+ */
+export async function getDeckHeadings(
+  subject: string,
+  chapter: string,
+): Promise<{ intro: Heading[]; sections: Record<string, Heading[]> }> {
+  "use cache";
+  cacheLife("max");
+  const intro = readChapterIntro(subject, chapter);
+  const sections: Record<string, Heading[]> = {};
+  for (const section of getChapter(subject, chapter)?.sections ?? []) {
+    const note = section.doc ? getNote(subject, section.slug) : undefined;
+    if (note?.kind === "doc") sections[section.href] = await noteHeadings(note);
+  }
+  return { intro: intro ? await headingsOf(intro.body, intro.format) : [], sections };
 }
 
 /** The rendered note. Compiled once at build time and kept. */

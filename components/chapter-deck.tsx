@@ -11,6 +11,9 @@ import {
   listChapters,
   readChapterIntro,
   sectionAnchor,
+  chapterHref,
+  DECK_COVER,
+  DECK_OVERVIEW,
 } from "@/lib/content";
 import { editingEnabled } from "@/lib/editor";
 import { DEFAULT_AUTHOR } from "@/lib/site";
@@ -109,7 +112,10 @@ export function SubjectDeck({ subject }: { subject: string }) {
 
 export function ChapterDeck({ subject, chapter, notesCover = false }: { subject: string; chapter: Chapter; notesCover?: boolean }) {
   const info = getSubject(subject)!;
-  const number = listChapters(subject).filter((c) => c.slug).findIndex((c) => c.slug === chapter.slug) + 1;
+  const named = listChapters(subject).filter((c) => c.slug);
+  const number = named.findIndex((c) => c.slug === chapter.slug) + 1;
+  // The chapter after this one, named on the closing slide.
+  const next = number > 0 ? named[number] : undefined;
   const canEdit = editingEnabled();
   const intro = chapter.slug ? readChapterIntro(subject, chapter.slug) : undefined;
   const documents = chapter.sections.filter((section) => section.doc);
@@ -132,7 +138,7 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
             : undefined
         }
       >
-        <header className="note-header deck-cover">
+        <header id={DECK_COVER} className="note-header deck-cover">
           <p className="deck-cover-subject">{info.title}</p>
           <p className="deck-cover-chapter">Chapter {number}</p>
           <h1>{chapter.title}</h1>
@@ -151,7 +157,7 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
           sections or notebooks: the menu and each section's header link to them).
           Its header line says so ("… · Overview"), so it needs no label of its own. */}
       <div className="with-margin deck-part" data-slide-crumbs={`${info.title} · ${chapter.title ?? ""} · Overview`}>
-        <header className="note-header deck-title">
+        <header id={DECK_OVERVIEW} className="note-header deck-title">
           <aside className="marginnote marginalia">
             {canEdit && chapter.slug && (
               <p className="edit-only">
@@ -205,6 +211,22 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
           </article>
         );
       })}
+      {/* The closing slide: set like the notes' cover (centred, opposite theme, flow field). */}
+      <div className="with-margin deck-part" data-slide-crumbs={`${info.title} · ${chapter.title ?? ""}`}>
+        <header className="note-header deck-cover notes-cover deck-end">
+          <p className="deck-cover-subject">{number > 0 ? `End of chapter ${number}` : "End"}</p>
+          <h1>Thank you</h1>
+          <p className="deck-cover-meta">
+            {next?.slug ? (
+              <>
+                Next: <Link href={`${chapterHref(subject, next.slug)}#${DECK_COVER}`}>Chapter {number + 1} · {next.title}</Link>
+              </>
+            ) : (
+              <span className="author">{DEFAULT_AUTHOR}</span>
+            )}
+          </p>
+        </header>
+      </div>
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { ChapterDeck } from "@/components/chapter-deck";
-import { getHeadings, Marginalia, NoteBody } from "@/components/note-parts";
+import { getDeckHeadings, getHeadings, Marginalia, NoteBody } from "@/components/note-parts";
 import { PageFrame } from "@/components/page-frame";
 import { SideMenu } from "@/components/side-menu";
 import {
@@ -96,7 +96,7 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
 
 
 /** A chapter's deck: its introduction and all its sections, as one set of slides. */
-function ChapterPage({ subject, chapterSlug }: { subject: string; chapterSlug: string }) {
+async function ChapterPage({ subject, chapterSlug }: { subject: string; chapterSlug: string }) {
   const info = getSubject(subject)!;
   const chapter = getChapter(subject, chapterSlug)!;
   const crumbs = [
@@ -106,7 +106,7 @@ function ChapterPage({ subject, chapterSlug }: { subject: string; chapterSlug: s
     { label: chapter.title ?? humanize(chapterSlug) },
   ];
   return (
-    <PageFrame crumbs={crumbs} menu={<SideMenu subject={subject} currentChapter={chapterSlug} present />}>
+    <PageFrame crumbs={crumbs} menu={<SideMenu subject={subject} currentChapter={chapterSlug} deck={await getDeckHeadings(subject, chapterSlug)} present />}>
       <ChapterDeck subject={subject} chapter={chapter} notesCover />
     </PageFrame>
   );
