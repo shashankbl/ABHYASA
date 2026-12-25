@@ -60,7 +60,7 @@ export default async function NotePage({ params }: PageProps<"/[subject]/[...slu
     <PageFrame
       crumbs={crumbs}
       menu={
-        <SideMenu subject={note.subject} currentHref={section.href} headings={await getHeadings(note.subject, slug)} />
+        <SideMenu subject={note.subject} currentHref={section.href} headings={await getHeadings(note.subject, slug)} present />
       }
     >
       <article
@@ -104,7 +104,7 @@ function ChapterPage({ subject, chapterSlug }: { subject: string; chapterSlug: s
     { label: chapter.title ?? humanize(chapterSlug) },
   ];
   return (
-    <PageFrame crumbs={crumbs} menu={<SideMenu subject={subject} currentChapter={chapterSlug} />}>
+    <PageFrame crumbs={crumbs} menu={<SideMenu subject={subject} currentChapter={chapterSlug} present />}>
       <ChapterDeck subject={subject} chapter={chapter} />
     </PageFrame>
   );

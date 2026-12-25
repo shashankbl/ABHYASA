@@ -51,6 +51,19 @@ Footnotes[^1] become sidenotes; $math$ and fenced \`\`\`mermaid and \`\`\`p5 blo
 [^1]: Like this one.
 `;
 
+// A new slide in a `.slides` folder: one heading and its text, no frontmatter.
+const SLIDE_TEMPLATE = `## New slide
+
+Write here. Footnotes[^1] become sidenotes; $math$ and fenced \`\`\`mermaid and \`\`\`p5 blocks work as in notes.
+
+[^1]: Like this one.
+`;
+
+/** A slide's first "## Heading" (or "### Heading"). */
+function slideHeading(source: string): string | undefined {
+  return /^#{2,3}\s+(.+?)\s*$/m.exec(source)?.[1];
+}
+
 function titleOf(source: string): string | undefined {
   return /^---\r?\n[\s\S]*?^title:\s*(.+?)\s*$/m.exec(source)?.[1]?.replace(/^["']|["']$/g, "");
 }
@@ -104,6 +117,9 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
   const router = useRouter();
   const editPath = params.get("path") ?? undefined;
   const requestedDir = params.get("new") ?? undefined;
+  // ?new=<folder>.slides&prefix=02a: a new slide file, named to sort after slide 02.
+  const prefixParam = params.get("prefix");
+  const slidePrefix = requestedDir?.endsWith(".slides") && prefixParam && /^[0-9]+[a-z]*$/.test(prefixParam) ? prefixParam : undefined;
   // content/[<group>/]<subject>[/<chapter>]: the subject's folder (a key of
   // `chapters`), and the chapter to start in.
   const newSubject =
@@ -114,7 +130,7 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
   const startChapter = requestedDir && newSubject && requestedDir !== newSubject ? requestedDir.slice(newSubject.length + 1) : undefined;
   const [pickedChapter, setPickedChapter] = useState<string | undefined>(undefined);
   const chapterChoice = pickedChapter ?? startChapter ?? "";
-  const newDir = requestedDir && `${newSubject}${chapterChoice ? `/${chapterChoice}` : ""}`;
+  const newDir = slidePrefix ? requestedDir : requestedDir && `${newSubject}${chapterChoice ? `/${chapterChoice}` : ""}`;
   const askChapter = params.get("chapter") === "1";
   // ?path=…&create=1: start that file if it doesn't exist yet (a chapter's introduction).
   const createMissing = params.get("create") === "1";
@@ -125,8 +141,8 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
   const [state, setState] = useState<EditorState>();
   const [path, setPath] = useState<string | undefined>(editPath);
   const [sha, setSha] = useState<string>();
-  const [source, setSource] = useState<string>(newDir ? template("Untitled") : "");
-  const [saved, setSaved] = useState<string>(newDir ? template("Untitled") : "");
+  const [source, setSource] = useState<string>(slidePrefix ? SLIDE_TEMPLATE : newDir ? template("Untitled") : "");
+  const [saved, setSaved] = useState<string>(slidePrefix ? SLIDE_TEMPLATE : newDir ? template("Untitled") : "");
   const [loaded, setLoaded] = useState(!editPath);
   const [chapter, setChapter] = useState("");
   const [name, setName] = useState("");
@@ -195,7 +211,11 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
   const format = (path ?? "").endsWith(".md") ? "md" : "mdx";
 
   // A new note's file name follows its title until it's edited by hand.
-  const fileName = nameEdited ? slugify(name) : slugify(titleOf(source) ?? "");
+  const fileName = slidePrefix
+    ? `${slidePrefix}-${slugify(nameEdited ? name : (slideHeading(source) ?? "")) || "slide"}`
+    : nameEdited
+      ? slugify(name)
+      : slugify(titleOf(source) ?? "");
   const chapterSlug = slugify(chapter);
   const newPath =
     newDir && fileName ? `${newDir}${askChapter ? (chapterSlug ? `/${chapterSlug}` : "") : ""}/${fileName}.mdx` : undefined;
@@ -318,8 +338,10 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
         <div className="editor-file">
           {isNew ? (
             <>
-              <span className="editor-label">{askChapter ? "New chapter and section in" : "New section in"}</span>
-              {!askChapter && (chapters[newSubject] ?? []).length > 0 ? (
+              <span className="editor-label">
+                {slidePrefix ? "New slide in" : askChapter ? "New chapter and section in" : "New section in"}
+              </span>
+              {!slidePrefix && !askChapter && (chapters[newSubject] ?? []).length > 0 ? (
                 <>
                   <code>{newSubject}/</code>
                   <select
@@ -348,10 +370,11 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
                 />
               )}
               {askChapter && <code>/</code>}
+              {slidePrefix && <code>{slidePrefix}-</code>}
               <input
                 aria-label="File name"
-                placeholder="section-name"
-                value={nameEdited ? name : fileName}
+                placeholder={slidePrefix ? "slide-name" : "section-name"}
+                value={nameEdited ? name : slidePrefix ? fileName.slice(slidePrefix.length + 1) : fileName}
                 onChange={(event) => {
                   setNameEdited(true);
                   setName(event.target.value);

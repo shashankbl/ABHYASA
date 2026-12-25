@@ -478,24 +478,55 @@ function joinSlides(dir: string): { raw: string; format: "mdx" | "md"; files: { 
  * lib/slides.ts cuts): `{ path, slide }` for a part of a single file, or just
  * `{ path }` for a slide file in a `.slides` folder that is one slide.
  */
-export function editTargets(note: Pick<NoteSummary, "subject" | "file" | "repoPath">): { path: string; slide?: number }[] {
+export function editTargets(
+  note: Pick<NoteSummary, "subject" | "file" | "repoPath">,
+): { path: string; slide?: number; after?: string }[] {
   const full = path.join(subjectRoot(note.subject), note.file);
   if (!note.file.endsWith(SLIDES_SUFFIX)) {
     const raw = fs.readFileSync(full, "utf8");
     return sourceSlides(raw, true).map((_, slide) => ({ path: note.repoPath, slide }));
   }
-  return joinSlides(full).files.flatMap(({ name, text }, i) => {
+  const files = joinSlides(full).files;
+  const names = files.map((f) => f.name);
+  return files.flatMap(({ name, text }, i): { path: string; slide?: number; after?: string }[] => {
     const count = sourceSlides(text, i === 0).length;
     const file = `${note.repoPath}/${name}`;
-    return count <= 1 ? [{ path: file }] : Array.from({ length: count }, (_, slide) => ({ path: file, slide }));
+    // A new slide after this file's last slide goes in a file that sorts between it and the next.
+    const after = slotAfter(name, names);
+    return count <= 1
+      ? [{ path: file, after }]
+      : Array.from({ length: count }, (_, slide) => ({ path: file, slide, ...(slide === count - 1 ? { after } : {}) }));
   });
 }
 
-/** The editor's address for each slide of a document (see editTargets). */
-export function editHrefs(note: Pick<NoteSummary, "subject" | "file" | "repoPath">): string[] {
-  return editTargets(note).map(
-    ({ path: file, slide }) => `/edit?path=${encodeURIComponent(file)}${slide === undefined ? "" : `&slide=${slide}`}`,
-  );
+/**
+ * The name prefix for a new slide file right after `name` in a `.slides`
+ * folder: "02-the-update-rule.mdx" → "02a" (before "03-…"), then "02b", …;
+ * "02a-x.mdx" → "02aa". Like numbering a page 12a to slip it in after page 12.
+ */
+function slotAfter(name: string, names: string[]): string | undefined {
+  const token = /^([0-9]+[a-z]*)/.exec(name)?.[1];
+  if (!token) return undefined;
+  const next = names[names.indexOf(name) + 1];
+  for (const letter of "abcdefghijklmnopqrstuvwxyz") {
+    const prefix = token + letter;
+    const taken = names.some((other) => other.startsWith(`${prefix}-`) || other.startsWith(`${prefix}.`));
+    if (!taken && (!next || `${prefix}-` < next)) return prefix;
+  }
+  return undefined;
+}
+
+/**
+ * The editor's addresses for each slide of a document (see editTargets): `edit`
+ * opens the slide, and `add` (in a `.slides` folder) starts a new slide file
+ * right after it.
+ */
+export function editHrefs(note: Pick<NoteSummary, "subject" | "file" | "repoPath">): { edit: string; add?: string }[] {
+  const folder = note.file.endsWith(SLIDES_SUFFIX) ? note.repoPath : undefined;
+  return editTargets(note).map(({ path: file, slide, after }) => ({
+    edit: `/edit?path=${encodeURIComponent(file)}${slide === undefined ? "" : `&slide=${slide}`}`,
+    ...(folder && after ? { add: `/edit?new=${encodeURIComponent(folder)}&prefix=${after}` } : {}),
+  }));
 }
 
 function readNote(subject: string, file: string): Note {

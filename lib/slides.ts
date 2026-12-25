@@ -101,17 +101,18 @@ export function startPresentation(
   // `data-edit-targets` box (a note's article: the editor's address for each
   // of its parts, one file per slide for a `.slides` folder), and which of
   // that box's parts it is.
-  const editHrefs = parts.map((part, i) => {
+  type EditLinks = { edit: string; add?: string };
+  const editHrefs = parts.map((part, i): EditLinks | null => {
     const holder = part
       .map((unit) => unit.closest<HTMLElement>("[data-edit-path], [data-edit-targets]"))
       .find((el) => el && root.contains(el));
     if (!holder) return null;
     const n = parts.slice(0, i).filter((earlier) => earlier.some((unit) => holder.contains(unit))).length;
     if (holder.dataset.editTargets) {
-      const targets = JSON.parse(holder.dataset.editTargets) as string[];
+      const targets = JSON.parse(holder.dataset.editTargets) as EditLinks[];
       return targets[Math.min(n, targets.length - 1)] ?? null;
     }
-    return holder.dataset.editPath ? `/edit?path=${encodeURIComponent(holder.dataset.editPath)}&slide=${n}` : null;
+    return holder.dataset.editPath ? { edit: `/edit?path=${encodeURIComponent(holder.dataset.editPath)}&slide=${n}` } : null;
   });
 
   /* Slides: parts cut to the space ------------------------------------------ */
@@ -224,12 +225,15 @@ export function startPresentation(
       foot.style.top = `${top + height - FOOT}px`;
       foot.style.height = `${FOOT}px`;
       const edit = editHrefs[slide.part];
+      // + Slide on the last slide of a part: the new slide file goes right after it.
+      const add = edit?.add && slides[i + 1]?.part !== slide.part ? edit.add : undefined;
       foot.innerHTML =
         `<span class="slide-copyright">© ${owner.replace(/</g, "&lt;")}</span>` +
         `<span class="slide-end">` +
         button("window", "Present from this slide", "Present from this slide", ICONS.window) +
         (doc.fullscreenEnabled ? button("full", "Full screen from this slide", "Full screen from this slide", ICONS.expand) : "") +
-        (edit ? `<a class="slide-edit edit-only" href="${edit}">✎ Edit slide</a>` : "") +
+        (edit ? `<a class="slide-edit edit-only" href="${edit.edit}">✎ Edit slide</a>` : "") +
+        (add ? `<a class="slide-edit slide-add edit-only" href="${add}" title="Add a slide after this one">+ Slide</a>` : "") +
         `<span class="slide-number">${i + 1}</span></span>`;
       foot.dataset.slide = String(i);
       front.append(foot);
@@ -431,7 +435,7 @@ export function startPresentation(
     number.textContent = String(index + 1);
     const edit = editHrefs[slides[index].part];
     editLink.hidden = !edit;
-    if (edit) editLink.href = edit;
+    if (edit) editLink.href = edit.edit;
     progress.style.width = `${((index + 1) / slides.length) * 100}%`;
     // Something grew since the slides were cut (a diagram drawn, an image loaded): cut again.
     if (regrown()) paginate();

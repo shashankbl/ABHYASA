@@ -1,7 +1,6 @@
 import { cacheLife } from "next/cache";
 import Link from "next/link";
 import { Marginalia, NoteBody } from "@/components/note-parts";
-import { PresentButtons } from "@/components/present-buttons";
 import {
   type Chapter,
   editHrefs,
@@ -54,9 +53,6 @@ export function ChapterDeck({ subject, chapter }: { subject: string; chapter: Ch
       <div className="with-margin deck-part">
         <header className="note-header deck-title">
           <aside className="marginnote marginalia">
-            <p>
-              <PresentButtons />
-            </p>
             <p>
               {documents.length} {documents.length === 1 ? "section" : "sections"}
               {notebooks.length > 0 && `, ${notebooks.length} ${notebooks.length === 1 ? "notebook" : "notebooks"}`}
@@ -120,7 +116,7 @@ export function ChapterDeck({ subject, chapter }: { subject: string; chapter: Ch
             data-edit-targets={canEdit ? JSON.stringify(editHrefs(note)) : undefined}
           >
             <header className="note-header">
-              <Marginalia note={note} section={section} present={false} />
+              <Marginalia note={note} section={section} />
               <h1>{note.title}</h1>
               <p className="byline">
                 by <span className="author">{note.author}</span>

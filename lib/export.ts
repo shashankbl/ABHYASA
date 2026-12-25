@@ -180,14 +180,14 @@ document.querySelector(".theme-toggle").addEventListener("click", () => {
 });`;
 
 /** Slides, as on the site: the same presenter (lib/slides.ts), inlined. */
-const PRESENT_BUTTONS = `<p><span class="present-buttons"><button type="button" data-present="window" title="Present in this window">Present</button><button type="button" data-present="full" title="Present full screen">Full screen</button></span></p>`;
+const PRESENT_BUTTONS = `<div class="present-buttons" role="group" aria-label="Present"><button type="button" class="present-button" data-present="window" title="Present in this window"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M8 20h8M12 16v4"/></svg>Present</button><button type="button" class="present-button" data-present="full" title="Present full screen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>Full screen</button></div>`;
 
 /** Opens as slides on the page, as on the site. */
 const PRESENT_SCRIPT = `
 const startPresentation = ${String(startPresentation)};
 const host = document.querySelector(".margin-host");
 const owner = ${JSON.stringify(SITE_OWNER)};
-for (const button of host.querySelectorAll("[data-present]")) {
+for (const button of document.querySelectorAll("[data-present]")) {
   button.addEventListener("click", () => startPresentation(host, button.dataset.present, owner));
 }
 startPresentation(host, "page", owner);`;
@@ -253,7 +253,7 @@ function contentsNav(headings: Heading[]): string {
         `<li class="depth-${h.depth}"><span class="section-number">${numbers[i]}</span><a href="#${escapeHtml(h.id)}">${escapeHtml(h.text)}</a></li>`,
     )
     .join("\n");
-  return `<nav class="menu" aria-label="Contents">\n<p class="menu-heading">Contents</p>\n<ul>\n${items}\n</ul>\n</nav>`;
+  return `<nav class="menu" aria-label="Contents">\n${PRESENT_BUTTONS}\n<p class="menu-heading">Contents</p>\n<ul>\n${items}\n</ul>\n</nav>`;
 }
 
 /** The parts of the site's frame a single document needs (see app/globals.css). */
@@ -300,14 +300,15 @@ export async function exportDocument(note: DocNote, subject: Subject): Promise<s
   const title = escapeHtml(note.title);
   const author = escapeHtml(note.author || DEFAULT_AUTHOR);
   const description = note.description ? escapeHtml(note.description) : undefined;
+  const nav = contentsNav(headings);
   const marginalia = [
-    PRESENT_BUTTONS,
+    // Present / Full screen sit at the top of the contents, or here when there are none.
+    nav ? "" : PRESENT_BUTTONS,
     `<p><span class="label">${escapeHtml(subject.title)}</span>${note.date ? `, <time datetime="${escapeHtml(note.date)}">${escapeHtml(note.date)}</time>` : ""}</p>`,
     note.tags.length
       ? `<p class="tags">${note.tags.map((t) => `<span class="tag">${escapeHtml(t)}</span>`).join("")}</p>`
       : "",
   ].join("");
-  const nav = contentsNav(headings);
 
   return `<!DOCTYPE html>
 <html lang="en" data-theme="${DEFAULT_THEME}">

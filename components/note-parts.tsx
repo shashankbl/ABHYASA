@@ -1,7 +1,6 @@
 import Link from "next/link";
 import { cacheLife } from "next/cache";
 import { NotebookView } from "@/components/notebook-view";
-import { PresentButtons } from "@/components/present-buttons";
 import { SectionLinks } from "@/components/section-links";
 import { editHrefs, getNote, type NoteSummary, type Section } from "@/lib/content";
 import { editingEnabled } from "@/lib/editor";
@@ -12,9 +11,9 @@ import { noteHeadings } from "@/lib/toc";
 
 /**
  * In the margin beside the title: the section's document and notebook (the
- * one being read marked), the Present buttons, then date, tags and the download link.
+ * one being read marked), then date, tags and the download link.
  */
-export function Marginalia({ note, section, present = true }: { note: NoteSummary; section: Section; present?: boolean }) {
+export function Marginalia({ note, section }: { note: NoteSummary; section: Section }) {
   return (
     <aside className="marginnote marginalia">
       <p>
@@ -34,12 +33,6 @@ export function Marginalia({ note, section, present = true }: { note: NoteSummar
           ))}
         </p>
       )}
-      {/* Starts the slides; one per page (a chapter's deck has it on its title). */}
-      {present && (
-        <p>
-          <PresentButtons />
-        </p>
-      )}
       <p>
         <a className="download" href={note.downloadHref} download>
           {note.kind === "doc" ? "Download HTML" : "Download .ipynb"}
@@ -48,7 +41,7 @@ export function Marginalia({ note, section, present = true }: { note: NoteSummar
       {note.kind === "doc" && editingEnabled() && (
         <p className="edit-only">
           {/* A .slides folder opens at its first slide file. */}
-          <Link className="download" href={editHrefs(note)[0]?.replace(/&slide=\d+$/, "") ?? `/edit?path=${encodeURIComponent(note.repoPath)}`}>
+          <Link className="download" href={editHrefs(note)[0]?.edit.replace(/&slide=\d+$/, "") ?? `/edit?path=${encodeURIComponent(note.repoPath)}`}>
             Edit
           </Link>
         </p>

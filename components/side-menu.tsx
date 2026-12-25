@@ -1,13 +1,16 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
 import { chapterHref, getSubject, listChapters, sectionDeckHref, subjectRepoPath } from "@/lib/content";
+import { PresentButtons } from "@/components/present-buttons";
 import { editingEnabled } from "@/lib/editor";
 import { sectionNumbers, type Heading } from "@/lib/toc";
 
 /** The left column's shell: a "Contents" heading that folds away on narrow screens. */
-function MenuShell({ children, actions }: { children: ReactNode; actions?: ReactNode }) {
+function MenuShell({ children, actions, present }: { children: ReactNode; actions?: ReactNode; present?: boolean }) {
   return (
     <nav className="menu" aria-label="Contents">
+      {/* Present / Full screen for the page's slides (and starts them), above the contents. */}
+      {present && <PresentButtons />}
       {actions}
       {/* On narrow screens the checkbox folds the menu away; no script needed. */}
       <input type="checkbox" id="menu-toggle" className="menu-toggle" />
@@ -31,11 +34,14 @@ export function SideMenu({
   currentHref,
   currentChapter,
   headings = [],
+  present = false,
 }: {
   subject: string;
   currentHref?: string;
   currentChapter?: string;
   headings?: Heading[];
+  /** The page shows slides (a note or a chapter's deck): offer Present and Full screen. */
+  present?: boolean;
 }) {
   const info = getSubject(subject);
   const chapters = listChapters(subject);
@@ -62,7 +68,7 @@ export function SideMenu({
   ) : undefined;
 
   return (
-    <MenuShell actions={actions}>
+    <MenuShell actions={actions} present={present}>
       {info && (
         <p className="menu-subject-title">
           <Link href={info.href} aria-current={currentHref || currentChapter ? undefined : "page"}>
