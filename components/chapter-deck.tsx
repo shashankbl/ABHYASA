@@ -119,12 +119,10 @@ function NotesCover({ subject }: { subject: string }) {
 export function SubjectDeck({ subject }: { subject: string }) {
   const first = listChapters(subject).find((c) => c.slug) ?? listChapters(subject)[0];
   if (first) return <ChapterDeck subject={subject} chapter={first} notesCover />;
+  // No chapters yet (the menu says so): the notes' cover alone.
   return (
     <div className="deck" data-slides>
       <NotesCover subject={subject} />
-      <div className="with-margin deck-part">
-        <p className="empty">No notes in this subject yet.</p>
-      </div>
     </div>
   );
 }
