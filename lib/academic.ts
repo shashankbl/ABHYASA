@@ -233,7 +233,18 @@ function caption(word: string, n: number, content: ElementContent[], placement: 
     tagName: "figcaption",
     properties: { className: [`caption-${placement}`] },
     children: [
-      { type: "element", tagName: "span", properties: { className: ["caption-label"] }, children: [{ type: "text", value: `${word} ${n}.` }] },
+      // The number sits in data-n, drawn by CSS (styles/prose.css), so a chapter's
+      // deck can count figures and tables through all its sections instead.
+      {
+        type: "element",
+        tagName: "span",
+        properties: { className: ["caption-label"] },
+        children: [
+          { type: "text", value: `${word} ` },
+          { type: "element", tagName: "span", properties: { className: ["caption-n"], dataN: String(n) }, children: [] },
+          { type: "text", value: "." },
+        ],
+      },
       { type: "text", value: " " },
       ...content,
     ],
