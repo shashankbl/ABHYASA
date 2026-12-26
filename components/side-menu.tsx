@@ -5,6 +5,7 @@ import {
   DECK_COVER,
   getSubject,
   listChapters,
+  readChapterReferences,
   sectionDeckHref,
   subjectRepoPath,
 } from "@/lib/content";
@@ -156,6 +157,15 @@ export function SideMenu({
                 </li>
               );
             })}
+            {/* The chapter's References slide, after its sections. */}
+            {chapter.slug && readChapterReferences(subject, chapter.slug) && (
+              <li className="menu-references">
+                <Link href={`${deckHref}#deck-references`}>
+                  <span className="section-number" aria-hidden="true" />
+                  References
+                </Link>
+              </li>
+            )}
           </ol>
         );
         // Sections outside any chapter are always shown.
