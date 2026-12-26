@@ -305,10 +305,16 @@ export function startPresentation(
       if (!frame) return;
       const notes = slide.units
         .flatMap((unit) => (unit.matches(".sidenote, .marginnote") ? [unit] : Array.from(unit.querySelectorAll<HTMLElement>(".sidenote, .marginnote"))))
-        .filter((note) => win.getComputedStyle(note).float !== "none");
+        .filter((note) => {
+          const style = win.getComputedStyle(note);
+          return style.display !== "none" && (style.float !== "none" || style.position === "absolute");
+        });
       let cursor = frame.top + PAD_TOP;
       for (const note of notes) {
-        const at = y(note) - (parseFloat(note.style.top) || 0);
+        // A floated note is nudged from where it sits; a note in a table is
+        // placed absolutely, against the table (its offsetParent).
+        const placed = win.getComputedStyle(note).position === "absolute";
+        const at = placed ? y(note.offsetParent ?? host) : y(note) - (parseFloat(note.style.top) || 0);
         note.style.top = `${cursor - at}px`;
         cursor += note.getBoundingClientRect().height / zoom + 6;
       }
