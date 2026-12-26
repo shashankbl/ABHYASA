@@ -316,6 +316,7 @@ export function hrefForRepoPath(repoPath: string): string {
   if (folder >= 0) parts = [...parts.slice(0, folder), parts[folder].slice(0, -SLIDES_SUFFIX.length)];
   if (layout().groups.has(parts[0])) parts = parts.slice(1);
   if (parts[parts.length - 1] === CHAPTER_INTRO && parts.length === 3) return urlPath([parts[0], parts[1]]);
+  if (parts[parts.length - 1] === CHAPTER_REFERENCES && parts.length === 3) return `${urlPath([parts[0], parts[1]])}#deck-references`;
   // A section has no page of its own: it is read at its place in its chapter's deck.
   if (parts.length === 3 && getChapter(parts[0], parts[1])) {
     return `${urlPath([parts[0], parts[1]])}#${sectionAnchor({ slug: [parts[1], parts[2]] })}`;
@@ -655,6 +656,8 @@ export function listNotes(subject: string): NoteSummary[] {
 
 /** A chapter's own text, not a section: `_intro.mdx` (or `.md`) in its folder. */
 export const CHAPTER_INTRO = "_intro";
+/** A chapter's References (`_references.mdx`): one list for all its sections. */
+export const CHAPTER_REFERENCES = "_references";
 
 export type ChapterIntro = { body: string; format: "mdx" | "md"; file: string; repoPath: string };
 
@@ -663,12 +666,24 @@ export type ChapterIntro = { body: string; format: "mdx" | "md"; file: string; r
  * frontmatter, if any, is dropped; the chapter heading already names it.
  */
 export function readChapterIntro(subject: string, chapter: string): ChapterIntro | undefined {
+  return readChapterFile(subject, chapter, CHAPTER_INTRO);
+}
+
+/**
+ * A chapter's References: the one list its sections cite from (`[@key]`),
+ * numbered in its order and shown on a slide at the end of the deck.
+ */
+export function readChapterReferences(subject: string, chapter: string): ChapterIntro | undefined {
+  return readChapterFile(subject, chapter, CHAPTER_REFERENCES);
+}
+
+function readChapterFile(subject: string, chapter: string, base: string): ChapterIntro | undefined {
   const name = decode(chapter);
   if (!subjectDirs().includes(subject) || !isSafeSegment(name)) return undefined;
   for (const format of ["mdx", "md"] as const) {
-    const file = path.join(subjectRoot(subject), name, `${CHAPTER_INTRO}.${format}`);
+    const file = path.join(subjectRoot(subject), name, `${base}.${format}`);
     if (fs.existsSync(file)) {
-      const relative = `${name}/${CHAPTER_INTRO}.${format}`;
+      const relative = `${name}/${base}.${format}`;
       return { body: splitFrontmatter(fs.readFileSync(file, "utf8")).body, format, file: relative, repoPath: `${subjectRepoPath(subject)}/${relative}` };
     }
   }

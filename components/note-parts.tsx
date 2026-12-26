@@ -2,8 +2,9 @@ import Link from "next/link";
 import { cacheLife } from "next/cache";
 import { NotebookView } from "@/components/notebook-view";
 import { SectionLinks } from "@/components/section-links";
-import { editHrefs, getChapter, getNote, listChapters, readChapterIntro, sectionDeckHref, type NoteSummary, type Section } from "@/lib/content";
+import { editHrefs, getChapter, getNote, listChapters, readChapterIntro, readChapterReferences, sectionDeckHref, type NoteSummary, type Section } from "@/lib/content";
 import { editingEnabled } from "@/lib/editor";
+import { parseReferences, type ReferenceEntry } from "@/lib/academic";
 import { renderMarkdown } from "@/lib/mdx";
 import { headingsOf, noteHeadings, type Heading } from "@/lib/toc";
 
@@ -93,5 +94,11 @@ export async function NoteBody({ subject, slug }: { subject: string; slug: strin
   if (note.kind === "notebook") {
     return <NotebookView notebook={note.notebook} title={note.title} />;
   }
-  return <div className="prose">{await renderMarkdown(note.body, note.format)}</div>;
+  return <div className="prose">{await renderMarkdown(note.body, note.format, chapterReferences(subject, slug))}</div>;
+}
+
+/** The chapter's References list that a section (or introduction) cites from. */
+export function chapterReferences(subject: string, slug: string[]): ReferenceEntry[] | undefined {
+  const list = slug.length >= 1 ? readChapterReferences(subject, slug[0]) : undefined;
+  return list ? parseReferences(list.body) : undefined;
 }

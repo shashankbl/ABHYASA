@@ -9,7 +9,7 @@ import remarkParse from "remark-parse";
 import remarkRehype from "remark-rehype";
 import { unified } from "unified";
 import { visit, SKIP } from "unist-util-visit";
-import { type DocNote, getSection, listChapters, slideCrumbs, type Subject } from "./content";
+import { type DocNote, getSection, listChapters, readChapterReferences, slideCrumbs, type Subject } from "./content";
 import { rehypePlugins, remarkPlugins } from "./markdown-plugins";
 import { fontStylesheetLinks } from "./fonts";
 import { mermaidConfig } from "./mermaid-theme";
@@ -291,7 +291,10 @@ body { margin: 0; background: var(--paper); color: var(--ink); font-family: var(
 `;
 
 export async function exportDocument(note: DocNote, subject: Subject): Promise<string> {
-  const [body, headings] = await Promise.all([renderBody(note.body, note.format), noteHeadings(note)]);
+  // A section's download carries its chapter's References list at the end.
+  const references = note.slug.length >= 2 ? readChapterReferences(subject.slug, note.slug[0]) : undefined;
+  const source = references ? `${note.body}\n\n${references.body}` : note.body;
+  const [body, headings] = await Promise.all([renderBody(source, note.format), noteHeadings(note)]);
   const usesMermaid = body.includes('class="mermaid"');
   const usesP5 = body.includes("p5-sketch");
   const usesMath = body.includes('class="katex');

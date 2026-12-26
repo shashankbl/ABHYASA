@@ -124,7 +124,7 @@ Notes are typeset like an academic paper: a serif text face, justified and hyphe
 | `> **Definition** (Name). text` | **Definition 1** (Name). text, set apart; also Theorem, Lemma, Proposition, Corollary, Example, Remark, and Proof (ends with ∎) |
 | lines starting `(a) `, `(b) `, `(c) ` (or `a.` or `a)`) | a lettered list |
 | a paragraph starting `More in …`, `More on …` or `See also …`, e.g. `More in the notes on [Machine Learning](/machine-learning).` | a margin note with a bulb icon, beside the paragraph before it |
-| `[@key]` in the text, and under a `## References` heading a list of `- [@key] Author. Title. …` | **[1]**, linked to the numbered reference |
+| `[@key]` in the text, and under a `## References` heading a list of `- [@key] Author. [Title](link). …` (for a chapter, one list in `_references.mdx` in the chapter's folder, shared by all its sections and shown on a slide before the last) | **[1]**, numbered through the chapter; it opens the linked paper in a new tab |
 
 Notebooks are edited in Jupyter and added to the repository; they're shown as saved, never run.
 

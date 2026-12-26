@@ -25,9 +25,44 @@ import { visit } from "unist-util-visit";
  * Display equations are numbered by CSS (styles/prose.css). Numbers count
  * through one rendered text: a whole document, or one notebook cell.
  */
-export function rehypeAcademic() {
+/** A reference from a chapter's list: its key, and its link if it has one. */
+export type ReferenceEntry = { key: string; link?: string };
+
+/**
+ * The entries of a References list written in Markdown ("- [@key] …"), in
+ * order, each with its first link: the chapter's list, which its sections
+ * cite from without a list of their own.
+ */
+export function parseReferences(markdown: string): ReferenceEntry[] {
+  const entries: ReferenceEntry[] = [];
+  for (const line of markdown.split("\n")) {
+    const match = /^\s*[-*]\s+\[@([\w:.-]+)\]/.exec(line);
+    if (!match) continue;
+    let link: string | undefined;
+    const open = line.indexOf("](", match[0].length);
+    if (open >= 0) {
+      // The URL runs to the ")" that balances its "(" (a DOI may hold brackets).
+      let depth = 0, end = open + 2;
+      for (; end < line.length; end++) {
+        if (line[end] === "(") depth++;
+        else if (line[end] === ")" && depth-- === 0) break;
+      }
+      link = line.slice(open + 2, end).trim() || undefined;
+    }
+    entries.push({ key: match[1], link });
+  }
+  return entries;
+}
+
+export function rehypeAcademic(options: { references?: ReferenceEntry[] } = {}) {
   return (tree: Root) => {
     const references = collectReferences(tree);
+    // Keys from the chapter's list, numbered after any listed here.
+    for (const { key, link } of options.references ?? []) {
+      if (references.has(key)) continue;
+      references.set(key, references.size + 1);
+      if (link) references.links!.set(key, link);
+    }
     letterLists(tree);
     marginPointers(tree);
     captionFigures(tree);

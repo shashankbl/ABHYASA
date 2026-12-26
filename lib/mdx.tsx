@@ -3,7 +3,8 @@ import { isValidElement, type ComponentProps, type ReactElement, type ReactNode 
 import { compileMDX } from "next-mdx-remote/rsc";
 import { MermaidDiagram } from "@/components/mermaid-diagram";
 import { P5Sketch } from "@/components/p5-sketch";
-import { rehypePlugins, remarkPlugins } from "./markdown-plugins";
+import type { ReferenceEntry } from "./academic";
+import { rehypePluginsFor, remarkPlugins } from "./markdown-plugins";
 
 /**
  * Renders a note on the site:
@@ -53,7 +54,7 @@ const components = {
   },
 };
 
-export async function renderMarkdown(source: string, format: "mdx" | "md" = "mdx"): Promise<ReactElement> {
+export async function renderMarkdown(source: string, format: "mdx" | "md" = "mdx", references?: ReferenceEntry[]): Promise<ReactElement> {
   const { content } = await compileMDX({
     source,
     components,
@@ -65,7 +66,7 @@ export async function renderMarkdown(source: string, format: "mdx" | "md" = "mdx
       mdxOptions: {
         format,
         remarkPlugins,
-        rehypePlugins,
+        rehypePlugins: rehypePluginsFor(references),
       },
     },
   });

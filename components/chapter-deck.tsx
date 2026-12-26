@@ -1,6 +1,6 @@
 import { cacheLife } from "next/cache";
 import Link from "next/link";
-import { NoteBody } from "@/components/note-parts";
+import { chapterReferences, NoteBody } from "@/components/note-parts";
 import {
   type Chapter,
   editHrefs,
@@ -10,6 +10,7 @@ import {
   getSubject,
   listChapters,
   readChapterIntro,
+  readChapterReferences,
   sectionAnchor,
   slideCrumbs,
   sectionNumber,
@@ -33,7 +34,23 @@ async function ChapterIntroText({ subject, chapter }: { subject: string; chapter
   if (!intro) return null;
   return (
     <div className="chapter-intro with-margin" data-edit-path={editingEnabled() ? intro.repoPath : undefined}>
-      <div className="prose">{await renderMarkdown(intro.body, intro.format)}</div>
+      <div className="prose">{await renderMarkdown(intro.body, intro.format, chapterReferences(subject, [chapter]))}</div>
+    </div>
+  );
+}
+
+/**
+ * The chapter's References (`_references.mdx`): one list for all its sections,
+ * numbered in its order, on a slide of its own before the closing one.
+ */
+async function ChapterReferences({ subject, chapter, crumbs }: { subject: string; chapter: string; crumbs: string }) {
+  "use cache";
+  cacheLife("max");
+  const list = readChapterReferences(subject, chapter);
+  if (!list) return null;
+  return (
+    <div id="deck-references" className="with-margin deck-part deck-references" data-slide-crumbs={crumbs} data-edit-path={editingEnabled() ? list.repoPath : undefined}>
+      <div className="prose">{await renderMarkdown(list.body, list.format)}</div>
     </div>
   );
 }
@@ -207,6 +224,7 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
           </article>
         );
       })}
+      {chapter.slug && <ChapterReferences subject={subject} chapter={chapter.slug} crumbs={slideCrumbs(subject, chapter, "References")} />}
       {/* The closing slide: set like the notes' cover (centred, opposite theme, flow field). */}
       <div className="with-margin deck-part" data-slide-crumbs={slideCrumbs(subject, chapter)}>
         <header className="note-header deck-cover notes-cover deck-end">

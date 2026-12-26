@@ -61,7 +61,7 @@ export function editablePath(value: unknown): string | undefined {
   if ((last === "_subject.yml" && rest.length >= 2) || (last === "_chapter.yml" && rest.length >= 3)) {
     return rest.slice(0, -1).every((part) => SEGMENT.test(part) && part !== NOTEBOOK_SEGMENT) ? parts.join("/") : undefined;
   }
-  if (rest.length >= 3 && /^_intro\.(mdx|md)$/.test(last)) {
+  if (rest.length >= 3 && /^_(intro|references)\.(mdx|md)$/.test(last)) {
     return rest.slice(0, -1).every((part) => SEGMENT.test(part) && part !== NOTEBOOK_SEGMENT) ? parts.join("/") : undefined;
   }
   if (!rest.every((part) => SEGMENT.test(part) && part !== NOTEBOOK_SEGMENT)) return undefined;

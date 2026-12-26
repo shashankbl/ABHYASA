@@ -3,7 +3,7 @@ import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import rehypeSlug from "rehype-slug";
 import type { PluggableList } from "unified";
-import { rehypeAcademic } from "./academic";
+import { rehypeAcademic, type ReferenceEntry } from "./academic";
 import { rehypeShiki } from "./highlight";
 import { rehypeSidenotes } from "./sidenotes";
 
@@ -17,12 +17,20 @@ export const remarkPlugins: PluggableList = [remarkGfm, remarkMath];
 /** Runs first: gives headings the ids the contents menu links to. */
 export const headingPlugins: PluggableList = [rehypeSlug];
 
-export const rehypePlugins: PluggableList = [
-  ...headingPlugins,
-  rehypeSidenotes,
-  // Numbered figures, tables, definitions and references (before KaTeX and
-  // Shiki, so math and code are left alone).
-  rehypeAcademic,
-  [rehypeKatex, { throwOnError: false, strict: "ignore" }],
-  rehypeShiki,
-];
+/**
+ * The rehype plugins; `references` is the chapter's References list, for a
+ * section that cites from it without a list of its own.
+ */
+export function rehypePluginsFor(references?: ReferenceEntry[]): PluggableList {
+  return [
+    ...headingPlugins,
+    rehypeSidenotes,
+    // Numbered figures, tables, definitions and references (before KaTeX and
+    // Shiki, so math and code are left alone).
+    [rehypeAcademic, { references }],
+    [rehypeKatex, { throwOnError: false, strict: "ignore" }],
+    rehypeShiki,
+  ];
+}
+
+export const rehypePlugins: PluggableList = rehypePluginsFor();
