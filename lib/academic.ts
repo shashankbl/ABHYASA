@@ -339,8 +339,29 @@ const CITE = /\[@[\w:.-]+(?:\s*;\s*@[\w:.-]+)*\]/g;
  * Number the entries of the list under a "References" heading, give each an
  * id to link to, and drop the [@key] that starts it. Returns key → number.
  */
-function collectReferences(tree: Root): Map<string, number> {
-  const numbers = new Map<string, number>();
+// A reference's link (its first one, usually the title), by key, so a
+// citation can open the paper itself.
+type References = Map<string, number> & { links?: Map<string, string> };
+
+/** Every link in an element: opened in a new tab. */
+function openInNewTab(node: Element) {
+  visit(node, "element", (child: Element) => {
+    if (child.tagName !== "a" || typeof child.properties?.href !== "string" || child.properties.href.startsWith("#")) return;
+    child.properties = { ...child.properties, target: "_blank", rel: ["noopener", "noreferrer"] };
+  });
+}
+
+function firstLink(node: Element): string | undefined {
+  let href: string | undefined;
+  visit(node, "element", (child: Element) => {
+    if (href === undefined && child.tagName === "a" && typeof child.properties?.href === "string" && !child.properties.href.startsWith("#")) href = child.properties.href;
+  });
+  return href;
+}
+
+function collectReferences(tree: Root): References {
+  const numbers: References = new Map<string, number>();
+  numbers.links = new Map<string, string>();
   visit(tree, (node) => {
     if (node.type !== "root" && node.type !== "element") return;
     const items = elementsOf(node as Parent);
@@ -362,6 +383,9 @@ function collectReferences(tree: Root): Map<string, number> {
         const n = numbers.size + 1;
         numbers.set(match[1], n);
         item.properties = { ...item.properties, id: `ref-${match[1]}`, dataN: String(n) };
+        const link = firstLink(item);
+        if (link) numbers.links!.set(match[1], link);
+        openInNewTab(item);
       }
     });
   });
@@ -369,7 +393,7 @@ function collectReferences(tree: Root): Map<string, number> {
 }
 
 /** Turn each [@key] in the text into a numbered link to its reference. */
-function linkCitations(tree: Root, numbers: Map<string, number>) {
+function linkCitations(tree: Root, numbers: References) {
   visit(tree, "text", (node: Text, index, parent) => {
     if (index === undefined || !parent || !node.value.includes("[@")) return;
     if (isElement(parent as RootContent, "code") || isElement(parent as RootContent, "pre") || isElement(parent as RootContent, "a")) return;
@@ -380,12 +404,15 @@ function linkCitations(tree: Root, numbers: Map<string, number>) {
       parts.push({ type: "text", value: node.value.slice(last, match.index) });
       const shown = keys.map((key) => (numbers.has(key) ? String(numbers.get(key)) : "?")).join(", ");
       const target = keys.find((key) => numbers.has(key));
+      // A reference with a link opens the paper in a new tab; else the list.
+      const link = target ? numbers.links?.get(target) : undefined;
       parts.push({
         type: "element",
         tagName: "a",
         properties: {
           className: ["citation"],
-          href: target ? `#ref-${target}` : undefined,
+          href: link ?? (target ? `#ref-${target}` : undefined),
+          ...(link ? { target: "_blank", rel: ["noopener", "noreferrer"] } : {}),
           title: keys.filter((key) => !numbers.has(key)).length ? `No reference for ${keys.filter((key) => !numbers.has(key)).join(", ")}` : undefined,
         },
         children: [{ type: "text", value: `[${shown}]` }],
