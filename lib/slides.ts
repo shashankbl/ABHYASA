@@ -576,6 +576,7 @@ export function startPresentation(
     if (started && presenting && was === "page") freeze();
     host.classList.add("slides", "slides-page");
     host.classList.toggle("presenting", presenting);
+    if (presenting) win.getSelection()?.removeAllRanges();
     html.style.overflow = presenting ? "hidden" : overflow;
     // In the stack, scrolling settles on a slide's frame.
     html.style.scrollSnapType = presenting ? snap : "y proximity";
@@ -604,6 +605,11 @@ export function startPresentation(
 
   const onKey = (event: KeyboardEvent) => {
     if (!host.isConnected) return stop();
+    // Presenting: no Select All either (selection is off while presenting).
+    if (now !== "page" && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
+      event.preventDefault();
+      return;
+    }
     if (event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return;
     const target = event.target as HTMLElement | null;
     if (target?.closest("input, textarea, select, [contenteditable]")) return;
