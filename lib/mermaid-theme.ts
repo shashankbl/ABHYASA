@@ -7,7 +7,7 @@ import type { Theme } from "./theme";
  * mirror the variables in styles/prose.css.
  */
 
-const FONT = '"Lato", "Noto Sans", -apple-system, "Segoe UI", Roboto, Arial, sans-serif';
+const FONT = '"Lato", "Noto Sans", "Noto Sans Devanagari", -apple-system, "Segoe UI", Roboto, Arial, sans-serif';
 
 const COLOURS = {
   // Paper and accent are the slides' (--slide-paper, --slide-accent in styles/prose.css).
