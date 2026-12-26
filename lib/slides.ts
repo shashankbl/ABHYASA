@@ -549,8 +549,11 @@ export function startPresentation(
 
   // Full screen is the whole page's (so the host keeps its width); the browser's
   // own Esc leaves it, and the slides carry on in the window.
+  // Full screen ended while still in "full": the reader left it (Esc, or the
+  // browser's own control), so go straight back to the page. Switching to the
+  // window with F changes the mode first, so it doesn't land here.
   const syncFullscreen = () => {
-    if (!doc.fullscreenElement && now === "full") setMode("window");
+    if (!doc.fullscreenElement && now === "full") leave();
     else if (now !== "page") stage();
   };
 
