@@ -212,15 +212,11 @@ export function ChapterDeck({ subject, chapter, notesCover = false }: { subject:
         <header className="note-header deck-cover notes-cover deck-end">
           <p className="deck-cover-subject">{number > 0 ? `End of chapter ${number}` : "End"}</p>
           <h1>Thank you</h1>
-          <p className="deck-cover-meta">
-            {next?.slug ? (
-              <>
-                Next: <Link href={`${chapterHref(subject, next.slug)}#${DECK_COVER}`}>Chapter {number + 1} · {next.title}</Link>
-              </>
-            ) : (
-              <span className="author">{DEFAULT_AUTHOR}</span>
-            )}
-          </p>
+          {next?.slug && (
+            <p className="deck-cover-meta">
+              Next: <Link href={`${chapterHref(subject, next.slug)}#${DECK_COVER}`}>Chapter {number + 1} · {next.title}</Link>
+            </p>
+          )}
         </header>
       </div>
     </div>
