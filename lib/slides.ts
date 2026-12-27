@@ -194,10 +194,40 @@ export function startPresentation(
     return sticky ? Math.max(0, chrome.getBoundingClientRect().bottom) : 0;
   };
 
-  // Side notes and margin notes, put back beside their lines.
+  // Side notes and margin notes, put back where they were.
   const marginNotes = () => Array.from(root.querySelectorAll<HTMLElement>(".sidenote, .marginnote"));
   const unstackNotes = () => {
-    for (const note of marginNotes()) note.style.removeProperty("top");
+    for (const note of marginNotes()) {
+      note.style.removeProperty("top");
+      note.classList.remove("fn-first", "fn-right");
+    }
+  };
+  // On slides, notes are footnotes: set across the slide's foot, out of the
+  // flow (styles/prose.css). The ones inside some blocks, and the room they
+  // take (with the short rule over the first), in on-screen pixels.
+  const notesIn = (blocks: HTMLElement[]) =>
+    blocks.flatMap((unit) => (unit.matches(".sidenote, .marginnote") ? [unit] : Array.from(unit.querySelectorAll<HTMLElement>(".sidenote, .marginnote"))))
+      .filter((note) => win.getComputedStyle(note).display !== "none");
+  const NOTE_GAP = 3, NOTE_RULE = 8;
+  // Footnotes are set in two columns, read down the first, then the second:
+  // the split that makes the taller column shortest. Returns where the
+  // second column starts and the height of the taller one.
+  const splitNotes = (heights: number[]) => {
+    const total = heights.reduce((sum, h) => sum + h + NOTE_GAP, 0);
+    let best = { at: heights.length, tall: total };
+    let left = 0;
+    for (let at = 1; at <= heights.length; at++) {
+      left += heights[at - 1] + NOTE_GAP;
+      const tall = Math.max(left, total - left);
+      if (tall < best.tall) best = { at, tall };
+    }
+    return best;
+  };
+  const notesHeight = (blocks: HTMLElement[]) => {
+    const notes = notesIn(blocks);
+    if (notes.length === 0) return 0;
+    const zoom = pz();
+    return (splitNotes(notes.map((note) => note.getBoundingClientRect().height / zoom)).tall + NOTE_RULE + 4) * zoom;
   };
 
   const clearStack = () => {
@@ -293,31 +323,29 @@ export function startPresentation(
     laidHeight = root.getBoundingClientRect().height;
   };
 
-  // A slide's side notes (and margin notes) are listed from the top of its
-  // margin, in the order they're referenced, rather than each beside its
-  // line: like a column of footnotes beside the slide. Each note keeps its
-  // place in the text; it's only drawn higher (relative top), so nothing
-  // reflows and the cut is unchanged. Folded notes (narrow screens) stay put.
+  // A slide's side notes (and margin notes) are its footnotes: listed at the
+  // foot of its frame, over the footer, in the order they're referenced, the
+  // first under a short rule. Each note keeps its place in the text and is
+  // only drawn there (absolutely placed), so nothing reflows; the cut left
+  // room for them (paginate counts notesHeight).
   const stackNotes = (y: (el: Element) => number) => {
     const zoom = pz();
     slides.forEach((slide, i) => {
       const frame = frames[i];
       if (!frame) return;
-      const notes = slide.units
-        .flatMap((unit) => (unit.matches(".sidenote, .marginnote") ? [unit] : Array.from(unit.querySelectorAll<HTMLElement>(".sidenote, .marginnote"))))
-        .filter((note) => {
-          const style = win.getComputedStyle(note);
-          return style.display !== "none" && (style.float !== "none" || style.position === "absolute");
-        });
-      let cursor = frame.top + PAD_TOP;
-      for (const note of notes) {
-        // A floated note is nudged from where it sits; a note in a table is
-        // placed absolutely, against the table (its offsetParent).
-        const placed = win.getComputedStyle(note).position === "absolute";
-        const at = placed ? y(note.offsetParent ?? host) : y(note) - (parseFloat(note.style.top) || 0);
-        note.style.top = `${cursor - at}px`;
-        cursor += note.getBoundingClientRect().height / zoom + 6;
-      }
+      const notes = notesIn(slide.units).filter((note) => win.getComputedStyle(note).position === "absolute");
+      if (notes.length === 0) return;
+      const heights = notes.map((note) => note.getBoundingClientRect().height / zoom);
+      const { at, tall } = splitNotes(heights);
+      const top = frame.top + frameHeight() - FOOT - PAD_BOTTOM - tall + NOTE_GAP;
+      let cursor = top;
+      notes.forEach((note, n) => {
+        if (n === at) cursor = top; // the second column
+        if (n === 0 || n === at) note.classList.add("fn-first");
+        note.classList.toggle("fn-right", n >= at);
+        note.style.top = `${cursor - y(note.offsetParent ?? host)}px`;
+        cursor += heights[n] + NOTE_GAP;
+      });
     });
   };
 
@@ -410,7 +438,7 @@ export function startPresentation(
         on.add(unit);
         render(on);
         // (A slide of headings only takes the next block whatever its size.)
-        if (page.length > 0 && !page.every(minor) && tall() > room) {
+        if (page.length > 0 && !page.every(minor) && tall() + notesHeight([...page, unit]) > room) {
           // Doesn't fit: close the slide, but don't leave its headings behind.
           const carried: HTMLElement[] = [];
           while (page.length > 1 && minor(page[page.length - 1])) carried.unshift(page.pop()!);
@@ -432,9 +460,10 @@ export function startPresentation(
           page.push(unit);
         }
         // One block (under its headings) taller than the space: shrink it to fit.
-        if (page.filter((kept) => !minor(kept)).length === 1 && !minor(unit) && tall() > room) {
-          for (let tries = 0; tries < 4 && tall() > room; tries++) {
-            const zoom = (parseFloat(unit.style.getPropertyValue("zoom")) || 1) * (room / tall()) * 0.98;
+        const left = () => room - notesHeight(page); // the room above the slide's footnotes
+        if (page.filter((kept) => !minor(kept)).length === 1 && !minor(unit) && tall() > left()) {
+          for (let tries = 0; tries < 4 && tall() > left(); tries++) {
+            const zoom = (parseFloat(unit.style.getPropertyValue("zoom")) || 1) * (left() / tall()) * 0.98;
             unit.style.setProperty("zoom", String(Math.max(0.2, zoom)));
           }
         }
