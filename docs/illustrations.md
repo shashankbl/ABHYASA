@@ -28,7 +28,7 @@ Every note is a slide deck: frames of 1024 × 576 in the host's own pixels, scal
     return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
   };
   ```
-- **Controls** sit at the top of the explanation column, never over the drawing: **Back**, **Next** and **Play** in a row of pills (22 px tall at y = 1; x = `W + 16`, `W + 78`, `W + 140`), and choices (texts, endings) as pills under or beside them (Figure 4 stacks its five texts, Figure 7 puts its two endings side by side). A filled accent pill is the current choice; Play becomes Pause while it runs. Hit-test each pill by its own box, and let clicks anywhere on the canvas through (`mx <= width`, not `W`). The cursor is a hand over anything clickable.
+- **Controls** sit at the top of the explanation column, never over the drawing: **Back**, **Next** and **Play** in a row of pills (22 px tall at y = 1; x = `W + 16`, `W + 78`, `W + 140`), and choices (texts, endings) as pills under or beside them (Figure 4 stacks its five texts, Figure 7 puts its two endings side by side). A filled accent pill is the current choice; Play becomes Pause while it runs. Figure 9 has **Reset** in Play's place (back to the start, greyed out there). Hit-test each pill by its own box, and let clicks anywhere on the canvas through (`mx <= width`, not `W`). The cursor is a hand over anything clickable.
 
 ## The explanation column
 
