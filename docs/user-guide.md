@@ -27,7 +27,7 @@ A subject's page reads like a book's table of contents: **Chapter 1, 2, …**, e
 ## Reading a note
 
 - **Left menu:** the subject's chapters and sections, with the headings of the note you're reading under it. Click a heading to jump there.
-- **Right margin:** sidenotes, **Slides** and **Full screen**, the date, tags, and **Download**.
+- **Right margin** (notebook pages): sidenotes, the date, tags and **Download**. On slides there is no margin: sidenotes are footnotes at the foot of each slide.
 - **Address bar:** where you are (Notes / Subject / Chapter / Section); each part is a link. **Copy link** copies the page's address.
 - Diagrams are live, and sketches respond to the mouse.
 - On a phone, sidenotes fold into the text (tap the number), and the menu folds behind **Contents**.
@@ -104,7 +104,7 @@ Notes are Markdown with extras:
 | You write | You get |
 | --- | --- |
 | `## Heading` | A sub-section, lettered a, b, c, … within its section (`###` under it: a.1, a.2), listed in the left menu |
-| `[^1]` and `[^1]: text` | A sidenote in the margin; on a slide, its notes are listed from the top of the margin in order, and pointing at a number highlights its note (and the other way round) |
+| `[^1]` and `[^1]: text` | A note: on a slide, a footnote at the foot of that slide (two columns, in order); on a notebook page, a sidenote in the margin. Pointing at a number highlights its note (and the other way round) |
 | `$x^2$`, or `$$` on lines of its own | Math |
 | a ```` ```mermaid ```` block | A diagram |
 | a ```` ```p5 ```` block | An interactive sketch |
@@ -123,7 +123,7 @@ Notes are typeset like an academic paper: a serif text face, justified and hyphe
 | `Table: caption` just before a table | **Table 1.** caption, above it |
 | `> **Definition** (Name). text` | **Definition 1** (Name). text, set apart; also Theorem, Lemma, Proposition, Corollary, Example, Remark, and Proof (ends with ∎) |
 | lines starting `(a) `, `(b) `, `(c) ` (or `a.` or `a)`) | a lettered list |
-| a paragraph starting `More in …`, `More on …` or `See also …`, e.g. `More in the notes on [Machine Learning](/machine-learning).` | a margin note with a bulb icon, beside the paragraph before it |
+| a paragraph starting `More in …`, `More on …` or `See also …`, e.g. `More in the notes on [Machine Learning](/machine-learning).` | a note with a bulb icon: a footnote on slides, beside the paragraph before it on notebook pages |
 | `[@key]` in the text, and under a `## References` heading a list of `- [@key] Author. [Title](link). …` (for a chapter, one list in `_references.mdx` in the chapter's folder, shared by all its sections and shown on a slide before the last) | **[1]**, numbered through the chapter; it opens the linked paper in a new tab |
 
 Notebooks are edited in Jupyter and added to the repository; they're shown as saved, never run.
@@ -140,3 +140,7 @@ with a slider for the learning rate.
 ````
 
 Readers never see these: they show, dashed and labelled **AI prompt**, only in edit mode and in the editor's preview, and they're left out of downloads. **They're acted on when you save.** Saving a slide that has an AI prompt starts Claude on GitHub (the status line under the editor says so). Claude does what each prompt asks at that place, removes the prompt, checks the site still builds, and commits the result; the page shows it a few minutes later. You can watch or rerun it under the repository's **Actions** tab ("Agent instructions"). It signs in to Anthropic through GitHub's own identity for the run (workload identity federation), so no key is stored; an `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` repository secret is used only if that fails. You can still ask an AI code editor to "work on the AI prompts in the notes" yourself.
+
+## Illustrations
+
+Interactive figures put their explanation in a column on the right; step-by-step ones list their steps there, the current one highlighted. How to design one (layout, steps, controls, the height that fits a slide, colours, captions) is in `docs/illustrations.md` in the repository; an ```` ```agent ```` block asking for a figure follows it too.
