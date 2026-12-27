@@ -278,7 +278,6 @@ body { margin: 0; background: var(--paper); color: var(--ink); font-family: var(
 .menu ul { list-style: none; margin: 0; padding: 0; }
 .menu li { display: flex; gap: .45rem; margin: .25rem 0; }
 .menu .section-number { flex: none; min-width: 1.6rem; font-variant-numeric: tabular-nums; color: var(--ink-soft); }
-.menu .depth-3 { padding-left: .6rem; font-size: .92em; }
 .menu a { text-decoration: none; }
 .menu a:hover { color: var(--accent); }
 .present-buttons button { color: var(--accent); text-transform: uppercase; letter-spacing: .07em; font-size: .78em; }

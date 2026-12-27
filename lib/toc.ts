@@ -17,7 +17,7 @@ import { jupyterDisplayMath } from "./notebook";
  * links always land.
  */
 
-export type Heading = { id: string; text: string; depth: 2 | 3 };
+export type Heading = { id: string; text: string; depth: 2 };
 
 /** a, b, …, z, aa, ab, … (CSS's lower-alpha). */
 export function letter(n: number): string {
@@ -32,24 +32,14 @@ export function letter(n: number): string {
 
 /**
  * Sub-section labels as the page prints them (styles/prose.css letters ## as
- * a, b, … and numbers ### under it a.1, a.2, …): within a section, which the
- * menu numbers 1.1, 1.2, …
+ * a, b, …): within a section, which the menu numbers 1.1, 1.2, … Letters are
+ * the lowest level: a ### is never numbered (no a.1, a.2) and isn't listed.
  */
 export function sectionNumbers(headings: Heading[]): string[] {
-  let h2 = 0;
-  let h3 = 0;
-  return headings.map((heading) => {
-    if (heading.depth === 2) {
-      h2 += 1;
-      h3 = 0;
-      return letter(h2);
-    }
-    h3 += 1;
-    return `${letter(h2)}.${h3}`;
-  });
+  return headings.map((_, i) => letter(i + 1));
 }
 
-/** The h2/h3 headings of a Markdown or MDX text, with the ids the page gives them. */
+/** The ## headings (sub-sections) of a Markdown or MDX text, with the ids the page gives them. */
 export async function headingsOf(source: string, format: "mdx" | "md"): Promise<Heading[]> {
   const processor = unified()
     .use(remarkParse)
@@ -63,8 +53,8 @@ export async function headingsOf(source: string, format: "mdx" | "md"): Promise<
 
   const headings: Heading[] = [];
   visit(tree, "element", (node: Element) => {
-    if ((node.tagName === "h2" || node.tagName === "h3") && typeof node.properties?.id === "string") {
-      headings.push({ id: node.properties.id, text: toString(node).trim(), depth: node.tagName === "h2" ? 2 : 3 });
+    if (node.tagName === "h2" && typeof node.properties?.id === "string") {
+      headings.push({ id: node.properties.id, text: toString(node).trim(), depth: 2 });
     }
   });
   return headings;

@@ -157,7 +157,7 @@ Figure: A dot that follows the mouse.
 | Feature | How to write it |
 | --- | --- |
 | Slides | Each `##` or `###` heading (or a `---` rule) starts a new part; a long part runs over as many slides as it needs, the next ones titled "… (continued)". Nothing ever scrolls inside a slide. |
-| Sub-sections | `##` headings are lettered a, b, c … within their section (`###` under them a.1, a.2) and listed in the left menu. |
+| Sub-sections | `##` headings are lettered a, b, c … within their section and listed in the left menu. Letters are the lowest level: a `###` is unnumbered and unlisted (no a.1, a.2). |
 | Sidenotes | Markdown footnotes: `text[^name]` and, anywhere in the file, `[^name]: the note`. Each is numbered and set in the right margin beside its line; on a phone, tapping the number opens it. |
 | Margin pointers | A paragraph starting `More in …`, `More on …` or `See also …` becomes a margin note with a bulb icon. |
 | Figures | Every diagram, sketch or image is "Figure N.", shown with its caption on a floating card. Put a `Figure: …` line right after it to give it its title; every figure should have one. |

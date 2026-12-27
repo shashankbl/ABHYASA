@@ -103,7 +103,7 @@ Notes are Markdown with extras:
 
 | You write | You get |
 | --- | --- |
-| `## Heading` | A sub-section, lettered a, b, c, … within its section (`###` under it: a.1, a.2), listed in the left menu |
+| `## Heading` | A sub-section, lettered a, b, c, … within its section, listed in the left menu. Letters are the lowest level: there's no a.1 or a.2, so write each sub-section as `##` (a `###` gets no number and isn't listed) |
 | `[^1]` and `[^1]: text` | A note: on a slide, a footnote at the foot of that slide (two columns, in order); on a notebook page, a sidenote in the margin. Pointing at a number highlights its note (and the other way round) |
 | `$x^2$`, or `$$` on lines of its own | Math |
 | a ```` ```mermaid ```` block | A diagram |
