@@ -85,8 +85,8 @@ The editor shows the note's source on the left and the page as it will look on t
 - **Slide by slide:** in edit mode each slide's footer has **✎ Edit slide**. On the cover slides it opens the cover's settings: the notes cover's `_subject.yml` (title, description) and a chapter cover's `_chapter.yml` (title), created from the shown title if missing. It opens the editor on just that slide's part of the file (a note, or a chapter's introduction), with **‹ ›** to move to the next or previous slide and **Whole note** for the full file. **By slide** switches back. Saving stores the whole file with only that part changed.
 - **Save** (or Ctrl/⌘+S) stores the note. The site rebuilds itself, so the change appears a minute or two later.
 - If the note was changed elsewhere since you opened it, saving is refused rather than overwriting it: choose **Reload** and make your change again.
-- A new section starts from a template. Its file name follows the title; the **Chapter** menu picks where it goes.
-- **+ Chapter** asks for the chapter's name and its first section. **Create** saves the chapter's `_chapter.yml` first (the name you typed as its title, and the next place in order; a bare `my-chapter` reads "My chapter"), then the section. Rename it later from the chapter cover's **✎ Edit slide**.
+- You never name files. A new section asks only for its **Section name** (its title, kept in step with the `title:` line), and the **Chapter** menu picks where it goes; the file is named from the title ("Fine-tuning: a first look" → `fine-tuning-a-first-look.mdx`), shown faintly after the box. A new slide's file is named from its heading.
+- **+ Chapter** asks for the **Chapter name** and its first **Section name**. **Create** saves the chapter's `_chapter.yml` first (the name as its title, and the next place in order), in a folder named from it, then the section. Rename it later from the chapter cover's **✎ Edit slide**.
 - If a second **editor passcode** has been set, the editor asks for it once per browser.
 
 ```mermaid

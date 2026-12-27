@@ -31,7 +31,7 @@ function today(): string {
 
 function template(title: string): string {
   return `---
-title: ${title}
+title:${title ? ` ${title}` : ""}
 description:
 date: ${today()}
 tags: []
@@ -72,7 +72,17 @@ function slideHeading(source: string): string | undefined {
 }
 
 function titleOf(source: string): string | undefined {
-  return /^---\r?\n[\s\S]*?^title:\s*(.+?)\s*$/m.exec(source)?.[1]?.replace(/^["']|["']$/g, "");
+  // On the title's own line only: an empty "title:" mustn't read the next line.
+  const title = /^---\r?\n[\s\S]*?^title:[ \t]*(.*?)[ \t]*\r?$/m.exec(source)?.[1]?.replace(/^"(.*)"$|^'(.*)'$/, "$1$2");
+  return title || undefined;
+}
+
+/** The note with its frontmatter title set to `title` (quoted when YAML needs it). */
+function withTitle(source: string, title: string): string {
+  const value = /^[^"'#&*!|>%@`{}[\],?:-][^:#]*$/.test(title) && title.trim() === title ? title : JSON.stringify(title);
+  const line = title ? `title: ${value}` : "title:";
+  if (/^---\r?\n[\s\S]*?^title:.*$/m.test(source)) return source.replace(/^(---\r?\n[\s\S]*?)^title:.*$/m, (_, head) => `${head}${line}`);
+  return /^---\r?\n/.test(source) ? source.replace(/^---\r?\n/, (open) => `${open}${line}\n`) : `---\n${line}\n---\n\n${source}`;
 }
 
 type Status = { kind: "info" | "error" | "saved"; text: string; href?: string } | undefined;
@@ -157,12 +167,10 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
   const [state, setState] = useState<EditorState>();
   const [path, setPath] = useState<string | undefined>(editPath);
   const [sha, setSha] = useState<string>();
-  const [source, setSource] = useState<string>(slidePrefix ? SLIDE_TEMPLATE : newDir ? template("Untitled") : "");
-  const [saved, setSaved] = useState<string>(slidePrefix ? SLIDE_TEMPLATE : newDir ? template("Untitled") : "");
+  const [source, setSource] = useState<string>(slidePrefix ? SLIDE_TEMPLATE : newDir ? template("") : "");
+  const [saved, setSaved] = useState<string>(slidePrefix ? SLIDE_TEMPLATE : newDir ? template("") : "");
   const [loaded, setLoaded] = useState(!editPath);
   const [chapter, setChapter] = useState("");
-  const [name, setName] = useState("");
-  const [nameEdited, setNameEdited] = useState(false);
   const [status, setStatus] = useState<Status>();
   const [preview, setPreview] = useState<{ title?: string; body?: ReactElement; error?: string }>();
   const [saving, startSaving] = useTransition();
@@ -229,12 +237,11 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
   // A cover's settings file (_subject.yml / _chapter.yml): YAML, not a note.
   const isSettings = (path ?? "").endsWith(".yml");
 
-  // A new note's file name follows its title until it's edited by hand.
+  // Names are made, never typed: a new section's file follows its title, a new
+  // chapter's folder its name, and a new slide's file its heading.
   const fileName = slidePrefix
-    ? `${slidePrefix}-${slugify(nameEdited ? name : (slideHeading(source) ?? "")) || "slide"}`
-    : nameEdited
-      ? slugify(name)
-      : slugify(titleOf(source) ?? "");
+    ? `${slidePrefix}-${slugify(slideHeading(source) ?? "") || "slide"}`
+    : slugify(titleOf(source) ?? "");
   const chapterSlug = slugify(chapter);
   const newPath =
     newDir && fileName ? `${newDir}${askChapter ? (chapterSlug ? `/${chapterSlug}` : "") : ""}/${fileName}.mdx` : undefined;
@@ -334,18 +341,22 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
   }, [dirty]);
 
   const save = useCallback(() => {
-    if (!targetPath || saving) return;
+    if (saving) return;
     if (askChapter && isNew && !chapterSlug) {
       setStatus({ kind: "error", text: "Give the new chapter a name." });
       return;
     }
+    if (isNew && !slidePrefix && !fileName) {
+      setStatus({ kind: "error", text: "Give the new section a name." });
+      return;
+    }
+    if (!targetPath) return;
     startSaving(async () => {
       setStatus({ kind: "info", text: "Saving to GitHub…" });
       if (askChapter && isNew && newDir) {
-        // A new chapter gets its _chapter.yml first: the name as typed (a
-        // bare slug made readable) as its title, and the next place in order.
-        const typed = chapter.trim();
-        const title = /^[a-z0-9-]+$/.test(typed) ? typed.replace(/-+/g, " ").replace(/^\w/, (c) => c.toUpperCase()) : typed;
+        // A new chapter gets its _chapter.yml first: the name as typed as
+        // its title, and the next place in order.
+        const title = chapter.trim();
         const made = await createChapter(newDir, chapterSlug, title, (chapters[newSubject] ?? []).length + 1);
         if (!made.ok) {
           setStatus({ kind: "error", text: made.message });
@@ -373,7 +384,7 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
         router.replace(`/edit?path=${encodeURIComponent(targetPath)}`);
       }
     });
-  }, [targetPath, saving, askChapter, isNew, newDir, chapter, chapterSlug, chapters, newSubject, source, sha, router]);
+  }, [targetPath, saving, askChapter, isNew, slidePrefix, fileName, newDir, chapter, chapterSlug, chapters, newSubject, source, sha, router]);
 
   // Ctrl+S / Cmd+S saves.
   useEffect(() => {
@@ -425,24 +436,34 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
               )}
               {askChapter && (
                 <input
-                  aria-label="Chapter folder name"
-                  placeholder="chapter-name"
+                  aria-label="Chapter name"
+                  className="editor-name"
+                  placeholder="Chapter name"
                   value={chapter}
-                  onChange={(event) => setChapter(event.target.value)}
+                  onChange={(event) => {
+                    setChapter(event.target.value);
+                    if (status?.kind === "error") setStatus(undefined);
+                  }}
                 />
               )}
               {askChapter && <code>/</code>}
-              {slidePrefix && <code>{slidePrefix}-</code>}
-              <input
-                aria-label="File name"
-                placeholder={slidePrefix ? "slide-name" : "section-name"}
-                value={nameEdited ? name : slidePrefix ? fileName.slice(slidePrefix.length + 1) : fileName}
-                onChange={(event) => {
-                  setNameEdited(true);
-                  setName(event.target.value);
-                }}
-              />
-              <code>.mdx</code>
+              {!slidePrefix && (
+                <input
+                  aria-label="Section name"
+                  className="editor-name"
+                  placeholder="Section name"
+                  value={titleOf(source) ?? ""}
+                  onChange={(event) => {
+                    setSource(withTitle(source, event.target.value));
+                    if (status?.kind === "error") setStatus(undefined);
+                  }}
+                />
+              )}
+              {/* The file it will be saved as, named from the above (or a slide's heading). */}
+              <code className="editor-path" title="Saved as">
+                {askChapter ? `${chapterSlug || "…"}/` : ""}
+                {fileName || "…"}.mdx
+              </code>
             </>
           ) : (
             <>
@@ -488,7 +509,7 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
           >
             + AI prompt
           </button>
-          <button type="button" className="editor-save" onClick={save} disabled={saving || !targetPath || !loaded || (!dirty && !isNew)}>
+          <button type="button" className="editor-save" onClick={save} disabled={saving || (!isNew && !targetPath) || !loaded || (!dirty && !isNew)}>
             {saving ? "Saving…" : !sha ? "Create" : "Save"}
           </button>
         </div>
