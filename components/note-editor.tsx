@@ -352,7 +352,7 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
       setStatus({
         kind: "saved",
         text: /^\s*```agent\b/m.test(source)
-          ? "Saved to GitHub. Claude is now acting on the agent instructions (a GitHub Action, .github/workflows/agent-prompts.yml); it commits the result and the page shows it in a few minutes."
+          ? "Saved to GitHub. Claude is now acting on the agent instructions (a GitHub Action, .github/workflows/agent-prompts.yml). The site isn't rebuilt until it has finished and committed the result, so the page shows your change, instructions carried out, in a few minutes."
           : "Saved to GitHub. Vercel is rebuilding the site; the page shows the change in a minute or two.",
         href: result.href,
       });
