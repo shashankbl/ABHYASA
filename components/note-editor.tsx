@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { type ReactElement, useCallback, useEffect, useRef, useState, useTransition } from "react";
 import {
+  createChapter,
   editorState,
   type EditorState,
   loadNote,
@@ -340,6 +341,17 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
     }
     startSaving(async () => {
       setStatus({ kind: "info", text: "Saving to GitHub…" });
+      if (askChapter && isNew && newDir) {
+        // A new chapter gets its _chapter.yml first: the name as typed (a
+        // bare slug made readable) as its title, and the next place in order.
+        const typed = chapter.trim();
+        const title = /^[a-z0-9-]+$/.test(typed) ? typed.replace(/-+/g, " ").replace(/^\w/, (c) => c.toUpperCase()) : typed;
+        const made = await createChapter(newDir, chapterSlug, title, (chapters[newSubject] ?? []).length + 1);
+        if (!made.ok) {
+          setStatus({ kind: "error", text: made.message });
+          return;
+        }
+      }
       const result = await saveNote(targetPath, source, sha);
       if (!result.ok) {
         setStatus({ kind: "error", text: result.message });
@@ -361,7 +373,7 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
         router.replace(`/edit?path=${encodeURIComponent(targetPath)}`);
       }
     });
-  }, [targetPath, saving, askChapter, isNew, chapterSlug, source, sha, router]);
+  }, [targetPath, saving, askChapter, isNew, newDir, chapter, chapterSlug, chapters, newSubject, source, sha, router]);
 
   // Ctrl+S / Cmd+S saves.
   useEffect(() => {

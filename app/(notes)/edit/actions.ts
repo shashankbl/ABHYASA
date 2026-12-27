@@ -104,6 +104,27 @@ export async function saveNote(rawPath: string, source: string, sha: string | un
   }
 }
 
+/**
+ * Start a new chapter's _chapter.yml (its title and place), before its first
+ * section is saved: content/[<group>/]<subject>/<chapter>/_chapter.yml. A
+ * chapter that already has one keeps it.
+ */
+export async function createChapter(subjectDir: string, chapter: string, title: string, order: number): Promise<{ ok: true } | { ok: false; message: string }> {
+  const state = await access();
+  if (state !== "ok") return { ok: false, message: MESSAGES[state] };
+  const path = editablePath(`${subjectDir}/${chapter}/_chapter.yml`);
+  if (!path || typeof title !== "string" || !title.trim() || title.length > 200) return { ok: false, message: "That chapter name can't be used." };
+  const lines = [`title: ${JSON.stringify(title.trim())}`];
+  if (Number.isInteger(order) && order > 0 && order < 10_000) lines.push(`order: ${order}`);
+  try {
+    await writeFile(path, `${lines.join("\n")}\n`, undefined, `Add ${path.replace(/^content\//, "")}\n\nSaved from the Abhyasa editor.`);
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof EditorError && error.kind === "exists") return { ok: true };
+    return { ok: false, message: error instanceof EditorError ? error.message : "Couldn't save the chapter to GitHub." };
+  }
+}
+
 export type PreviewResult = { ok: true; title?: string; body: ReactElement } | { ok: false; message: string };
 
 /** The note rendered exactly as the site renders it, from the text being edited. */

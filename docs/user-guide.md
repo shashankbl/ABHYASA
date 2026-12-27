@@ -86,6 +86,7 @@ The editor shows the note's source on the left and the page as it will look on t
 - **Save** (or Ctrl/⌘+S) stores the note. The site rebuilds itself, so the change appears a minute or two later.
 - If the note was changed elsewhere since you opened it, saving is refused rather than overwriting it: choose **Reload** and make your change again.
 - A new section starts from a template. Its file name follows the title; the **Chapter** menu picks where it goes.
+- **+ Chapter** asks for the chapter's name and its first section. **Create** saves the chapter's `_chapter.yml` first (the name you typed as its title, and the next place in order; a bare `my-chapter` reads "My chapter"), then the section. Rename it later from the chapter cover's **✎ Edit slide**.
 - If a second **editor passcode** has been set, the editor asks for it once per browser.
 
 ```mermaid
