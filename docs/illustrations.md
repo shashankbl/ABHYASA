@@ -28,15 +28,15 @@ Every note is a slide deck: frames of 1024 × 576 in the host's own pixels, scal
     return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
   };
   ```
-- **Controls.** A row of pills at the top (22 px tall at y = 1): the choices on the left (texts, steps), **Back**, **Next** and **Play** at the right of the drawing area (`W - 196`, `W - 134`, `W - 72`). A filled accent pill is the current choice; Play becomes Pause while it runs. The cursor is a hand over anything clickable.
+- **Controls** sit at the top of the explanation column, never over the drawing: **Back**, **Next** and **Play** in a row of pills (22 px tall at y = 1; x = `W + 16`, `W + 78`, `W + 140`), and choices (texts, endings) as pills under or beside them (Figure 4 stacks its five texts, Figure 7 puts its two endings side by side). A filled accent pill is the current choice; Play becomes Pause while it runs. Hit-test each pill by its own box, and let clicks anywhere on the canvas through (`mx <= width`, not `W`). The cursor is a hand over anything clickable.
 
 ## The explanation column
 
 - **Top-aligned text** at `W + 16`, `SIDE - 18` wide, wrapping (`p.text(text, x, y, w)`), in ink. A figure that responds to pointing (the word cloud, the timeline, Figure 4) shows a bold accent title (what is pointed at) and the explanation under it, or a hint ("Point at a milestone to see what it changed.") in `soft`.
-- **Clear steps.** A step-by-step figure lists its steps, numbered, at the top of the column: the current one bold in the accent, the ones done in ink, the ones to come in `soft`; more than four go in two columns. Under a hairline comes what the current step does. Figures 3, 6, 8 and 9 share this code:
+- **Clear steps.** A step-by-step figure lists its steps, numbered, under its buttons (from y = 32, or 2 without buttons): the current one bold in the accent, the ones done in ink, the ones to come in `soft`; more than four go in two columns. Under a hairline comes what the current step does. Figures 3, 6, 8 and 9 share this code:
 
   ```js
-  const stepNames = STEPS, stepAt = step;
+  const stepNames = STEPS, stepAt = step; // listed from y = 2 here; 32 under a row of buttons
   const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
   const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
   stepNames.forEach((name, i) => {
@@ -46,6 +46,8 @@ Every note is a slide deck: frames of 1024 × 576 in the host's own pixels, scal
   });
   const ly = 2 + perCol * 15 + 8; // a hairline at ly - 5, then the explanation at ly
   ```
+
+  The list is also the step control: clicking a step goes there (`stepHit(mx, my, count, W, top)` in each sketch gives the step under the mouse), so there is no separate row of step buttons.
 - **Plain words.** One idea per step, a sentence or two, with the numbers the figure shows. An analogy helps (a library for queries and keys, magnets for attention weights).
 
 ## Height: fitting the slide
