@@ -1,6 +1,6 @@
 # Illustrations: how the figures in notes are designed
 
-The interactive figures in notes are ```` ```p5 ```` sketches (and ```` ```mermaid ```` diagrams). This guide is how they are laid out, so a new one looks and behaves like the rest. `CLAUDE.md` points here; the agent workflow (```` ```agent ```` blocks) follows it too. The examples to copy are in `content/natural-language-processing/large-language-models/introduction/`: Figures 3 and 4 in `language-representation.mdx`, 6 in `contextual-representation.mdx`, and 7, 8 and 9 in `attention.mdx`.
+The interactive figures in notes are ```` ```p5 ```` sketches (and ```` ```mermaid ```` diagrams). This guide is how they are laid out, so a new one looks and behaves like the rest. `CLAUDE.md` points here; the agent workflow (```` ```agent ```` blocks) follows it too. The examples to copy are in `content/applied-ai/large-language-models/introduction/`: Figures 3 and 4 in `language-representation.mdx`, 6 in `contextual-representation.mdx`, and 7, 8 and 9 in `attention.mdx`.
 
 ## Where a figure lives
 
