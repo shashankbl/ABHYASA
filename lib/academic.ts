@@ -1,5 +1,6 @@
 import type { Element, ElementContent, Root, RootContent, Text } from "hast";
 import { visit } from "unist-util-visit";
+import { visitParents } from "unist-util-visit-parents";
 
 /**
  * rehype: the apparatus of an academic paper, written in plain Markdown.
@@ -20,13 +21,16 @@ import { visit } from "unist-util-visit";
  *            note with a bulb icon.
  *   Citing   [@key] (or [@a; @b]) becomes [1] (or [1, 2]), linked to the
  *            entry "- [@key] Author, Title, …" in a section headed References,
- *            which is numbered in the order it lists them.
+ *            which is numbered in the order it lists them. Citations belong
+ *            in footnotes ("[^x]: Vaswani et al., 2017 [@vaswani2017]."); one
+ *            written in the running text is made into such a footnote here,
+ *            so every citation reads the same and shows its source.
  *
  * Display equations are numbered by CSS (styles/prose.css). Numbers count
  * through one rendered text: a whole document, or one notebook cell.
  */
 /** A reference from a chapter's list: its key, and its link if it has one. */
-export type ReferenceEntry = { key: string; link?: string };
+export type ReferenceEntry = { key: string; link?: string; label?: string };
 
 /**
  * The entries of a References list written in Markdown ("- [@key] …"), in
@@ -49,19 +53,38 @@ export function parseReferences(markdown: string): ReferenceEntry[] {
       }
       link = line.slice(open + 2, end).trim() || undefined;
     }
-    entries.push({ key: match[1], link });
+    // The authors run from the key to the title's "[".
+    const title = line.indexOf("[", match[0].length);
+    const label = authorYear(title >= 0 ? line.slice(match[0].length, title).replace(/<[^>]*>/g, "") : "", line);
+    entries.push({ key: match[1], link, label });
   }
   return entries;
+}
+
+/**
+ * "Vaswani et al., 2017" from an entry's authors ("A. Vaswani, N. Shazeer, …
+ * and I. Polosukhin.") and its text (the year is its last one): one author by
+ * surname, two joined by "and", more as "et al.". Initials ("M.-W.") are
+ * dropped, so "K. Spärck Jones" is "Spärck Jones".
+ */
+function authorYear(authors: string, text: string): string | undefined {
+  const names = authors.trim().replace(/\.$/, "").split(/,\s*|\s+and\s+/).map((name) => name.trim()).filter(Boolean);
+  const surname = (name: string) => name.split(/\s+/).filter((part) => !/\.$/.test(part)).join(" ");
+  const year = [...text.matchAll(/\b(1[5-9]\d\d|20\d\d)\b/g)].pop()?.[1];
+  if (!names.length || !year) return undefined;
+  const who = names.length === 1 ? surname(names[0]) : names.length === 2 ? `${surname(names[0])} and ${surname(names[1])}` : `${surname(names[0])} et al.`;
+  return `${who}, ${year}`;
 }
 
 export function rehypeAcademic(options: { references?: ReferenceEntry[] } = {}) {
   return (tree: Root) => {
     const references = collectReferences(tree);
     // Keys from the chapter's list, numbered after any listed here.
-    for (const { key, link } of options.references ?? []) {
+    for (const { key, link, label } of options.references ?? []) {
       if (references.has(key)) continue;
       references.set(key, references.size + 1);
       if (link) references.links!.set(key, link);
+      if (label) references.labels!.set(key, label);
     }
     letterLists(tree);
     marginPointers(tree);
@@ -376,7 +399,8 @@ const CITE = /\[@[\w:.-]+(?:\s*;\s*@[\w:.-]+)*\]/g;
  */
 // A reference's link (its first one, usually the title), by key, so a
 // citation can open the paper itself.
-type References = Map<string, number> & { links?: Map<string, string> };
+// Its author and year ("Vaswani et al., 2017"), for a footnote that cites it.
+type References = Map<string, number> & { links?: Map<string, string>; labels?: Map<string, string> };
 
 /** Every link in an element: opened in a new tab. */
 function openInNewTab(node: Element) {
@@ -397,6 +421,7 @@ function firstLink(node: Element): string | undefined {
 function collectReferences(tree: Root): References {
   const numbers: References = new Map<string, number>();
   numbers.links = new Map<string, string>();
+  numbers.labels = new Map<string, string>();
   visit(tree, (node) => {
     if (node.type !== "root" && node.type !== "element") return;
     const items = elementsOf(node as Parent);
@@ -420,6 +445,14 @@ function collectReferences(tree: Root): References {
         item.properties = { ...item.properties, id: `ref-${match[1]}`, dataN: String(n) };
         const link = firstLink(item);
         if (link) numbers.links!.set(match[1], link);
+        // The authors are the text before the title (its first link).
+        const full = textOf(item);
+        let titleText = "";
+        visit(item, "element", (child: Element) => {
+          if (!titleText && child.tagName === "a") titleText = textOf(child);
+        });
+        const label = authorYear(titleText ? full.slice(0, full.indexOf(titleText)) : "", full);
+        if (label) numbers.labels!.set(match[1], label);
         openInNewTab(item);
       }
     });
@@ -427,36 +460,76 @@ function collectReferences(tree: Root): References {
   return numbers;
 }
 
-/** Turn each [@key] in the text into a numbered link to its reference. */
+/**
+ * Turn each [@key] in the text into a numbered link to its reference. In a
+ * footnote it stays where it is; in the running text it becomes a footnote of
+ * its own, "Author et al., year [n]", so citations always read the same and a
+ * slide always shows the source in its footnotes.
+ */
 function linkCitations(tree: Root, numbers: References) {
-  visit(tree, "text", (node: Text, index, parent) => {
-    if (index === undefined || !parent || !node.value.includes("[@")) return;
+  let made = 0;
+  const cite = (keys: string[]): Element => {
+    const shown = keys.map((key) => (numbers.has(key) ? String(numbers.get(key)) : "?")).join(", ");
+    const target = keys.find((key) => numbers.has(key));
+    // A reference with a link opens the paper in a new tab; else the list.
+    const link = target ? numbers.links?.get(target) : undefined;
+    const missing = keys.filter((key) => !numbers.has(key));
+    return {
+      type: "element",
+      tagName: "a",
+      properties: {
+        className: ["citation"],
+        href: link ?? (target ? `#ref-${target}` : undefined),
+        ...(link ? { target: "_blank", rel: ["noopener", "noreferrer"] } : {}),
+        title: missing.length ? `No reference for ${missing.join(", ")}` : undefined,
+      },
+      children: [{ type: "text", value: `[${shown}]` }],
+    };
+  };
+  // The footnote a citation in the running text becomes: the same markup as
+  // lib/sidenotes.ts makes, holding "Author et al., year [n]" per key.
+  const footnote = (keys: string[]): ElementContent[] => {
+    const id = `cite-${(made += 1)}`;
+    const content: ElementContent[] = [];
+    keys.forEach((key, i) => {
+      if (i) content.push({ type: "text", value: "; " });
+      content.push({ type: "text", value: `${numbers.labels?.get(key) ?? key} ` }, cite([key]));
+    });
+    content.push({ type: "text", value: "." });
+    return [
+      { type: "element", tagName: "label", properties: { className: ["sidenote-number"], htmlFor: [id] }, children: [] },
+      { type: "element", tagName: "input", properties: { type: "checkbox", id, className: ["sidenote-toggle"] }, children: [] },
+      { type: "element", tagName: "span", properties: { className: ["sidenote"] }, children: content },
+    ];
+  };
+  const inNote = (ancestors: (Root | Element)[]) =>
+    ancestors.some((node) => {
+      if (node.type !== "element") return false;
+      const classes = ([] as unknown[]).concat(node.properties?.className ?? []);
+      return classes.includes("sidenote") || classes.includes("marginnote") || classes.includes("references");
+    });
+  const jobs: { node: Text; parent: Parent; note: boolean }[] = [];
+  visitParents(tree, "text", (node: Text, ancestors) => {
+    const parent = ancestors[ancestors.length - 1] as Parent | undefined;
+    if (!parent || !node.value.includes("[@")) return;
     if (isElement(parent as RootContent, "code") || isElement(parent as RootContent, "pre") || isElement(parent as RootContent, "a")) return;
+    jobs.push({ node, parent, note: inNote(ancestors as (Root | Element)[]) });
+  });
+  for (const { node, parent, note } of jobs) {
     const parts: ElementContent[] = [];
     let last = 0;
     for (const match of node.value.matchAll(CITE)) {
       const keys = [...match[0].matchAll(/@([\w:.-]+)/g)].map((m) => m[1]);
-      parts.push({ type: "text", value: node.value.slice(last, match.index) });
-      const shown = keys.map((key) => (numbers.has(key) ? String(numbers.get(key)) : "?")).join(", ");
-      const target = keys.find((key) => numbers.has(key));
-      // A reference with a link opens the paper in a new tab; else the list.
-      const link = target ? numbers.links?.get(target) : undefined;
-      parts.push({
-        type: "element",
-        tagName: "a",
-        properties: {
-          className: ["citation"],
-          href: link ?? (target ? `#ref-${target}` : undefined),
-          ...(link ? { target: "_blank", rel: ["noopener", "noreferrer"] } : {}),
-          title: keys.filter((key) => !numbers.has(key)).length ? `No reference for ${keys.filter((key) => !numbers.has(key)).join(", ")}` : undefined,
-        },
-        children: [{ type: "text", value: `[${shown}]` }],
-      });
+      let before = node.value.slice(last, match.index);
+      // A footnote's number sits right after the word, before the punctuation.
+      if (!note) before = before.replace(/\s+$/, "");
+      parts.push({ type: "text", value: before });
+      parts.push(...(note ? [cite(keys)] : footnote(keys)));
       last = match.index! + match[0].length;
     }
-    if (!parts.length) return;
+    if (!parts.length) continue;
     parts.push({ type: "text", value: node.value.slice(last) });
-    (parent as Parent).children.splice(index, 1, ...(parts as never[]));
-    return index + parts.length;
-  });
+    const index = parent.children.indexOf(node as never);
+    parent.children.splice(index, 1, ...(parts as never[]));
+  }
 }
