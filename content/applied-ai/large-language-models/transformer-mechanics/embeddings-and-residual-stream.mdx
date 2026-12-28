@@ -1,0 +1,733 @@
+---
+title: Embeddings & The Residual Stream
+description: How a token becomes a vector, how every layer reads from and adds to one shared stream, and how the weights start so the stream stays in range
+date: 2026-12-28
+tags: [LLM]
+order: 1
+---
+
+```notes
+Section 3.1: the skeleton every Transformer layer hangs on.
+- Three questions: how a token becomes a vector and a vector a prediction; how layers pass information along; how the weights are set before training.
+- Builds on the embeddings and attention of Chapter 1.
+```
+
+## Token Embeddings and Weight Tying with the LM Head
+
+```notes
+The two ends of the model share one matrix.
+- On the figure: step 1, the one-hot vector picks row 1 of E, a lookup; step 2, the layers give h; step 3, h is scored against every row of the same E; step 4, the softmax, "sat" wins.
+- Then the algebra: x = E[t]; the logits z = h W_U; tying sets W_U to E transposed.
+- Three reasons to tie: parameters (38.6 M of GPT-2 small's 124 M), rare tokens learn at every step, one shared space.
+- Not everyone ties: LLaMA keeps two matrices; at its size the saving is small.
+```
+
+A language model touches its vocabulary twice: at the start, to turn the input token into a vector, and at the end, to turn its last vector back into a score for every token. **Weight tying** uses one matrix for both.[^fig1-try]
+
+[^fig1-try]: **Try it:** the same $\mathbf{E}$ is used at both ends. Step 1 copies one row out; step 3 takes the dot product of $\mathbf{h}$ with every row.
+
+```p5
+// Weight tying, on a toy vocabulary of 8 tokens and embeddings of 6 numbers:
+// the token "cat" (id 1) is looked up in the embedding matrix E (the one-hot
+// vector picks row 1, copied down as x); the layers turn x into the last
+// hidden state h (made up); the tied LM head scores every token by the dot
+// product of h with its own row of E; the softmax turns the scores into
+// probabilities. One matrix, used at both ends. All numbers are made up.
+// Steps: Look up, Layers, Score, Softmax (Back, Next, Reset, or click a step).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232;
+const vocab = ["the", "cat", "sat", "on", "mat", "dog", "ran", "."], V = vocab.length, D = 6, TOKEN = 1;
+const E = [
+  [0.2, -0.5, 0.1, 0.8, -0.3, 0.4],
+  [0.9, 0.3, -0.6, 0.1, 0.7, -0.2],
+  [0.4, 0.8, 0.5, -0.3, 0.6, 0.1],
+  [-0.2, 0.6, 0.7, 0.2, -0.4, 0.5],
+  [0.7, 0.1, -0.4, 0.5, 0.3, -0.6],
+  [0.8, 0.4, -0.5, 0.2, 0.6, -0.1],
+  [0.3, 0.7, 0.4, -0.4, 0.5, 0.2],
+  [-0.6, -0.2, 0.3, 0.4, -0.7, 0.8],
+];
+const h = [0.5, 0.9, 0.6, -0.4, 0.7, 0.2];
+const z = E.map((row) => row.reduce((s, e, i) => s + e * h[i], 0));
+const ez = z.map((v) => Math.exp(2 * v)), total = ez.reduce((a, b) => a + b, 0);
+const prob = ez.map((v) => v / total); // softmax of the scores (sharpened ×2 for show)
+const best = prob.indexOf(Math.max(...prob));
+const STEPS = ["Look up", "Layers", "Score every row", "Softmax"];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const NEG = theme.dark ? [240, 175, 85] : [196, 112, 12]; // negative numbers in amber
+const fix1 = (x) => (Math.abs(x) < 0.05 ? 0 : x).toFixed(1); // one decimal, and no "-0.0"
+// Left to right: the one-hot column, the token names, E, the scores, the bars.
+const CW = 30 * k, CH = 17, CG = 2, R0 = 24;
+const rowY = (i) => R0 + i * (CH + CG);
+const XO = 8, XE = XO + CW + 56 * k, EW = D * (CW + CG) - CG;
+const XZ = XE + EW + 46 * k, XB = XZ + CW + 22 * k, BW = W - XB - 46 * k;
+const SA = rowY(V) + 10, SB = SA + CH + 6; // the strip: x, then h
+let canvas, step = 0, startAt = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+// The step listed under the mouse in the explanation column (from y = 32).
+const stepHit = (mx, my) => {
+  const i = Math.floor((my - 30) / 15);
+  return mx >= W + 16 && mx <= W + SIDE && i >= 0 && i < STEPS.length ? i : -1;
+};
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  startAt = p.millis();
+};
+
+// One square per number: the accent for positive, amber for negative, deeper
+// the larger it is; an empty outline before its step; a dark edge when at work.
+const cell = (x, y, value, scale, on) => {
+  p.stroke(...(on ? theme.ink : theme.soft), on ? 255 : 90);
+  p.strokeWeight(on ? 1.6 : 0.8);
+  if (value === undefined) {
+    p.noFill();
+    p.rect(x, y, CW, CH, 2);
+    return;
+  }
+  const t = Math.min(1, Math.abs(value) / scale), hue = value < 0 ? NEG : theme.accent;
+  p.fill(...hue.map((c, i) => theme.paper[i] + (c - theme.paper[i]) * (0.1 + 0.9 * t)));
+  p.rect(x, y, CW, CH, 2);
+  p.noStroke();
+  p.fill(...(t > 0.55 ? theme.paper : theme.ink));
+  setFont(8.5 * Math.max(k, 0.9), false);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(fix1(value), x + CW / 2, y + CH / 2 + 0.5);
+};
+const arrow = (x1, y1, x2, y2, c, alpha) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.stroke(...c, alpha);
+  p.strokeWeight(1.2);
+  p.line(x1, y1, x2, y2);
+  p.line(x2, y2, x2 - 5 * Math.cos(a - 0.45), y2 - 5 * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - 5 * Math.cos(a + 0.45), y2 - 5 * Math.sin(a + 0.45));
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my);
+  if (listed >= 0) goTo(listed);
+  else if (usable(c)) goTo(c.go === 0 ? 0 : step + c.go);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const grow = Math.min(1, (p.millis() - startAt) / 900);
+
+  // Titles over the columns, the current step's in the accent.
+  const title = (name, x, s, align = p.CENTER) => {
+    p.noStroke();
+    p.fill(...(s === step ? theme.accent : s < step ? theme.ink : theme.soft));
+    setFont(11 * k, true);
+    p.textAlign(align, p.CENTER);
+    p.text(name, x, 9);
+  };
+  title("one-hot", XO + CW / 2, 0);
+  title("E  (8 tokens × 6)", XE + EW / 2, step === 2 ? 2 : 0);
+  title("score h · E[i]", XZ + CW / 2, 2);
+  title("probability", XB, 3, p.LEFT);
+
+  // The one-hot vector and the token names, one per row of E.
+  vocab.forEach((word, i) => {
+    const y = rowY(i), mine = i === TOKEN;
+    p.stroke(...theme.soft, 110);
+    p.strokeWeight(0.8);
+    if (mine) p.fill(...theme.accent);
+    else p.noFill();
+    p.rect(XO, y, CW, CH, 2);
+    p.noStroke();
+    p.fill(...(mine ? theme.paper : theme.soft));
+    setFont(8.5 * Math.max(k, 0.9), mine);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(mine ? "1" : "0", XO + CW / 2, y + CH / 2 + 0.5);
+    const lit = (step === 0 && mine) || (step === 3 && i === best);
+    p.fill(...(lit ? theme.accent : theme.ink));
+    setFont(11 * k, lit);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${i}  ${word}`, XE - 8 * k, y + CH / 2);
+  });
+
+  // E itself: always there; the row looked up, or every row being scored, edged.
+  E.forEach((row, i) =>
+    row.forEach((v, j) => cell(XE + j * (CW + CG), rowY(i), v, 1, (step === 0 && i === TOKEN) || (step === 2 && i === Math.floor(grow * V - 0.01)))),
+  );
+
+  // The strip: x = E[cat] copied down, then h from the layers.
+  p.noStroke();
+  setFont(11 * k, true);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.fill(...(step === 0 ? theme.accent : theme.ink));
+  p.text("x = E[1]", XE - 8 * k, SA + CH / 2);
+  p.fill(...(step === 1 ? theme.accent : step > 1 ? theme.ink : theme.soft));
+  p.text("h = layers(x)", XE - 8 * k, SB + CH / 2);
+  for (let j = 0; j < D; j++) {
+    cell(XE + j * (CW + CG), SA, step > 0 || grow > j / D ? E[TOKEN][j] : undefined, 1, step === 0);
+    cell(XE + j * (CW + CG), SB, step > 1 || (step === 1 && grow > j / D) ? h[j] : undefined, 1, step === 1 || step === 2);
+  }
+  // h goes up against every row of E, and out as the scores.
+  if (step >= 2) {
+    const ax = XE + EW + 8 * k;
+    p.stroke(...theme.accent, step === 2 ? 220 : 90);
+    p.strokeWeight(1.2);
+    p.noFill();
+    p.line(XE + EW + 3, SB + CH / 2, ax, SB + CH / 2);
+    arrow(ax, SB + CH / 2, ax, rowY(V - 1) + CH + 4, theme.accent, step === 2 ? 220 : 90);
+    p.noStroke();
+    p.fill(...theme.accent, step === 2 ? 255 : 140);
+    setFont(10 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text("Eᵀ", ax + 5, SB + CH / 2 - 10);
+  }
+
+  // The scores, row by row, then the probabilities as bars.
+  const shown = step > 2 ? V : step === 2 ? Math.ceil(grow * V) : 0;
+  z.forEach((v, i) => cell(XZ, rowY(i), i < shown ? v : undefined, 1.8, step === 2 && i === shown - 1));
+  prob.forEach((pr, i) => {
+    const y = rowY(i), top = i === best;
+    p.noStroke();
+    p.fill(...theme.soft, 40);
+    p.rect(XB, y + 3, BW, CH - 6, 2);
+    if (step < 3) return;
+    p.fill(...theme.accent, top ? 255 : 150);
+    p.rect(XB, y + 3, BW * pr * grow * 1.6, CH - 6, 2);
+    p.fill(...(top ? theme.accent : theme.ink));
+    setFont(10.5 * k, top);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${Math.round(pr * 100)}%`, XB + BW * pr * grow * 1.6 + 5, y + CH / 2);
+  });
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    "Token id 1, “cat”, picks row 1 of E. The one-hot vector times E is that row, so the model just copies it: x = E[1].",
+    "The layers turn x into h, the last hidden state: still 6 numbers, now about what should come next.",
+    `The tied head multiplies h by Eᵀ: each token's score is h · E[i], h against its own row. “${vocab[best]}” scores ${fix1(z[best])}.`,
+    `The softmax turns the 8 scores into probabilities. “${vocab[best]}” is the likeliest next token, at ${Math.round(prob[best] * 100)}%.`,
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A tied embedding matrix at both ends of a toy model (8 tokens, 6 numbers each, all made up): a token is looked up as a row of E, and the last hidden state is scored against every row; press Next or click a step.
+
+A model with a vocabulary of $V$ tokens and a width of $d$ keeps an **embedding matrix** $\mathbf{E} \in \mathbb{R}^{V \times d}$, one row per token. Embedding token number $t$ is a **lookup**: its vector is row $t$, $\mathbf{x} = \mathbf{E}[t]$. As algebra this is the one-hot vector $\mathbf{e}_t$ (1 at place $t$, 0 elsewhere) times the matrix, $\mathbf{x} = \mathbf{e}_t^\top \mathbf{E}$, but no model multiplies by a vector of zeros: it copies the row, and in training only the rows of the tokens in a batch get a gradient.
+
+At the other end, the **LM head** (or **unembedding**) turns the last hidden state $\mathbf{h}$ into one score per token, a **logit**, $\mathbf{z} = \mathbf{h} \mathbf{W}_U$ with $\mathbf{W}_U \in \mathbb{R}^{d \times V}$. Tying sets $\mathbf{W}_U = \mathbf{E}^\top$, so a token's logit is the dot product of $\mathbf{h}$ with its own embedding:[^cite-tying]
+
+[^cite-tying]: Press and Wolf, 2017 [@press2017]; Inan et al., 2017 [@inan2017].
+
+$$
+z_i = \mathbf{h} \cdot \mathbf{E}[i], \qquad p(i \mid \text{context}) = \frac{e^{z_i}}{\sum_{j=1}^{V} e^{z_j}}
+$$
+
+- *Parameters.* GPT-2 small has $V = 50{,}257$ and $d = 768$: one such matrix holds 38.6 million of its 124 million parameters. Tying saves the second.
+- *Rare tokens.* An input row is trained only when its token appears; an output row at every step, since the softmax pushes down every wrong token. Tied, a rare token's embedding learns at every step too, and tied models reached lower perplexity.
+- *One space.* Both ends relate tokens to the same $d$-dimensional space of meanings.
+
+The Transformer tied them (and scaled the embeddings by $\sqrt{d}$).[^cite-vaswani-tie] Many large models, LLaMA among them, keep two matrices: with a large $d$, the saving is a small share of the parameters.
+
+[^cite-vaswani-tie]: Vaswani et al., 2017 [@vaswani2017].
+
+## The Residual Stream Viewpoint
+
+```notes
+The idea that makes a deep Transformer readable.
+- On the figure: the stream as a bus; each block reads (arrow up) and adds (arrow down, plus). The bars are the stream's 8 numbers, each writer in its own colour.
+- Press Play: nothing is erased. At Attention 2, point at the shaded columns, where Attention 1 wrote. At the LM head, the grey embedding is still there.
+- Then the equations: x plus Attn, x plus MLP; unrolled, the embedding plus every write. Analogy: a whiteboard, read by all, added to, never erased.
+- Four consequences: composition, directions not slots, the direct path, gradient flow.
+```
+
+A Transformer block never replaces its input: it adds to it. Follow one token's vector, 8 numbers here, through two layers: each block reads it and adds its output, drawn as its own coloured part of the bars, so the vector is visibly a sum.[^fig2-read]
+
+[^fig2-read]: **Reading.** The shaded columns are what the current block reads. Real blocks read and write directions, not single numbers; single numbers are only easier to draw.
+
+```p5
+// The residual stream of one token, as the sum of everything written into it:
+// the embedding, then two layers of attention and MLP, each adding its output,
+// then the LM head reading the result. Top: the stream as a bus, the blocks
+// reading from it (arrow up) and adding to it (arrow down, +). Bottom: the
+// stream's 8 numbers as stacked bars, each block's part in its own colour, a
+// dot at the total. Shaded columns are what the current block reads. The
+// numbers are made up. Steps: Embed, Attention 1, MLP 1, Attention 2, MLP 2,
+// LM head (Back, Next, Play, or click a step).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226, BUS = 62, BASE = 152, UNIT = 34, LABELS = 212;
+const amber = theme.dark ? [240, 175, 85] : [196, 112, 12], green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const writers = [
+  { name: "Embed", short: "embed", c: theme.soft, w: [0.8, -0.5, 0.6, 0.3, -0.4, 0.5, 0.2, -0.3], reads: [] },
+  { name: "Attention 1", short: "attn 1", c: theme.accent, w: [0, 0, 0.7, 0.5, 0, 0, 0, 0], reads: [0, 2, 5] },
+  { name: "MLP 1", short: "MLP 1", c: amber, w: [0, 0, 0, 0, 0.9, 0, -0.6, 0], reads: [2, 3] },
+  { name: "Attention 2", short: "attn 2", c: green, w: [0, 0, 0, 0, 0, 0.6, 0, 0.8], reads: [2, 3, 4] },
+  { name: "MLP 2", short: "MLP 2", c: theme.ink, w: [0.5, -0.6, 0, 0, 0, 0, 0, 0.4], reads: [5, 7] },
+];
+const STEPS = [...writers.map((w) => w.name), "LM head"], HEAD = writers.length, D = 8;
+const lessons = [
+  "The stream starts as the token's embedding (with its position): 8 numbers, the grey parts of the bars.",
+  "Attention reads the stream (shaded), gathers from other tokens, and adds its result, the blue parts: x ← x + Attn(LN(x)). Nothing is overwritten.",
+  "The MLP reads this token's stream alone and adds its own result, the amber parts. Some parts cancel others (number 7).",
+  "Layer 2's attention reads numbers 3 and 4, where layer 1's attention wrote: blocks talk to each other through the stream.",
+  "Every block's write is still there as its own part of the bars: the stream is the embedding plus the sum of all the writes.",
+  "The LM head reads the final stream (after one last norm) and scores the vocabulary. The embedding's grey part reaches it untouched.",
+];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const MOVE_MS = 900;
+let canvas, step = 0, startAt = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (step + c.go >= 0 && step + c.go < STEPS.length));
+// Which of the numbered steps in the explanation column is under the mouse:
+// listed from y = 32, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  startAt = p.millis();
+};
+const arrow = (x1, y1, x2, y2, c, alpha) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.stroke(...c, alpha);
+  p.strokeWeight(1.4);
+  p.line(x1, y1, x2, y2);
+  p.line(x2, y2, x2 - 5 * Math.cos(a - 0.45), y2 - 5 * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - 5 * Math.cos(a + 0.45), y2 - 5 * Math.sin(a + 0.45));
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.go) {
+      playing = false;
+      goTo(step + c.go);
+    } else {
+      playing = !playing;
+      if (playing) goTo(step === STEPS.length - 1 ? 0 : step);
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - startAt > 2600) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+  }
+  const t = ease((p.millis() - startAt) / MOVE_MS);
+  const done = (s) => (step > s ? 1 : step === s ? t : 0); // 0 before step s, 1 after it
+  p.background(...theme.paper);
+
+  // The bus: the stream running left to right, the blocks on it.
+  const X0 = 8, X1 = W - 8, slot = (X1 - X0) / (STEPS.length + 0.2);
+  const bx = (i) => X0 + slot * (i + 0.6);
+  p.stroke(...theme.accent, 60);
+  p.strokeWeight(6);
+  p.line(X0, BUS, X1, BUS);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("the residual stream →", X0, BUS + 7);
+  STEPS.forEach((name, i) => {
+    const cx = bx(i), bw = Math.min(slot - 16, 92 * k), c = i < HEAD ? writers[i].c : theme.ink;
+    const on = i === step, past = i < step, alpha = on ? 255 : past ? 200 : 70;
+    p.stroke(...(on ? theme.accent : c), alpha);
+    p.strokeWeight(on ? 2 : 1.2);
+    p.fill(...(on ? theme.accent : theme.paper), on ? 30 : 255);
+    p.rect(cx - bw / 2, 8, bw, 28, 5);
+    p.noStroke();
+    p.fill(...(on ? theme.accent : past ? theme.ink : theme.soft));
+    setFont(11.5 * k, on);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, cx, 22);
+    if (i === 0) arrow(cx, 37, cx, BUS - 5, c, alpha);
+    else if (i === HEAD) arrow(cx, BUS - 4, cx, 39, theme.ink, alpha);
+    else {
+      arrow(cx - 12, BUS - 4, cx - 12, 39, theme.ink, alpha * 0.8); // read
+      arrow(cx + 12, 37, cx + 12, BUS - 5, c, alpha); // write
+      p.noStroke();
+      p.fill(...theme.paper);
+      p.circle(cx + 12, BUS, 11);
+      p.fill(...(past || on ? c : theme.soft), alpha);
+      setFont(11, true);
+      p.text("+", cx + 12, BUS - 0.5);
+    }
+  });
+
+  // The stream's numbers as stacked bars, a part per writer.
+  const XL = 8 + 34 * k, colW = (W - XL - 8) / D, barW = Math.min(30, colW * 0.42);
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(XL - 4, BASE, W - 8, BASE);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("x", 8, BASE - 10);
+  p.text("0", 8 + 18 * k, BASE);
+  const reads = step === HEAD ? [...Array(D).keys()] : writers[step].reads;
+  for (let d = 0; d < D; d++) {
+    const cx = XL + colW * (d + 0.5);
+    if (reads.includes(d)) {
+      p.fill(...theme.accent, 26);
+      p.rect(cx - colW / 2 + 3, BUS + 26, colW - 6, LABELS - BUS - 20, 4);
+    }
+    let up = 0, down = 0, sum = 0;
+    writers.forEach((wr, i) => {
+      const v = wr.w[d] * done(i);
+      if (!v) return;
+      sum += v;
+      p.fill(...wr.c, i === step ? 255 : 200);
+      if (v > 0) {
+        p.rect(cx - barW / 2, BASE - (up + v) * UNIT, barW, v * UNIT);
+        up += v;
+      } else {
+        p.rect(cx - barW / 2, BASE + down * UNIT, barW, -v * UNIT);
+        down -= v;
+      }
+    });
+    // The total: a dot and a tick.
+    p.fill(...theme.ink);
+    p.circle(cx + barW / 2 + 6, BASE - sum * UNIT, 5);
+    p.stroke(...theme.ink, 160);
+    p.line(cx + barW / 2 + 1, BASE - sum * UNIT, cx + barW / 2 + 4, BASE - sum * UNIT);
+    p.noStroke();
+    p.fill(...(reads.includes(d) ? theme.accent : theme.soft));
+    setFont(10 * k, reads.includes(d));
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(d + 1, cx, LABELS + 6);
+  }
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.go === 0 && playing;
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(on ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW2 = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW2, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The residual stream of one token through two layers (made-up numbers): each block reads the stream and adds its output, kept here as its own coloured part of each bar; press Next or Play, or click a step.
+
+In the pre-norm form used since GPT-2 (normalization is in Section 3.4), each block makes two updates, $\mathbf{x} \leftarrow \mathbf{x} + \text{Attn}(\text{LN}(\mathbf{x}))$ and then $\mathbf{x} \leftarrow \mathbf{x} + \text{MLP}(\text{LN}(\mathbf{x}))$, so after $L$ blocks the vector of a token is its embedding plus everything written into it, $\mathbf{x}_L = \mathbf{x}_0 + \sum_{\ell} \big(\mathbf{a}_\ell + \mathbf{m}_\ell\big)$, with $\mathbf{a}_\ell$ and $\mathbf{m}_\ell$ the outputs of layer $\ell$'s attention and MLP. Elhage et al. call this sum the **residual stream**.[^cite-elhage] Think of a whiteboard in a meeting: everyone reads it, adds a note, and nobody erases. Each block *reads* the stream through linear maps (its $\mathbf{W}_Q$, $\mathbf{W}_K$, $\mathbf{W}_V$, or the MLP's input matrix) and *writes* to it by adding its output (through $\mathbf{W}_O$, or the MLP's output matrix).
+
+[^cite-elhage]: Elhage et al., 2021 [@elhage2021].
+
+- *Layers talk through the stream.* A later head can read what an earlier one wrote: heads **compose**, the start of the circuits the mechanistic view studies.
+- *Directions, not slots.* Every read and write is linear, so what matters is directions in the stream, not its single coordinates: it has no privileged basis.
+- *A direct path.* The embedding reaches the LM head untouched; with no layers at all, a model can only predict from the current token, like a bigram table.
+- *Gradients flow back* along the identity path to the earliest layers, as in residual networks.[^cite-resnet]
+
+[^cite-resnet]: He et al., 2016 [@he2016].
+
+## Initialization Schemes
+
+```notes
+Why the starting weights matter: a deep stack multiplies variances layer after layer.
+- On the figure first: Xavier fades (ReLU halves the variance), Kaiming stays level, Too large explodes; Residual grows like the root of depth, Depth-scaled ends near root 2. Computed live, real random networks.
+- Derive Var(y) = n-in times sigma-squared times Var(x); keep the factor at 1.
+- Xavier balances forward and backward for linear or tanh layers; Kaiming doubles it for ReLU.
+- Depth: residual branches add up, N-fold growth; GPT-2 scales the writing weights by one over root N.
+```
+
+Before training, every weight is random, and the size of those random numbers decides whether a signal survives a deep stack. The plot runs real random networks of 96 units, 24 layers deep, under five schemes.[^fig3-try]
+
+[^fig3-try]: **Try it:** click a scheme. The top row is a plain 24-layer ReLU network; the bottom row a pre-norm residual stream of 24 branches, without and with a $1/\sqrt{N}$ scaling.
+
+```p5
+// Activation spread (standard deviation) layer by layer, in real random
+// networks of 96 units and 24 layers, drawn once with a fixed seed:
+// a plain ReLU network with Xavier, Kaiming, and too-large weights, and a
+// pre-norm residual stream (x ← x + W_out ReLU(W_in norm(x))) without and with
+// GPT-2's depth scaling of the writing weights by 1/√N. The y axis is
+// logarithmic. Click a scheme (pills at the top of the explanation column).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 248, N = 96, L = 24, BATCH = 8;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+
+// A seeded random normal, so the curves are the same on every load.
+let seed = 7;
+const rand = () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = () => Math.sqrt(-2 * Math.log(rand() + 1e-12)) * Math.cos(2 * Math.PI * rand());
+const matrix = (variance) => Array.from({ length: N }, () => Array.from({ length: N }, () => normal() * Math.sqrt(variance)));
+const times = (M, x) => M.map((row) => row.reduce((s, w, i) => s + w * x[i], 0));
+const relu = (x) => x.map((v) => Math.max(0, v));
+const std = (xs) => {
+  const all = xs.flat(), m = all.reduce((a, b) => a + b, 0) / all.length;
+  return Math.sqrt(all.reduce((a, b) => a + (b - m) ** 2, 0) / all.length);
+};
+const norm = (x) => {
+  const s = std([x]) || 1, m = x.reduce((a, b) => a + b, 0) / x.length;
+  return x.map((v) => (v - m) / s);
+};
+const inputs = Array.from({ length: BATCH }, () => Array.from({ length: N }, normal));
+// A plain network: h_l = W_l ReLU(h_(l-1)), the input itself not passed through ReLU.
+const plain = (variance) => {
+  let hs = inputs, out = [std(hs)];
+  for (let l = 0; l < L; l++) {
+    const Wl = matrix(variance);
+    hs = hs.map((h) => times(Wl, l ? relu(h) : h));
+    out.push(std(hs));
+  }
+  return out;
+};
+// A pre-norm residual stream: each branch reads the normalized stream and adds to it.
+const residual = (scale) => {
+  let xs = inputs, out = [std(xs)];
+  for (let l = 0; l < L; l++) {
+    const Win = matrix(2 / N), Wout = matrix(scale / N);
+    xs = xs.map((x) => {
+      const f = times(Wout, relu(times(Win, norm(x))));
+      return x.map((v, i) => v + f[i]);
+    });
+    out.push(std(xs));
+  }
+  return out;
+};
+const schemes = [
+  { name: "Xavier", row: 0, title: "Xavier: σ² = 2 / (n_in + n_out)", say: "This is 1/n here, right for linear or tanh layers. But ReLU zeroes half of each layer's inputs, so the variance halves at every layer: the signal fades away.", curve: plain(1 / N) },
+  { name: "Kaiming", row: 0, title: "Kaiming: σ² = 2 / n_in", say: "Twice Xavier's variance makes up for ReLU's halving: the spread stays level at every depth, and so do the gradients.", curve: plain(2 / N) },
+  { name: "Too large", row: 0, title: "Too large: σ² = 2.6 / n_in", say: "30% more variance than Kaiming's: every layer multiplies it by 1.3, and over 24 layers the activations blow up.", curve: plain(2.6 / N) },
+  { name: "Residual", row: 1, title: "Residual, unscaled", say: "Each pre-norm branch adds about its own variance, 1, to the stream: after N = 24 additions the variance is about 25.", curve: residual(1) },
+  { name: "Depth-scaled", row: 1, title: "Residual, scaled by 1/√N", say: "Scaling each branch's writing weights by 1/√24 shrinks its variance 24 times: all the branches together add about one embedding's worth.", curve: residual(1 / L) },
+];
+let canvas, chosen = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The schemes as pills: three in the first row, two in the second.
+const pill = (i) => {
+  const s = schemes[i], inRow = schemes.filter((o) => o.row === s.row).length;
+  const j = schemes.slice(0, i).filter((o) => o.row === s.row).length;
+  const w = (SIDE - 18 - 6 * (inRow - 1)) / inRow;
+  return { x: W + 16 + j * (w + 6), y: 1 + s.row * 26, w, h: 22 };
+};
+const pillAt = (mx, my) => schemes.findIndex((_, i) => {
+  const b = pill(i);
+  return mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h;
+});
+
+// The plot: layers 0 … 24 across, the spread on a log scale from 10⁻⁴ to 10².
+const PX = 8 + 44 * k, PY = 12, PW = W - PX - 70 * k, PH = H - PY - 34;
+const LO = -4, HI = 2;
+const px = (l) => PX + (l / L) * PW;
+const py = (s) => PY + PH * (1 - (Math.max(LO, Math.min(HI, Math.log10(s))) - LO) / (HI - LO));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const hit = pillAt(...mouse());
+  if (hit >= 0) chosen = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Grid and axes.
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let e = LO; e <= HI; e += 2) {
+    p.stroke(...theme.soft, e === 0 ? 140 : 50);
+    p.strokeWeight(1);
+    p.line(PX, py(10 ** e), PX + PW, py(10 ** e));
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.text(e >= 0 ? `${10 ** e}` : `${(10 ** e).toFixed(-e)}`, PX - 6, py(10 ** e));
+  }
+  p.textAlign(p.CENTER, p.TOP);
+  for (let l = 0; l <= L; l += 4) {
+    p.fill(...theme.soft);
+    p.text(l, px(l), PY + PH + 5);
+  }
+  p.text("layer", PX + PW / 2, PY + PH + 18);
+  p.push();
+  p.translate(10, PY + PH / 2);
+  p.rotate(-Math.PI / 2);
+  p.text("spread (std) of activations", 0, -6);
+  p.pop();
+
+  // Every curve faint; the chosen one in the accent, its end value labelled.
+  schemes.forEach((s, i) => {
+    if (i === chosen) return;
+    p.noFill();
+    p.stroke(...theme.soft, i === hit ? 160 : 70);
+    p.strokeWeight(1.2);
+    p.beginShape();
+    s.curve.forEach((v, l) => p.vertex(px(l), py(v)));
+    p.endShape();
+  });
+  const s = schemes[chosen], end = s.curve[L];
+  p.stroke(...theme.accent);
+  p.strokeWeight(2.4);
+  p.noFill();
+  p.beginShape();
+  s.curve.forEach((v, l) => p.vertex(px(l), py(v)));
+  p.endShape();
+  p.noStroke();
+  p.fill(...theme.accent);
+  s.curve.forEach((v, l) => p.circle(px(l), py(v), 4));
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(end < 0.01 ? end.toExponential(0) : end.toFixed(end < 10 ? 2 : 0), px(L) + 8, py(end));
+
+  // The explanation column: the pills, then the chosen scheme.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  schemes.forEach((sc, i) => {
+    const b = pill(i);
+    p.fill(...theme.accent, i === chosen ? 255 : i === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, b.h, 4);
+    p.fill(...(i === chosen ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(sc.name, b.x + b.w / 2, b.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 56, W + SIDE - 4, 56);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(s.title, W + 16, 62, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`${s.say} At layer 24 the spread is ${end < 0.01 ? end.toExponential(0) : end.toFixed(2)}.`, W + 16, 82, SIDE - 18);
+};
+```
+
+Figure: The spread of activations layer by layer in random networks (96 units, 24 layers, a fixed seed; log scale) under five initializations; click a scheme to follow its curve.
+
+A layer $\mathbf{y} = \mathbf{W}\mathbf{x}$ with $n_{\text{in}}$ inputs adds up $n_{\text{in}}$ products. If the weights are independent with mean 0 and variance $\sigma^2$, and the inputs have variance $v$, the products are independent and their variances add up: $\operatorname{Var}(y_j) = \sum_{i} \operatorname{Var}(W_{ji}\, x_i) = n_\text{in}\, \sigma^2\, v$. Over many layers these factors multiply: above 1, activations explode; below 1, they vanish; and the gradients, which flow back through $\mathbf{W}^\top$ with a factor $n_\text{out}\sigma^2$, do the same. The classic schemes set the factor to 1:
+
+- **Xavier** (Glorot) initialization, $\sigma^2 = 2 / (n_\text{in} + n_\text{out})$, a compromise between the forward and backward factors, for linear and tanh layers.[^cite-xavier]
+- **Kaiming** (He) initialization, $\sigma^2 = 2 / n_\text{in}$: a ReLU zeroes half its inputs and halves the second moment, so the weights make up for it.[^cite-kaiming]
+
+[^cite-xavier]: Glorot and Bengio, 2010 [@glorot2010].
+
+[^cite-kaiming]: He et al., 2015 [@he2015].
+
+Transformers add **depth**. Each residual branch adds its own variance to the stream, so after $N$ branches (two per block) the variance has grown about $N$-fold. GPT-style models draw most weights with a standard deviation of 0.02, and GPT-2 scales the weights of the layers that write into the stream by $1/\sqrt{N}$, where $N$ is the number of residual layers.[^cite-gpt2]
+
+[^cite-gpt2]: Radford et al., 2019 [@radford2019].
