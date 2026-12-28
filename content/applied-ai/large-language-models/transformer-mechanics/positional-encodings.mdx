@@ -1,0 +1,890 @@
+---
+title: Positional Encodings
+description: How a Transformer knows where each token is, from added sinusoids to rotated queries and keys, and how far that reaches
+date: 2026-12-28
+tags: [LLM]
+order: 3
+---
+
+```notes
+Section 3.3: how a Transformer knows word order.
+- Attention alone sees a set of tokens, not a sequence; position has to come from somewhere.
+- Four answers in turn: add a position vector, rotate queries and keys, stretch the rotations for longer texts, or add nothing at all.
+```
+
+## Sinusoidal and Learned Absolute Embeddings
+
+```notes
+Recall from Chapter 1: apart from the mask, attention can't tell *dog bites man* from *man bites dog*.
+- Absolute encodings add a vector that depends only on the position.
+- Sinusoids: a sine and a cosine per pair of dimensions, frequencies falling geometrically. Clock analogy: second, minute and hour hands.
+- Step through the figure: fast rows, slow rows, then the learned table that simply ends at its training length.
+- Lead in: the rotation hidden in the sinusoids is the seed of RoPE.
+```
+
+Self-attention compares every token with every other and averages what it finds, so apart from the causal mask it sees a set, not a sequence ([Chapter 1](/large-language-models/introduction#section-attention)). An **absolute positional encoding** fixes this by adding to each token's embedding a vector that depends only on its position $m$: $\mathbf{x}_m = \mathbf{e}_m + \mathbf{p}_m$.
+
+The first Transformer used **sinusoids**.[^cite-vaswani] Pair $i$ of the $d$ dimensions holds a sine and a cosine of $m$ at its own frequency $\omega_i$:
+
+$$
+p_{m,2i} = \sin(m\,\omega_i), \qquad p_{m,2i+1} = \cos(m\,\omega_i), \qquad \omega_i = 10000^{-2i/d}
+$$
+
+The frequencies fall geometrically, so the wavelengths run from $2\pi$ to about $2\pi \cdot 10000$ positions. They work like the hands of a clock: the fast ones tell neighbours apart, the slow ones say roughly where in a long text a token is. Moving $k$ places turns each pair $(\sin, \cos)$ by the angle $k\,\omega_i$, whatever $m$ is, which the authors hoped would make relative positions easy to read.
+
+[^cite-vaswani]: Vaswani et al., 2017 [@vaswani2017].
+
+```p5
+// Absolute position vectors as a picture: one column per position m (0–95),
+// one row per dimension (d = 32), accent for positive, amber for negative.
+// Sinusoids: pair i is sin and cos of m·ω_i with ω_i = 10000^(−2i/d), so the
+// top rows change at every step and the bottom ones barely move. A learned
+// table (made-up values) has a column only up to its training length, 64
+// here. The strip under the map plots one row across the positions.
+// Steps: Sinusoids, Fast rows, Slow rows, Learned (Back, Next, Reset, or click
+// a step); point at a column to follow one position.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226;
+const D = 32, P = 96, LMAX = 64;
+const STEPS = ["Sinusoids", "Fast rows", "Slow rows", "Learned"];
+const ROW_OF = [0, 0, 10, 0]; // the row the strip plots at each step
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const LEFT = 46 * k, MAPY = 16, RH = 4.4, MAPH = D * RH, CW = (W - LEFT - 6) / P;
+const AXY = MAPY + MAPH + 9, STRIPY = AXY + 14, STRIPH = 46;
+const colX = (m) => LEFT + m * CW;
+const sinus = (m, j) => {
+  const w = Math.pow(10000, (-2 * Math.floor(j / 2)) / D);
+  return j % 2 ? Math.cos(m * w) : Math.sin(m * w);
+};
+let canvas, step = 0, hover = -1, learnedTable, maps = {}, mapsKey = "";
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Reset at the top of the explanation column; the steps under them are step buttons too.
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const colAt = (mx, my) => (mx < LEFT || mx >= colX(P) || my < MAPY || my > STRIPY + STRIPH ? -1 : Math.floor((mx - LEFT) / CW));
+const value = (learnedOn, m, j) => (learnedOn ? (m < LMAX ? learnedTable[j][m] : undefined) : sinus(m, j));
+// Paper → accent for positive values, paper → amber for negative ones.
+const tint = (v) => {
+  const neg = theme.dark ? [240, 175, 85] : [196, 112, 12], hue = v < 0 ? neg : theme.accent;
+  const t = Math.min(1, Math.abs(v));
+  return hue.map((c, i) => theme.paper[i] + (c - theme.paper[i]) * (0.08 + 0.92 * t));
+};
+// The two maps are drawn once per theme, into off-screen buffers.
+const buildMaps = () => {
+  Object.values(maps).forEach((g) => g.remove());
+  maps = {};
+  [false, true].forEach((learnedOn) => {
+    const g = p.createGraphics(Math.ceil(W), Math.ceil(MAPH) + 1);
+    g.noStroke();
+    for (let m = 0; m < P; m++)
+      for (let j = 0; j < D; j++) {
+        const v = value(learnedOn, m, j);
+        if (v === undefined) continue;
+        g.fill(...tint(v));
+        g.rect(colX(m), j * RH, CW + 0.4, RH + 0.4);
+      }
+    maps[learnedOn] = g;
+  });
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+  p.noiseSeed(7);
+  learnedTable = Array.from({ length: D }, (_, j) =>
+    Array.from({ length: LMAX }, (_, m) => Math.max(-1, Math.min(1, (p.noise(m * 0.35, j * 0.9) * 2 - 1) * 2.4))),
+  );
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepHit(mx, my, STEPS.length, W, 32), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const key = `${theme.paper.join()}|${theme.accent.join()}`;
+  if (key !== mapsKey) {
+    buildMaps();
+    mapsKey = key;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my), learnedOn = step === 3, row = ROW_OF[step];
+  hover = colAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The map, its frame, and the rows the strip plots.
+  p.image(maps[learnedOn], 0, MAPY);
+  p.noFill();
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(0.8);
+  if (learnedOn) {
+    p.rect(LEFT, MAPY, colX(LMAX) - LEFT, MAPH);
+    p.drawingContext.setLineDash([3, 3]);
+    p.rect(colX(LMAX), MAPY, colX(P) - colX(LMAX), MAPH);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(11 * k, false);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text("no column past the\ntraining length", (colX(LMAX) + colX(P)) / 2, MAPY + MAPH / 2);
+  } else p.rect(LEFT, MAPY, colX(P) - LEFT, MAPH);
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.4);
+  p.rect(LEFT - 1, MAPY + row * RH - 1, colX(learnedOn ? LMAX : P) - LEFT + 2, (step === 1 ? 2 : 1) * RH + 2);
+  if (step === 2) {
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.4);
+    p.drawingContext.setLineDash([4, 3]);
+    p.rect(LEFT - 1, MAPY + 24 * RH - 1, colX(P) - LEFT + 2, 8 * RH + 2);
+    p.drawingContext.setLineDash([]);
+  }
+  // Dimension labels on the left, positions under the map.
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("dim 1", LEFT - 5, MAPY + RH / 2);
+  p.text(`dim ${D}`, LEFT - 5, MAPY + MAPH - RH / 2);
+  if (row > 0) {
+    p.fill(...theme.ink);
+    p.text(`dim ${row + 1}`, LEFT - 5, MAPY + row * RH + RH / 2);
+  }
+  p.textAlign(p.CENTER, p.CENTER);
+  p.fill(...theme.soft);
+  [0, 16, 32, 48, 64, 80, 95].forEach((m) => p.text(m, colX(m) + CW / 2, AXY));
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("m", LEFT - 5, AXY);
+
+  // The strip: one row as a curve over the positions.
+  const mid = STRIPY + STRIPH / 2, amp = STRIPH / 2 - 3;
+  p.stroke(...theme.soft, 110);
+  p.strokeWeight(0.8);
+  p.line(LEFT, mid, colX(P), mid);
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.6);
+  p.beginShape();
+  for (let m = 0; m < (learnedOn ? LMAX : P); m += 0.25) {
+    const v = learnedOn ? learnedTable[row][Math.floor(m)] : sinus(m, row);
+    p.vertex(colX(m) + CW / 2, mid - v * amp);
+  }
+  p.endShape();
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text(`dim ${row + 1}`, LEFT - 5, mid);
+
+  // The column pointed at, its position, and its value on the strip.
+  if (hover >= 0) {
+    const v = value(learnedOn, hover, row);
+    p.noFill();
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.2);
+    p.rect(colX(hover) - 0.5, MAPY - 1, CW + 1, MAPH + 2);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`m = ${hover}`, Math.min(colX(P) - 24, Math.max(LEFT + 24, colX(hover) + CW / 2)), 7);
+    if (v !== undefined) {
+      p.fill(...theme.accent);
+      p.circle(colX(hover) + CW / 2, mid - v * amp, 6);
+    }
+  }
+
+  // The explanation column: the buttons, the steps, and what this step shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    `Each column is the vector added at one position; each row is one of its ${D} dimensions. Point at a column: no two are the same.`,
+    `Dimensions 1 and 2 are sin m and cos m: a full turn every 2π ≈ 6.3 positions. They tell neighbours apart, but repeat.`,
+    `Dimension 11 turns once in about 112 positions, the last ones (dashed) once in tens of thousands. Fast and slow together pin m down, like a clock's hands.`,
+    `A learned table (made up): one trained column per position, up to the training length, ${LMAX} here. Position ${LMAX} has no column at all.`,
+  ];
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Absolute positional encodings for 96 positions and 32 dimensions: sinusoids, fast in the top rows and slow in the bottom ones, and a learned table (made-up values) that ends at its training length; step through, and point at a column to follow one position.
+
+A **learned** absolute encoding is instead a table of vectors, one per position, trained with the rest of the model, as in BERT (512 positions) and GPT-2 (1,024).[^read-learned] The first Transformer found the two about equally good. But a learned table has no vector for a position past its training length, so the model cannot run on a longer text at all; sinusoids are defined for every $m$, yet models trained with them also do poorly on texts longer than any they were trained on.[^cite-alibi]
+
+[^read-learned]: Further reading: BERT [@devlin2019], and GPT-2 [@radford2019].
+
+[^cite-alibi]: Press et al., 2022 [@press2022].
+
+## Rotary Position Embeddings (RoPE) and the Complex-Plane Derivation
+
+```notes
+RoPE adds nothing to the embeddings: it rotates the query and the key, in every layer, by angles proportional to their positions.
+- The goal: a score that depends only on the offset m − n.
+- Derivation with complex numbers: the e^{imθ} and e^{−inθ} combine into e^{i(m−n)θ}. Same thing with 2×2 rotation matrices.
+- Frequencies: the same geometric ladder as the sinusoids, θ_i = b^{−2i/d}.
+- On the figure: press Shift both or Play; both arrows turn together, the angle and the score stay. Then click a single position: the score changes.
+```
+
+**Rotary position embedding** (RoPE) adds nothing to the embeddings.[^cite-rope] Instead, in every attention layer, it turns the query at position $m$ and the key at position $n$ by angles proportional to their positions, so that their dot product depends on the positions only through the offset $m - n$. The values are left alone.
+
+The derivation is shortest with complex numbers. Split the $d$ dimensions into $d/2$ pairs, and read each pair $(q_1, q_2)$ as one complex number $q = q_1 + i\,q_2$; the dot product of two pairs is then $\operatorname{Re}[q\,\bar{k}]$. Turn the query by $m\theta$ and the key by $n\theta$:
+
+$$
+\operatorname{Re}\!\left[\left(q\,e^{im\theta}\right)\overline{\left(k\,e^{in\theta}\right)}\right] = \operatorname{Re}\!\left[q\,\bar{k}\,e^{i(m-n)\theta}\right]
+$$
+
+The absolute positions cancel, and only $m - n$ is left. In real numbers, each pair is multiplied by a $2 \times 2$ rotation matrix, and since $\mathbf{R}(a)^\top \mathbf{R}(b) = \mathbf{R}(b - a)$, the score of each pair is $\mathbf{q}^\top \mathbf{R}\big((n - m)\theta_i\big)\,\mathbf{k}$. Each pair turns at its own rate, $\theta_i = b^{-2i/d}$ with base $b = 10000$, the same geometric ladder as the sinusoids. A rotation keeps lengths, so RoPE changes only angles; code never builds the matrices, but computes $\mathbf{q}\cos m\theta + (-q_2, q_1)\sin m\theta$ for each pair. Shifting both positions turns both vectors by the same angle, like turning a clock face: the angle between its hands stays.
+
+[^cite-rope]: Su et al., 2024 [@su2024].
+
+```p5
+// RoPE on a made-up query and key of d = 4: two pairs, each drawn in its own
+// plane, turning θ_1 = 1 and θ_2 = 0.1 radians per position (base 100). The
+// query (amber) sits at position m, the key (green) at position n; dashed are
+// the unturned vectors. The score is the sum of the two pairs' dot products,
+// and depends only on m − n. Click a position in either row; Shift both moves
+// both by one, Play keeps shifting, Reset goes back to m = 5, n = 2.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 228;
+const THETA = [1.0, 0.1], NPOS = 16;
+const Q = [[0.9, 0.25], [0.55, 0.6]], K = [[0.75, 0.55], [0.85, 0.05]];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const R = 64, CY = 86, CX = [W * 0.27, W * 0.72];
+const LABEL = 58 * k, ROWQ = 192, ROWK = 216, TW = (W - LABEL - 6) / NPOS;
+let canvas, m = 5, n = 2, mShow = 5, nShow = 2, playing = false, since = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const rot = ([x, y], a) => [x * Math.cos(a) - y * Math.sin(a), x * Math.sin(a) + y * Math.cos(a)];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1];
+const pairScore = (i, mm, nn) => dot(rot(Q[i], mm * THETA[i]), rot(K[i], nn * THETA[i]));
+const score = (mm, nn) => pairScore(0, mm, nn) + pairScore(1, mm, nn);
+const controls = [
+  { id: "shift", x: W + 16, w: 80, label: "Shift both" },
+  { id: "play", x: W + 102, w: 56, label: "Play" },
+  { id: "reset", x: W + 164, w: 60, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.id !== "shift" || Math.max(m, n) < NPOS - 1);
+const tickAt = (mx, my) => {
+  if (mx < LABEL || mx >= LABEL + NPOS * TW) return undefined;
+  const i = Math.floor((mx - LABEL) / TW);
+  if (my >= ROWQ - 10 && my <= ROWQ + 10) return { row: "q", i };
+  if (my >= ROWK - 10 && my <= ROWK + 10) return { row: "k", i };
+  return undefined;
+};
+const shift = () => {
+  if (Math.max(m, n) < NPOS - 1) {
+    m += 1;
+    n += 1;
+  } else {
+    const low = Math.min(m, n);
+    m -= low;
+    n -= low;
+  }
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = controlAt(mx, my), t = tickAt(mx, my);
+  if (t) {
+    playing = false;
+    if (t.row === "q") m = t.i;
+    else n = t.i;
+  } else if (usable(c)) {
+    if (c.id === "shift") {
+      playing = false;
+      shift();
+    } else if (c.id === "play") {
+      playing = !playing;
+      since = p.millis();
+    } else {
+      playing = false;
+      m = 5;
+      n = 2;
+    }
+  }
+};
+
+// An arrow from the centre of a plane to a point of the unit circle's scale.
+const arrow = (cx, v, colour, weight, dashed) => {
+  const x = cx + v[0] * R * 0.95, y = CY - v[1] * R * 0.95, a = Math.atan2(y - CY, x - cx);
+  p.stroke(...colour);
+  p.strokeWeight(weight);
+  if (dashed) p.drawingContext.setLineDash([3, 3]);
+  p.line(cx, CY, x, y);
+  p.drawingContext.setLineDash([]);
+  if (dashed) return;
+  p.noStroke();
+  p.fill(...colour);
+  p.triangle(x, y, x - 8 * Math.cos(a - 0.4), y - 8 * Math.sin(a - 0.4), x - 8 * Math.cos(a + 0.4), y - 8 * Math.sin(a + 0.4));
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), over = tickAt(mx, my);
+  p.cursor(usable(hit) || over ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 900) {
+    shift();
+    since = p.millis();
+  }
+  mShow += (m - mShow) * 0.16;
+  nShow += (n - nShow) * 0.16;
+  if (Math.abs(m - mShow) < 0.003) mShow = m;
+  if (Math.abs(n - nShow) < 0.003) nShow = n;
+  p.background(...theme.paper);
+
+  // The two planes: the circle, the unturned vectors, the turned ones, and the angle between them.
+  [0, 1].forEach((i) => {
+    const cx = CX[i], qv = rot(Q[i], mShow * THETA[i]), kv = rot(K[i], nShow * THETA[i]);
+    p.noFill();
+    p.stroke(...theme.soft, 70);
+    p.strokeWeight(0.8);
+    p.circle(cx, CY, 2 * R);
+    p.line(cx - R - 6, CY, cx + R + 6, CY);
+    p.line(cx, CY - R - 6, cx, CY + R + 6);
+    arrow(cx, Q[i], [...amber(), 110], 1, true);
+    arrow(cx, K[i], [...green(), 110], 1, true);
+    // The angle from the key to the query, the shorter way round.
+    const sk = -Math.atan2(kv[1], kv[0]);
+    let d = -Math.atan2(qv[1], qv[0]) - sk;
+    while (d > Math.PI) d -= 2 * Math.PI;
+    while (d <= -Math.PI) d += 2 * Math.PI;
+    p.noFill();
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.6);
+    if (Math.abs(d) > 0.01) p.arc(cx, CY, R * 0.62, R * 0.62, d > 0 ? sk : sk + d, d > 0 ? sk + d : sk);
+    arrow(cx, kv, green(), 2.2, false);
+    arrow(cx, qv, amber(), 2.2, false);
+    p.noStroke();
+    setFont(11 * k, true);
+    p.fill(...theme.ink);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`pair ${i + 1}: θ = ${THETA[i]} per position`, cx, 9);
+    setFont(10.5 * k, false);
+    p.fill(...theme.accent);
+    const deg = Math.round((Math.abs(d) * 180) / Math.PI);
+    p.text(`angle ${deg}°  ·  q·k = ${pairScore(i, mShow, nShow).toFixed(2)}`, cx, CY + R + 14);
+  });
+
+  // The positions of q and k: click one to move it.
+  [["q at m", ROWQ, m, amber()], ["k at n", ROWK, n, green()]].forEach(([label, y, at, hue]) => {
+    p.noStroke();
+    setFont(11 * k, true);
+    p.fill(...hue);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(label, LABEL - 6, y);
+    for (let i = 0; i < NPOS; i++) {
+      const x = LABEL + i * TW, on = i === at, pointed = over && over.i === i && over.row === label[0];
+      p.stroke(...(on ? hue : theme.soft), on ? 255 : pointed ? 200 : 90);
+      p.strokeWeight(on || pointed ? 1.4 : 0.8);
+      p.fill(...(on ? hue : theme.paper));
+      p.rect(x + 1.5, y - 9, TW - 3, 18, 3);
+      p.noStroke();
+      p.fill(...(on ? theme.paper : theme.soft));
+      setFont(10 * k, on);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(i, x + TW / 2, y + 0.5);
+    }
+  });
+
+  // The explanation column: the buttons, the positions, the score, and what to try.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.id === "play" && playing;
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit || on ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.id === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`m = ${m}, n = ${n}: offset ${m - n}`, W + 16, 34);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`score q·k = ${score(m, n).toFixed(2)}`, W + 16, 53);
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 74, W + SIDE - 4, 74);
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.text(
+    "Shift both, or Play: q and k turn by the same angle in each pair, so the angles between them, and the score, stay put. Click one position: the score changes. The slow pair barely turns; it tells far offsets apart.",
+    W + 16,
+    80,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: RoPE on a made-up query and key with two dimension pairs: each pair turns by its position times its own rate, and the score depends only on the offset $m - n$; press Shift both or Play, or click a position.
+
+## Context Extension: Position Interpolation, NTK-Aware Scaling, YaRN, and LongRoPE
+
+```notes
+Why RoPE models fail past their training length L: the slow pairs never finish a turn within L, so past L they meet angles they were never trained on.
+- All the fixes reshape the rotation rates so the longer window L′ = sL lands on angles the model knows, then fine-tune briefly.
+- Step through the figure: PI stretches every pair; NTK stretches the slow ones most and the fast ones not at all; YaRN does it by parts. LongRoPE (not drawn) searches for a factor per pair.
+- Point at the shaded band: the pairs that are out of range.
+```
+
+A model trained on texts of up to $L$ tokens meets new angles past $L$. A fast pair turns many times within $L$ and has seen every angle; a pair whose wavelength $2\pi/\theta_i$ is longer than $L$ has seen only part of a turn, and past $L$ it reaches angles it was never trained on. Quality then falls apart. The fixes change the rates so that a window $s$ times longer, $L' = sL$, maps onto angles the model knows, followed by a short fine-tuning:
+
+- **Position interpolation** (PI) divides every position by $s$, that is $\theta_i' = \theta_i / s$; LLaMA reached 32,768 tokens with about 1,000 fine-tuning steps.[^cite-pi] No angle is new, but neighbours sit $s$ times closer in the fast pairs, which blurs fine distinctions.
+- **NTK-aware scaling** raises the base instead, $b' = b\,s^{d/(d-2)}$: the slowest pair is slowed by exactly $s$, the fastest not at all.[^ntk]
+- **YaRN** interpolates *by parts*: pairs with wavelengths under about $L/32$ are untouched, those longer than $L$ are divided by $s$, with a ramp between; it also sharpens the softmax, multiplying the logits by $1/t$ with $\sqrt{1/t} = 0.1 \ln s + 1$.[^cite-yarn]
+- **LongRoPE** searches for a separate factor for each pair, leaves the first tokens' positions alone, and extends in stages, to 2 million tokens.[^cite-longrope]
+
+[^cite-pi]: Chen et al., 2023 [@chen2023].
+
+[^ntk]: First shared online in 2023, not in a paper; the name comes from neural tangent kernel theory.
+
+[^cite-yarn]: Peng et al., 2024 [@peng2024].
+
+[^cite-longrope]: Ding et al., 2024 [@ding2024].
+
+```p5
+// The wavelength of each RoPE dimension pair (d = 64, base 10000), on a log
+// scale, for a model trained on L = 4,096 tokens and stretched s = 4 times, to
+// 16,384. Pairs above the L line never finish a turn in training (the shaded
+// band). Steps: the original rates, position interpolation (every pair ×s),
+// NTK-aware scaling (a larger base: slow pairs ×s, fast ones ×1), YaRN by parts
+// (fast pairs alone, slow ones ×s, a ramp between). Back, Next, Reset, or click
+// a step; point at a pair to read its wavelength.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222;
+const D = 64, NP = D / 2, BASE = 10000, L = 4096, S = 4;
+const STEPS = ["Original", "Position interpolation", "NTK-aware scaling", "YaRN (by parts)"];
+const theta0 = (i) => Math.pow(BASE, (-2 * i) / D);
+const lambda = (th) => (2 * Math.PI) / th;
+const NTK_BASE = BASE * Math.pow(S, D / (D - 2));
+const rates = [
+  (i) => theta0(i),
+  (i) => theta0(i) / S,
+  (i) => Math.pow(NTK_BASE, (-2 * i) / D),
+  (i) => {
+    const r = L / lambda(theta0(i)), g = r < 1 ? 0 : r > 32 ? 1 : (r - 1) / 31;
+    return ((1 - g) * theta0(i)) / S + g * theta0(i);
+  },
+];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const LEFT = 52 * k, RIGHT = W - 96 * k, TOP = 10, BOT = H - 34;
+const LO = 0.5, HI = 5.6; // log10 of the wavelength, bottom to top
+const px = (i) => LEFT + (i / (NP - 1)) * (RIGHT - LEFT);
+const py = (lw) => BOT - ((lw - LO) / (HI - LO)) * (BOT - TOP);
+let canvas, step = 0, hover = -1, shown = Array.from({ length: NP }, (_, i) => Math.log10(lambda(theta0(i))));
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const pairAt = (mx, my) => {
+  if (mx < LEFT - 6 || mx > RIGHT + 6 || my < TOP || my > BOT) return -1;
+  return Math.max(0, Math.min(NP - 1, Math.round(((mx - LEFT) / (RIGHT - LEFT)) * (NP - 1))));
+};
+const fmt = (x) => (x >= 1000 ? `${Math.round(x).toLocaleString("en-US")}` : x.toFixed(x < 10 ? 1 : 0));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepHit(mx, my, STEPS.length, W, 32), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  hover = pairAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  const target = Array.from({ length: NP }, (_, i) => Math.log10(lambda(rates[step](i))));
+  shown = shown.map((v, i) => v + (target[i] - v) * 0.18);
+  p.background(...theme.paper);
+
+  // The band of wavelengths longer than L: less than one turn in training.
+  p.noStroke();
+  p.fill(...theme.soft, 28);
+  p.rect(LEFT - 6, TOP, RIGHT - LEFT + 12, py(Math.log10(L)) - TOP);
+  // The axes: wavelength (log) up, dimension pair across.
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [[1, "10"], [2, "100"], [3, "1k"], [4, "10k"], [5, "100k"]].forEach(([lw, t]) => p.text(t, LEFT - 10, py(lw)));
+  p.textAlign(p.CENTER, p.CENTER);
+  [0, 8, 16, 24, 31].forEach((i) => p.text(i, px(i), BOT + 10));
+  p.text("dimension pair i", (LEFT + RIGHT) / 2, BOT + 25);
+  p.push();
+  p.translate(10, (TOP + BOT) / 2);
+  p.rotate(-Math.PI / 2);
+  p.text("wavelength (tokens)", 0, 0);
+  p.pop();
+  p.stroke(...theme.soft, 110);
+  p.strokeWeight(0.8);
+  p.line(LEFT - 6, BOT, RIGHT + 6, BOT);
+  // L and L' as dashed lines, labelled at the right.
+  [[L, "L = 4,096 (trained)"], [S * L, "L′ = 16,384 (target)"]].forEach(([len, label], j) => {
+    p.stroke(...theme.ink, j ? 90 : 150);
+    p.drawingContext.setLineDash([4, 3]);
+    p.line(LEFT - 6, py(Math.log10(len)), RIGHT + 6, py(Math.log10(len)));
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10 * k, j === 0);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(label, RIGHT + 10, py(Math.log10(len)) + (j ? -6 : 6), 92 * k);
+  });
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("less than one turn within L", LEFT, TOP + 3);
+
+  // The original rates, faded, and the current ones in the accent.
+  const curve = (vals, colour, weight, dots) => {
+    p.noFill();
+    p.stroke(...colour);
+    p.strokeWeight(weight);
+    p.beginShape();
+    vals.forEach((v, i) => p.vertex(px(i), py(v)));
+    p.endShape();
+    if (!dots) return;
+    p.noStroke();
+    p.fill(...colour);
+    vals.forEach((v, i) => p.circle(px(i), py(v), 4.5));
+  };
+  const original = Array.from({ length: NP }, (_, i) => Math.log10(lambda(theta0(i))));
+  if (step > 0) curve(original, [...theme.soft, 150], 1.2, false);
+  curve(shown, theme.accent, 1.8, true);
+  if (hover >= 0) {
+    const v = shown[hover], x = px(hover), y = py(v);
+    p.noFill();
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.4);
+    p.circle(x, y, 10);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * k, true);
+    p.textAlign(x > (LEFT + RIGHT) / 2 ? p.RIGHT : p.LEFT, p.CENTER);
+    const stretch = Math.pow(10, target[hover] - original[hover]);
+    p.text(`pair ${hover}: ${fmt(Math.pow(10, target[hover]))} tokens (×${stretch.toFixed(2)})`, x + (x > (LEFT + RIGHT) / 2 ? -9 : 9), y - 12);
+  }
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    `Pair i turns 10000^(−2i/d) radians per token, so its wavelength grows geometrically, from 6 tokens to about 47,000. Pairs in the shaded band meet new angles past L.`,
+    `Divide every position by s = 4: every wavelength is 4 times longer, so by token 16,384 each pair has turned only as far as it did by 4,096. But the fast pairs now turn 4 times slower, and neighbours blur.`,
+    `Raise the base to ${fmt(NTK_BASE)}: the slowest pair is stretched by 4, the fastest not at all. Those in between are stretched less than 4, so some slow pairs still meet new angles.`,
+    `Pairs with wavelengths under L/32 are left alone, those over L are stretched by 4, with a ramp between. A slightly sharper softmax goes with it.`,
+  ];
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Wavelengths of the 32 RoPE dimension pairs ($d = 64$, base 10000) when a model trained on 4,096 tokens is stretched 4 times, by each method; step through, and point at a pair to read its wavelength.
+
+## NoPE (No Positional Encoding) and Hybrid Attention Strategies
+
+```notes
+Surprise: a decoder with no positional encoding at all still learns word order.
+- The causal mask leaks it: token m averages over exactly m + 1 tokens.
+- Step through the figure: no positions, the mask, equal weights, and the output 1/(m+1), a readable position.
+- Evidence: Haviv et al. (large-ish LMs work without positions), Kazemnejad et al. (NoPE generalizes better to longer inputs, in small models).
+- Then the table: how current models mix schemes layer by layer.
+```
+
+A decoder can also be trained with **no positional encoding** (NoPE). It still learns order, because the causal mask leaks it: token $m$ attends over exactly $m + 1$ tokens. Language models trained this way come close to those with positions.[^cite-haviv] Kazemnejad et al. prove that a first layer can recover each token's absolute position this way, and later layers relative ones; in their small-scale tests NoPE handled inputs longer than its training ones better than absolute, rotary or ALiBi encodings (ALiBi adds to each score a penalty proportional to the distance).[^cite-nope]
+
+[^cite-haviv]: Haviv et al., 2022 [@haviv2022].
+
+[^cite-nope]: Kazemnejad et al., 2023 [@kazemnejad2023].
+
+```p5
+// How the causal mask leaks position, on "<s> the cat sat on the mat" with no
+// positional encoding. The weights A (a row per token that asks), the column
+// v that only the start token <s> sets to 1 (every text begins with it), and
+// their product o = A v. With equal weights, row m averages m + 1 values, so
+// o_m = 1/(m + 1): a position, read off the mask alone. Steps: No positions,
+// Causal mask, Equal weights, Position appears (Back, Next, Reset, or click a
+// step); point at a row to follow one token.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 186;
+const words = ["<s>", "the", "cat", "sat", "on", "the", "mat"], N = words.length;
+const STEPS = ["No positions", "Causal mask", "Equal weights", "Position appears"];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const LABEL = 40 * k, CW = 34 * k, CH = 18, CG = 2, R0 = 36, TITLE = 9, COLS = 25;
+const XA = 4 + LABEL, XV = XA + N * (CW + CG) + 30 * k, XO = XV + CW + 30 * k, XB = XO + CW + 26 * k;
+const rowY = (i) => R0 + i * (CH + CG);
+let canvas, step = 0, hover = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const rowAt = (mx, my) => (mx < 0 || mx > W || my < R0 || my >= rowY(N) ? -1 : Math.floor((my - R0) / (CH + CG)));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepHit(mx, my, STEPS.length, W, 32), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+// One square per number, from the paper toward the accent as it nears 1; an
+// empty outline before its step; a faded dashed one where the mask closes it.
+const cell = (x, y, w, value, on, closed) => {
+  p.stroke(...(on ? theme.ink : theme.soft), on ? 255 : 90);
+  p.strokeWeight(on ? 1.6 : 0.8);
+  if (closed) {
+    p.drawingContext.setLineDash([2, 2]);
+    p.fill(...theme.soft, 25);
+    p.rect(x, y, w, CH, 2);
+    p.drawingContext.setLineDash([]);
+    return;
+  }
+  if (value === undefined) {
+    p.noFill();
+    p.rect(x, y, w, CH, 2);
+    return;
+  }
+  const t = Math.min(1, Math.abs(value));
+  p.fill(...theme.accent.map((c, i) => theme.paper[i] + (c - theme.paper[i]) * (0.1 + 0.9 * t)));
+  p.rect(x, y, w, CH, 2);
+  p.noStroke();
+  p.fill(...(t > 0.55 ? theme.paper : theme.ink));
+  setFont(9 * Math.max(k, 0.85), false);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(value === 0 || value === 1 ? value.toFixed(0) : value.toFixed(2), x + w / 2, y + CH / 2 + 0.5);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  hover = rowAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 || hover >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Titles of the three blocks, and the tokens over A's columns.
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  [["weights A", XA + (N * (CW + CG)) / 2, step >= 1], ["v", XV + CW / 2, true], ["o = A v", XO + CW / 2, step >= 3]].forEach(([t, x, on]) => {
+    setFont(11 * k, true);
+    p.fill(...(on ? theme.ink : theme.soft));
+    p.text(t, x, TITLE);
+  });
+  setFont(9 * k, false);
+  p.fill(...theme.soft);
+  words.forEach((w, j) => p.text(w, XA + j * (CW + CG) + CW / 2, COLS));
+  setFont(14 * k, true);
+  p.fill(...(step >= 3 ? theme.ink : theme.soft));
+  const mid = (rowY(0) + rowY(N - 1) + CH) / 2;
+  p.text("×", (XA + N * (CW + CG) + XV) / 2, mid);
+  p.text("=", (XV + CW + XO) / 2, mid);
+
+  words.forEach((w, i) => {
+    const on = i === hover;
+    p.noStroke();
+    setFont(10 * k, on);
+    p.fill(...(on ? theme.accent : theme.ink));
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(w, XA - 6, rowY(i) + CH / 2);
+    for (let j = 0; j < N; j++) {
+      const closed = step >= 1 && j > i;
+      cell(XA + j * (CW + CG), rowY(i), CW, step >= 2 && j <= i ? 1 / (i + 1) : undefined, on, closed);
+    }
+    cell(XV, rowY(i), CW, i === 0 ? 1 : 0, on, false);
+    const o = 1 / (i + 1);
+    cell(XO, rowY(i), CW, step >= 3 ? o : undefined, on, false);
+    // The output as a bar: it falls with the position.
+    if (step >= 3) {
+      p.noStroke();
+      p.fill(...theme.accent, on ? 255 : 170);
+      p.rect(XB, rowY(i) + 3, (W - XB - 70 * k) * o, CH - 6, 2);
+      p.fill(...(on ? theme.accent : theme.soft));
+      setFont(9.5 * k, on);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(`1/${i + 1}`, XB + (W - XB - 70 * k) * o + 6, rowY(i) + CH / 2);
+    }
+  });
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const r = hover >= 0 ? hover : 4;
+  const lessons = [
+    `Nothing tells the tokens apart but their content. Every text starts with the same token <s>, here the only one with v = 1.`,
+    `The mask lets “${words[r]}” (row ${r + 1}) see itself and the ${r} tokens before it. The rows already differ in length.`,
+    `With nothing to prefer, attention can spread evenly: each open cell of row ${r + 1} gets 1/${r + 1}.`,
+    `Averaging v gives o = 1/(m + 1): ${(1 / (r + 1)).toFixed(2)} for “${words[r]}”. A later layer can read the position off it.`,
+  ];
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: How the causal mask leaks position without any positional encoding (made-up text, equal weights): the output $o_m = 1/(m + 1)$ falls with the position; step through, and point at a row to follow one token.
+
+| Mix | What it does | What it buys |
+| --- | --- | --- |
+| Local and global layers | Most layers attend to a window of recent tokens (sliding-window attention, Chapter 4); every few layers, one attends to the whole text | Short-range RoPE offsets stay within what was trained; memory and compute grow slowly |
+| RoPE and NoPE layers | Local layers keep RoPE; the global ones use no positional encoding | Global layers retrieve by content alone, and meet no unseen angles however long the text |
+| Different bases | Global layers rotate with a much larger base than local ones | Slow pairs that reach far without wrapping |
+| Partial rotation | Only some dimension pairs are rotated; the rest carry no position | Part of each head matches by content alone |
+
+Table: Ways of mixing positional schemes across the layers of one model.
+
+Large models now often mix schemes layer by layer, as in the table: RoPE where offsets are short and well trained, none or a relaxed one where attention must reach far. Gemma 2, for one, alternates local and global attention layers.[^cite-gemma2]
+
+[^cite-gemma2]: Gemma Team, 2024 [@gemmateam2024].
