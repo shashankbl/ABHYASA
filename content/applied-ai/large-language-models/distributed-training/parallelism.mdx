@@ -1,0 +1,1190 @@
+---
+title: Parallelism Paradigms (5D Parallelism)
+description: Five ways to split training across devices, and what each one costs in memory and communication
+date: 2026-12-28
+tags: [LLM, Systems]
+order: 1
+---
+
+```notes
+Section 7.1: the five ways to split training across GPUs.
+- Batch (data), matrices (tensor), layers (pipeline), sequence (context), experts (expert).
+- Real runs combine them: TP inside a node, PP and DP across nodes. For each, ask: what is split, what is copied, and who talks to whom.
+```
+
+## Data Parallelism (DDP) and ZeRO / FSDP2
+
+```notes
+Start with the simplest split: copy the whole model to every GPU and give each a slice of the batch.
+- After backward, an **all-reduce** averages the gradients, so all copies take the same step. DDP overlaps this with the backward pass.
+- The problem: every GPU holds all 16 bytes per parameter. 7.5B parameters is 120 GB per GPU.
+- ZeRO shards the state instead of copying it. Step through the figure: optimizer states, then gradients, then parameters. Switch N to 256 on ZeRO-3.
+- FSDP is PyTorch's version of ZeRO-3; FSDP2 shards each parameter on its own.
+```
+
+In **data parallelism** (DP) every GPU holds a full copy of the model and takes its own slice of each batch. After the backward pass the GPUs average their gradients with an **all-reduce**, so every copy takes the same step and the copies stay identical. PyTorch's **DDP** starts the all-reduce in buckets while the backward pass is still running, hiding most of the communication behind computation.[^cite-ddp] The catch is memory: every GPU keeps the whole training state, 16 bytes per parameter with mixed-precision Adam (chapter 6).
+
+[^cite-ddp]: Li et al., 2020 [@li2020].
+
+**ZeRO** (Zero Redundancy Optimizer) removes the copies by **sharding**: each of $N$ GPUs keeps only $1/N$ of a piece of state, and fetches the rest from the others when it is needed, like a study group that shares one set of books, each member keeping a few chapters.[^cite-zero] Stage 1 shards the optimizer states, stage 2 the gradients too, stage 3 the parameters as well, gathering each layer's weights just before using it.[^zero-comm] **FSDP** is PyTorch's ZeRO-3;[^cite-fsdp] its second version, **FSDP2**, shards each parameter tensor on its own (as a DTensor) instead of flattening a module's parameters into one buffer.
+
+[^cite-zero]: Rajbhandari et al., 2020 [@rajbhandari2020].
+
+[^zero-comm]: **Traffic.** Stages 1 and 2 move as much data as DDP: an all-reduce is a reduce-scatter plus an all-gather. Stage 3 gathers the weights again for the backward pass, about 1.5× DDP's traffic.
+
+[^cite-fsdp]: Zhao et al., 2023 [@zhao2023].
+
+```p5
+// Memory on each GPU for a 7.5B-parameter model trained with mixed-precision
+// Adam: 2 bytes of parameters, 2 of gradients and 12 of optimizer states
+// (FP32 master weights, momentum, variance) per parameter, under DDP and
+// ZeRO stages 1–3, for N GPUs. Stacked bars: parameters (accent), gradients
+// (green), optimizer states (amber). Steps: the four schemes (Back, Next, or
+// click a step or a bar); the pills under the buttons choose N.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226;
+const PSI = 7.5, NS = [8, 16, 64, 256], GPU = 80, TOPGB = 130;
+const STEPS = ["DDP: copy everything", "ZeRO-1: shard optimizer", "ZeRO-2: + gradients", "ZeRO-3: + parameters"];
+const NAMES = ["DDP", "ZeRO-1", "ZeRO-2", "ZeRO-3"];
+// Bytes per parameter on each GPU: [parameters, gradients, optimizer states].
+const bytes = (s, n) => [s === 3 ? 2 / n : 2, s >= 2 ? 2 / n : 2, s >= 1 ? 12 / n : 12];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const hues = () => [theme.accent, green(), amber()];
+let canvas, step = 0, nAt = 2;
+const shown = NAMES.map((_, s) => bytes(s, NS[nAt]).map((b) => b * PSI)); // animated GB
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const NW = (SIDE - 18 - 3 * 5) / 4, nX = (i) => W + 16 + i * (NW + 5);
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+const nHit = (mx, my) => (my < 28 || my > 48 ? -1 : NS.findIndex((_, i) => mx >= nX(i) && mx <= nX(i) + NW));
+const STEPY = 58;
+const stepHit = (mx, my) => {
+  const i = Math.floor((my - STEPY + 2) / 15);
+  return mx >= W + 16 && mx <= W + SIDE && i >= 0 && i < STEPS.length ? i : -1;
+};
+
+// The chart: GB up the side, one bar per scheme.
+const AX = 40 * k, Y0 = H - 24, YT = 26, SLOT = (W - AX - 8) / 4, BW = Math.min(64, SLOT * 0.46);
+const gy = (gb) => Y0 - (Math.min(gb, TOPGB) * (Y0 - YT)) / TOPGB;
+const barX = (s) => AX + 8 + SLOT * s + (SLOT - BW) / 2;
+const barHit = (mx, my) => (my < YT - 14 || my > H || mx < AX + 8 || mx > W ? -1 : Math.min(3, Math.floor((mx - AX - 8) / SLOT)));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), n = nHit(mx, my), listed = stepHit(mx, my), bar = barHit(mx, my);
+  if (usable(c)) step += c.go;
+  else if (n >= 0) nAt = n;
+  else if (listed >= 0) step = listed;
+  else if (bar >= 0) step = bar;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), N = NS[nAt];
+  p.cursor(usable(hit) || nHit(mx, my) >= 0 || stepHit(mx, my) >= 0 || barHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  NAMES.forEach((_, s) => bytes(s, N).forEach((b, j) => (shown[s][j] += (b * PSI - shown[s][j]) * 0.2)));
+
+  // The axis: GB per GPU, and one 80 GB GPU as a dashed line.
+  p.textAlign(p.RIGHT, p.CENTER);
+  setFont(10 * k, false);
+  for (let gb = 0; gb <= 120; gb += 40) {
+    p.stroke(...theme.soft, gb ? 40 : 120);
+    p.strokeWeight(1);
+    p.line(AX, gy(gb), W - 4, gy(gb));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(`${gb} GB`, AX - 4, gy(gb));
+  }
+  p.stroke(...theme.ink, 150);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(AX, gy(GPU), W - 4, gy(GPU));
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  setFont(10 * k, false);
+  p.text("one 80 GB GPU", W - 6, gy(GPU) - 2);
+
+  // The legend, top left.
+  p.textAlign(p.LEFT, p.CENTER);
+  let lx = AX + 8;
+  ["parameters (2 B)", "gradients (2 B)", "optimizer states (12 B)"].forEach((name, j) => {
+    p.fill(...hues()[j], 200);
+    p.rect(lx, 4, 10, 10, 2);
+    p.fill(...theme.ink);
+    setFont(10.5 * k, false);
+    p.text(name, lx + 14, 9);
+    lx += 14 + p.textWidth(name) + 16 * k;
+  });
+
+  // The bars, stacked bottom up: parameters, gradients, optimizer states.
+  NAMES.forEach((name, s) => {
+    const x = barX(s), on = s === step;
+    let y = Y0;
+    shown[s].forEach((gb, j) => {
+      const h = Y0 - gy(gb);
+      p.stroke(...(on ? theme.ink : theme.soft), on ? 200 : 80);
+      p.strokeWeight(on ? 1.4 : 0.8);
+      p.fill(...hues()[j], on ? 210 : 90);
+      p.rect(x, y - h, BW, Math.max(h, 0.5));
+      y -= h;
+    });
+    const total = shown[s].reduce((a, b) => a + b, 0);
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(11 * k, on);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(`${total >= 10 ? total.toFixed(0) : total.toFixed(1)} GB`, x + BW / 2, Math.max(y, YT) - 3);
+    p.textAlign(p.CENTER, p.TOP);
+    setFont(11.5 * k, on);
+    p.text(name, x + BW / 2, Y0 + 5);
+  });
+
+  // The explanation column: the buttons, N, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  NS.forEach((n, i) => {
+    const on = i === nAt;
+    p.stroke(...theme.accent, 160);
+    p.strokeWeight(1);
+    if (on) p.fill(...theme.accent);
+    else p.noFill();
+    p.rect(nX(i), 28, NW, 20, 4);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(`N = ${n}`, nX(i) + NW / 2, 38);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, STEPY + i * 15);
+  });
+  const ly = STEPY + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const gbN = bytes(step, N).reduce((a, b) => a + b, 0) * PSI, gb = gbN >= 10 ? gbN.toFixed(0) : gbN.toFixed(1);
+  const lessons = [
+    `Every GPU keeps all 16 bytes per parameter: ${gb} GB, however many GPUs there are. More GPUs add speed, not room.`,
+    `Each GPU keeps and updates 1/${N} of the optimizer states: 4 + 12/N bytes per parameter, ${gb} GB. Same traffic as DDP.`,
+    `Gradients are sharded too: a reduce-scatter hands each GPU only the slice it updates. 2 + 14/N bytes, ${gb} GB.`,
+    `Parameters too: each layer is gathered just before use, then freed. 16/N bytes, ${gb} GB, for about 1.5× DDP's traffic.`,
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Memory on each GPU for a 7.5B-parameter model trained with mixed-precision Adam, under DDP and the three ZeRO stages (activations not counted); step through, click a bar, or choose the number of GPUs N.
+
+## Tensor Parallelism (TP) and Sequence Parallelism (SP)
+
+```notes
+Now split inside a layer: the matrices themselves.
+- The MLP is two matrix products. Split the first by columns, the second by rows, and you need one all-reduce at the end. Step through the figure.
+- At step 3: GeLU works number by number, so no talk is needed between the two products.
+- Attention splits by heads the same way. Four all-reduces per layer (two forward, two backward), on the critical path: keep TP inside a node.
+- SP: LayerNorm and dropout are still copied; split them by sequence, swap all-reduce for reduce-scatter + all-gather.
+```
+
+**Tensor parallelism** (TP) splits the matrices inside each layer across $t$ GPUs. Megatron-LM splits the MLP so that it needs one all-reduce:[^cite-megatron] in $\mathbf{Y} = \text{GeLU}(\mathbf{X}\mathbf{A})$, $\mathbf{A}$ is split by **columns**, so each GPU computes its own columns of $\mathbf{Y}$ and applies GeLU without talking; in $\mathbf{Z} = \mathbf{Y}\mathbf{B}$, $\mathbf{B}$ is split by **rows**, so each GPU gets a partial sum of all of $\mathbf{Z}$, and an all-reduce adds them up. Attention is split by heads in the same way. That is two all-reduces in each layer's forward pass and two in its backward pass, all on the critical path, so TP stays inside one node, on its fast links (NVLink), usually with $t \le 8$.
+
+**Sequence parallelism** (SP) covers what TP leaves copied: LayerNorm and dropout still run on the full activations on every GPU. SP splits them along the sequence, and turns each all-reduce into a reduce-scatter into sequence slices and an all-gather back: the same traffic, but each activation stored once in the group.[^cite-sp]
+
+[^cite-megatron]: Shoeybi et al., 2019 [@shoeybi2019].
+
+[^cite-sp]: Korthikanti et al., 2023 [@korthikanti2023].
+
+```p5
+// Megatron-style tensor parallelism of the MLP, Z = GeLU(X A) B, on t GPUs
+// (2 or 4): A split by columns, B by rows, one colour per GPU. Each GPU makes
+// its own columns of Y, applies GeLU alone, multiplies by its rows of B and
+// gets a partial sum Z_i; one all-reduce adds them. Shapes only, no numbers.
+// Steps: Inputs, X·A, GeLU, Y·B, All-reduce (Back, Next, or click a step);
+// the pills choose t.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const STEPS = ["Inputs", "X · A by columns", "GeLU, no talk", "Y · B by rows", "All-reduce"];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const gpuHue = (g) =>
+  [theme.accent, theme.dark ? [240, 175, 85] : [196, 112, 12], theme.dark ? [110, 205, 150] : [36, 135, 82], theme.ink][g];
+let canvas, step = 0, t = 2, startAt = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { t: 2, x: W + 140, w: 40, label: "t = 2" },
+  { t: 4, x: W + 184, w: 40, label: "t = 4" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.t ? c.t !== t : step + c.go >= 0 && step + c.go < STEPS.length);
+const colW = (SIDE - 18) / 2, STEPY = 32, PER = 3;
+const stepHit = (mx, my) => {
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < STEPY - 2 || my > STEPY + PER * 15 - 2) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * PER + Math.floor((my - STEPY + 2) / 15);
+  return i < STEPS.length ? i : -1;
+};
+const goTo = (s) => {
+  step = s;
+  startAt = p.millis();
+};
+
+// Shapes in units: tokens (rows of X, Y, Z), d and 4d.
+const TOK = 48, D = 24, D4 = 72, G = 26, GA = 74;
+const s = Math.min(1.5, (W - 44 * k) / (D + G + D4 + G + D4 + G + D + G + D + 18 + GA + D));
+const CY = 40 + (H - 72) / 2;
+const xs = [];
+[D, D4, D4, D, D + 18, D].reduce((x, w, i) => {
+  xs.push(x);
+  return x + (w + (i === 4 ? GA : G)) * s;
+}, 34 * k);
+const [XX, XA, XY, XB, XP, XZ] = xs;
+
+// A matrix as t strips, one per GPU: by columns ("col") or by rows ("row").
+const mat = (x, w, h, split, alpha, edge) => {
+  const y = CY - (h * s) / 2;
+  for (let g = 0; g < t; g++) {
+    const sx = split === "col" ? x + (g * w * s) / t : x, sy = split === "row" ? y + (g * h * s) / t : y;
+    const sw = split === "col" ? (w * s) / t : w * s, sh = split === "row" ? (h * s) / t : h * s;
+    p.stroke(...theme.paper);
+    p.strokeWeight(1);
+    p.fill(...(split ? gpuHue(g) : theme.soft), alpha);
+    p.rect(sx, sy, sw, sh);
+  }
+  p.noFill();
+  p.stroke(...(edge ? theme.ink : theme.soft), edge ? 230 : 120);
+  p.strokeWeight(edge ? 1.6 : 0.8);
+  p.rect(x, y, w * s, h * s, 2);
+};
+const label = (name, sub, x, w, h, on) => {
+  p.noStroke();
+  p.textAlign(p.CENTER, p.BOTTOM);
+  setFont(12 * k, true);
+  p.fill(...(on ? theme.accent : theme.ink));
+  p.text(name, x + (w * s) / 2, CY - (h * s) / 2 - 4);
+  p.textAlign(p.CENTER, p.TOP);
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.text(sub, x + (w * s) / 2, CY + (h * s) / 2 + 4);
+};
+const sign = (text, x, on) => {
+  p.noStroke();
+  p.fill(...(on ? theme.accent : theme.ink));
+  setFont((text.length > 1 ? 10.5 : 15) * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(text, x, CY);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my);
+  if (usable(c)) {
+    if (c.t) {
+      t = c.t;
+      goTo(step);
+    } else goTo(step + c.go);
+  } else if (listed >= 0) goTo(listed);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const e = ease((p.millis() - startAt) / 700);
+  const fade = (from) => (step > from ? 1 : step === from ? e : 0);
+
+  // X is on every GPU; A and B are the weights, always split.
+  mat(XX, D, TOK, null, 120, step === 0);
+  label("X", `on all ${t} GPUs`, XX, D, TOK, step === 0);
+  sign("×", XX + D * s + (G * s) / 2, step === 1);
+  mat(XA, D4, D, "col", 150, step === 0 || step === 1);
+  label("A", "split by columns", XA, D4, D, step === 0);
+  sign("=", XA + D4 * s + (G * s) / 2, step === 1);
+  // Y: each GPU's own columns, deeper once GeLU has run.
+  if (step >= 1) {
+    p.push();
+    p.drawingContext.globalAlpha = fade(1);
+    mat(XY, D4, TOK, "col", 70 + 130 * fade(2), step === 1 || step === 2);
+    p.pop();
+  } else {
+    p.drawingContext.setLineDash([3, 3]);
+    mat(XY, D4, TOK, null, 0, false);
+    p.drawingContext.setLineDash([]);
+  }
+  label(step >= 2 ? "Y = GeLU(XA)" : "Y", "each GPU its columns", XY, D4, TOK, step === 1 || step === 2);
+  sign("×", XY + D4 * s + (G * s) / 2, step === 3);
+  mat(XB, D, D4, "row", 150, step === 0 || step === 3);
+  label("B", "split by rows", XB, D, D4, step === 0);
+  sign("=", XB + D * s + (G * s) / 2, step === 3);
+  // The partial sums, one per GPU, fanned like cards.
+  if (step >= 3) {
+    p.push();
+    p.drawingContext.globalAlpha = fade(3);
+    for (let g = t - 1; g >= 0; g--) {
+      const off = (g * 18 * s) / Math.max(1, t - 1);
+      const y = CY - (TOK * s) / 2;
+      p.stroke(...theme.paper);
+      p.fill(...theme.paper);
+      p.rect(XP + off, y, D * s, TOK * s, 2);
+      p.fill(...gpuHue(g), 140);
+      p.stroke(...(step === 3 ? theme.ink : theme.soft), step === 3 ? 200 : 120);
+      p.strokeWeight(step === 3 ? 1.4 : 0.8);
+      p.rect(XP + off, y, D * s, TOK * s, 2);
+    }
+    p.pop();
+  } else {
+    p.drawingContext.setLineDash([3, 3]);
+    mat(XP, D, TOK, null, 0, false);
+    p.drawingContext.setLineDash([]);
+  }
+  label("Z₁ … Zₜ", "partial sums", XP, D + 18, TOK, step === 3);
+  // The all-reduce: an arrow, and the sum.
+  const ax0 = XP + (D + 18) * s + 6, ax1 = XZ - 6;
+  p.stroke(...(step === 4 ? theme.accent : theme.soft), step >= 4 ? 255 : 120);
+  p.strokeWeight(step === 4 ? 2 : 1.2);
+  p.line(ax0, CY, ax1, CY);
+  p.line(ax1, CY, ax1 - 6, CY - 4);
+  p.line(ax1, CY, ax1 - 6, CY + 4);
+  p.noStroke();
+  p.fill(...(step === 4 ? theme.accent : theme.soft));
+  setFont(10.5 * k, true);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("all-reduce", (ax0 + ax1) / 2, CY - 6);
+  p.textAlign(p.CENTER, p.TOP);
+  setFont(10 * k, false);
+  p.text("(sum)", (ax0 + ax1) / 2, CY + 6);
+  if (step >= 4) {
+    p.push();
+    p.drawingContext.globalAlpha = fade(4);
+    mat(XZ, D, TOK, null, 200, true);
+    p.pop();
+  } else {
+    p.drawingContext.setLineDash([3, 3]);
+    mat(XZ, D, TOK, null, 0, false);
+    p.drawingContext.setLineDash([]);
+  }
+  label("Z", "on all GPUs", XZ, D, TOK, step === 4);
+
+  // The GPUs' colours, along the foot.
+  p.textAlign(p.LEFT, p.CENTER);
+  let lx = 6;
+  for (let g = 0; g < t; g++) {
+    p.noStroke();
+    p.fill(...gpuHue(g), 170);
+    p.rect(lx, H - 14, 10, 10, 2);
+    p.fill(...theme.ink);
+    setFont(10.5 * k, false);
+    p.text(`GPU ${g + 1}`, lx + 14, H - 9);
+    lx += 70 * k;
+  }
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.t === t;
+    if (c.t) {
+      p.stroke(...theme.accent, 160);
+      p.strokeWeight(1);
+      p.fill(...theme.accent, on ? 255 : c === hit ? 40 : 0);
+    } else p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.noStroke();
+    p.fill(...((c.t && !on) || (!c.t && !usable(c)) ? theme.accent : theme.paper));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / PER) * colW, STEPY + (i % PER) * 15);
+  });
+  const ly = STEPY + PER * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    `The input X is on all ${t} GPUs. Each holds one slice of A (its columns) and one of B (its rows): 1/${t} of the weights.`,
+    `Each GPU multiplies X by its columns of A and gets its own columns of Y. Nothing is exchanged.`,
+    `GeLU acts on each number alone, so each GPU applies it to its own columns of Y. Still no talk.`,
+    `Columns of Y meet rows of B: each GPU makes a full-size Zᵢ, but only one part of the sum Z = Z₁ + … + Z${t === 2 ? "₂" : "₄"}.`,
+    `One all-reduce adds the parts, and every GPU has Z. Attention needs one too: two per layer forward, two backward.`,
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Tensor parallelism of the MLP, $\mathbf{Z} = \text{GeLU}(\mathbf{X}\mathbf{A})\,\mathbf{B}$, on $t$ GPUs, one colour each (shapes only): $\mathbf{A}$ split by columns, $\mathbf{B}$ by rows, one all-reduce; step through, or choose $t$.
+
+## Pipeline Parallelism (PP): 1F1B and Zero-Bubble Schedules
+
+```notes
+Split by layers: each GPU is a stage of an assembly line.
+- Only stage-border activations travel, so PP works across nodes.
+- Micro-batches keep the line busy; the idle time at the ends is the **bubble**, (p−1)/(m+p−1). On the figure, switch m from 4 to 8: the bubble shrinks.
+- GPipe vs 1F1B: same bubble, but 1F1B holds at most p micro-batches of activations.
+- Zero bubble: split backward into B (urgent) and W (can wait). Show how the green W boxes fill the gaps.
+```
+
+**Pipeline parallelism** (PP) splits the layers: each of $p$ GPUs holds a consecutive **stage**, and activations flow from one to the next, like work along an assembly line. Only the activations at stage borders travel, so PP suits the slower links between nodes. To keep every stage busy, the batch is cut into $m$ **micro-batches**. **GPipe** runs all their forward passes, then all backward passes;[^cite-gpipe] stages wait at both ends, the **bubble**, a fraction $(p-1)/(m+p-1)$ of the time. **1F1B** (one forward, one backward), from PipeDream, starts each backward pass as soon as it can:[^cite-pipedream] the same bubble, but a stage holds at most $p$ micro-batches of activations instead of $m$. Giving each GPU several smaller stages (**interleaving**) shrinks the bubble further, for more messages.[^cite-interleaved]
+
+**Zero-bubble** schedules split the backward pass in two: **B**, the gradient for the stage's input, which the stage before is waiting for, and **W**, the gradient for its weights, which nobody waits for. W fills the gaps.[^cite-zb]
+
+[^cite-gpipe]: Huang et al., 2019 [@huang2019].
+
+[^cite-pipedream]: Narayanan et al., 2019 [@narayanan2019].
+
+[^cite-interleaved]: Narayanan et al., 2021 [@narayanan2021].
+
+[^cite-zb]: Qi et al., 2024 [@qi2024]. **In the figure** a backward pass takes twice a forward pass, B and W one each, and messages take no time.
+
+```p5
+// A pipeline of 4 GPUs (stages) over time, for m micro-batches, under three
+// schedules: GPipe (all forwards, then all backwards), 1F1B (each backward as
+// early as possible) and zero bubble (backward split into B, the input
+// gradient, and W, the weight gradient, which fills the gaps). Each schedule
+// is worked out by a small simulation: an op starts once its GPU is free and
+// the op it needs has finished. Forward = 1 unit, backward = 2 (B = W = 1).
+// Idle time, the bubble, is shaded. Pills choose the schedule and m; point at
+// a box to see what it is.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 182, P = 4;
+const KINDS = ["GPipe", "1F1B", "Zero bubble"];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+let canvas, kind = 0, m = 8, startAt = 0;
+
+// The schedule: per stage, the order of its forward (F) and backward (B)
+// passes; a zero-bubble stage also keeps its W passes waiting, and does one
+// whenever its next op can't start yet, or when s + 1 are waiting.
+const simulate = (kd, mb) => {
+  const zb = kd === 2, dB = zb ? 1 : 2, end = {}, key = (ty, s, j) => `${ty}${s}.${j}`;
+  const lists = [];
+  for (let s = 0; s < P; s++) {
+    const L = [];
+    if (kd === 0) {
+      for (let j = 0; j < mb; j++) L.push(["F", j]);
+      for (let j = 0; j < mb; j++) L.push(["B", j]);
+    } else {
+      const w = Math.min(P - s - 1, mb);
+      for (let j = 0; j < w; j++) L.push(["F", j]);
+      for (let i = 0; i < mb - w; i++) L.push(["F", w + i], ["B", i]);
+      for (let j = mb - w; j < mb; j++) L.push(["B", j]);
+    }
+    lists.push(L);
+  }
+  const boxes = [], idx = Array(P).fill(0), free = Array(P).fill(0), waiting = lists.map(() => []);
+  const at = (ty, s, j) => end[key(ty, s, j)] ?? Infinity;
+  const ready = ([ty, j], s, t) =>
+    ty === "F" ? s === 0 || at("F", s - 1, j) <= t : at("F", s, j) <= t && (s === P - 1 || at("B", s + 1, j) <= t);
+  for (let t = 0; t < 400 && (idx.some((i, s) => i < lists[s].length) || waiting.some((q) => q.length)); t++) {
+    for (let s = 0; s < P; s++) {
+      if (free[s] > t) continue;
+      const op = lists[s][idx[s]], full = zb && waiting[s].length >= s + 1 && op && op[0] === "F";
+      if (op && !full && ready(op, s, t)) {
+        const d = op[0] === "F" ? 1 : dB;
+        boxes.push({ s, j: op[1], ty: op[0], t0: t, d });
+        end[key(op[0], s, op[1])] = free[s] = t + d;
+        idx[s]++;
+        if (zb && op[0] === "B") waiting[s].push(op[1]);
+      } else if (zb && waiting[s].length) {
+        boxes.push({ s, j: waiting[s].shift(), ty: "W", t0: t, d: 1 });
+        free[s] = t + 1;
+      }
+    }
+  }
+  const span = Math.max(...boxes.map((b) => b.t0 + b.d)), busy = boxes.reduce((a, b) => a + b.d, 0);
+  // Activations held: from a micro-batch's forward pass until its last backward pass.
+  let held = 0;
+  for (let s = 0; s < P; s++) {
+    const ev = [];
+    boxes
+      .filter((b) => b.s === s)
+      .forEach((b) => {
+        if (b.ty === "F") ev.push([b.t0, 1]);
+        if (b.ty === (zb ? "W" : "B")) ev.push([b.t0 + b.d, -1]);
+      });
+    ev.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let h = 0;
+    ev.forEach(([, d]) => (held = Math.max(held, (h += d))));
+  }
+  return { boxes, span, bubble: 1 - busy / (P * span), held };
+};
+const runs = {};
+[4, 8].forEach((mb) => (runs[mb] = KINDS.map((_, kd) => simulate(kd, mb))));
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pills = [
+  { kind: 0, x: W + 16, y: 1, w: 60, label: "GPipe" },
+  { kind: 1, x: W + 80, y: 1, w: 50, label: "1F1B" },
+  { kind: 2, x: W + 134, y: 1, w: 92, label: "Zero bubble" },
+  { m: 4, x: W + 16, y: 28, w: 56, label: "m = 4" },
+  { m: 8, x: W + 78, y: 28, w: 56, label: "m = 8" },
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const chosen = (c) => (c.m ? c.m === m : c.kind === kind);
+
+// The timeline: one row per GPU.
+const LX = 50 * k, TX1 = W - 8, RY = 8, RH = 26, RG = 7;
+const rowY = (s) => RY + s * (RH + RG);
+const unit = () => (TX1 - LX) / Math.max(...runs[m].map((r) => r.span));
+const boxAt = (mx, my) =>
+  runs[m][kind].boxes.find((b) => {
+    const x = LX + b.t0 * unit();
+    return mx >= x && mx <= x + b.d * unit() && my >= rowY(b.s) && my <= rowY(b.s) + RH;
+  });
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c && !chosen(c)) {
+    if (c.m) m = c.m;
+    else kind = c.kind;
+    startAt = p.millis();
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), box = boxAt(mx, my);
+  p.cursor(hit && !chosen(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const run = runs[m][kind], u = unit();
+  const shownT = Math.min(1, (p.millis() - startAt) / 1500) * run.span;
+
+  // Each GPU's row: idle time shaded, then its boxes as they happen.
+  for (let s = 0; s < P; s++) {
+    const y = rowY(s);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11 * k, false);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`GPU ${s + 1}`, LX - 6, y + RH / 2);
+    p.fill(...theme.soft, 40);
+    p.rect(LX, y, run.span * u, RH, 2);
+  }
+  for (const b of run.boxes) {
+    if (b.t0 >= shownT) continue;
+    const x = LX + b.t0 * u, y = rowY(b.s), w = Math.min(b.d, shownT - b.t0) * u - 1.5;
+    const on = b === box, hue = b.ty === "W" ? green() : theme.accent;
+    p.stroke(...(on ? theme.ink : theme.paper));
+    p.strokeWeight(on ? 1.6 : 1);
+    p.fill(...hue, b.ty === "F" ? 80 : 220);
+    p.rect(x, y, w, RH, 2);
+    if (w > 8) {
+      p.noStroke();
+      p.fill(...(b.ty === "F" ? theme.ink : theme.paper));
+      setFont(9.5 * k + 1, false);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(b.j + 1, x + w / 2, y + RH / 2);
+    }
+  }
+  // When it finishes.
+  const fx = LX + run.span * u;
+  p.stroke(...theme.ink, 160);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(fx, RY - 4, fx, rowY(P - 1) + RH + 4);
+  p.drawingContext.setLineDash([]);
+  // The legend and the time, along the foot.
+  const fy = rowY(P - 1) + RH + 16;
+  p.noStroke();
+  p.textAlign(p.LEFT, p.CENTER);
+  let lx = LX;
+  const keys = kind === 2
+    ? [["F: forward", theme.accent, 80], ["B: input gradient", theme.accent, 220], ["W: weight gradient", green(), 220]]
+    : [["F: forward", theme.accent, 80], ["B: backward", theme.accent, 220]];
+  [...keys, ["idle (bubble)", theme.soft, 40]].forEach(([name, c, a]) => {
+    p.fill(...c, a);
+    p.rect(lx, fy - 5, 10, 10, 2);
+    p.fill(...theme.ink);
+    setFont(10.5 * k, false);
+    p.text(name, lx + 14, fy);
+    lx += 14 + p.textWidth(name) + 16 * k;
+  });
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.fill(...theme.ink);
+  setFont(10.5 * k, true);
+  p.text(`done at t = ${run.span}`, TX1, fy);
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("numbers: micro-batches; time →", LX, fy + 16);
+
+  // The explanation column: the choices, then what the schedule does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = chosen(c);
+    p.stroke(...theme.accent, 160);
+    p.strokeWeight(1);
+    if (on) p.fill(...theme.accent);
+    else p.fill(...theme.accent, c === hit ? 40 : 0);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  }
+  const pct = `${Math.round(run.bubble * 100)}%`;
+  p.textAlign(p.LEFT, p.TOP);
+  const ly = 60;
+  let title, text;
+  if (box) {
+    const what = { F: "forward pass", B: kind === 2 ? "B: input gradient" : "backward pass", W: "W: weight gradient" }[box.ty];
+    title = `GPU ${box.s + 1}, micro-batch ${box.j + 1}`;
+    text = `Its ${what}, from t = ${box.t0} to ${box.t0 + box.d}.${box.ty === "W" ? " Nothing waits for it, so it can go in a gap." : box.ty === "B" ? ` GPU ${box.s} waits for this.` : ""}`;
+    if (box.ty === "B" && box.s === 0) text = text.replace(" GPU 0 waits for this.", "");
+  } else {
+    title = `${KINDS[kind]}: bubble ${pct}`;
+    text = [
+      `All ${m} forward passes, then all backward passes. The GPUs idle at both ends, and each keeps the activations of all ${run.held} micro-batches.`,
+      `Each backward pass starts as soon as it can. The same bubble, but a GPU holds at most ${run.held} micro-batches of activations, not ${m}.`,
+      `W waits until a GPU would otherwise idle, or once a few are queued. The gaps fill; a GPU still holds at most ${run.held} micro-batches.`,
+    ][kind];
+  }
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(title, W + 16, ly, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(text, W + 16, ly + 20, SIDE - 18);
+};
+```
+
+Figure: Pipeline schedules on 4 GPUs, worked out by a small simulation (made-up timings: backward twice forward); choose a schedule and the number of micro-batches $m$, and point at a box.
+
+## Context Parallelism (CP) for Long Sequences (Ring Attention)
+
+```notes
+For long contexts the activations, not the weights, overflow: they grow with sequence length.
+- CP cuts the sequence into blocks, one per GPU. Most layers work token by token, so they need no talk; only attention needs other tokens.
+- Ring Attention: queries stay home, key-value blocks travel round the ring. Step through: after N−1 passes every query has met every key.
+- Partial results merge exactly with the online softmax (section 7.2, FlashAttention), and sending overlaps computing.
+- Turn on Causal: GPUs with early queries idle when late keys visit. Fix: each GPU takes one early and one late block.
+```
+
+At long contexts the activations, not the weights, overflow a GPU, since they grow with the sequence length. **Context parallelism** (CP) cuts each sequence into $N$ blocks, one per GPU. Most of a layer works token by token and needs no talk; only attention needs the other blocks. In **Ring Attention**, each GPU keeps its block's queries, and the key–value (KV) blocks travel around a ring of GPUs: at each of $N$ steps, a GPU attends its queries to the visiting block while sending it on, so communication hides behind computation.[^cite-ring] The partial results merge exactly with the running maximum and sum of the online softmax (section 7.2). With a causal mask a GPU with early queries has nothing to do when late keys visit, so in practice each GPU takes one early and one late block, which evens the load.
+
+[^cite-ring]: Liu et al., 2024 [@liu2024]. **In the figure** each colour is one block of the text: its queries stay on their GPU; its keys and values travel.
+
+```p5
+// Ring attention on 4 GPUs: the sequence is cut into 4 blocks (one colour
+// each). GPU i keeps the queries Q_i; the key-value blocks KV_j move one place
+// round the ring at each step, so at step s GPU i holds KV_(i-s). On the
+// right, the attention between query blocks (rows) and key blocks (columns)
+// fills in, a block per GPU per step. With Causal on, a GPU whose visitor
+// comes later in the text has nothing to do. Steps: Own block, Pass 1–3
+// (Back, Next, or click a step); the pill switches the causal mask.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226, N = 4;
+const STEPS = ["Own block", "Pass 1", "Pass 2", "Pass 3"];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const hue = (b) =>
+  [theme.accent, theme.dark ? [240, 175, 85] : [196, 112, 12], theme.dark ? [110, 205, 150] : [36, 135, 82], theme.ink][b];
+const SUB = ["₁", "₂", "₃", "₄"];
+let canvas, step = 0, causal = false, startAt = -9999;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { toggle: true, x: W + 140, w: 70, label: "Causal" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.toggle || (step + c.go >= 0 && step + c.go < STEPS.length));
+const STEPY = 32;
+const stepHit = (mx, my) => {
+  const i = Math.floor((my - STEPY + 2) / 15);
+  return mx >= W + 16 && mx <= W + SIDE && i >= 0 && i < STEPS.length ? i : -1;
+};
+const goTo = (s) => {
+  if (s === step + 1) startAt = p.millis(); // blocks move one place
+  else startAt = -9999;
+  step = s;
+};
+const visitor = (i, s) => (((i - s) % N) + N) % N; // the KV block GPU i holds at step s
+const idle = (i, s) => causal && visitor(i, s) > i;
+
+// The ring on the left; the grid of blocks on the right.
+const C = 30 * k, GX = W - 4 * C - 10, GY = 52;
+const RX = (GX - 40 * k) / 2 - 8, RCX = RX + 4, RCY = H / 2 + 4, RY = H / 2 - 40;
+const NW = 92 * k, NH = 50, SQ = 22 * k;
+const node = (i) => {
+  const a = -Math.PI / 2 + (i * 2 * Math.PI) / N;
+  return [RCX + (RX - NW / 2) * Math.cos(a), RCY + RY * Math.sin(a)];
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my);
+  if (usable(c)) {
+    if (c.toggle) causal = !causal;
+    else goTo(step + c.go);
+  } else if (listed >= 0) goTo(listed);
+};
+
+const block = (x, y, b, label, alpha, dashed) => {
+  p.stroke(...theme.paper);
+  p.strokeWeight(1);
+  if (dashed) {
+    p.noFill();
+    p.stroke(...hue(b), 160);
+    p.drawingContext.setLineDash([3, 2]);
+  } else p.fill(...hue(b), alpha);
+  p.rect(x - SQ / 2, y - SQ / 2, SQ * 1.5, SQ, 3);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...(dashed ? hue(b) : theme.paper));
+  setFont(10.5 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(label, x + SQ / 4, y);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const t = ease((p.millis() - startAt) / 900);
+
+  // The ring: arrows from each GPU's box to the next one's.
+  const edge = (x, y, dx, dy) => {
+    const r = Math.min(NW / 2 / Math.max(Math.abs(dx), 1e-6), NH / 2 / Math.max(Math.abs(dy), 1e-6)) + 4;
+    return [x + dx * r, y + dy * r];
+  };
+  for (let i = 0; i < N; i++) {
+    const [x1, y1] = node(i), [x2, y2] = node((i + 1) % N);
+    const d = Math.hypot(x2 - x1, y2 - y1), dx = (x2 - x1) / d, dy = (y2 - y1) / d, a = Math.atan2(dy, dx);
+    const [sx, sy] = edge(x1, y1, dx, dy), [ex, ey] = edge(x2, y2, -dx, -dy);
+    p.stroke(...theme.soft, 150);
+    p.strokeWeight(1.2);
+    p.line(sx, sy, ex, ey);
+    p.line(ex, ey, ex - 6 * Math.cos(a - 0.4), ey - 6 * Math.sin(a - 0.4));
+    p.line(ex, ey, ex - 6 * Math.cos(a + 0.4), ey - 6 * Math.sin(a + 0.4));
+  }
+  // The GPUs: each keeps its queries, and holds one visiting KV block.
+  for (let i = 0; i < N; i++) {
+    const [x, y] = node(i), rest = idle(i, step);
+    p.stroke(...(rest ? theme.soft : theme.ink), rest ? 120 : 200);
+    p.strokeWeight(rest ? 1 : 1.4);
+    p.fill(...theme.paper);
+    p.rect(x - NW / 2, y - NH / 2, NW, NH, 5);
+    p.noStroke();
+    p.fill(...(rest ? theme.soft : theme.ink));
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(rest ? `GPU ${i + 1}: idle` : `GPU ${i + 1}`, x, y - NH / 2 + 3);
+    block(x - NW / 4 - SQ / 4, y + 8, i, `Q${SUB[i]}`, 200, false);
+  }
+  // The visiting KV blocks, gliding from the GPU before when a step begins.
+  for (let i = 0; i < N; i++) {
+    const b = visitor(i, step), [x2, y2] = node(i), [x1, y1] = node((i + N - 1) % N);
+    const x = x1 + (x2 - x1) * t, y = y1 + (y2 - y1) * t;
+    block(x + NW / 4 - SQ / 4, y + 8, b, `KV${SUB[b]}`, 200, idle(i, step) && t >= 1);
+  }
+
+  // The grid: query blocks down, key blocks across.
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("keys and values →", GX + 2 * C, GY - 16);
+  setFont(10 * k, false);
+  for (let j = 0; j < N; j++) {
+    p.fill(...hue(j));
+    p.text(`KV${SUB[j]}`, GX + j * C + C / 2, GY - 2);
+  }
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let i = 0; i < N; i++) {
+    p.fill(...hue(i));
+    p.text(`Q${SUB[i]}`, GX - 4, GY + i * C + C / 2);
+  }
+  for (let i = 0; i < N; i++)
+    for (let j = 0; j < N; j++) {
+      const when = (((i - j) % N) + N) % N, x = GX + j * C, y = GY + i * C, masked = causal && j > i;
+      p.strokeWeight(when === step ? 1.6 : 0.8);
+      if (masked) {
+        p.stroke(...theme.soft, 110);
+        p.noFill();
+        p.drawingContext.setLineDash([3, 2]);
+      } else if (when <= step) {
+        p.stroke(...(when === step ? theme.ink : theme.paper));
+        p.fill(...hue(j), when === step ? 200 : 110);
+      } else {
+        p.stroke(...theme.soft, 120);
+        p.noFill();
+      }
+      p.rect(x + 1, y + 1, C - 2, C - 2, 2);
+      p.drawingContext.setLineDash([]);
+      if (!masked && when <= step) {
+        p.noStroke();
+        p.fill(...theme.paper);
+        setFont(9.5 * k, false);
+        p.textAlign(p.CENTER, p.CENTER);
+        p.text(i + 1, x + C / 2, y + C / 2);
+      }
+    }
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("number: the GPU that did it", GX + 2 * C, GY + N * C + 5);
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.toggle && causal;
+    p.stroke(...theme.accent, 160);
+    p.strokeWeight(c.toggle ? 1 : 0);
+    if (c.toggle) p.fill(...theme.accent, on ? 255 : c === hit ? 40 : 0);
+    else p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.noStroke();
+    p.fill(...((c.toggle && !on) || (!c.toggle && !usable(c)) ? theme.accent : theme.paper));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, STEPY + i * 15);
+  });
+  const ly = STEPY + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const resting = [0, 1, 2, 3].filter((i) => idle(i, step)).length;
+  const lessons = [
+    `Each GPU attends its own queries to its own keys and values, and starts sending its KV block to the next GPU.`,
+    `Every KV block has moved one place. Each GPU folds the new partial result into its running max and sum, and passes the block on.`,
+    `Two places on. Sending the next block overlaps with computing on this one, so the ring costs little extra time.`,
+    `After N − 1 passes every query has met every key: exact attention, though no GPU held more than its own block and one visitor.`,
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step] + (resting ? ` Causal: ${resting} of ${N} GPUs idle, their visitor is later in the text.` : ""), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Ring attention on 4 GPUs (a text cut into 4 coloured blocks): queries stay, key–value blocks pass round the ring, and the block grid fills in; step through, and switch on the causal mask.
+
+## Expert Parallelism (EP) and All-to-All Communication for MoE
+
+```notes
+Mixture-of-Experts (chapter 4) adds a new axis: put different experts on different GPUs.
+- Route, dispatch (all-to-all), compute, combine (all-to-all). Step through the figure.
+- All-to-all: every GPU sends a different slice to every other, sized by the router, unlike an all-reduce.
+- On the Compute step: expert 1 got 9 tokens, the others 5, so everyone waits for GPU 1. That's why load balancing matters.
+- Close with the table: real runs combine all five; TP inside a node, the rest across.
+```
+
+**Expert parallelism** (EP) places the experts of a Mixture-of-Experts layer (chapter 4) on different GPUs. Each GPU's router picks an expert for each of its tokens; an **all-to-all** sends every token to its expert's GPU (**dispatch**), the experts run, and a second all-to-all brings the results home (**combine**).[^cite-gshard] Unlike an all-reduce, each GPU sends a different slice to every other, sized by the router's choices, so a popular expert makes one GPU busy and the rest wait. Training runs combine all five splits, each on the links that suit its traffic.
+
+[^cite-gshard]: Lepikhin et al., 2021 [@lepikhin2021]. **In the figure** each colour is an expert and its GPU; a token takes the colour of the expert its router picked (made up).
+
+```p5
+// Expert parallelism on 4 GPUs, one expert each (one colour each). Every GPU
+// has 6 tokens; the router (made-up choices) picks an expert per token and
+// the token takes its colour. Dispatch: an all-to-all sends each token to its
+// expert's GPU. Compute: each expert runs on the tokens it got (expert 1 is
+// popular: 9 tokens to the others' 5). Combine: a second all-to-all sends the
+// results home. Steps: Route, Dispatch, Compute, Combine (Back, Next, Play, or
+// click a step).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 216, G = 4;
+const CHOICE = [
+  [0, 0, 1, 2, 0, 3],
+  [1, 0, 2, 0, 3, 1],
+  [2, 0, 0, 3, 1, 2],
+  [3, 0, 2, 1, 3, 0],
+];
+const STEPS = ["Route", "Dispatch (all-to-all)", "Compute", "Combine (all-to-all)"];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const hue = (e) =>
+  [theme.accent, theme.dark ? [240, 175, 85] : [196, 112, 12], theme.dark ? [110, 205, 150] : [36, 135, 82], theme.ink][e];
+let canvas, step = 0, startAt = -9999, playing = false;
+
+// Each token: its GPU, its place there, its expert, and its place in that expert's queue.
+const tokens = [], load = [0, 0, 0, 0];
+CHOICE.forEach((row, g) => row.forEach((e, i) => tokens.push({ g, i, e, q: load[e]++ })));
+const away = tokens.filter((t) => t.e !== t.g).length;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (step + c.go >= 0 && step + c.go < STEPS.length));
+const STEPY = 32;
+const stepHit = (mx, my) => {
+  const i = Math.floor((my - STEPY + 2) / 15);
+  return mx >= W + 16 && mx <= W + SIDE && i >= 0 && i < STEPS.length ? i : -1;
+};
+const goTo = (s) => {
+  startAt = s === step + 1 ? p.millis() : -9999;
+  step = s;
+};
+
+// One panel per GPU: its tokens on top, its expert, and the expert's queue.
+const PW = W / G, TS = 16 * k + 2, TG = 4;
+const TY = 42, EY = 80, EH = 28, QY = 124;
+const home = (t) => [t.g * PW + (PW - 6 * TS - 5 * TG) / 2 + t.i * (TS + TG), TY];
+const queue = (t) => [t.e * PW + (PW - 5 * TS - 4 * TG) / 2 + (t.q % 5) * (TS + TG), QY + Math.floor(t.q / 5) * (TS + TG)];
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.go) {
+      playing = false;
+      goTo(step + c.go);
+    } else {
+      playing = !playing;
+      if (playing) {
+        if (step === STEPS.length - 1) step = 0;
+        startAt = p.millis();
+      }
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - startAt > 2200) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+  }
+  p.background(...theme.paper);
+  const t = ease((p.millis() - startAt) / 1200);
+
+  // The panels.
+  for (let g = 0; g < G; g++) {
+    const x = g * PW + 4;
+    p.stroke(...theme.soft, 110);
+    p.strokeWeight(1);
+    p.noFill();
+    p.rect(x, 2, PW - 8, H - 6, 5);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`GPU ${g + 1}`, x + 8, 8);
+    setFont(10 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.TOP);
+    p.text("its tokens", x + PW - 16, 9);
+    // The expert, lit while it computes; its load under its queue.
+    const busy = step === 2;
+    p.stroke(...hue(g), busy ? 255 : 150);
+    p.strokeWeight(busy ? 2 : 1);
+    p.fill(...hue(g), busy ? 60 + 40 * Math.sin(p.millis() / 150) ** 2 : 25);
+    p.rect(x + 14, EY, PW - 36, EH, 4);
+    p.noStroke();
+    p.fill(...hue(g));
+    setFont(11.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`Expert ${g + 1}`, x + (PW - 8) / 2, EY + EH / 2);
+    if (step >= 1) {
+      p.fill(...(load[g] === Math.max(...load) && step === 2 ? theme.accent : theme.soft));
+      setFont(10.5 * k, step === 2);
+      p.textAlign(p.CENTER, p.BOTTOM);
+      p.text(`${load[g]} tokens to process`, x + (PW - 8) / 2, H - 9);
+    }
+  }
+  // The tokens: home, then in their expert's queue, then home again.
+  for (const tok of tokens) {
+    const [hx, hy] = home(tok), [qx, qy] = queue(tok);
+    let x = hx, y = hy;
+    if (step === 1) [x, y] = [hx + (qx - hx) * t, hy + (qy - hy) * t];
+    if (step === 2) [x, y] = [qx, qy];
+    if (step === 3) [x, y] = [qx + (hx - qx) * t, qy + (hy - qy) * t];
+    const done = step === 3 || (step === 2 && t >= 1);
+    const moving = (step === 1 || step === 3) && t < 1 && tok.e !== tok.g;
+    p.stroke(...(moving ? theme.ink : theme.paper));
+    p.strokeWeight(moving ? 1.2 : 1);
+    p.fill(...hue(tok.e), done ? 230 : 120);
+    p.rect(x, y, TS, TS, 3);
+    if (done) {
+      p.noStroke();
+      p.fill(...theme.paper);
+      p.circle(x + TS / 2, y + TS / 2, TS * 0.35);
+    }
+  }
+  // Arrows for the two all-to-alls.
+  if (step === 1 || step === 3) {
+    p.noStroke();
+    p.fill(...theme.accent);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(step === 1 ? "↓ dispatch: every GPU to every GPU ↓" : "↑ combine: results go home ↑", W / 2, EY - 12);
+  }
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.go === 0 && playing;
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(on ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, STEPY + i * 15);
+  });
+  const ly = STEPY + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    `Each GPU's router picks an expert for each of its tokens; a token takes its expert's colour. Most experts live on another GPU.`,
+    `One all-to-all: every GPU sends each other GPU the tokens for its expert. ${away} of the ${tokens.length} tokens cross the network.`,
+    `Each expert runs on what it got. Expert 1 got ${load[0]} tokens, the others ${Math.min(...load)}: the other GPUs wait for GPU 1.`,
+    `A second all-to-all sends every result back to its token's GPU, in its old place. Backward, the same two all-to-alls in reverse.`,
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Expert parallelism on 4 GPUs, one expert each (made-up routing): tokens are dispatched to their experts by one all-to-all and combined back by another; step through or press Play.
+
+Table: The five splits: what each divides, what it communicates, and where it usually runs.
+
+| Split | Divides | Communication | Usually across |
+| :-- | :-- | :-- | :-- |
+| Data (DDP, ZeRO, FSDP) | the batch, and with ZeRO the state | all-reduce of gradients; all-gathers of weights in ZeRO-3 | nodes |
+| Tensor (+ sequence) | each layer's matrices | all-reduce (or reduce-scatter + all-gather) in every layer | GPUs of one node |
+| Pipeline | the layers | activations at stage borders, point to point | nodes |
+| Context | the sequence | key–value blocks round a ring | GPUs or nodes |
+| Expert | the experts of MoE layers | two all-to-alls per MoE layer | GPUs or nodes |

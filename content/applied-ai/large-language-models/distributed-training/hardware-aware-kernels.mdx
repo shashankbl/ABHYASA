@@ -1,0 +1,789 @@
+---
+title: Hardware-Aware Kernels
+description: Fast training is mostly about moving fewer bytes, and doing more arithmetic on each one
+date: 2026-12-28
+tags: [LLM, Systems]
+order: 2
+---
+
+```notes
+Section 7.2: from splitting across GPUs to making each GPU fast.
+- The theme: arithmetic is cheap, moving data is expensive. Count bytes, not just FLOPs.
+- Three ideas: the roofline, FlashAttention, and activation checkpointing.
+```
+
+## GPU Memory Hierarchy (HBM vs. SRAM) and Roofline Analysis
+
+```notes
+Two memories: big slow HBM, tiny fast SRAM on each multiprocessor. Every kernel reads from HBM, computes, writes back.
+- Arithmetic intensity: FLOPs per byte moved. The roofline: performance is the lower of the compute roof and bandwidth times intensity.
+- Point at the dots: the big matmul hits the roof; element-wise ops, softmax and decoding at batch 1 are stuck on the slope.
+- The cure for memory-bound work is fusion: do more on each byte while it's in SRAM. That leads straight to FlashAttention.
+```
+
+A GPU computes fast and reads memory slowly. An A100 has 40–80 GB of **HBM** (high-bandwidth memory), read at 1.5–2.0 TB/s, and 192 KB of on-chip **SRAM** in each of its 108 streaming multiprocessors, read at an estimated 19 TB/s.[^cite-fa-mem] A kernel reads its inputs from HBM, computes in SRAM and registers, and writes its results back. Its **arithmetic intensity** $I$, FLOPs per byte moved, says what limits it. The **roofline model** bounds its speed:[^cite-roofline]
+
+$$
+\text{attainable FLOP/s} = \min\big(\text{peak FLOP/s},\; I \times \text{bandwidth}\big)
+$$
+
+Below the **ridge point**, $I$ = peak / bandwidth, a kernel is **memory-bound**, and faster arithmetic doesn't help it. A product of two $n \times n$ BF16 matrices has $I = n/3$ (its $2n^3$ FLOPs over $6n^2$ bytes), far above the ridge for large $n$; element-wise operations, softmax and LayerNorm sit far below it. The cure for those is **fusion**: do several steps in one kernel, while the data is in SRAM.
+
+[^cite-fa-mem]: Dao et al., 2022 [@dao2022].
+
+[^cite-roofline]: Williams et al., 2009 [@williams2009]. **In the figure** both axes are logarithmic; a dot sits on the roof at its intensity, the best it could do.
+
+```p5
+// The roofline of a GPU with round numbers (1,000 TFLOP/s BF16 peak, 3.3 TB/s
+// of HBM bandwidth, roughly a recent data-centre GPU): attainable TFLOP/s =
+// min(peak, intensity × bandwidth), on log-log axes. Dots: common operations
+// at their arithmetic intensity (FLOPs per byte, BF16 numbers), placed on the
+// roof (the best they could do). Point at a dot to see why it sits there.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 230, PEAK = 1000, BW = 3.3, RIDGE = PEAK / BW;
+const OPS = [
+  { name: "add two tensors", pos: "br", I: 1 / 6, why: "1 FLOP per element for 6 bytes moved (two BF16 inputs, one output)." },
+  { name: "decoding, batch 1", pos: "br", I: 1, why: "A matrix times one vector: each 2-byte weight is read for 2 FLOPs, a multiply and an add." },
+  { name: "softmax, LayerNorm", pos: "al", I: 2, why: "A few FLOPs per number read and written (roughly): fast arithmetic, all waiting for memory." },
+  { name: "decoding, batch 64", pos: "al", I: 64, why: "Each weight read now serves 64 sequences: 64 times the intensity, still under the ridge." },
+  { name: "matmul, n = 512", pos: "al", I: 512 / 3, why: "I = n/3 ≈ 171: a small product is still memory-bound on this GPU." },
+  { name: "matmul, n = 4096", pos: "br", I: 4096 / 3, why: "I = n/3 ≈ 1,365, well past the ridge: compute-bound, and it can reach the peak." },
+];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const X0 = -1, X1 = 4, Y0 = -1, Y1 = 3.4; // log10 ranges: FLOP/byte and TFLOP/s
+let canvas;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const AL = 58 * k, AR = W - 10, AT = 10, AB = H - 34;
+const px = (I) => AL + ((Math.log10(I) - X0) / (X1 - X0)) * (AR - AL);
+const py = (f) => AB - ((Math.log10(f) - Y0) / (Y1 - Y0)) * (AB - AT);
+const reach = (I) => Math.min(PEAK, BW * I);
+const opAt = (mx, my) => OPS.find((o) => Math.hypot(mx - px(o.I), my - py(reach(o.I))) < 10);
+const fmt = (x) => (x >= 100 ? Math.round(x).toLocaleString("en") : x >= 1 ? x.toFixed(1) : x.toFixed(2));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), on = opAt(mx, my);
+  p.cursor(on ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The grid: decades on both axes.
+  setFont(10 * k, false);
+  for (let e = X0; e <= X1; e++) {
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(px(10 ** e), AT, px(10 ** e), AB);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(e < 0 ? "0.1" : (10 ** e).toLocaleString("en"), px(10 ** e), AB + 4);
+  }
+  for (let e = Y0; e <= 3; e++) {
+    p.stroke(...theme.soft, 40);
+    p.line(AL, py(10 ** e), AR, py(10 ** e));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(e < 0 ? "0.1" : (10 ** e).toLocaleString("en"), AL - 4, py(10 ** e));
+  }
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("arithmetic intensity (FLOPs per byte) →", (AL + AR) / 2, AB + 17);
+  p.push();
+  p.translate(10, (AT + AB) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("TFLOP/s →", 0, 0);
+  p.pop();
+
+  // The roof: the slope of bandwidth, then the flat of peak compute.
+  p.noStroke();
+  p.fill(...theme.accent, 18);
+  p.beginShape();
+  p.vertex(px(10 ** X0), AB);
+  p.vertex(px(10 ** X0), py(reach(10 ** X0)));
+  p.vertex(px(RIDGE), py(PEAK));
+  p.vertex(px(10 ** X1), py(PEAK));
+  p.vertex(px(10 ** X1), AB);
+  p.endShape(p.CLOSE);
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.line(px(10 ** X0), py(reach(10 ** X0)), px(RIDGE), py(PEAK));
+  p.line(px(RIDGE), py(PEAK), px(10 ** X1), py(PEAK));
+  p.stroke(...theme.ink, 140);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(px(RIDGE), py(PEAK), px(RIDGE), AB);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(10.5 * k, true);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text("peak: 1,000 TFLOP/s", AR - 4, py(PEAK) - 3);
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false);
+  p.text(`ridge: ${Math.round(RIDGE)} FLOP/byte`, px(RIDGE) + 5, AB - 30);
+  p.fill(...theme.soft);
+  p.text("memory-bound", px(2), AB - 16);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("compute-bound", AR - 4, AB - 16);
+  // The slope's label, along the slope.
+  const a = Math.atan2(py(reach(100)) - py(reach(1)), px(100) - px(1));
+  p.push();
+  p.translate(px(4), py(reach(4)) + 6);
+  p.rotate(a);
+  p.fill(...theme.accent);
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("bandwidth: 3.3 TB/s × I", 0, 0);
+  p.pop();
+
+  // The operations, on the roof.
+  OPS.forEach((o) => {
+    const x = px(o.I), y = py(reach(o.I)), hot = o === on;
+    p.stroke(...theme.paper);
+    p.strokeWeight(1.5);
+    p.fill(...(hot ? theme.accent : theme.ink));
+    p.circle(x, y, hot ? 11 : 8);
+    p.noStroke();
+    setFont(10.5 * k, hot);
+    p.fill(...(hot ? theme.accent : theme.ink));
+    // Labels go where the roof leaves room: below and right, or above and left.
+    const br = o.pos === "br";
+    p.textAlign(br ? p.LEFT : p.RIGHT, br ? p.TOP : p.BOTTOM);
+    p.text(o.name, x + (br ? 6 : -6), y + (br ? 5 : -5));
+  });
+
+  // The explanation column: what is pointed at.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  if (on) {
+    const f = reach(on.I);
+    setFont(12.5 * Math.max(k, 0.85), true);
+    p.fill(...theme.accent);
+    p.text(`${on.name[0].toUpperCase()}${on.name.slice(1)}: I ≈ ${fmt(on.I)}`, W + 16, 2, SIDE - 18);
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.text(
+      `${on.why} At best ${fmt(f)} TFLOP/s, ${f >= PEAK ? "the full peak" : `${(f / PEAK * 100).toFixed(f / PEAK < 0.01 ? 2 : 0)}% of the peak`}.`,
+      W + 16,
+      24,
+      SIDE - 18,
+    );
+  } else {
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.soft);
+    p.text("Point at an operation to see why it sits where it does.", W + 16, 2, SIDE - 18);
+    p.fill(...theme.ink);
+    p.text(
+      "Left of the ridge, the memory can't feed the arithmetic fast enough; right of it, the arithmetic is the limit. Most of a Transformer's FLOPs are in big matrix products, but many of its kernels are on the slope.",
+      W + 16,
+      44,
+      SIDE - 18,
+    );
+  }
+};
+```
+
+Figure: A roofline with round numbers near a recent GPU's (1,000 TFLOP/s, 3.3 TB/s), with common operations at their arithmetic intensity (approximate); point at a dot.
+
+## FlashAttention-2/3: Tiling, Online Softmax, and Recomputation
+
+```notes
+Standard attention is memory-bound: it writes the n-by-n scores to HBM and reads them back, twice.
+- FlashAttention never writes them. Tiles of Q, K, V go to SRAM; the scores live and die there.
+- The puzzle: softmax needs the whole row's max and sum. Online softmax keeps a running max and sum and rescales. Step through: watch m jump at tiles 2 and 3, and the old sums shrink by e to the (old m minus new m).
+- The answer is exact. Backward recomputes the tiles from Q, K, V and the saved m and ℓ.
+- FA-2: better parallelism and work split, about 2×. FA-3: Hopper's asynchrony and FP8.
+```
+
+Standard attention writes the $n \times n$ scores $\mathbf{S} = \mathbf{Q}\mathbf{K}^\top$ to HBM, reads them for the softmax, writes the weights $\mathbf{P}$, and reads them again to multiply by $\mathbf{V}$: memory-bound work, with traffic and storage that grow as $n^2$. **FlashAttention** never writes $\mathbf{S}$ or $\mathbf{P}$.[^cite-fa] It **tiles** $\mathbf{Q}$, $\mathbf{K}$ and $\mathbf{V}$ into blocks that fit in SRAM and streams the key and value blocks past each query block. A tile lacks the row's maximum and sum that softmax needs, so the **online softmax** keeps a running maximum $m$, sum $\ell$ and output $\mathbf{o}$, and rescales them when $m$ grows:[^cite-online]
+
+$$
+m' = \max\big(m, \max_j s_j\big), \qquad \ell' = e^{m - m'}\,\ell + \sum_j e^{s_j - m'}, \qquad \mathbf{o}' = e^{m - m'}\,\mathbf{o} + \sum_j e^{s_j - m'}\,\mathbf{v}_j
+$$
+
+At the end $\mathbf{o}/\ell$ is exactly the attention output. For the backward pass only $m$ and $\ell$ are kept, and the tiles of $\mathbf{S}$ and $\mathbf{P}$ are **recomputed**: more FLOPs, far fewer bytes, faster overall. **FlashAttention-2** cut the non-matrix FLOPs and split the work better, across the sequence and among warps, for about twice the speed;[^cite-fa2] **FlashAttention-3** overlaps the softmax with the matrix products using Hopper GPUs' asynchronous hardware, and adds FP8.[^cite-fa3]
+
+[^cite-fa]: Dao et al., 2022 [@dao2022].
+
+[^cite-online]: Milakov and Gimelshein, 2018 [@milakov2018].
+
+[^cite-fa2]: Dao, 2024 [@dao2024].
+
+[^cite-fa3]: Shah et al., 2024 [@shah2024]. **In the figure** one query row meets 8 keys in 4 tiles of 2; each value is one number, for space.
+
+```p5
+// FlashAttention's inner loop for one query block, Q1, and one of its rows:
+// the 8 keys come in 4 tiles of 2 (K_j, V_j), copied from HBM into SRAM one
+// at a time. The scores s = q·k of a tile are computed in SRAM, and the online
+// softmax updates the running max m, sum ℓ and output o (each value is one
+// number here, made up), rescaling by e^(m_old − m_new) when m grows. At the
+// end o / ℓ equals the full softmax average. S and P are never written to HBM.
+// Steps: Load Q1, Tile 1–4, Write O1 (Back, Next, Play, or click a step).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214, T = 4, B = 2;
+const S = [1.0, 0.2, 2.1, -0.4, 0.6, 2.8, -1.2, 0.3];
+const V = [0.5, -1.0, 0.8, 0.2, -0.3, 1.0, 0.6, -0.7];
+const STEPS = ["Load Q₁", "Tile 1", "Tile 2", "Tile 3", "Tile 4", "Write O₁"];
+const SUB = ["₁", "₂", "₃", "₄"];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+let canvas, step = 0, startAt = -9999, playing = false;
+
+// The online softmax, tile by tile: the state after each tile.
+const states = [];
+let m = -Infinity, l = 0, o = 0;
+for (let t = 0; t < T; t++) {
+  const s = S.slice(t * B, t * B + B), v = V.slice(t * B, t * B + B);
+  const m2 = Math.max(m, ...s), scale = Math.exp(m - m2);
+  l = scale * l + s.reduce((a, x) => a + Math.exp(x - m2), 0);
+  o = scale * o + s.reduce((a, x, j) => a + Math.exp(x - m2) * v[j], 0);
+  states.push({ mOld: m, m: m2, scale, l, o });
+  m = m2;
+}
+const mx8 = Math.max(...S), full = S.reduce((a, x, j) => a + Math.exp(x - mx8) * V[j], 0) / S.reduce((a, x) => a + Math.exp(x - mx8), 0);
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
+const f2 = (x) => (x === -Infinity ? "−∞" : (Math.abs(x) < 0.005 ? 0 : x).toFixed(2).replace("-", "−"));
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (step + c.go >= 0 && step + c.go < STEPS.length));
+const colW = (SIDE - 18) / 2, STEPY = 32, PER = 3;
+const stepHit = (mx, my) => {
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < STEPY - 2 || my > STEPY + PER * 15 - 2) return -1;
+  return Math.floor((mx - W - 16) / colW) * PER + Math.floor((my - STEPY + 2) / 15);
+};
+const goTo = (s) => {
+  startAt = s === step + 1 ? p.millis() : -9999;
+  step = s;
+};
+
+// Left: memory. HBM holds the blocks; SRAM holds what is being worked on.
+const LW = W * 0.4, TW = 26 * k, TH = 15, HB = { x: 4, y: 4, h: 112 }, SR = { x: 4, y: 132, h: H - 136 };
+const rowsY = (r) => HB.y + 22 + r * 21;
+const tileX = (j) => HB.x + 28 * k + j * (TW + 4);
+// Right: one query row's scores, and the running values.
+const RX = LW + 26 * k, CW = (W - RX - 4 - 3 * 10) / 8, CH = 20;
+const cellX = (j) => RX + j * CW + Math.floor(j / B) * 10;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my);
+  if (listed >= 0 && listed < STEPS.length) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.go) {
+      playing = false;
+      goTo(step + c.go);
+    } else {
+      playing = !playing;
+      if (playing) {
+        if (step === STEPS.length - 1) step = 0;
+        startAt = p.millis();
+      }
+    }
+  }
+};
+
+const tile = (x, y, c, alpha, label, edge) => {
+  p.stroke(...(edge ? theme.ink : theme.paper));
+  p.strokeWeight(edge ? 1.6 : 1);
+  p.fill(...c, alpha);
+  p.rect(x, y, TW, TH, 2);
+  if (label) {
+    p.noStroke();
+    p.fill(...(alpha > 140 ? theme.paper : theme.ink));
+    setFont(9.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(label, x + TW / 2, y + TH / 2);
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || (stepHit(mx, my) >= 0 && stepHit(mx, my) < STEPS.length) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - startAt > 2400) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+  }
+  p.background(...theme.paper);
+  const t = ease((p.millis() - startAt) / 900), cur = step - 1; // the tile being worked on
+
+  // HBM: Q, K, V and O as tiles; S and P would be n × n, and are never there.
+  const panel = (b, name, sub) => {
+    p.stroke(...theme.soft, 140);
+    p.strokeWeight(1);
+    p.noFill();
+    p.rect(b.x, b.y, LW - 4, b.h, 5);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(name, b.x + 6, b.y + 4);
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.textAlign(p.RIGHT, p.TOP);
+    p.text(sub, b.x + LW - 12, b.y + 5);
+  };
+  panel(HB, "HBM", "large, slow");
+  const rows = [["Q", theme.accent], ["K", amber()], ["V", green()], ["O", theme.ink]];
+  rows.forEach(([name, c], r) => {
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, HB.x + 8, rowsY(r) + TH / 2);
+    for (let j = 0; j < T; j++) {
+      const using = (r === 0 && j === 0 && step === 0) || ((r === 1 || r === 2) && j === cur) || (r === 3 && j === 0 && step === 5);
+      const written = r === 3 && j === 0 && step === 5;
+      tile(tileX(j), rowsY(r), c, r === 3 ? (written ? 200 * t : 0) : using ? 210 : 90, `${name}${SUB[j]}`, using);
+      if (r === 3 && !written) {
+        p.stroke(...theme.soft, 120);
+        p.noFill();
+        p.drawingContext.setLineDash([2, 2]);
+        p.rect(tileX(j), rowsY(r), TW, TH, 2);
+        p.drawingContext.setLineDash([]);
+      }
+    }
+  });
+  // The n × n matrices that never reach HBM.
+  const nx = tileX(T) + 10, ny = rowsY(0), ns = rowsY(3) + TH - ny;
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.noFill();
+  p.drawingContext.setLineDash([3, 3]);
+  p.rect(nx, ny, Math.min(ns, LW - 12 - nx), ns, 2);
+  p.drawingContext.setLineDash([]);
+  p.line(nx, ny, nx + Math.min(ns, LW - 12 - nx), ny + ns);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("S, P: n × n", nx + Math.min(ns, LW - 12 - nx) / 2, ny + ns / 2 - 14);
+  p.text("never here", nx + Math.min(ns, LW - 12 - nx) / 2, ny + ns / 2 + 14);
+
+  // SRAM: Q₁, the current K and V tiles, and m, ℓ, o.
+  panel(SR, "SRAM", "small, fast");
+  const sy = SR.y + 24;
+  tile(SR.x + 10, sy, theme.accent, 210, "Q₁", step === 0);
+  if (cur >= 0 && cur < T) {
+    // The tiles fly down from HBM.
+    const kx = tileX(cur), ky = rowsY(1), vy = rowsY(2), tx = SR.x + 14 + TW, ty = sy;
+    tile(kx + (tx - kx) * t, ky + (ty - ky) * t, amber(), 210, `K${SUB[cur]}`, true);
+    tile(kx + (tx + TW + 4 - kx) * t, vy + (ty - vy) * t, green(), 210, `V${SUB[cur]}`, true);
+  }
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  const st = cur >= 0 ? states[Math.min(cur, T - 1)] : null;
+  p.text(st ? `m = ${f2(st.m)}   ℓ = ${f2(st.l)}   o = ${f2(st.o)}` : "m = −∞   ℓ = 0   o = 0", SR.x + 10, sy + TH + 8, LW - 24);
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.text("a few numbers per row", SR.x + 10, sy + TH + 26);
+
+  // Right: the scores of one query row, tile by tile.
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("one query row: its scores s = q · k", RX, 4);
+  for (let j = 0; j < S.length; j++) {
+    const tj = Math.floor(j / B), seen = tj <= cur || step === 5, now = tj === cur;
+    const x = cellX(j), y = 22;
+    p.stroke(...(now ? theme.ink : theme.soft), now ? 230 : 110);
+    p.strokeWeight(now ? 1.6 : 0.8);
+    if (seen) p.fill(...amber(), 40 + 30 * Math.abs(S[j]));
+    else p.noFill();
+    p.rect(x, y, CW - 3, CH, 2);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10 * k, now);
+    p.textAlign(p.CENTER, p.CENTER);
+    if (seen) p.text(S[j].toFixed(1).replace("-", "−"), x + (CW - 3) / 2, y + CH / 2 + 0.5);
+    if (j % B === 0) {
+      p.fill(...(now ? theme.accent : theme.soft));
+      setFont(9.5 * k, now);
+      p.text(`tile ${tj + 1}`, x + (2 * CW - 3) / 2, y + CH + 9);
+    }
+  }
+  // The running values after each tile.
+  const TY = 74, cols = ["after", "max m", "rescale", "sum ℓ", "o", "o / ℓ"];
+  const cx = (i) => RX + i * ((W - RX - 4) / cols.length);
+  setFont(10 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  cols.forEach((c, i) => p.text(c, cx(i), TY));
+  p.stroke(...theme.soft, 110);
+  p.strokeWeight(1);
+  p.line(RX, TY + 15, W - 4, TY + 15);
+  p.noStroke();
+  states.forEach((s, r) => {
+    if (r > cur && step !== 5) return;
+    const now = r === cur, y = TY + 21 + r * 18;
+    setFont(10.5 * k, now);
+    p.fill(...(now ? theme.accent : theme.ink));
+    const grew = s.scale < 0.999;
+    [`tile ${r + 1}`, f2(s.m), r === 0 ? "–" : grew ? `× ${f2(s.scale)}` : "× 1", f2(s.l), f2(s.o), f2(s.o / s.l)].forEach((v, i) =>
+      p.text(v, cx(i), y),
+    );
+  });
+  if (step === 5) {
+    setFont(11 * k, true);
+    p.fill(...theme.accent);
+    p.text(`the full softmax over all 8 keys gives ${f2(full)}: the same`, RX, TY + 21 + T * 18 + 8);
+  }
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.go === 0 && playing;
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(on ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / PER) * colW, STEPY + (i % PER) * 15);
+  });
+  const ly = STEPY + PER * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  let lesson;
+  if (step === 0) lesson = "The query block Q₁ is copied into SRAM once. For each of its rows: m = −∞, ℓ = 0, o = 0.";
+  else if (step === 5)
+    lesson = `o / ℓ = ${f2(states[T - 1].o / states[T - 1].l)}: exact attention. Only O₁ is written to HBM, with m and ℓ kept for the backward pass.`;
+  else {
+    const s = states[cur];
+    lesson =
+      `K${SUB[cur]} and V${SUB[cur]} come into SRAM, and the tile's scores are made there. ` +
+      (cur === 0
+        ? `m = ${f2(s.m)}; ℓ and o start from this tile.`
+        : s.scale < 0.999
+          ? `A new max, ${f2(s.m)}: the old ℓ and o shrink by e^(${f2(s.mOld)} − ${f2(s.m)}) = ${f2(s.scale)}, then this tile adds its share.`
+          : `No new max, so this tile just adds its share to ℓ and o.`);
+  }
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: FlashAttention's inner loop for one row of a query block (made-up scores and one-number values): key and value tiles pass through SRAM while the online softmax keeps a running max and sum; step through or press Play.
+
+## Activation Checkpointing (Gradient Checkpointing)
+
+```notes
+The backward pass needs each layer's input from the forward pass; keeping them all is often the biggest memory cost.
+- Checkpointing: keep a few, recompute the rest when the backward pass gets there. Trade compute for memory.
+- On the figure, play Keep all, then Every 3rd: the memory curve peaks at 9 vs 5, and the run takes 27 vs 33 units.
+- √n checkpoints: O(√n) memory for at most one extra forward pass.
+- In practice: checkpoint each Transformer layer, or recompute only attention's softmax (selective). FlashAttention already recomputes its scores.
+```
+
+The backward pass through a layer needs that layer's input from the forward pass, so training normally keeps every layer's activations until the backward pass reaches it; with long sequences and large batches they take more memory than the weights. **Activation checkpointing** (also called gradient checkpointing) keeps only some of them, the **checkpoints**, and recomputes the rest from the nearest checkpoint when the backward pass needs them.[^cite-chen] With $n$ layers and a checkpoint every $\sqrt{n}$ layers, the memory for activations falls from $O(n)$ to $O(\sqrt{n})$, for at most one extra forward pass: about a third more compute, when a backward pass costs twice a forward. Large Transformers commonly checkpoint each layer's input, or recompute only what is large but cheap: **selective recomputation** redoes just attention's softmax and dropout, whose activations grow with the square of the sequence length.[^cite-selective]
+
+[^cite-chen]: Chen et al., 2016 [@chen2016].
+
+[^cite-selective]: Korthikanti et al., 2023 [@korthikanti2023]. **In the figure** memory counts stored layer inputs; a forward or recomputed layer takes 1 unit of time, a backward 2.
+
+```p5
+// Activation checkpointing on 9 layers. The backward pass through layer L
+// needs its input, a(L−1). "Keep all" stores every input during the forward
+// pass. "Every 3rd" stores only a0, a3 and a6 (checkpoints, accent); before
+// the backward pass reaches a segment of 3 layers, it recomputes the two
+// missing inputs from the segment's checkpoint (green). Below, the number of
+// stored inputs over time for both strategies. Forward and recompute take 1
+// unit, backward 2. Back, Next, Play step through the actions; pills choose.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 228, L = 9, SEG = 3;
+const NAMES = ["Keep all", "Every 3rd"];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+let canvas, plan = 0, step = 0, startAt = 0, playing = false;
+
+// Each strategy as a list of actions: F (forward), R (recompute), B (backward)
+// through a layer, with the stored inputs after it and its time.
+const build = (ckpt) => {
+  const acts = [], stored = new Map(); // input index → "kept", "ckpt" or "re"
+  let t = 0;
+  const push = (ty, layer) => {
+    const d = ty === "B" ? 2 : 1;
+    acts.push({ ty, layer, t0: t, d, stored: new Map(stored) });
+    t += d;
+  };
+  for (let i = 1; i <= L; i++) {
+    if (!ckpt) stored.set(i - 1, "kept");
+    else if ((i - 1) % SEG === 0) stored.set(i - 1, "ckpt");
+    push("F", i);
+  }
+  for (let c = L - SEG; c >= 0; c -= SEG) {
+    if (ckpt)
+      for (let i = c + 1; i < c + SEG; i++) {
+        stored.set(i, "re");
+        push("R", i);
+      }
+    for (let i = c + SEG; i > c; i--) {
+      push("B", i);
+      stored.delete(i - 1);
+      acts[acts.length - 1].after = new Map(stored);
+    }
+  }
+  acts.forEach((a) => (a.after = a.after ?? a.stored));
+  const span = t, peak = Math.max(...acts.map((a) => a.stored.size));
+  return { acts, span, peak };
+};
+const plans = [build(false), build(true)];
+const maxSpan = Math.max(...plans.map((q) => q.span));
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, y: 1, w: 56, label: "Back" },
+  { go: 1, x: W + 78, y: 1, w: 56, label: "Next" },
+  { go: 0, x: W + 140, y: 1, w: 70, label: "Play" },
+  { plan: 0, x: W + 16, y: 28, w: 80, label: "Keep all" },
+  { plan: 1, x: W + 100, y: 28, w: 80, label: "Every 3rd" },
+];
+const controlAt = (mx, my) => controls.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const acts = () => plans[plan].acts;
+const usable = (c) => c && (c.plan !== undefined ? c.plan !== plan : c.go === 0 || (step + c.go >= 0 && step + c.go < acts().length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(acts().length - 1, s));
+  startAt = p.millis();
+};
+
+// Top: the layers, each with its input above it. Bottom: memory over time.
+const LX0 = 40 * k, LWd = (W - LX0 - 8) / L, BY = 46, BH = 24, AY = 14, AS = 16;
+const layerX = (i) => LX0 + (i - 1) * LWd;
+const CX0 = LX0, CX1 = W - 8, CT = 104, CB = H - 22;
+const tx = (t) => CX0 + (t / maxSpan) * (CX1 - CX0);
+const my_ = (n) => CB - (n / L) * (CB - CT);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my);
+  if (!usable(c)) return;
+  if (c.plan !== undefined) {
+    plan = c.plan;
+    playing = false;
+    goTo(0);
+  } else if (c.go) {
+    playing = false;
+    goTo(step + c.go);
+  } else {
+    playing = !playing;
+    if (playing && step === acts().length - 1) goTo(0);
+    startAt = p.millis();
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - startAt > 450 * acts()[step].d) {
+    if (step === acts().length - 1) playing = false;
+    else goTo(step + 1);
+  }
+  p.background(...theme.paper);
+  const a = acts()[step], held = a.after;
+
+  // The layers, and their stored inputs.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("inputs", LX0 - 6, AY + AS / 2);
+  p.text("layers", LX0 - 6, BY + BH / 2);
+  for (let i = 1; i <= L; i++) {
+    const x = layerX(i), on = i === a.layer;
+    const hue = a.ty === "B" ? amber() : a.ty === "R" ? green() : theme.accent;
+    p.stroke(...(on ? hue : theme.soft), on ? 255 : 120);
+    p.strokeWeight(on ? 2 : 1);
+    p.fill(...(on ? hue : theme.paper), on ? 60 : 255);
+    p.rect(x + 3, BY, LWd - 6, BH, 3);
+    p.noStroke();
+    p.fill(...(on ? hue : theme.ink));
+    setFont(10.5 * k, on);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`L${i}`, x + LWd / 2, BY + BH / 2);
+    // Its input a(i−1), above it: stored (filled) or not (dashed).
+    const kind = held.get(i - 1), sx = x + LWd / 2 - AS / 2;
+    if (kind) {
+      p.stroke(...theme.paper);
+      p.fill(...(kind === "ckpt" ? theme.accent : kind === "re" ? green() : theme.ink), kind === "kept" ? 150 : 220);
+    } else {
+      p.stroke(...theme.soft, 120);
+      p.noFill();
+      p.drawingContext.setLineDash([2, 2]);
+    }
+    p.strokeWeight(1);
+    p.rect(sx, AY, AS, AS, 3);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...(kind ? theme.paper : theme.soft));
+    setFont(8.5 * k + 1, false);
+    p.text(`a${i - 1}`, sx + AS / 2, AY + AS / 2);
+    p.stroke(...theme.soft, 90);
+    p.line(sx + AS / 2, AY + AS, sx + AS / 2, BY);
+  }
+  // The direction of the current action.
+  p.noStroke();
+  p.fill(...(a.ty === "B" ? amber() : a.ty === "R" ? green() : theme.accent));
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text({ F: "forward →", R: "recompute →", B: "← backward" }[a.ty], layerX(a.layer) + LWd / 2, BY + BH + 4);
+
+  // Memory over time: both strategies, this one in the accent.
+  p.stroke(...theme.soft, 110);
+  p.strokeWeight(1);
+  p.line(CX0, CB, CX1, CB);
+  p.line(CX0, CT, CX0, CB);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 5, 9].forEach((n) => p.text(n, CX0 - 4, my_(n)));
+  p.push();
+  p.translate(LX0 - 26 * k, (CT + CB) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("stored", 0, 0);
+  p.pop();
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("time →", CX1, CB + 4);
+  plans.forEach((q, qi) => {
+    const mine = qi === plan;
+    p.noFill();
+    p.stroke(...(mine ? theme.accent : theme.soft), mine ? 255 : 130);
+    p.strokeWeight(mine ? 2 : 1.2);
+    p.beginShape();
+    q.acts.forEach((c, j) => {
+      if (mine && j > step) return;
+      p.vertex(tx(c.t0), my_(c.stored.size));
+      p.vertex(tx(c.t0 + c.d), my_(c.stored.size));
+    });
+    if (!mine || step === q.acts.length - 1) p.vertex(tx(q.span), my_(0));
+    p.endShape();
+    p.noStroke();
+    p.fill(...(mine ? theme.accent : theme.soft));
+    setFont(10.5 * k, mine);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.textAlign(p.RIGHT, p.TOP);
+    p.text(`${NAMES[qi]}: peak ${q.peak}, done at t = ${q.span}`, CX1, CT + qi * 15);
+  });
+  p.stroke(...theme.ink, 120);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(tx(a.t0 + a.d), CT - 4, tx(a.t0 + a.d), CB);
+  p.drawingContext.setLineDash([]);
+
+  // The explanation column: the buttons, the strategies, and this action.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const isPlan = c.plan !== undefined, on = isPlan ? c.plan === plan : c.go === 0 && playing;
+    p.stroke(...theme.accent, 160);
+    p.strokeWeight(isPlan ? 1 : 0);
+    if (isPlan) p.fill(...theme.accent, on ? 255 : c === hit ? 40 : 0);
+    else p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.noStroke();
+    p.fill(...((isPlan && !on) || (!isPlan && !usable(c)) ? theme.accent : theme.paper));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(!isPlan && on ? "Pause" : c.label, c.x + c.w / 2, c.y + 11);
+  }
+  const n = a.after.size, i = a.layer;
+  const title = `${step + 1} of ${acts().length}: ${{ F: "forward", R: "recompute", B: "backward" }[a.ty]} through L${i}`;
+  const lesson = {
+    F: plan === 0
+      ? `Its input a${i - 1} is kept for the backward pass. ${n} stored.`
+      : (i - 1) % SEG === 0
+        ? `Its input a${i - 1} is a checkpoint: kept. ${n} stored.`
+        : `Its input a${i - 1} is used, then dropped. Only the checkpoints stay: ${n} stored.`,
+    R: `The backward pass is about to need a${i}, so L${i} runs again from the input before it. Extra work, but only for this segment.`,
+    B: `It needs its input a${i - 1}, which is then freed. ${n} stored.`,
+  }[a.ty];
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(title, W + 16, 60, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, 80, SIDE - 18);
+  p.fill(...theme.soft);
+  p.text(`${NAMES[plan]}: peak ${plans[plan].peak} stored, done at t = ${plans[plan].span}.`, W + 16, H - 20, SIDE - 18);
+};
+```
+
+Figure: Activation checkpointing on 9 layers (made-up timings): keeping every input against keeping every third and recomputing the rest, with the stored inputs over time; press Play, or step with Next.
