@@ -1,0 +1,430 @@
+---
+title: Parameter-Efficient Fine-Tuning (PEFT)
+description: Freezing the model and training a small low-rank update instead, and what it saves
+date: 2026-12-28
+tags: [LLM]
+order: 2
+---
+
+```notes
+Section 8.2: fine-tune billions of weights by training a few million.
+- The idea: the change fine-tuning needs is small and simple, so learn only that change.
+- LoRA and its two best-known variants, QLoRA and DoRA; then the knobs (rank, alpha, which layers) and the memory bill.
+```
+
+## LoRA, QLoRA, and DoRA: Low-Rank Adaptation Mathematics
+
+```notes
+Full fine-tuning updates every weight; but the update itself seems to need few degrees of freedom (intrinsic dimension: 200 numbers got RoBERTa to 90% on MRPC).
+- LoRA: freeze W₀, learn ΔW = BA with a small rank r. B starts at zero, so training starts from the original model exactly.
+- Parameters per matrix: r(d_in + d_out) instead of d_in·d_out. Merge after training: no extra latency.
+- QLoRA: base frozen in 4-bit NF4, scales quantized too, optimizer states paged. Gradients flow through the frozen 4-bit weights into the adapters.
+- DoRA: split each column into length and direction; LoRA on the direction, a trained magnitude vector for the length.
+- Figure: step through; change r and watch B, A and the count; ΔW is full size but rank r.
+```
+
+Full fine-tuning updates every weight, yet the update itself seems to need few degrees of freedom: optimizing just 200 numbers, projected into the full space at random, brought RoBERTa to 90% of full fine-tuning's score on one benchmark.[^cite-intrinsic] **LoRA** (low-rank adaptation) builds on this.[^cite-lora] It freezes a pre-trained matrix $\mathbf{W}_0 \in \mathbb{R}^{d_{out} \times d_{in}}$ and learns its change as a product of two thin matrices:
+
+$$
+\mathbf{h} = \mathbf{W}_0 \mathbf{x} + \frac{\alpha}{r} \mathbf{B} \mathbf{A} \mathbf{x}, \qquad \mathbf{B} \in \mathbb{R}^{d_{out} \times r}, \; \mathbf{A} \in \mathbb{R}^{r \times d_{in}}, \; r \ll \min(d_{in}, d_{out})
+$$
+
+$\mathbf{A}$ starts random and $\mathbf{B}$ at zero, so $\Delta\mathbf{W} = \mathbf{B}\mathbf{A} = 0$ and training starts from the original model exactly. Each adapted matrix trains $r(d_{in} + d_{out})$ numbers instead of $d_{in} d_{out}$. After training, $\mathbf{W}_0 + \tfrac{\alpha}{r}\mathbf{B}\mathbf{A}$ can be merged into one matrix, so inference costs nothing extra; or adapters for several tasks can be kept apart and swapped over one base model.
+
+**QLoRA** stores the frozen base in 4 bits and trains LoRA adapters on top.[^cite-qlora] Its *NormalFloat* (NF4) places the 16 levels at quantiles of a normal distribution, as pre-trained weights roughly are, with one scale per block of 64 weights; *double quantization* quantizes those scales too; *paged optimizers* move optimizer states to CPU memory when the GPU runs short. Weights are dequantized to 16 bits for each multiplication, and gradients flow through them into the adapters. **DoRA** splits each column of the weight into a length and a direction, $\mathbf{W} = \mathbf{m} \, \frac{\mathbf{W}_0 + \mathbf{B}\mathbf{A}}{\lVert \mathbf{W}_0 + \mathbf{B}\mathbf{A} \rVert_c}$ (the norm taken per column), trains the magnitudes $\mathbf{m}$ directly and LoRA on the direction, and learns more like full fine-tuning; it merges too.[^cite-dora]
+
+[^cite-intrinsic]: Aghajanyan et al., 2021 [@aghajanyan2021]. The benchmark is MRPC (paraphrase detection).
+
+[^cite-lora]: Hu et al., 2022 [@hu2022].
+
+[^cite-qlora]: Dettmers et al., 2023 [@dettmers2023].
+
+[^cite-dora]: Liu et al., 2024 [@liu2024].
+
+[^lora-try]: **Try it.** Step through, and change the rank $r$: $\mathbf{B}$ and $\mathbf{A}$ grow by a column and a row each, and $\Delta\mathbf{W}$ stays full size but has rank $r$. Colours are made-up values: accent positive, amber negative.
+
+A toy $10 \times 10$ matrix makes the shapes visible.[^lora-try]
+
+```p5
+// LoRA on a toy 10 × 10 matrix: the frozen W₀, and the trained update ΔW = BA
+// built from B (10 × r) and A (r × 10). Every number is a small square,
+// coloured from the paper toward the accent (positive) or amber (negative).
+// Steps: the frozen matrix; the adapter added with B = 0, so ΔW = 0; after
+// training; merged into one matrix. The rank pills change r; under the
+// blocks, the count of numbers trained, here and at d = 4096. Made-up values.
+// The drawing takes DW; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), DW = width - SIDE - 14;
+const H = 232, D = 10, RANKS = [1, 2, 4, 8], RMAX = 8;
+const STEPS = ["Frozen W₀", "Add B, A", "Train", "Merge"];
+const NEG = theme.dark ? [240, 175, 85] : [196, 112, 12]; // negative numbers in amber
+const k = Math.min(1, DW / 680); // smaller type on narrow screens
+// Made-up values, the same every time.
+let seed = 7;
+const rand = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 2 - 1;
+const W0 = Array.from({ length: D }, () => Array.from({ length: D }, () => rand()));
+const Bt = Array.from({ length: D }, () => Array.from({ length: RMAX }, () => rand() * 0.9));
+const At = Array.from({ length: RMAX }, () => Array.from({ length: D }, () => rand() * 0.9));
+// Layout: W₀ | B × A = ΔW, cells square.
+const G0 = 34 * k, GOP = 22 * k, CG = 1.5;
+const C = Math.min(15, (DW - 8 - G0 - 2 * GOP - (D + RMAX + D + D) * CG) / (D + RMAX + D + D));
+const TITLE = 8, TOPY = 22, blockH = D * (C + CG);
+let canvas, step = 0, rank = 2, over = null;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Reset at the top of the explanation column, the ranks under
+// them, then the steps (step buttons too).
+const controls = [
+  { go: -1, x: DW + 16, w: 56, label: "Back" },
+  { go: 1, x: DW + 78, w: 56, label: "Next" },
+  { go: 0, x: DW + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const RP = (SIDE - 18 - 18) / 4, rankX = (i) => DW + 16 + i * (RP + 6);
+const rankAt = (mx, my) => (my < 29 || my > 49 ? -1 : RANKS.findIndex((_, i) => mx >= rankX(i) && mx <= rankX(i) + RP));
+const STEPY = 58;
+const stepHit = (mx, my) => {
+  if (mx < DW + 16 || mx > DW + SIDE - 4 || my < STEPY - 2 || my > STEPY + STEPS.length * 15 - 2) return -1;
+  return Math.floor((my - STEPY + 2) / 15);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepHit(mx, my), c = controlAt(mx, my), r = rankAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (r >= 0) rank = RANKS[r];
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+// One square per number, coloured by sign and size; an empty outline when
+// it doesn't hold a value yet; a dark edge when it is pointed at.
+const cell = (x, y, value, scale, on, faint) => {
+  p.stroke(...(on ? theme.ink : theme.soft), on ? 255 : faint ? 50 : 90);
+  p.strokeWeight(on ? 1.6 : 0.7);
+  if (value === undefined) p.noFill();
+  else {
+    const t = Math.min(1, Math.abs(value) / scale), hue = value < 0 ? NEG : theme.accent;
+    p.fill(...hue.map((c, i) => theme.paper[i] + (c - theme.paper[i]) * (0.08 + 0.92 * t)), faint ? 90 : 255);
+  }
+  p.rect(x, y, C, C, 2);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), rHit = rankAt(mx, my);
+  p.cursor(usable(hit) || rHit >= 0 || stepHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  const trained = step >= 2;
+  const B = Bt.map((row) => row.slice(0, rank).map((v) => (trained ? v : 0)));
+  const A = At.slice(0, rank).map((row) => row.slice());
+  const dW = Array.from({ length: D }, (_, i) => Array.from({ length: D }, (_, j) => B[i].reduce((s, b, t) => s + b * A[t][j], 0)));
+  const dScale = Math.max(1e-9, ...dW.flat().map(Math.abs));
+  const merged = W0.map((row, i) => row.map((v, j) => v + (0.6 * dW[i][j]) / dScale));
+
+  // Where each block goes.
+  const xW = 4, xB = xW + D * (C + CG) + G0, xA = xB + rank * (C + CG) + GOP, xD = xA + D * (C + CG) + GOP;
+  const yA = TOPY + (blockH - rank * (C + CG)) / 2;
+  // What is pointed at: a square of ΔW (its row of B and column of A light up).
+  over = null;
+  if (step >= 1 && mx >= xD && mx < xD + D * (C + CG) && my >= TOPY && my < TOPY + blockH)
+    over = [Math.floor((my - TOPY) / (C + CG)), Math.floor((mx - xD) / (C + CG))];
+
+  const title = (text, x, w, now) => {
+    p.noStroke();
+    p.fill(...(now ? theme.accent : theme.ink));
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(text, x + w / 2, TITLE);
+  };
+  // W₀, or after merging W₀ + ΔW.
+  title(step === 3 ? "W = W₀ + ΔW" : "W₀ (frozen)", xW, D * (C + CG), step === 0 || step === 3);
+  (step === 3 ? merged : W0).forEach((row, i) => row.forEach((v, j) => cell(xW + j * (C + CG), TOPY + i * (C + CG), v, 1, false, false)));
+  if (step >= 1) {
+    const faint = step === 3;
+    title("B", xB, rank * (C + CG), step === 1 || step === 2);
+    B.forEach((row, i) => row.forEach((v, t) => cell(xB + t * (C + CG), TOPY + i * (C + CG), v, 1, over && over[0] === i, faint)));
+    title("A", xA, D * (C + CG), step === 1 || step === 2);
+    A.forEach((row, t) => row.forEach((v, j) => cell(xA + j * (C + CG), yA + t * (C + CG), v, 1, over && over[1] === j, faint)));
+    title("ΔW = B A", xD, D * (C + CG), step === 2);
+    dW.forEach((row, i) => row.forEach((v, j) => cell(xD + j * (C + CG), TOPY + i * (C + CG), v, trained ? dScale : 1, over && over[0] === i && over[1] === j, faint)));
+    // The signs between the blocks.
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(15 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    const mid = TOPY + blockH / 2;
+    p.text("×", xA - GOP / 2, mid);
+    p.text("=", xD - GOP / 2, mid);
+    p.stroke(...theme.soft, 110);
+    p.strokeWeight(1);
+    p.line(xB - G0 / 2, TOPY, xB - G0 / 2, TOPY + blockH);
+  }
+
+  // Under the blocks: how many numbers are trained.
+  const toy = rank * (D + D), big = rank * 8192;
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * k, false);
+  p.fill(...theme.ink);
+  const y0 = TOPY + blockH + 12;
+  p.text(`Toy, d = 10:  W₀ has ${D * D} numbers;  B and A have r·(10 + 10) = ${toy}  (r = ${rank}).`, 4, y0);
+  p.text(`At d = 4096:  W₀ has 16,777,216;  B and A have r·(4096 + 4096) = ${big.toLocaleString("en-US")}, ${((100 * big) / 16777216).toFixed(2)}%.`, 4, y0 + 17);
+
+  // The explanation column: buttons, ranks, steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(DW + 7, 0, DW + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  RANKS.forEach((r, i) => {
+    p.fill(...theme.accent, r === rank ? 255 : i === rHit ? 70 : 28);
+    p.rect(rankX(i), 29, RP, 20, 4);
+    p.fill(...(r === rank ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(`r = ${r}`, rankX(i) + RP / 2, 39);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, DW + 16, STEPY + i * 15);
+  });
+  const ly = STEPY + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(DW + 16, ly - 5, DW + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    "The pre-trained matrix is frozen: none of its numbers will change.",
+    `A starts random, B at zero, so ΔW = BA is all zeros: training starts from the original model.`,
+    `Only B and A train. ΔW is full size, but every row is a mix of A's ${rank} row${rank > 1 ? "s" : ""}: rank ${rank}. Point at a square of ΔW.`,
+    "After training, ΔW (times α/r) is added into W₀: one matrix again, no extra cost at inference.",
+  ];
+  let say = lessons[step];
+  if (over && step >= 1) {
+    const [i, j] = over;
+    say = `ΔW[${i + 1}, ${j + 1}] is row ${i + 1} of B times column ${j + 1} of A: ${rank} products added up${trained ? `, ${dW[i][j].toFixed(2).replace("-", "−")}` : ", all 0 while B = 0"}.`;
+  }
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(say, DW + 16, ly, SIDE - 18);
+};
+```
+
+Figure: LoRA on a toy $10 \times 10$ matrix (made-up values): the frozen $\mathbf{W}_0$, the update $\Delta\mathbf{W} = \mathbf{B}\mathbf{A}$ and the numbers each trains; step through, change the rank, and point at a square of $\Delta\mathbf{W}$.
+
+## Rank, Alpha, Target Modules, and Memory Trade-offs
+
+```notes
+The knobs, then the bill.
+- **Rank r**: capacity of the update. Small ranks (8–64) are common; more data or a harder shift may want more.
+- **Alpha**: the update is scaled by α/r. Set it once (α = r or 2r is common) and tune the learning rate instead, as the LoRA paper did.
+- **Target modules**: LoRA began with W_q and W_v; QLoRA found adapting every linear layer was needed to match full fine-tuning.
+- New special tokens need their embedding rows trained, or they stay random.
+- The table and figure: full fine-tuning pays about 16 bytes per parameter; LoRA about 2 (the frozen weights); QLoRA about half a byte. Pick a model size, point at a bar.
+```
+
+Three choices shape a LoRA run:
+
+- **Rank** $r$ sets how much the update can express. Small ranks, 8 to 64, are common; the original paper found ranks as low as 1 to 4 competitive when adapting attention on GPT-3.[^cite-lora-rank] More data, or a task far from pre-training, may want more.
+- **Alpha** $\alpha$ scales the update by $\alpha / r$. With Adam, changing $\alpha$ acts much like changing the learning rate, so it is usually set once (often $\alpha = r$ or $2r$) and the learning rate tuned instead.
+- **Target modules**, the matrices that get adapters. LoRA first adapted the attention projections $\mathbf{W}_Q$ and $\mathbf{W}_V$; QLoRA found that adapting every linear layer of the block, attention and feed-forward, was needed to match full fine-tuning.[^cite-qlora-all] If the chat template adds new special tokens, their rows of the embedding (and of the LM head) must be trained too, or they stay at their random start.
+
+The memory bill is per parameter. Mixed-precision AdamW keeps, for every trained weight, a 16-bit weight and gradient and three 32-bit numbers: a master copy and Adam's two moments (Chapter 6). Frozen weights need only themselves.
+
+Table: Memory per parameter, without activations (which grow with batch size and sequence length).
+
+| Method | Frozen weights | Per trained weight | 7B model, about |
+| --- | --- | --- | --- |
+| Full fine-tuning | none | 2 + 2 + 12 = 16 bytes | 112 GB |
+| LoRA | 2 bytes (16-bit) | 16 bytes | 14.6 GB |
+| QLoRA | ≈ 0.52 bytes (NF4 + scales) | 16 bytes | 4.2 GB |
+
+[^cite-lora-rank]: Hu et al., 2022 [@hu2022].
+
+[^cite-qlora-all]: Dettmers et al., 2023 [@dettmers2023]. With it, QLoRA fine-tuned a 65-billion-parameter model on a single 48 GB GPU.
+
+[^mem-adapter]: **The adapter** is taken as 0.5% of the parameters, about what rank 16 on every linear layer gives a 7B model. QLoRA's 0.52 bytes: 4 bits, plus about 0.127 bits of scales after double quantization.
+
+[^mem-try]: **Try it.** Pick a model size and point at a bar; the dashed lines are GPUs of 24 and 80 GB.
+
+The bars make the same arithmetic visible for three model sizes,[^mem-adapter] next to the memory of one GPU.[^mem-try]
+
+```p5
+// Training memory for three ways of fine-tuning, for a chosen model size, as
+// stacked bars: weights (accent), gradients (amber) and optimizer states
+// (green: an fp32 master copy and Adam's two moments). Full fine-tuning pays
+// 16 bytes per parameter; LoRA keeps the frozen weights in 16 bits and trains
+// an adapter of 0.5% of the parameters; QLoRA keeps them in 4-bit NF4 (about
+// 0.52 bytes each with its scales). Activations are left out. Dashed lines
+// mark 24 and 80 GB GPUs. The arithmetic is simple; the adapter size is made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196, SIZES = [7, 13, 70], ADAPTER = 0.005;
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const PARTS = [
+  { name: "weights", hue: theme.accent },
+  { name: "gradients", hue: AMBER },
+  { name: "optimizer states", hue: GREEN },
+];
+// GB for a model of n billion parameters: [weights, gradients, optimizer].
+const METHODS = [
+  { name: "Full", gb: (n) => [2 * n, 2 * n, 12 * n], about: "Every weight is trained: 16 bytes each" },
+  { name: "LoRA", gb: (n) => [2 * n + 2 * ADAPTER * n, 2 * ADAPTER * n, 12 * ADAPTER * n], about: "Frozen weights in 16 bits; only the adapter has gradients and optimizer states" },
+  { name: "QLoRA", gb: (n) => [0.516 * n + 2 * ADAPTER * n, 2 * ADAPTER * n, 12 * ADAPTER * n], about: "Frozen weights in 4-bit NF4 with their scales; the same small adapter" },
+];
+const GPUS = [24, 80];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const X0 = 56 * k, X1 = W - 64 * k, Y0 = 26, BAR = 34, GAPY = 18;
+const barY = (i) => Y0 + i * (BAR + GAPY);
+let canvas, chosen = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The three sizes, in a row at the top of the explanation column.
+const PILL = (SIDE - 18 - 12) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const buttonAt = (mx, my) => (my < 1 || my > 23 ? -1 : SIZES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const fmt = (gb) => (gb >= 100 ? gb.toFixed(0) : gb >= 10 ? gb.toFixed(1) : gb.toFixed(2));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const hit = buttonAt(...mouse());
+  if (hit >= 0) chosen = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = buttonAt(mx, my), n = SIZES[chosen];
+  const totals = METHODS.map((m) => m.gb(n).reduce((a, b) => a + b, 0));
+  const scale = (X1 - X0) / totals[0], sx = (gb) => X0 + gb * scale;
+  const over = mx >= 0 && mx <= X1 + 60 ? METHODS.findIndex((_, i) => my >= barY(i) && my <= barY(i) + BAR) : -1;
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  const ends = [];
+  METHODS.forEach((m, i) => {
+    const y = barY(i), parts = m.gb(n);
+    p.noStroke();
+    setFont(12 * k, true);
+    p.fill(...(i === over ? theme.accent : theme.ink));
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(m.name, X0 - 8, y + BAR / 2);
+    let x = X0;
+    parts.forEach((gb, j) => {
+      const w = Math.max(gb * scale, gb > 0 ? 1 : 0);
+      p.fill(...PARTS[j].hue, i === over || over < 0 ? 230 : 110);
+      p.rect(x, y, w, BAR);
+      x += w;
+    });
+    if (i === over) {
+      p.noFill();
+      p.stroke(...theme.ink);
+      p.strokeWeight(1.6);
+      p.rect(X0, y, x - X0, BAR);
+    }
+    ends[i] = x;
+  });
+  // The GPUs, as dashed lines over the bars.
+  GPUS.forEach((g, gi) => {
+    if (sx(g) > X1) return;
+    p.stroke(...theme.ink, 120);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(sx(g), Y0 - 6, sx(g), barY(METHODS.length - 1) + BAR + 3);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(9.5 * Math.max(k, 0.85), false);
+    // The first label left of its line, the second right of it, so they never meet.
+    p.textAlign(gi === 0 ? p.RIGHT : p.LEFT, p.BOTTOM);
+    p.text(`${g} GB`, sx(g) + (gi === 0 ? -3 : 3), Y0 - 8);
+  });
+  // Each bar's total, on paper so a line can't cross it.
+  METHODS.forEach((_, i) => {
+    const y = barY(i), label = `${fmt(totals[i])} GB`;
+    p.noStroke();
+    setFont(11.5 * k, true);
+    p.fill(...theme.paper);
+    p.rect(ends[i] + 3, y + BAR / 2 - 9, p.textWidth(label) + 6, 18);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(label, ends[i] + 6, y + BAR / 2);
+  });
+
+  // The key.
+  let kx = X0;
+  const ky = barY(METHODS.length - 1) + BAR + 18;
+  PARTS.forEach((part) => {
+    p.noStroke();
+    p.fill(...part.hue);
+    p.rect(kx, ky - 5, 10, 10, 2);
+    p.fill(...theme.ink);
+    setFont(10.5 * k, false);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(part.name, kx + 14, ky);
+    kx += 14 + p.textWidth(part.name) + 18;
+  });
+
+  // The explanation column: the sizes, then the bar pointed at.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  SIZES.forEach((s, i) => {
+    p.fill(...theme.accent, i === chosen ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === chosen ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${s}B`, pillX(i) + PILL / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(over >= 0 ? `${METHODS[over].name}, ${n}B: ${fmt(totals[over])} GB` : `A ${n}B model`, W + 16, 34, SIDE - 18);
+  let say;
+  if (over >= 0) {
+    const [w, g, o] = METHODS[over].gb(n);
+    say = `${METHODS[over].about}. Weights ${fmt(w)} GB, gradients ${fmt(g)} GB, optimizer ${fmt(o)} GB.`;
+  } else {
+    const fits = (gb) => (gb <= 24 ? "fits a 24 GB GPU" : gb <= 80 ? "fits an 80 GB GPU" : `needs ${Math.ceil(gb / 80)} GPUs of 80 GB`);
+    say = `Full fine-tuning ${fits(totals[0])}; LoRA ${fits(totals[1])}; QLoRA ${fits(totals[2])}, before activations. Point at a bar.`;
+  }
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(say, W + 16, 56, SIDE - 18);
+};
+```
+
+Figure: Training memory for full fine-tuning, LoRA and QLoRA at three model sizes, without activations (simple arithmetic; the adapter's size is made up); pick a size, and point at a bar.

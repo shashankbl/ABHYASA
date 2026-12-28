@@ -1,0 +1,551 @@
+---
+title: Instruction Tuning Fundamentals
+description: Teaching a pre-trained model to answer, with formatted conversations, the right data and a loss on the answers alone
+date: 2026-12-28
+tags: [LLM]
+order: 1
+---
+
+```notes
+Section 8.1: from a model that continues text to one that answers.
+- Three questions: how a conversation becomes a token sequence, which data to train on, and how the model learns to call tools.
+- The loss is the same as in pre-training; what changes is the data and which tokens count.
+```
+
+## Chat Templates, Special Control Tokens, and Assistant-Only Loss Masking
+
+```notes
+SFT is ordinary next-token training on conversations; what changes is the data and which tokens count.
+- FLAN: tasks phrased as instructions; the model got better at kinds of instruction it had never seen. InstructGPT: SFT on human demonstrations was the first stage.
+- A **chat template** flattens messages into one sequence, with **special tokens** marking each turn. The end token is how the model learns to stop.
+- At inference the template ends with the assistant's header: the **generation prompt**. Serve with the exact template used in training.
+- Next slide, the loss mask: labels are the inputs with masked positions set to −100. Switch All tokens / Assistant only; point at the assistant's end token (trained) and its header (masked).
+```
+
+**Instruction tuning** fine-tunes a pre-trained model on instructions paired with good responses. FLAN phrased existing NLP datasets as instructions and found the tuned model better at *unseen* kinds of task;[^cite-flan] InstructGPT made **supervised fine-tuning** (SFT) on human-written demonstrations the first step of its recipe.[^cite-instructgpt] The loss is the next-token cross-entropy of [Chapter 1](/large-language-models/introduction); only the data changes.
+
+A **chat template** flattens a list of messages, each with a **role** (system, user, assistant, tool), into one sequence, with **special control tokens** marking where each turn starts and ends. A generic, ChatML-style example (the exact tokens differ from model to model):
+
+```text
+<|start|>system
+Answer briefly.<|end|>
+<|start|>user
+What is 2+3?<|end|>
+<|start|>assistant
+It is 5.<|end|>
+```
+
+Each control token is one vocabulary entry, so text typed by a user can't forge it. The model learns to emit the end token when its answer is done, and generation stops there. At inference the template ends with the assistant's header, the **generation prompt**, and the model writes the rest; served with any other template, quality drops quietly.
+
+[^cite-flan]: Wei et al., 2022 [@wei2022].
+
+[^cite-instructgpt]: Ouyang et al., 2022 [@ouyang2022].
+
+[^mask-why]: **Why mask?** The prompt is given at inference; learning to write it spends capacity, and can teach the model to speak for the user.
+
+[^mask-try]: **Try it.** Point at a token. The assistant's header is masked: the template writes it at inference.
+
+In SFT the loss is usually taken on the **assistant's tokens only**, each answer with its end token.[^mask-why] The labels are a copy of the input ids with every other position set to an *ignore index* that the loss skips (−100 in common PyTorch code, the default `ignore_index` of its cross-entropy), and the loss is averaged over the trained tokens.[^mask-try]
+
+```p5
+// A chat rendered as tokens by a generic template: each turn opens with a
+// start token and its role, and closes with an end token. Under each token,
+// its label: a (made-up) token id when it is a target, −100 when it is masked
+// out of the loss. Two modes: all tokens trained (as in pre-training), or the
+// assistant's tokens only (content and end token; its header is masked, since
+// the template writes it at inference). Point at a token for what it is.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226, TOP = 4, ROWH = 45, CH = 24;
+const turns = [
+  { role: "system", tokens: ["<|start|>", "system", "Answer", "briefly", ".", "<|end|>"] },
+  { role: "user", tokens: ["<|start|>", "user", "What", "is", "2+3", "?", "<|end|>"] },
+  { role: "assistant", tokens: ["<|start|>", "assistant", "It", "is", "5", ".", "<|end|>"] },
+  { role: "user", tokens: ["<|start|>", "user", "And", "2×3", "?", "<|end|>"] },
+  { role: "assistant", tokens: ["<|start|>", "assistant", "6", ".", "<|end|>"] },
+];
+const MODES = ["All tokens", "Assistant only"];
+const special = (t) => t.startsWith("<|");
+const header = (j) => j < 2; // the start token and the role
+const trainedIn = (mode, turn, j) => mode === 0 || (turn.role === "assistant" && !header(j));
+// A made-up token id, the same for the same text.
+const idOf = (t) => (special(t) ? 50000 + t.length : 1000 + ([...t].reduce((a, c) => (a * 31 + c.charCodeAt(0)) % 99991, 7) % 30000));
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const LABEL = 76 * k;
+let canvas, mode = 1, chips = [];
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The two modes, side by side at the top of the explanation column.
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PILL + 6);
+const buttonAt = (mx, my) => (my < 1 || my > 23 ? -1 : MODES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+
+// Every token's box, row by row; a wide row is squeezed to fit.
+const layout = () => {
+  chips = [];
+  turns.forEach((turn, i) => {
+    setFont(13 * k, false);
+    const widths = turn.tokens.map((t) => Math.max(p.textWidth(t) + 14 * k, 44 * k));
+    const room = W - LABEL - 4, gap = 6 * k, total = widths.reduce((a, b) => a + b, 0) + gap * (widths.length - 1);
+    const squeeze = Math.min(1, room / total);
+    let x = LABEL;
+    turn.tokens.forEach((t, j) => {
+      const w = widths[j] * squeeze;
+      chips.push({ turn, i, j, t, x, y: TOP + i * ROWH, w });
+      x += w + gap * squeeze;
+    });
+  });
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+  layout();
+};
+
+p.mousePressed = () => {
+  const hit = buttonAt(...mouse());
+  if (hit >= 0) mode = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = buttonAt(mx, my);
+  const over = chips.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + CH + 14);
+  p.cursor(hit >= 0 || over ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The roles, one row per turn.
+  turns.forEach((turn, i) => {
+    p.noStroke();
+    setFont(12 * k, true);
+    p.fill(...(turn.role === "assistant" ? theme.accent : theme.soft));
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(turn.role, 2, TOP + i * ROWH + CH / 2);
+  });
+  let trained = 0;
+  chips.forEach((c) => {
+    const on = trainedIn(mode, c.turn, c.j), isOver = c === over;
+    if (on) trained++;
+    p.stroke(...(isOver ? theme.ink : on ? theme.accent : theme.soft), on || isOver ? 255 : 120);
+    p.strokeWeight(isOver ? 1.6 : 1);
+    if (special(c.t)) p.drawingContext.setLineDash([3, 2]);
+    if (on) p.fill(...theme.accent.map((v, n) => theme.paper[n] + (v - theme.paper[n]) * 0.3));
+    else p.noFill();
+    p.rect(c.x, c.y, c.w, CH, 3);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.textAlign(p.CENTER, p.CENTER);
+    setFont(13 * k, special(c.t));
+    p.fill(...(on ? theme.ink : theme.soft));
+    p.text(c.t, c.x + c.w / 2, c.y + CH / 2);
+    // Its label: the token id when trained, −100 when masked.
+    setFont(9.5 * Math.max(k, 0.85), false);
+    p.fill(...(on ? theme.accent : theme.soft), on ? 255 : 150);
+    p.text(on ? String(idOf(c.t)) : "−100", c.x + c.w / 2, c.y + CH + 9);
+  });
+
+  // The explanation column: the two modes, then what is pointed at.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  MODES.forEach((name, i) => {
+    p.fill(...theme.accent, i === mode ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === mode ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, pillX(i) + PILL / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${trained} of ${chips.length} tokens trained`, W + 16, 34, SIDE - 18);
+  let say;
+  if (over) {
+    const on = trainedIn(mode, over.turn, over.j), role = over.turn.role;
+    const what =
+      over.t === "<|start|>" ? "opens a turn"
+      : over.t === "<|end|>" ? "closes a turn"
+      : header(over.j) ? "names the turn's role"
+      : `is content of the ${role}'s turn`;
+    const why =
+      mode === 0 ? "In this mode every token is a target, as in pre-training."
+      : on && over.t === "<|end|>" ? "Trained: it teaches the model to stop when its answer is done."
+      : on ? "Trained: the model learns to write this."
+      : role === "assistant" ? "Masked: the template writes the header at inference (the generation prompt)."
+      : "Masked (label −100): it is given at inference, never written by the model.";
+    say = `“${over.t}” ${what}. ${why}`;
+  } else
+    say =
+      mode === 0
+        ? "Every token is a target: the model also learns to write the system prompt and the user's questions."
+        : "Only the answers and their end tokens are targets; the rest are labelled −100 and skipped. Point at a token.";
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(say, W + 16, 56, SIDE - 18);
+};
+```
+
+Figure: A two-turn chat rendered as tokens by a generic template, with each token's label underneath (made-up ids; −100 is masked); switch between training on all tokens and on the assistant's alone, and point at a token.
+
+## SFT Data Quality, Diversity, and Preventing Catastrophic Forgetting
+
+```notes
+What goes into the SFT set matters more than how much.
+- LIMA: about 1,000 chosen examples gave a strong assistant. The **superficial alignment hypothesis**: knowledge comes from pre-training; SFT teaches format and style.
+- Correct, diverse (FLAN, Self-Instruct), clean (Chapter 5). A wrong answer is learned as confidently as a right one.
+- Then the risk: **catastrophic forgetting** (McCloskey and Cohen, 1989). Remedies: replay, small learning rate and few epochs, EWC, freezing weights (next section).
+- On the figure: with 0% replay the new task climbs and the general skill falls; 10% saves most of it for a small cost. Point along the curves.
+```
+
+Quality beats quantity. LIMA tuned a 65-billion-parameter model on about a thousand carefully chosen examples, and people often preferred its answers to those of models tuned on far more.[^cite-lima] Its authors proposed the **superficial alignment hypothesis**: knowledge comes from pre-training, and SFT mostly teaches the format and style of answers. So the data should be *correct* (a wrong answer is learned as confidently as a right one), *diverse* in task, phrasing and length (FLAN's gains grew with the number of task clusters;[^cite-flan2] Self-Instruct has the model write new instructions from a few seeds, filtered for duplicates and poor ones[^cite-selfinstruct]), and *clean*: deduplicated and decontaminated, as in Chapter 5.
+
+Training on new data also moves weights that old skills relied on. A network trained on one task after another can lose the first abruptly: **catastrophic forgetting**.[^cite-mccloskey] Narrow SFT data can blunt a model's general knowledge, other languages or coding. Remedies: **replay** (mix general or pre-training-like data into the SFT set), a small learning rate and few epochs, regularization toward the old weights such as elastic weight consolidation (EWC),[^cite-ewc] and freezing most weights, as PEFT does (next section).
+
+[^cite-lima]: Zhou et al., 2023 [@zhou2023].
+
+[^cite-flan2]: Wei et al., 2022 [@wei2022].
+
+[^cite-selfinstruct]: Wang et al., 2023 [@wang2023].
+
+[^cite-mccloskey]: McCloskey and Cohen, 1989 [@mccloskey1989].
+
+[^cite-ewc]: Kirkpatrick et al., 2017 [@kirkpatrick2017]. EWC adds $\sum_i \tfrac{\lambda}{2} F_i (\theta_i - \theta_i^*)^2$: $F_i$ (Fisher information) weighs how much weight $i$ mattered before.
+
+[^forget-try]: **Try it.** Choose the share of general data replayed; point along the curves to read both scores.
+
+How much replay is a matter of mixture: a little keeps most of the old skill, at a small cost on the new one.[^forget-try]
+
+```p5
+// Forgetting against replay (all numbers made up): two scores over the steps
+// of an SFT run, the new task's (accent) and a general skill's (green), for
+// a chosen share of general data replayed in the mixture. Without replay the
+// new task climbs fastest and the general skill falls far; a little replay
+// keeps most of it. Point along the curves to read both scores.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226;
+const SHARES = [0, 0.1, 0.3, 0.5];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const X0 = 44 * k, X1 = W - 70 * k, Y0 = 10, Y1 = H - 26, STEPS = 1000;
+// The made-up model: the new task rises toward its ceiling, a little lower
+// with more replay; the general skill falls from 70 by an amount that shrinks
+// quickly with replay.
+const newTask = (t, r) => 25 + (60 - 15 * r) * (1 - Math.exp(-t / 220));
+const general = (t, r) => 70 - 28 * Math.exp(-r / 0.08) * (1 - Math.exp(-t / 300)) - 1.5 * (1 - Math.exp(-t / 300));
+const sx = (t) => X0 + ((X1 - X0) * t) / STEPS, sy = (v) => Y1 - ((Y1 - Y0) * v) / 100;
+let canvas, chosen = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The four shares, in a row at the top of the explanation column.
+const PILL = (SIDE - 18 - 18) / 4, pillX = (i) => W + 16 + i * (PILL + 6);
+const buttonAt = (mx, my) => (my < 1 || my > 23 ? -1 : SHARES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const hit = buttonAt(...mouse());
+  if (hit >= 0) chosen = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = buttonAt(mx, my), r = SHARES[chosen];
+  const at = mx >= X0 && mx <= X1 && my >= Y0 && my <= Y1 ? Math.round(((mx - X0) / (X1 - X0)) * STEPS) : -1;
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes and grid.
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  [0, 25, 50, 75, 100].forEach((v) => p.line(X0, sy(v), X1, sy(v)));
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 25, 50, 75, 100].forEach((v) => p.text(v, X0 - 6, sy(v)));
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("SFT steps →", (X0 + X1) / 2, Y1 + 8);
+  p.push();
+  p.translate(10, (Y0 + Y1) / 2);
+  p.rotate(-p.HALF_PI);
+  p.text("score", 0, -6);
+  p.pop();
+
+  // The other shares, faint; the chosen one, bold.
+  const curve = (f, share, hue, weight, alpha) => {
+    p.noFill();
+    p.stroke(...hue, alpha);
+    p.strokeWeight(weight);
+    p.beginShape();
+    for (let t = 0; t <= STEPS; t += 20) p.vertex(sx(t), sy(f(t, share)));
+    p.endShape();
+  };
+  SHARES.forEach((s, i) => {
+    if (i === chosen) return;
+    curve(newTask, s, theme.accent, 1, 45);
+    curve(general, s, GREEN, 1, 45);
+  });
+  curve(newTask, r, theme.accent, 2.5, 255);
+  curve(general, r, GREEN, 2.5, 255);
+  // Where each curve ends, its name.
+  p.noStroke();
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.fill(...theme.accent);
+  p.text("new task", X1 + 6, sy(newTask(STEPS, r)));
+  p.fill(...GREEN);
+  p.text("general skill", X1 + 6, sy(general(STEPS, r)));
+
+  // The step pointed at.
+  if (at >= 0) {
+    p.stroke(...theme.ink, 120);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(sx(at), Y0, sx(at), Y1);
+    p.drawingContext.setLineDash([]);
+    [[newTask, theme.accent], [general, GREEN]].forEach(([f, hue]) => {
+      p.noStroke();
+      p.fill(...hue);
+      p.circle(sx(at), sy(f(at, r)), 7);
+      setFont(10.5 * Math.max(k, 0.85), true);
+      p.textAlign(p.LEFT, p.BOTTOM);
+      p.text(f(at, r).toFixed(0), sx(at) + 6, sy(f(at, r)) - 3);
+    });
+  }
+
+  // The explanation column: the shares, then the outcome.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  SHARES.forEach((s, i) => {
+    p.fill(...theme.accent, i === chosen ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === chosen ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${Math.round(s * 100)}%`, pillX(i) + PILL / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${Math.round(r * 100)}% general data replayed`, W + 16, 34, SIDE - 18);
+  const t = at >= 0 ? at : STEPS, n = newTask(t, r).toFixed(0), g = general(t, r).toFixed(0);
+  const lessons = [
+    `Pure task data: the new task reaches ${n}, but the general skill falls from 70 to ${g}. The model has forgotten.`,
+    `A tenth of the mixture replayed: the general skill stays at ${g}, and the new task still reaches ${n}.`,
+    `More replay keeps the general skill near 70 (${g}), and costs a little on the new task (${n}).`,
+    `Half the data is replay: little more to save (${g}), and fewer steps go to the new task (${n}).`,
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(at >= 0 ? `At step ${at}: new task ${n}, general skill ${g}.` : lessons[chosen], W + 16, 56, SIDE - 18);
+};
+```
+
+Figure: Catastrophic forgetting during an SFT run, against the share of general data replayed in the mixture (made-up scores); choose a share, and point along the curves.
+
+## Tool-Calling and Structured Output Formatting
+
+```notes
+A tool call is text the model writes in an agreed format; the runtime does the rest.
+- Tools are described in the prompt: name, purpose, argument schema. The model writes a call (JSON) and stops; the runtime runs it and appends the result as a tool message.
+- Trained by SFT: calls are trained, tool results masked like user turns. Toolformer labelled its own data, keeping calls that helped predict the next tokens.
+- Constrained decoding: mask every token that would break the grammar; guarantees form, not content.
+- Figure: step with Next through Tools, Ask, Call, Run, Answer; note the trained/masked tags.
+```
+
+A model can't fetch the weather, but it can write a request for it. In **tool calling** the prompt describes the tools, each with a name, a purpose and a schema of its arguments. When one would help, the model writes a **call**, typically a JSON object between its own control tokens, and stops. The runtime parses it, runs the tool and appends the result as a *tool* message, and the model continues with the result in context. The model only writes text; the runtime decides what actually runs.
+
+The format is learned by SFT on conversations with calls in them: calls are the assistant's tokens and are trained, tool results are given and masked like user turns. Toolformer showed a model can label such data itself, keeping the API calls whose results made the following tokens easier to predict.[^cite-toolformer]
+
+**Structured output** (valid JSON, or JSON that fits a schema) can be guaranteed at decoding time. **Constrained decoding** tracks the output's place in a grammar built from the schema (a finite-state machine or a context-free grammar) and, at each step, sets the logit of every token that would break it to $-\infty$, as the causal mask does for the future. It guarantees the form, not the content: a well-formed call can still carry a wrong argument.
+
+[^cite-toolformer]: Schick et al., 2023 [@schick2023].
+
+```p5
+// A tool call round trip as a transcript that grows: the system prompt
+// describes a tool, the user asks, the model writes a call (JSON) and stops,
+// the runtime runs the tool and appends its result as a tool message, and the
+// model answers from it. The runtime is a box on the right, lit when it
+// works. Each message is tagged trained or masked, as in SFT. Steps: Back,
+// Next, Reset, or click a step. The weather is made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236, TOP = 4, BOX = 37, GAP = 9;
+const STEPS = ["Tools", "Ask", "Call", "Run", "Answer"];
+const messages = [
+  { role: "system", text: "Tools: get_weather(city: string) returns today's forecast.", trained: false },
+  { role: "user", text: "Do I need an umbrella in Pune today?", trained: false },
+  { role: "assistant", text: '{"name": "get_weather", "arguments": {"city": "Pune"}}', trained: true, code: true },
+  { role: "tool", text: '{"rain_chance": 0.8, "high_c": 24}', trained: false, code: true },
+  { role: "assistant", text: "Yes: there is an 80% chance of rain in Pune today.", trained: true },
+];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const ROLE = 70 * k, MW = W * 0.72, RX = MW + 26 * k, RW = W - RX - 2;
+const boxY = (i) => TOP + i * (BOX + GAP);
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Reset at the top of the explanation column; the steps under
+// them, in two columns, are step buttons too.
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2, STEPY = 32;
+const stepHit = (mx, my) => {
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < STEPY - 2 || my > STEPY + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * perCol + Math.floor((my - STEPY + 2) / 15);
+  return i < STEPS.length ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepHit(mx, my), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+const arrow = (x1, y1, x2, y2) => {
+  p.line(x1, y1, x2, y2);
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x2, y2, x2 - 7 * Math.cos(a - 0.45), y2 - 7 * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - 7 * Math.cos(a + 0.45), y2 - 7 * Math.sin(a + 0.45));
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The transcript so far: one box per message, the newest in the accent.
+  messages.forEach((m, i) => {
+    const y = boxY(i), shown = i <= step, now = i === step;
+    p.stroke(...(now ? theme.accent : theme.soft), shown ? 255 : 70);
+    p.strokeWeight(now ? 1.8 : 1);
+    if (!shown) p.drawingContext.setLineDash([3, 3]);
+    if (shown && m.role === "assistant") p.fill(...theme.accent.map((v, n) => theme.paper[n] + (v - theme.paper[n]) * 0.12));
+    else p.noFill();
+    p.rect(ROLE, y, MW - ROLE, BOX, 4);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.textAlign(p.LEFT, p.CENTER);
+    setFont(11 * k, true);
+    p.fill(...(shown ? (m.role === "assistant" ? theme.accent : theme.ink) : theme.soft), shown ? 255 : 110);
+    p.text(m.role, 2, y + BOX / 2);
+    if (!shown) return;
+    if (m.code) {
+      p.textFont("JetBrains Mono");
+      p.textStyle(p.NORMAL);
+      p.textSize(10 * k);
+    } else setFont(11.5 * k, false);
+    p.fill(...theme.ink);
+    p.text(m.text, ROLE + 8, y + BOX / 2);
+    // Trained or masked, as in SFT.
+    setFont(9 * Math.max(k, 0.85), m.trained);
+    p.fill(...(m.trained ? theme.accent : theme.soft));
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(m.trained ? "trained" : "masked", MW - 6, y + BOX / 2);
+  });
+
+  // The runtime, beside the call and the result; lit while it works.
+  const ry = boxY(2), rh = boxY(3) + BOX - ry, busy = step === 3;
+  p.stroke(...(busy ? theme.accent : theme.soft), step >= 2 ? 255 : 90);
+  p.strokeWeight(busy ? 1.8 : 1);
+  p.fill(...(busy ? theme.accent.map((v, n) => theme.paper[n] + (v - theme.paper[n]) * 0.15) : theme.paper));
+  p.rect(RX, ry, RW, rh, 6);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  setFont(11 * k, true);
+  p.fill(...(step >= 2 ? theme.ink : theme.soft));
+  p.text("runtime", RX + RW / 2, ry + rh / 2 - 9);
+  setFont(9.5 * k, false);
+  p.fill(...(busy ? theme.accent : theme.soft));
+  p.text(busy ? "runs get_weather" : step >= 4 ? "done" : step === 2 ? "parses the call" : "waits", RX + RW / 2, ry + rh / 2 + 9);
+  // The call goes out, the result comes back.
+  p.strokeWeight(1.4);
+  if (step >= 2) {
+    p.stroke(...(step === 2 ? theme.accent : theme.soft));
+    arrow(MW + 3, boxY(2) + BOX / 2, RX - 3, boxY(2) + BOX / 2);
+  }
+  if (step >= 3) {
+    p.stroke(...(step === 3 ? theme.accent : theme.soft));
+    arrow(RX - 3, boxY(3) + BOX / 2, MW + 3, boxY(3) + BOX / 2);
+  }
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, STEPY + (i % perCol) * 15);
+  });
+  const ly = STEPY + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    "The system prompt describes each tool: its name, what it does, and the schema of its arguments.",
+    "The user asks something the model can't know from its weights: today's weather.",
+    "The model writes a call, a JSON object in the agreed format, and stops. It runs nothing itself.",
+    "The runtime parses the call, runs the tool, and appends the result as a tool message.",
+    "With the result in context, the model answers. Its own turns are trained; the tool's result is masked.",
+  ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A tool call round trip (a made-up forecast): the model writes a call and stops, the runtime runs the tool and inserts its result, and the model answers; press Next to step through, or click a step.
