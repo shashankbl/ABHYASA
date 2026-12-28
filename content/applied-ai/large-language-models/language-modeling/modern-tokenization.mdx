@@ -1,0 +1,1170 @@
+---
+title: Modern Tokenization Algorithms
+description: How a vocabulary is learned, the rules around it, how large to make it, and how images and sound become tokens
+date: 2026-12-28
+tags: [LLM]
+order: 2
+---
+
+```notes
+Section 2.2: the tokenizer, the part of an LLM that is trained separately and then frozen.
+- Four questions: how the vocabulary is learned, what rules real tokenizers add, how big it should be, and how other media become tokens.
+```
+
+## Byte-Pair Encoding (BPE), WordPiece, and Unigram LM
+
+```notes
+Three ways to learn a subword vocabulary; chapter 1 did BPE by hand.
+- BPE and WordPiece grow from characters by merging; Unigram starts big and prunes.
+- The difference that matters: BPE merges the most **frequent** pair; WordPiece the pair that most raises the **likelihood**, count over the product of the parts' counts.
+- Unigram is a real probability model, so it can pick the most likely split, or sample splits (subword regularization).
+- On the figure: switch between BPE and WordPiece; WordPiece merges i + d first, because i and d never occur apart.
+```
+
+[Chapter 1](/large-language-models/introduction#section-language-representation) merged pairs by hand. Three algorithms are in use, and they differ in what they add to the vocabulary, or take away:[^read-subword]
+
+[^read-subword]: Further reading: BPE for subwords [@sennrich2016], WordPiece in Google's translation system [@wu2016], and the Unigram language model [@kudo2018unigram].
+
+| | BPE | WordPiece | Unigram LM |
+| --- | --- | --- | --- |
+| Builds the vocabulary | Up, from characters, by merging | Up, by merging | Down, from a large set, by pruning |
+| Chooses | The most frequent adjacent pair | The pair that most raises the data's likelihood, $\frac{c(ab)}{c(a)\, c(b)}$ | The pieces whose removal costs the least likelihood |
+| Tokenizes new text | Replays the merges, in order | Longest match from the left | The most probable split (Viterbi) |
+| Used in | GPT-2 and most LLMs | BERT[^t-bert] | SentencePiece's default[^t-sp] |
+
+Table: Three algorithms that learn a subword vocabulary; $c(\cdot)$ counts occurrences in the training corpus.
+
+[^t-bert]: Devlin et al., 2019 [@devlin2019], with a vocabulary of 30,000.
+
+[^t-sp]: Kudo and Richardson, 2018 [@kudo2018].
+
+**Unigram LM** gives every piece a probability and a word the product of its pieces' probabilities. Starting from many candidates, it fits the probabilities (by EM), drops the pieces whose loss lowers the corpus likelihood least, and repeats until the vocabulary has the size wanted. Being a probability model, it can also *sample* a different split of the same word in each training pass, **subword regularization**, which makes a model robust to how its text is cut.
+
+```p5
+// BPE and WordPiece learning merges on a toy corpus (low ×5, lower ×2,
+// newest ×6, widest ×3). Each step merges one adjacent pair everywhere it
+// occurs. BPE picks the most frequent pair; WordPiece the pair with the best
+// score, count(ab) ÷ (count(a) × count(b)), which favours pairs whose parts
+// seldom appear apart. The bars rank the candidate pairs before each merge.
+// Choose a method; Back, Next, Play, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const H = 236;
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, since = 0, changedAt = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; the steps
+// listed under them are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  changedAt = p.millis();
+};
+// A click: a listed step, Back, Next or Play/Pause. True when it was one of them.
+const pressControls = (mx, my, top) => {
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, top);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      playing = false;
+      goTo(step + c.go);
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  } else return false;
+  return true;
+};
+const playOn = (ms) => {
+  if (!playing || p.millis() - since < ms) return;
+  if (step === STEPS.length - 1) playing = false;
+  else goTo(step + 1);
+  since = p.millis();
+};
+const drawControls = (hit) => {
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+};
+// The column of the explanation: the steps, the current one highlighted (done
+// ones in ink, the rest faint), then what the current step does.
+const drawSteps = (top, lesson) => {
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const perCol = STEPS.length > 4 ? Math.ceil(STEPS.length / 2) : STEPS.length;
+  const colW = (SIDE - 18) / (STEPS.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, top + (i % perCol) * 15);
+  });
+  const ly = top + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, ly, SIDE - 18);
+};
+const CORPUS = [["low", 5], ["lower", 2], ["newest", 6], ["widest", 3]];
+const MERGES = 6;
+const METHODS = ["BPE", "WordPiece"];
+// Run a method: the corpus after each merge, and the ranked pairs before it.
+const learn = (method) => {
+  let words = CORPUS.map(([word, n]) => [word.split(""), n]);
+  const states = [words], ranks = [];
+  for (let m = 0; m < MERGES; m++) {
+    const pairs = new Map(), singles = new Map();
+    words.forEach(([syms, n]) => {
+      syms.forEach((s, i) => {
+        singles.set(s, (singles.get(s) ?? 0) + n);
+        if (i + 1 < syms.length) {
+          const key = `${s} ${syms[i + 1]}`;
+          pairs.set(key, (pairs.get(key) ?? 0) + n);
+        }
+      });
+    });
+    const ranked = [...pairs].map(([key, count]) => {
+      const [a, b] = key.split(" ");
+      const score = method === 0 ? count : count / (singles.get(a) * singles.get(b));
+      return { a, b, count, ca: singles.get(a), cb: singles.get(b), score };
+    });
+    // Best first; ties keep the order in which the pairs first appear.
+    ranked.sort((x, y) => y.score - x.score);
+    ranks.push(ranked);
+    const { a, b } = ranked[0];
+    words = words.map(([syms, n]) => {
+      const out = [];
+      for (let i = 0; i < syms.length; i++) {
+        if (syms[i] === a && syms[i + 1] === b) {
+          out.push(a + b);
+          i++;
+        } else out.push(syms[i]);
+      }
+      return [out, n];
+    });
+    states.push(words);
+  }
+  return { states, ranks };
+};
+const runs = METHODS.map((_, m) => learn(m));
+let method = 0;
+let STEPS = ["Characters", ...runs[0].ranks.map((r) => `${r[0].a} + ${r[0].b}`)];
+const ROWS = [58, 88, 118, 148]; // the corpus
+const BX = W * 0.5, BTOP = 52, BROW = 21; // the ranked pairs
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PILL + 6), PILL_Y = 28;
+const methodAt = (mx, my) => (my < PILL_Y || my > PILL_Y + 22 ? -1 : METHODS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const m = methodAt(mx, my);
+  if (m >= 0 && m !== method) {
+    method = m;
+    STEPS = ["Characters", ...runs[m].ranks.map((r) => `${r[0].a} + ${r[0].b}`)];
+    goTo(step);
+    return;
+  }
+  pressControls(mx, my, 58);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), overMethod = methodAt(mx, my);
+  p.cursor(usable(hit) || overMethod >= 0 || stepHit(mx, my, STEPS.length, W, 58) >= 0 ? p.HAND : p.ARROW);
+  playOn(1800);
+  const { states, ranks } = runs[method];
+  const fresh = ease((p.millis() - changedAt) / 600);
+  const merged = step > 0 ? ranks[step - 1][0].a + ranks[step - 1][0].b : "";
+  p.background(...theme.paper);
+  drawControls(hit);
+
+  // The method: two pills under the buttons.
+  p.textAlign(p.CENTER, p.CENTER);
+  METHODS.forEach((name, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === method ? 255 : i === overMethod ? 70 : 28);
+    p.rect(pillX(i), PILL_Y, PILL, 22, 4);
+    p.fill(...(i === method ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.text(name, pillX(i) + PILL / 2, PILL_Y + 11);
+  });
+
+  // The corpus: each word as its current symbols, with how often it occurs.
+  setFont(11.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("Corpus (word × count)", 0, 34);
+  states[step].forEach(([syms, n], r) => {
+    const y = ROWS[r];
+    setFont(11.5 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`×${n}`, 24 * k, y);
+    let x = 32 * k;
+    syms.forEach((s) => {
+      setFont(13 * k, true);
+      const w = p.textWidth(s) + 12 * k, now = s === merged;
+      p.stroke(...(now ? theme.accent : theme.soft));
+      p.strokeWeight(1);
+      p.fill(...(now ? theme.accent : theme.paper), now ? 70 + 185 * fresh : 255);
+      p.rect(x, y - 11, w, 22, 4);
+      p.noStroke();
+      p.fill(...(now && fresh > 0.5 ? theme.paper : theme.ink));
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(s, x + w / 2, y);
+      x += w + 3;
+    });
+  });
+
+  // The vocabulary: the characters, then the merges so far.
+  const chars = [...new Set(CORPUS.flatMap(([word]) => word.split("")))].sort();
+  const learned = ranks.slice(0, step).map((r) => r[0].a + r[0].b);
+  setFont(11.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Vocabulary", 0, 172);
+  setFont(12.5 * k, false);
+  p.fill(...theme.ink);
+  p.text(chars.join("  "), 0, 190, BX - 16);
+  setFont(12.5 * k, true);
+  p.fill(...theme.accent);
+  p.text(learned.length ? `+  ${learned.join("  ")}` : "+ the merges, as they are learned", 0, 208, BX - 16);
+
+  // The pairs before this step's merge, best first.
+  const shown = step > 0 ? ranks[step - 1] : ranks[0];
+  const top = shown.slice(0, 7), best = top[0].score;
+  setFont(11.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(method === 0 ? "Pairs by count" : "Pairs by score: count ÷ (count of each part)", BX, 34);
+  top.forEach((pair, i) => {
+    const y = BTOP + i * BROW, chosen = step > 0 && i === 0;
+    setFont(12.5 * k, chosen);
+    p.fill(...(chosen ? theme.accent : theme.ink));
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${pair.a} ${pair.b}`, BX + 46 * k, y + 8);
+    const w = ((W - BX - 150 * k) * pair.score) / best;
+    p.noStroke();
+    p.fill(...theme.accent, chosen ? 255 : 70);
+    p.rect(BX + 52 * k, y + 1, w, 14, 2);
+    setFont(11 * k, chosen);
+    p.fill(...(chosen ? theme.accent : theme.soft));
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(method === 0 ? `${pair.count}` : `${pair.score.toFixed(3)} = ${pair.count} ÷ (${pair.ca}·${pair.cb})`, BX + 58 * k + w, y + 8);
+  });
+
+  const pick = step > 0 ? ranks[step - 1][0] : undefined;
+  const tie = step > 0 && Math.abs(ranks[step - 1][1].score - pick.score) < 1e-9;
+  const lesson =
+    step === 0
+      ? method === 0
+        ? "Every word starts as its characters. BPE counts each adjacent pair, weighted by how often its word occurs."
+        : "Every word starts as its characters. WordPiece scores each pair by its count, divided by how common its two parts are."
+      : method === 0
+        ? `“${pick.a}” + “${pick.b}” is the most frequent pair (${pick.count}), so it becomes the token “${pick.a + pick.b}” everywhere.${tie ? " A tie goes to the pair seen first." : ""}`
+        : tie
+          ? `Several pairs tie at ${pick.score.toFixed(3)}; the first seen, “${pick.a}” + “${pick.b}”, is merged into “${pick.a + pick.b}”.`
+          : `“${pick.a}” + “${pick.b}” scores best: ${pick.count} ÷ (${pick.ca}·${pick.cb}). Its parts seldom occur apart, so merging them loses little.${step === 1 ? " BPE would pick a frequent pair here." : ""}`;
+  drawSteps(58, lesson);
+};
+```
+
+Figure: BPE and WordPiece learning six merges on a toy corpus: the bars rank the pairs before each merge, by count or by WordPiece's score; choose a method, then step through.
+
+BPE finds the suffix *est* in two merges. WordPiece starts with *id*, a pair seen only 3 times, because *i* and *d* never appear apart.[^fig4-try]
+
+[^fig4-try]: **Try it:** step through the merges, then switch to WordPiece. The corpus is the example of Sennrich et al., 2016 [@sennrich2016].
+
+## Byte-Level Fallback, Regex Pre-Tokenization, and Digit Splitting
+
+```notes
+Three rules real tokenizers add around the algorithm.
+- **Never unknown**: byte-level BPE (GPT-2) starts from the 256 bytes; byte fallback (SentencePiece, LLaMA) spells unknown characters as bytes.
+- **Pre-tokenization**: a regex cuts the text first, so merges never cross word, number and punctuation boundaries; "dog." and "dog!" share " dog".
+- **Digits**: BPE makes arbitrary number chunks; splitting into single digits (LLaMA) or groups of up to three keeps numbers consistent.
+- On the figure: choose Prices, Code, Accents; watch the leading spaces, digits in green, bytes in amber.
+```
+
+A tokenizer must never meet a character it can't write. There are two remedies:
+
+- **Byte-level BPE**, as in GPT-2, runs BPE on UTF-8 bytes rather than characters. The 256 byte values are the base vocabulary, so every string is covered. GPT-2 has those 256, 50,000 merges and an end-of-text token: 50,257.[^cite-gpt2]
+- **Byte fallback**, as in SentencePiece for LLaMA, works on characters, and spells a character outside the vocabulary as its UTF-8 bytes: *é* as `<0xC3><0xA9>`.[^cite-llama]
+
+[^cite-gpt2]: Radford et al., 2019 [@radford2019].
+
+[^cite-llama]: Touvron et al., 2023 [@touvron2023], who also split numbers into digits.
+
+Before the merges, a **pre-tokenizer** cuts the text with a regular expression, and no merge crosses a cut. GPT-2's keeps letters, numbers and punctuation apart, splits off contractions such as *'ll*, and keeps the space before a word with the word, so *dog.*, *dog!* and *dog?* share the token ` dog` instead of three of their own.
+
+**Numbers** need care. Left to BPE, digits group by frequency: *1999* may be one token and *1998* two, so the model sees no regular structure to do arithmetic on. LLaMA splits every number into single digits; other tokenizers cut numbers into groups of at most three digits.
+
+```p5
+// A toy pre-tokenizer, three rules in a row: GPT-2's regular expression cuts
+// the text into pieces (a leading space stays with the word after it); numbers
+// are split into single digits, as in LLaMA; and any character outside the
+// toy vocabulary (ASCII only, here) falls back to its UTF-8 bytes. BPE would
+// then work inside each piece, never across. Choose a text; Back, Next, Play,
+// or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const H = 226;
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, since = 0, changedAt = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; the steps
+// listed under them are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  changedAt = p.millis();
+};
+// A click: a listed step, Back, Next or Play/Pause. True when it was one of them.
+const pressControls = (mx, my, top) => {
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, top);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      playing = false;
+      goTo(step + c.go);
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  } else return false;
+  return true;
+};
+const playOn = (ms) => {
+  if (!playing || p.millis() - since < ms) return;
+  if (step === STEPS.length - 1) playing = false;
+  else goTo(step + 1);
+  since = p.millis();
+};
+const drawControls = (hit) => {
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+};
+// The column of the explanation: the steps, the current one highlighted (done
+// ones in ink, the rest faint), then what the current step does.
+const drawSteps = (top, lesson) => {
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const perCol = STEPS.length > 4 ? Math.ceil(STEPS.length / 2) : STEPS.length;
+  const colW = (SIDE - 18) / (STEPS.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, top + (i % perCol) * 15);
+  });
+  const ly = top + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, ly, SIDE - 18);
+};
+const TEXTS = [
+  { label: "Prices", text: "We'll pay $1999!" },
+  { label: "Code", text: "    return x+10" },
+  { label: "Accents", text: "Un café 🙂" },
+];
+const STEPS = ["Raw text", "Regex split", "Split digits", "Byte fallback"];
+// GPT-2's pattern: contractions, letters, numbers, other symbols, each with
+// at most one leading space; runs of spaces on their own.
+const GPT2 = /'(?:s|t|re|ve|m|ll|d)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+/gu;
+const hex = (b) => b.toString(16).toUpperCase().padStart(2, "0");
+// The pieces after each rule; a piece is { text, kind }.
+const pipeline = (text) => {
+  const regex = (text.match(GPT2) ?? []).map((t) => ({ text: t, kind: "piece" }));
+  const digits = regex.flatMap((piece) => {
+    const m = piece.text.match(/^( ?)(\p{N}+)$/u);
+    if (!m) return [piece];
+    return [...(m[1] ? [{ text: m[1], kind: "piece" }] : []), ...m[2].split("").map((d) => ({ text: d, kind: "digit" }))];
+  });
+  const bytes = digits.flatMap((piece) => {
+    if (/^[\x20-\x7e]*$/.test(piece.text)) return [piece];
+    const out = [];
+    let run = "";
+    for (const ch of piece.text) {
+      if (/[\x20-\x7e]/.test(ch)) run += ch;
+      else {
+        if (run) out.push({ text: run, kind: "piece" });
+        run = "";
+        new TextEncoder().encode(ch).forEach((b) => out.push({ text: hex(b), kind: "byte" }));
+      }
+    }
+    if (run) out.push({ text: run, kind: "piece" });
+    return out;
+  });
+  return [regex, digits, bytes];
+};
+let chosen = 0;
+const results = TEXTS.map(({ text }) => pipeline(text));
+const ROWS = [78, 130, 182]; // the three rules' rows
+const X0 = 78 * k;
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6), PILL_Y = 28;
+const textAt = (mx, my) => (my < PILL_Y || my > PILL_Y + 22 ? -1 : TEXTS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const t = textAt(mx, my);
+  if (t >= 0) {
+    chosen = t;
+    goTo(step);
+    return;
+  }
+  pressControls(mx, my, 58);
+};
+
+// One row of pieces: spaces drawn as a faint dot, digits green, bytes amber.
+const row = (pieces, y, alpha) => {
+  let x = X0;
+  pieces.forEach(({ text, kind }) => {
+    setFont(13 * k, true);
+    const label = kind === "byte" ? `<${text}>` : text.replace(/ /g, "·");
+    if (kind === "byte") setFont(11 * k, true);
+    const w = p.textWidth(label) + 12 * k, hue = kind === "digit" ? green() : kind === "byte" ? amber() : theme.accent;
+    p.stroke(...hue, alpha);
+    p.strokeWeight(1.2);
+    p.fill(...hue, (alpha * 40) / 255);
+    p.rect(x, y - 12, w, 24, 4);
+    p.noStroke();
+    p.textAlign(p.LEFT, p.CENTER);
+    // The dots for spaces in soft, the rest in ink.
+    let cx = x + 6 * k;
+    for (const ch of label) {
+      p.fill(...(ch === "·" ? theme.soft : kind === "piece" ? theme.ink : hue), alpha);
+      p.text(ch, cx, y);
+      cx += p.textWidth(ch);
+    }
+    x += w + 5 * k;
+  });
+  setFont(11 * k, false);
+  p.fill(...theme.soft, alpha);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`${pieces.length} pieces`, x + 4, y);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), overText = textAt(mx, my);
+  p.cursor(usable(hit) || overText >= 0 || stepHit(mx, my, STEPS.length, W, 58) >= 0 ? p.HAND : p.ARROW);
+  playOn(1800);
+  const fresh = ease((p.millis() - changedAt) / 500);
+  p.background(...theme.paper);
+  drawControls(hit);
+
+  p.textAlign(p.CENTER, p.CENTER);
+  TEXTS.forEach(({ label }, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === chosen ? 255 : i === overText ? 70 : 28);
+    p.rect(pillX(i), PILL_Y, PILL, 22, 4);
+    p.fill(...(i === chosen ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.text(label, pillX(i) + PILL / 2, PILL_Y + 11);
+  });
+
+  // The raw text, with its spaces shown.
+  const { text } = TEXTS[chosen];
+  setFont(11.5 * k, true);
+  p.fill(...(step === 0 ? theme.accent : theme.soft));
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("Text", 0, 24);
+  // Character by character, each space as a faint dot.
+  setFont(16 * k, true);
+  let tx = X0;
+  for (const ch of text) {
+    p.fill(...(ch === " " ? theme.soft : theme.ink));
+    p.text(ch === " " ? "·" : ch, tx, 24);
+    tx += p.textWidth(ch === " " ? "·" : ch) + (ch === " " ? 2 : 0);
+  }
+  setFont(11 * k, false);
+  p.fill(...theme.soft);
+  p.text(`${[...text].length} characters, ${new TextEncoder().encode(text).length} bytes`, tx + 14, 25);
+
+  ["Regex", "Digits", "Bytes"].forEach((name, r) => {
+    if (step < r + 1) return;
+    const alpha = 255 * (step === r + 1 ? fresh : 1);
+    setFont(11.5 * k, true);
+    p.fill(...(step === r + 1 ? theme.accent : theme.soft));
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, 0, ROWS[r]);
+    row(results[chosen][r], ROWS[r], alpha);
+  });
+
+  const [regex, digits, bytes] = results[chosen];
+  const lessons = [
+    `The text as typed: ${[...text].length} characters. Spaces are shown as dots, so you can follow them.`,
+    `The regular expression cuts it into ${regex.length} pieces: words, numbers and symbols apart, each word with the space before it. Merges never cross a cut.`,
+    digits.length > regex.length
+      ? `Numbers become single digits (green): ${digits.length} pieces. Every number is then spelled the same way, which makes arithmetic easier to learn.`
+      : "There is no number here, so nothing changes.",
+    bytes.length > digits.length
+      ? `Characters outside the vocabulary are spelled as their UTF-8 bytes (amber): é takes 2, 🙂 takes 4. Nothing is ever unknown.`
+      : "Every character is in the toy vocabulary (ASCII), so no bytes are needed.",
+  ];
+  drawSteps(58, lessons[step]);
+};
+```
+
+Figure: A toy pre-tokenizer combining three rules: GPT-2's regular expression, digit splitting and byte fallback (spaces shown as dots); choose a text and step through.
+
+The rules run before any merge, so BPE never learns a token that joins two words, or a word and the punctuation after it.[^fig5-try]
+
+[^fig5-try]: **Try it:** choose a text and step through. Spaces are shown as dots; digits are green, bytes amber.
+
+## Vocabulary Size Trade-offs (Embedding Memory vs. Sequence Length)
+
+```notes
+The vocabulary size V trades memory against sequence length.
+- Memory: an embedding table of V × d, and the same again in the output layer unless they are tied.
+- Length: a bigger V means longer tokens, fewer of them per text, more text per window, fewer passes.
+- But rarer tokens get fewer training examples, and the softmax costs V × d per position.
+- Worked example: V = 32k, d = 4,096 gives about 262 M parameters for the two tables.
+- On the figure: drag V; switch to 125M to show the tables dominating a small model, 70B to show them vanish.
+```
+
+The vocabulary size $V$ trades memory for length. The embedding table holds $V \times d$ numbers, and so does the output layer that scores every token, unless the two share one matrix (are **tied**). A larger vocabulary has longer tokens, so a text takes fewer of them: each token is one pass of the model, and a context window holds more text. But a larger vocabulary has rarer tokens, each seen less often in training, and the softmax costs $V \cdot d$ operations at every position.
+
+For example, with $d = 4{,}096$ and $V = 32{,}000$, the two tables hold $2 \times 32{,}000 \times 4{,}096 \approx 262$ million numbers, about 4% of a 7-billion-parameter model. At $V = 128{,}000$ they hold 1.05 billion. In a small model, the same tables can outweigh everything else, which is why small models often tie them.[^fig6-try]
+
+[^fig6-try]: **Try it:** drag across a plot to change $V$, and switch the model's size. The token counts are made up; the parameter counts follow from $2 \times V \times d$.
+
+```p5
+// The vocabulary size trade-off. Left: the parameters in the embedding table
+// and the output layer (2 × V × d, untied), as a share of the whole model.
+// Right: how many tokens a text of 1,000 English words takes (a made-up curve:
+// longer tokens with a larger vocabulary, with diminishing returns). Click or
+// drag on either plot to set V; the pills choose the model's size.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const H = 220;
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+// Model sizes (rounded): width d and the parameters outside the two tables.
+const MODELS = [
+  { label: "125M", d: 768, rest: 85e6 },
+  { label: "7B", d: 4096, rest: 6.5e9 },
+  { label: "70B", d: 8192, rest: 68e9 },
+];
+const VMIN = Math.log2(8000), VMAX = Math.log2(256000);
+const TICKS = [8000, 16000, 32000, 64000, 128000, 256000];
+const tokens = (v) => 1100 + 600 * Math.sqrt(8000 / v); // made up
+const PLOT_Y = 34, PLOT_H = 120, GAP = 64;
+const PW = (W - GAP - 40) / 2, PX = [40, 40 + PW + GAP];
+let canvas, model = 1, vocab = 32000;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const modelAt = (mx, my) => (my < 1 || my > 23 ? -1 : MODELS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const toX = (n, v) => PX[n] + ((Math.log2(v) - VMIN) / (VMAX - VMIN)) * PW;
+const plotAt = (mx, my) => (my < PLOT_Y - 4 || my > PLOT_Y + PLOT_H + 16 ? -1 : PX.findIndex((x) => mx >= x - 6 && mx <= x + PW + 6));
+const vocabAt = (mx, n) => {
+  const f = Math.max(0, Math.min(1, (mx - PX[n]) / PW));
+  return Math.round(Math.pow(2, VMIN + f * (VMAX - VMIN)) / 1000) * 1000;
+};
+const share = (v) => {
+  const { d, rest } = MODELS[model], emb = 2 * v * d;
+  return { emb, frac: emb / (emb + rest) };
+};
+const big = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(2)} B` : `${Math.round(n / 1e6)} M`);
+const kilo = (v) => `${Math.round(v / 1000)}k`;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+const press = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const m = modelAt(mx, my), n = plotAt(mx, my);
+  if (m >= 0) model = m;
+  else if (n >= 0) vocab = vocabAt(mx, n);
+};
+p.mousePressed = press;
+p.mouseDragged = () => {
+  const [mx, my] = mouse();
+  const n = plotAt(mx, my);
+  if (n >= 0) vocab = vocabAt(mx, n);
+};
+
+const axes = (n, title, ticksY) => {
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(PX[n], PLOT_Y, PX[n], PLOT_Y + PLOT_H);
+  p.line(PX[n], PLOT_Y + PLOT_H, PX[n] + PW, PLOT_Y + PLOT_H);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  TICKS.forEach((v) => p.text(kilo(v), toX(n, v), PLOT_Y + PLOT_H + 4));
+  p.textAlign(p.RIGHT, p.CENTER);
+  ticksY.forEach(([y, label]) => p.text(label, PX[n] - 5, y));
+  setFont(11.5 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(title, PX[n] - 30, PLOT_Y - 8);
+};
+
+const curve = (n, f, hue) => {
+  p.noFill();
+  p.stroke(...hue);
+  p.strokeWeight(2);
+  p.beginShape();
+  for (let i = 0; i <= 60; i++) {
+    const v = Math.pow(2, VMIN + (i / 60) * (VMAX - VMIN));
+    p.vertex(toX(n, v), f(v));
+  }
+  p.endShape();
+  p.noStroke();
+  p.fill(...hue);
+  p.circle(toX(n, vocab), f(vocab), 8);
+  p.stroke(...hue, 120);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(toX(n, vocab), PLOT_Y, toX(n, vocab), PLOT_Y + PLOT_H);
+  p.drawingContext.setLineDash([]);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const overModel = modelAt(mx, my);
+  p.cursor(overModel >= 0 || plotAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+
+  // Left: the two tables' share of the model.
+  const yShare = (f) => PLOT_Y + PLOT_H - f * PLOT_H;
+  axes(0, "Embedding + output layer, share of the model", [0, 0.5, 1].map((f) => [yShare(f), `${f * 100}%`]));
+  curve(0, (v) => yShare(share(v).frac), theme.accent);
+
+  // Right: tokens for 1,000 words.
+  const T0 = 1000, T1 = 1800, yTok = (t) => PLOT_Y + PLOT_H - ((t - T0) / (T1 - T0)) * PLOT_H;
+  axes(1, "Tokens for 1,000 words (made up)", [1200, 1500, 1800].map((t) => [yTok(t), `${t / 1000}k`]));
+  curve(1, (v) => yTok(tokens(v)), amber);
+
+  // The readout under the plots.
+  const { emb, frac } = share(vocab), { d } = MODELS[model];
+  setFont(12.5 * k, false);
+  p.fill(...theme.ink);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`V = ${vocab.toLocaleString("en-US")}:  2 × V × ${d.toLocaleString("en-US")} = ${big(emb)} parameters (${(emb * 2 / 1e9).toFixed(1)} GB in 16-bit), ${Math.round(frac * 100)}% of the model`, 0, H - 32);
+  p.fill(...amber);
+  p.text(`${Math.round(tokens(vocab)).toLocaleString("en-US")} tokens for 1,000 words, so a context window of 8,192 tokens holds about ${(8192 / (tokens(vocab) / 1000) / 1000).toFixed(1)}k words`, 0, H - 12);
+
+  // The column: the model's size, then what this vocabulary means.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  MODELS.forEach(({ label }, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === model ? 255 : i === overModel ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === model ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.text(label, pillX(i) + PILL / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(13 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`A ${MODELS[model].label} model, V = ${kilo(vocab)}`, W + 16, 34, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const say =
+    vocab < 24000
+      ? "Small tables, but more tokens per text: every token is a full pass of the model, and the window holds less text."
+      : vocab > 100000
+        ? "Fewer, longer tokens, but bigger tables and a costlier softmax, and the rarest tokens are seen too seldom in training to learn well."
+        : "The middle ground of many models: GPT-2 has 50,257 tokens, LLaMA 32,000.";
+  const scale = frac > 0.3 ? " In a model this small, the tables are a large part of it." : model === 2 ? " In a model this large, the tables are a small part of it." : "";
+  p.text(say + scale, W + 16, 54, SIDE - 18);
+  setFont(11 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("Click or drag on a plot to change V.", W + 16, H - 16, SIDE - 18);
+};
+```
+
+Figure: Vocabulary size against memory and length: the share of the model in its two token tables (left) and the tokens a text takes (right, made-up curve); drag to set $V$, and choose the model's size.
+
+## Multimodal Tokenization (Patch Embeddings, VQ-VAE, and Discrete Audio Codes)
+
+```notes
+A Transformer reads sequences of vectors; images and audio have to become such sequences too.
+- **Patches** (ViT): cut into 16 by 16 squares, flatten, project. Continuous: easy to read, but nothing finite to predict over.
+- **Codes** (VQ-VAE): snap each vector to the nearest codebook entry; the image becomes integers, which can join the vocabulary.
+- **Audio**: a neural codec (SoundStream, EnCodec) gives about 75 frames a second, each quantized by **residual VQ**: codebook after codebook encoding what is left.
+- On the figure: pixels, patches, ViT vectors, codebook, token IDs; point at a patch to follow it.
+```
+
+The model predicts tokens, so other media must become tokens too. There are two kinds:
+
+- **Patches** (continuous). A Vision Transformer cuts an image into a grid of squares, flattens each and multiplies it by a learned matrix: $16 \times 16$ patches turn a $224 \times 224$ image into $14 \times 14 = 196$ vectors.[^cite-vit] The model reads them like embeddings, but can't predict one with a softmax, as there is no finite list.
+- **Codes** (discrete). A VQ-VAE encodes the image and replaces each vector by the nearest of $K$ learned **codebook** vectors, so the image becomes a grid of integers below $K$; a decoder turns them back into pixels.[^cite-vq] Integers can join the vocabulary and be predicted like words.
+
+Audio is coded the same way. A neural codec turns 24 kHz sound into 75 vectors a second, and quantizes each by **residual vector quantization** (RVQ): the first codebook encodes the vector, the second what is left, and so on, each adding detail.[^cite-codec] With $Q$ codebooks, a vector is a sum of $Q$ entries, and one second is $75\,Q$ tokens:
+
+$$
+\mathbf{z} \approx \mathbf{c}^{(1)}_{i_1} + \mathbf{c}^{(2)}_{i_2} + \dots + \mathbf{c}^{(Q)}_{i_Q}
+$$
+
+[^cite-vit]: Dosovitskiy et al., 2021 [@dosovitskiy2021].
+
+[^cite-vq]: van den Oord et al., 2017 [@vandenoord2017].
+
+[^cite-codec]: Further reading: SoundStream [@zeghidour2021], and EnCodec [@defossez2023].
+
+```p5
+// An image as tokens, two ways. A 16 × 16 image is cut into 16 patches of
+// 4 × 4 pixels. A ViT flattens each patch and multiplies it by a learned
+// matrix: one continuous vector per patch (its 6 made-up numbers as squares,
+// blue positive, amber negative). A VQ tokenizer instead replaces each patch
+// by the nearest entry of a codebook (here, by its average colour), so the
+// image becomes 16 integers, like words. Back, Next, Play, or click a step;
+// point at a patch to follow it.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const H = 226;
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, since = 0, changedAt = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; the steps
+// listed under them are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  changedAt = p.millis();
+};
+// A click: a listed step, Back, Next or Play/Pause. True when it was one of them.
+const pressControls = (mx, my, top) => {
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, top);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      playing = false;
+      goTo(step + c.go);
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  } else return false;
+  return true;
+};
+const playOn = (ms) => {
+  if (!playing || p.millis() - since < ms) return;
+  if (step === STEPS.length - 1) playing = false;
+  else goTo(step + 1);
+  since = p.millis();
+};
+const drawControls = (hit) => {
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+};
+// The column of the explanation: the steps, the current one highlighted (done
+// ones in ink, the rest faint), then what the current step does.
+const drawSteps = (top, lesson) => {
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const perCol = STEPS.length > 4 ? Math.ceil(STEPS.length / 2) : STEPS.length;
+  const colW = (SIDE - 18) / (STEPS.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, top + (i % perCol) * 15);
+  });
+  const ly = top + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, ly, SIDE - 18);
+};
+const STEPS = ["Pixels", "Patches", "Patch vectors (ViT)", "Codebook (VQ)", "Token IDs"];
+const N = 16, P = 4, G = N / P; // pixels a side, patch size, patches a side
+const CS = Math.min(11, (H - 30) / N), IX = 0, IY = 22; // the image
+const RX = IX + N * CS + 26 * k; // the rows, one per patch
+const RH = Math.min(12, (H - 24) / (G * G)), RY = 20;
+// What each pixel shows: 0 high sky, 1 low sky, 2 sun, 3 cloud, 4 grass, 5 soil.
+const kindAt = (x, y) => {
+  if (y >= 13) return 5;
+  if (y >= 11 + 1.6 * Math.sin((x + 3) / 3.2)) return 4;
+  if ((x - 13.5) ** 2 + (y - 1.5) ** 2 < 4.5) return 2;
+  if (((x - 5.5) / 2.6) ** 2 + ((y - 5.6) / 2) ** 2 < 1) return 3;
+  return y < 6 ? 0 : 1;
+};
+const KINDS = Array.from({ length: N * N }, (_, i) => kindAt(i % N, Math.floor(i / N)));
+// A made-up feature value per kind, and fixed made-up projection weights.
+const VALUE = [0.2, 0.45, 0.95, 1, -0.6, -0.9];
+let seed = 7;
+const rand = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 2 - 1;
+const PROJ = Array.from({ length: 6 }, () => Array.from({ length: P * P }, rand));
+const patchPixels = (q) => {
+  const px = (q % G) * P, py = Math.floor(q / G) * P, out = [];
+  for (let y = 0; y < P; y++) for (let x = 0; x < P; x++) out.push(KINDS[(py + y) * N + px + x]);
+  return out;
+};
+const vectors = Array.from({ length: G * G }, (_, q) => {
+  const px = patchPixels(q);
+  return PROJ.map((w) => px.reduce((s, kind, i) => s + w[i] * VALUE[kind], 0) / 3);
+});
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+const palette = () => [
+  mix(theme.paper, theme.accent, 0.6),
+  mix(theme.paper, theme.accent, 0.3),
+  amber(),
+  theme.dark ? mix(theme.ink, theme.paper, 0.1) : mix(theme.paper, theme.ink, 0.04),
+  green(),
+  mix(green(), theme.dark ? theme.paper : theme.ink, 0.45),
+];
+// The codebook: six entries; a patch takes the one nearest its average colour.
+const codes = () => {
+  const pal = palette();
+  return Array.from({ length: G * G }, (_, q) => {
+    const px = patchPixels(q).map((kind) => pal[kind]);
+    const avg = [0, 1, 2].map((c) => px.reduce((s, col) => s + col[c], 0) / px.length);
+    let best = 0;
+    pal.forEach((col, i) => {
+      if (col.reduce((s, v, c) => s + (v - avg[c]) ** 2, 0) < pal[best].reduce((s, v, c) => s + (v - avg[c]) ** 2, 0)) best = i;
+    });
+    return best;
+  });
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  pressControls(mx, my, 32);
+};
+
+// A small square for one number: paper toward blue (positive) or amber (negative).
+const cell = (x, y, w, h, v) => {
+  const t = Math.min(1, Math.abs(v));
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(0.8);
+  p.fill(...mix(theme.paper, v >= 0 ? theme.accent : amber(), t));
+  p.rect(x, y, w, h, 2);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  playOn(2000);
+  const fresh = ease((p.millis() - changedAt) / 600);
+  const pal = palette(), code = codes();
+  // The patch pointed at, on the image or in its row.
+  let focus = -1;
+  if (step >= 1 && mx >= IX && mx < IX + N * CS && my >= IY && my < IY + N * CS) focus = Math.floor((my - IY) / CS / P) * G + Math.floor((mx - IX) / CS / P);
+  if (step >= 2 && step <= 3 && mx >= RX && mx < W && my >= RY && my < RY + G * G * RH) focus = Math.floor((my - RY) / RH);
+  p.background(...theme.paper);
+  drawControls(hit);
+
+  // The image: its pixels, or, from step 4, each patch as its code's colour.
+  setFont(11 * k, false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(step >= 3 ? "Quantized: each patch is a code" : `Image, ${N} × ${N} pixels`, IX, IY - 5);
+    for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      const q = Math.floor(y / P) * G + Math.floor(x / P);
+      p.fill(...mix(pal[KINDS[y * N + x]], pal[code[q]], step === 3 ? fresh : step === 4 ? 1 : 0));
+      p.rect(IX + x * CS, IY + y * CS, CS, CS);
+    }
+  }
+  if (step >= 1) {
+    p.stroke(...theme.ink, 150 * (step === 1 ? fresh : 1));
+    p.strokeWeight(1.2);
+    for (let i = 0; i <= G; i++) {
+      p.line(IX + i * P * CS, IY, IX + i * P * CS, IY + N * CS);
+      p.line(IX, IY + i * P * CS, IX + N * CS, IY + i * P * CS);
+    }
+    p.noStroke();
+    for (let q = 0; q < G * G; q++) {
+      const x = IX + (q % G) * P * CS, y = IY + Math.floor(q / G) * P * CS;
+      if (q === focus) {
+        p.noFill();
+        p.stroke(...theme.accent);
+        p.strokeWeight(3);
+        p.rect(x, y, P * CS, P * CS);
+        p.noStroke();
+      }
+      setFont((step === 4 ? 13 : 9.5) * k, true);
+      p.fill(...theme.ink);
+      p.textAlign(step === 4 ? p.CENTER : p.LEFT, step === 4 ? p.CENTER : p.TOP);
+      if (step === 4) {
+        p.fill(...theme.paper, 210);
+        p.rect(x + (P * CS) / 2 - 9, y + (P * CS) / 2 - 9, 18, 18, 3);
+        p.fill(...theme.ink);
+        p.text(code[q], x + (P * CS) / 2, y + (P * CS) / 2);
+      } else p.text(q + 1, x + 2, y + 1);
+    }
+  }
+
+  // Steps 3 and 4: one row per patch, its 16 pixels flattened, then its vector.
+  if (step === 2 || step === 3) {
+    const FW = Math.min(8, (W - RX) * 0.32 / (P * P)), VX = RX + FW * P * P + 40 * k, VW = Math.min(20, (W - VX) * 0.45 / 6);
+    setFont(10.5 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text("patch, flattened", RX, RY - 3);
+    p.text("× W  →  vector", VX - 34 * k, RY - 3);
+    if (step === 3) p.text("nearest code", VX + 6 * VW + 30 * k, RY - 3);
+    for (let q = 0; q < G * G; q++) {
+      const y = RY + q * RH, on = q === focus;
+      const px = patchPixels(q);
+      p.noStroke();
+      px.forEach((kind, i) => {
+        p.fill(...pal[kind]);
+        p.rect(RX + i * FW, y + 1, FW, RH - 2);
+      });
+      setFont(9.5 * k, on);
+      p.fill(...(on ? theme.accent : theme.soft));
+      p.textAlign(p.RIGHT, p.CENTER);
+      p.text(q + 1, RX - 4, y + RH / 2);
+      p.text("→", VX - 6, y + RH / 2);
+      vectors[q].forEach((v, i) => cell(VX + i * VW, y + 1, VW - 2, RH - 2, step === 2 ? v * fresh : v));
+      if (on) {
+        p.noFill();
+        p.stroke(...theme.accent);
+        p.strokeWeight(1.6);
+        p.rect(RX - 2, y, VX + 6 * VW - RX + 2, RH, 2);
+      }
+      if (step === 3) {
+        const cx = VX + 6 * VW + 30 * k;
+        p.noStroke();
+        p.fill(...theme.soft, 255 * fresh);
+        p.textAlign(p.LEFT, p.CENTER);
+        setFont(9.5 * k, false);
+        p.text("→", cx - 18 * k, y + RH / 2);
+        p.fill(...pal[code[q]], 255 * fresh);
+        p.stroke(...theme.soft, 160 * fresh);
+        p.strokeWeight(0.8);
+        p.rect(cx, y + 1, RH - 2, RH - 2, 2);
+        p.noStroke();
+        setFont(10 * k, on);
+        p.fill(...(on ? theme.accent : theme.ink), 255 * fresh);
+        p.text(code[q], cx + RH + 2, y + RH / 2);
+      }
+    }
+  }
+
+  // The codebook, from step 4: its six entries and their numbers.
+  if (step >= 3) {
+    const CX = W - 70 * k;
+    setFont(10.5 * k, false);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text("Codebook", CX, RY - 3);
+    pal.forEach((col, i) => {
+      const y = RY + 4 + i * 26, used = focus >= 0 && code[focus] === i;
+      p.stroke(...(used ? theme.accent : theme.soft));
+      p.strokeWeight(used ? 2.5 : 1);
+      p.fill(...col);
+      p.rect(CX, y, 20, 20, 3);
+      p.noStroke();
+      setFont(12 * k, used);
+      p.fill(...(used ? theme.accent : theme.ink));
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(i, CX + 28, y + 10);
+    });
+  }
+
+  // Step 5: the image as a sequence of IDs.
+  if (step === 4) {
+    const x0 = RX;
+    setFont(11 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text("The image as a sequence, row by row", x0, 60);
+    let x = x0;
+    code.forEach((c, q) => {
+      setFont(13 * k, true);
+      const w = 18 * k, on = q === focus;
+      p.stroke(...theme.accent, 255 * fresh);
+      p.strokeWeight(on ? 2 : 1);
+      p.fill(...(on ? theme.accent : theme.paper));
+      p.rect(x, 70, w, 24, 4);
+      p.noStroke();
+      p.fill(...(on ? theme.paper : theme.ink), 255 * fresh);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(c, x + w / 2, 82);
+      x += w + (q % G === G - 1 ? 10 * k : 2 * k);
+    });
+    setFont(12 * k, false);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("16 integers from a vocabulary of 6: a model can read them, and predict the next one with a softmax, like text.", x0, 112, W - x0 - 90 * k);
+  }
+
+  const lessons = [
+    "A tiny image, 16 × 16 pixels. A Transformer reads sequences, so the image must become one.",
+    "Cut it into patches of 4 × 4 pixels: 16 patches, numbered row by row. A real ViT cuts 224 × 224 pixels into 196 patches of 16 × 16.",
+    "ViT: flatten each patch and multiply by a learned matrix W. One continuous vector per patch, read like a token's embedding, but there is no finite list to predict from.",
+    "VQ: replace each patch by the nearest of a few learned codebook entries (here by average colour). Detail is lost, as the image on the left shows.",
+    "Each patch is now a code's number: the image is 16 discrete tokens, which can join the text vocabulary and be predicted like words.",
+  ];
+  drawSteps(32, lessons[step]);
+};
+```
+
+Figure: A toy image as tokens: cut into patches, read as continuous vectors (ViT), or quantized to a codebook (VQ) and read as integers; step through, and point at a patch to follow it.
+
+Patches keep detail but can only be read. Codes lose some detail but can also be written, which is what lets one model generate text, images and sound alike.[^fig7-try]
+
+[^fig7-try]: **Try it:** step through, and point at a patch. The codebook here is chosen by hand; a VQ-VAE learns its own, with the encoder.
