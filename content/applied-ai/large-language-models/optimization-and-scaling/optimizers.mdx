@@ -1,0 +1,601 @@
+---
+title: Optimizers Beyond Basic AdamW
+description: How Adam's two running averages move the weights, how to keep them in less memory, and how the learning rate changes over a run
+date: 2026-12-28
+tags: [LLM]
+order: 1
+---
+
+```notes
+Section 6.1: the optimizer, the rule that turns gradients into weight updates.
+- Start from Adam, the default for LLMs; then optimizers that save memory or change the geometry; then the learning-rate schedule.
+- Gradient descent itself is assumed (Machine Learning → Optimization).
+```
+
+## AdamW Mechanics: Momentum, Variance Scaling, and Decoupled Weight Decay
+
+```notes
+Adam keeps two running averages for every weight.
+- m, the momentum: the average direction. A heavy ball that ignores single bumps.
+- v, the average squared gradient: dividing by its root gives each weight its own step size.
+- Bias correction: both start at 0, so early averages are divided by 1 − β^t.
+- Decoupled weight decay: AdamW shrinks the weights outside the division, so every weight decays at the same rate.
+- Typical LLM settings: β₁ = 0.9, β₂ = 0.95, weight decay 0.1.
+- On the figure (next slide), step through: the noisy gradients, m following the drift, √v measuring their size, and the step of order 1.
+```
+
+Plain gradient descent moves every weight by the same multiple of its gradient.[^basics] In an LLM, gradients are noisy, since each batch is a small sample of the data, and their typical sizes differ by orders of magnitude from one weight to another. **Adam** answers both with two running averages per weight, of the gradient $g_t$ and of its square:[^cite-adam]
+
+[^basics]: The basics are in [Machine Learning → Optimization](/machine-learning/optimization).
+
+[^cite-adam]: Kingma and Ba, 2015 [@kingma2015].
+
+$$
+m_t = \beta_1 m_{t-1} + (1-\beta_1)\, g_t, \qquad v_t = \beta_2 v_{t-1} + (1-\beta_2)\, g_t^2
+$$
+
+$$
+\theta_t = \theta_{t-1} - \eta \left( \frac{\hat m_t}{\sqrt{\hat v_t} + \epsilon} + \lambda\, \theta_{t-1} \right), \qquad \hat m_t = \frac{m_t}{1-\beta_1^t}, \quad \hat v_t = \frac{v_t}{1-\beta_2^t}
+$$
+
+- **Momentum** $m$, the first moment, is the average direction. Like a heavy ball, it is not knocked off course by one bad batch.
+- **Variance scaling**: $v$, the second moment, is the average squared size. Dividing by $\sqrt{\hat v}$ makes every weight's step about $\eta$, whether its gradients are large or tiny: a learning rate per weight.
+- **Bias correction**: both averages start at 0, so early on they are too small; dividing by $1-\beta^t$ fixes that.
+
+The term $\lambda \theta$ is **weight decay**, a pull of every weight toward 0. Adam with an L2 penalty adds it to the gradient, so it too is divided by $\sqrt{\hat v}$, and weights with large gradients decay least. **AdamW** adds it outside the division, *decoupled*, so all weights decay at the same rate.[^cite-adamw] Common LLM settings are $\beta_1 = 0.9$, $\beta_2 = 0.95$ and $\lambda = 0.1$.
+
+[^cite-adamw]: Loshchilov and Hutter, 2019 [@loshchilov2019].
+
+```p5
+// Adam on one weight's gradients over 40 steps (made up): small ones, a drift
+// of +0.27 that turns to −0.18 at step 26, plus noise of up to ±0.72. Steps: the raw
+// gradients, the momentum m (with its bias correction), the root of the
+// variance v, and Adam's step m̂ / √v̂, which stays near ±1.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214, T = 40, B1 = 0.9, B2 = 0.95, TURN = 26;
+const STEPS = ["Gradient g", "Momentum m", "Variance v", "Adam step"];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const MOVE_MS = 1400;
+// Made-up gradients: a fixed pseudo-random noise, so every visit is the same.
+const noise = (t) => {
+  const s = Math.sin(t * 12.9898 + 4.1) * 43758.5453;
+  return (s - Math.floor(s)) * 2 - 1;
+};
+const g = [], m = [], mh = [], sv = [], u = [];
+let mm = 0, vv = 0;
+for (let t = 1; t <= T; t++) {
+  const gt = 0.45 * ((t < TURN ? 0.6 : -0.4) + 1.6 * noise(t));
+  mm = B1 * mm + (1 - B1) * gt;
+  vv = B2 * vv + (1 - B2) * gt * gt;
+  g.push(gt);
+  m.push(mm);
+  mh.push(mm / (1 - B1 ** t));
+  sv.push(Math.sqrt(vv / (1 - B2 ** t)));
+  u.push(mh[t - 1] / (sv[t - 1] + 1e-8));
+}
+const last = T - 1;
+const lessons = [
+  `Each step brings a new gradient from a small batch, and it is noisy: the drift is +0.27, then −0.18 from step ${TURN}, but single values jump by up to ±0.72.`,
+  `m averages about the last 10 gradients (β₁ = 0.9). It follows the drift and ignores the noise. Dashed: m before bias correction, too small at first.`,
+  `v averages the squared gradients (β₂ = 0.95). Its root, √v̂, is their typical size: ${sv[last].toFixed(2)} at the last step.`,
+  `Adam moves by m̂ / √v̂ (times η): the direction from m, the size divided by the typical size. These gradients are small (typical size ${sv[last].toFixed(2)}), yet the steps are of order 1: their size doesn't depend on the gradients' scale.`,
+];
+let canvas, step = 0, startAt = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (step + c.go >= 0 && step + c.go < STEPS.length));
+// The step listed under the mouse in the explanation column (from y = 32).
+const stepHit = (mx, my) => {
+  const i = Math.floor((my - 30) / 15);
+  return mx >= W + 16 && mx <= W + SIDE && i >= 0 && i < STEPS.length ? i : -1;
+};
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  startAt = p.millis();
+};
+
+// The plot: steps 1..T across, values −1.5..1.5 up.
+const PL = 30 * k + 8, PR = W - 8, PT = 26, PB = H - 22, YMAX = 1.5;
+const px = (t) => PL + ((t + 0.5) / T) * (PR - PL);
+const py = (v) => PT + ((YMAX - Math.max(-YMAX, Math.min(YMAX, v))) / (2 * YMAX)) * (PB - PT);
+const curve = (vals, c, weight, upto, dashed) => {
+  p.noFill();
+  p.stroke(...c);
+  p.strokeWeight(weight);
+  if (dashed) p.drawingContext.setLineDash([4, 3]);
+  p.beginShape();
+  for (let t = 0; t <= upto; t++) p.vertex(px(t), py(vals[t]));
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.go) {
+      playing = false;
+      goTo(step + c.go);
+    } else {
+      playing = !playing;
+      if (playing) goTo(step === STEPS.length - 1 ? 0 : step);
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - startAt > 3600) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+  }
+  // How much of a series is drawn: the current step's grows in.
+  const upto = (s) => (step > s ? last : step === s ? Math.round(ease((p.millis() - startAt) / MOVE_MS) * last) : -1);
+  p.background(...theme.paper);
+
+  // Axes: zero, ±0.5 and ±1, and the turn of the drift.
+  p.textAlign(p.RIGHT, p.CENTER);
+  setFont(9.5 * Math.max(k, 0.85), false);
+  for (const v of [-1, -0.5, 0, 0.5, 1]) {
+    p.stroke(...theme.soft, v === 0 ? 140 : 45);
+    p.strokeWeight(1);
+    p.line(PL, py(v), PR, py(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(v > 0 ? `+${v}` : v < 0 ? `−${-v}` : "0", PL - 5, py(v));
+  }
+  p.stroke(...theme.soft, 90);
+  p.drawingContext.setLineDash([2, 3]);
+  p.line(px(TURN - 1) - (PR - PL) / T / 2, PT, px(TURN - 1) - (PR - PL) / T / 2, PB);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("training step →", (PL + PR) / 2, PB + 6);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`drift turns at step ${TURN}`, px(TURN - 1) - (PR - PL) / T / 2 + 4, PB + 6);
+
+  // The series, each from its step.
+  const gUp = step === 0 ? upto(0) : last;
+  for (let t = 0; t <= gUp; t++) {
+    p.noStroke();
+    p.fill(...theme.ink, step === 0 ? 200 : 90);
+    p.circle(px(t), py(g[t]), 5);
+  }
+  if (step >= 1) {
+    if (step === 1) curve(m, theme.accent.concat(120), 1.2, upto(1), true);
+    curve(mh, step === 1 ? theme.accent : theme.accent.concat(150), step === 1 ? 2.4 : 1.6, upto(1));
+  }
+  if (step >= 2) curve(sv, step === 2 ? AMBER : AMBER.concat(150), step === 2 ? 2.4 : 1.6, upto(2));
+  if (step >= 3) curve(u, GREEN, 2.6, upto(3));
+
+  // A legend of what is drawn.
+  const items = [
+    ["g", theme.ink, 0],
+    ["m̂", theme.accent, 1],
+    ["√v̂", AMBER, 2],
+    ["m̂ / √v̂", GREEN, 3],
+  ].filter((it) => it[2] <= step);
+  let lx = PL + 4;
+  items.forEach(([name, c, s]) => {
+    p.fill(...c);
+    p.noStroke();
+    p.rect(lx, 8, 14, 3, 1);
+    setFont(10.5 * Math.max(k, 0.85), s === step);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, lx + 18, 9);
+    lx += 18 + p.textWidth(name) + 16;
+  });
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.go === 0 && playing;
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(on ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Adam's two running averages on one weight's noisy gradients (made up): the momentum follows the drift, the root of the variance measures the typical size, and their ratio is the step; press Next or Play, or click a step.
+
+## Memory-Efficient and Spectral Optimizers
+
+```notes
+Adam's two states cost memory: 8 bytes per parameter in FP32, 560 GB for a 70B model, before activations.
+- Adafactor: keep v as row and column sums of each matrix, almost free.
+- Lion: one state; the update is a sign, so every weight moves by exactly ±η.
+- Muon: momentum per matrix, orthogonalized, so every direction of the matrix moves equally.
+- On the figure, switch the model size and point at the bars.
+```
+
+AdamW keeps two numbers, $m$ and $v$, for every weight, 8 bytes in FP32: 560 GB for a model of 70B parameters, before its weights, gradients and activations. Three alternatives:
+
+- **Adafactor** stores $v$ of an $n \times m$ matrix as its row sums and column sums ($n + m$ numbers, not $nm$) and rebuilds it as their outer product over the total; it is usually run without momentum.[^cite-adafactor]
+- **Lion**, found by a program search, keeps only momentum and moves by its sign: $\theta \leftarrow \theta - \eta\, (\operatorname{sign}(\beta_1 m + (1-\beta_1) g) + \lambda \theta)$, then $m \leftarrow \beta_2 m + (1-\beta_2) g$. Every weight moves by exactly $\pm\eta$, so it wants a learning rate several times smaller than AdamW's.[^cite-lion]
+- **Muon** treats a weight matrix as a whole. It keeps momentum $M$ and steps along $U V^\top$, where $M = U \Sigma V^\top$: the same matrix with all its singular values set to 1, found by a few Newton–Schulz iterations (matrix products only). Every direction moves equally, so rare directions are not drowned by dominant ones. Embeddings, the output head and gains stay on AdamW.
+
+```p5
+// Training memory per parameter, in a common mixed-precision setup (made up
+// but typical): BF16 weights and gradients (2 + 2 bytes), an FP32 master copy
+// of the weights (4) and the optimizer's state in FP32. Activations are not
+// counted. Choose a model size; point at a bar for what its state holds.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const OPTS = [
+  { name: "SGD", state: 0, text: "No state: each gradient is used once and dropped." },
+  { name: "SGD + momentum", state: 4, text: "One state, the momentum: 4 bytes per weight." },
+  { name: "AdamW", state: 8, text: "Two states, m and v: 8 bytes per weight, as much as the weights, gradients and master copy together." },
+  { name: "Adafactor", state: 0.002, text: "v kept as row and column sums: n + m numbers for an n × m matrix, almost nothing for a large one. Momentum is usually off." },
+  { name: "Lion", state: 4, text: "Momentum only; the step is its sign. Half of AdamW's state." },
+  { name: "Muon", state: 4, text: "Momentum only, per matrix, orthogonalized each step (no extra state). Embeddings and the head keep AdamW." },
+];
+const SIZES = [{ label: "1B", n: 1e9 }, { label: "8B", n: 8e9 }, { label: "70B", n: 70e9 }];
+const FIXED = [
+  { name: "weights + gradients (BF16)", bytes: 4 },
+  { name: "FP32 master copy", bytes: 4 },
+];
+let canvas, size = 2;
+
+const setFont = (sz, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(sz);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pills = SIZES.map((s, i) => ({ i, x: W + 16 + i * 62, w: 56, label: s.label }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+
+// The bars: one row per optimizer, bytes per parameter across.
+const LABEL = 112 * k, TOP = 30, ROW = (H - TOP - 26) / OPTS.length, BH = Math.min(18, ROW - 7);
+const X0 = LABEL + 8, VALW = 128 * k, MAXB = 16, bx = (b) => X0 + (b / MAXB) * (W - X0 - VALW);
+const rowAt = (mx, my) => (mx < 0 || mx > W || my < TOP ? -1 : Math.floor((my - TOP) / ROW) < OPTS.length ? Math.floor((my - TOP) / ROW) : -1);
+const gb = (bytes) => {
+  const v = (bytes * SIZES[size].n) / 1e9;
+  return v >= 100 ? `${Math.round(v).toLocaleString("en")} GB` : `${v.toFixed(v < 10 ? 1 : 0)} GB`;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) size = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), row = rowAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // A legend of the three parts of a bar.
+  const parts = [[theme.ink, 150, FIXED[0].name], [theme.soft, 110, FIXED[1].name], [theme.accent, 255, "optimizer state (FP32)"]];
+  let lx = X0;
+  parts.forEach(([c, a, name]) => {
+    p.noStroke();
+    p.fill(...c, a);
+    p.rect(lx, 6, 12, 10, 2);
+    p.fill(...theme.ink);
+    setFont(10 * Math.max(k, 0.85), false);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, lx + 16, 11);
+    lx += 16 + p.textWidth(name) + 16;
+  });
+
+  OPTS.forEach((o, i) => {
+    const y = TOP + i * ROW + (ROW - BH) / 2, on = i === row, total = 8 + o.state;
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(11.5 * k, on);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(o.name, LABEL, y + BH / 2);
+    p.fill(...theme.ink, 150);
+    p.rect(bx(0), y, bx(4) - bx(0), BH, 2, 0, 0, 2);
+    p.fill(...theme.soft, 110);
+    p.rect(bx(4), y, bx(8) - bx(4), BH);
+    if (o.state > 0.01) {
+      p.fill(...theme.accent, on ? 255 : 200);
+      p.rect(bx(8), y, bx(total) - bx(8), BH, 0, 2, 2, 0);
+    }
+    if (on) {
+      p.noFill();
+      p.stroke(...theme.accent);
+      p.strokeWeight(1.6);
+      p.rect(bx(0) - 2, y - 2, bx(total) - bx(0) + 4, BH + 4, 3);
+      p.noStroke();
+    }
+    p.fill(...theme.ink);
+    setFont(11 * k, on);
+    p.textAlign(p.LEFT, p.CENTER);
+    const approx = o.state > 0 && o.state < 0.01 ? "≈" : "";
+    p.text(`${approx}${Math.round(total)} B/param · ${gb(total)}`, bx(total) + 8, y + BH / 2);
+  });
+  // The byte scale.
+  p.fill(...theme.soft);
+  setFont(9.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let b = 0; b <= MAXB; b += 4) p.text(`${b}`, bx(b), H - 20);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("bytes per parameter", LABEL, H - 20);
+
+  // The explanation column: the model sizes, then what the bar pointed at holds.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.i === size;
+    p.fill(...theme.accent, on ? 255 : c === hit ? 90 : 40);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  if (row >= 0) {
+    const o = OPTS[row];
+    setFont(12.5 * Math.max(k, 0.85), true);
+    p.fill(...theme.accent);
+    p.text(o.name, W + 16, 34);
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.text(o.text, W + 16, 52, SIDE - 18);
+  } else {
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.text(`A ${SIZES[size].label} model: the weights, gradients and master copy take ${gb(8)} whatever the optimizer; AdamW adds ${gb(8)} more.`, W + 16, 34, SIDE - 18);
+    p.fill(...theme.soft);
+    p.text("Point at a bar to see what its state holds.", W + 16, 120, SIDE - 18);
+  }
+};
+```
+
+Figure: Training memory per parameter for six optimizers in a common mixed-precision setup (activations not counted); choose a model size, and point at a bar to see what the optimizer keeps.
+
+[^cite-adafactor]: Shazeer and Stern, 2018 [@shazeer2018].
+
+[^cite-lion]: Chen et al., 2023 [@chen2023].
+
+## Learning Rate Schedules: Cosine Decay vs. WSD (Warmup-Stable-Decay)
+
+```notes
+The learning rate is not constant: it warms up, then decays.
+- Warmup: the first steps' v is a poor estimate, so start small.
+- Cosine: one smooth decay over the whole run; its length must be fixed in advance.
+- WSD: stay at the peak, then decay quickly at the end. Loss drops sharply during the decay.
+- The point of WSD: the stable phase doesn't know when training ends, so you can branch off and decay at any checkpoint.
+- On the figure, drag the knee of WSD left and right.
+```
+
+The learning rate $\eta$ changes over a run. It starts with a **warmup**, rising from near 0 over the first few thousand steps, while Adam's estimate of $v$ is still poor. Then it decays. The classic choice is a **cosine** decay, half a cosine wave from the peak down to about a tenth of it:[^cite-sgdr]
+
+$$
+\eta_t = \eta_{\min} + \tfrac{1}{2}(\eta_{\max} - \eta_{\min})\left(1 + \cos \frac{\pi t}{T}\right)
+$$
+
+Its catch is $T$: the length of training must be fixed in advance, and a model taken out halfway is at a high learning rate and not at its best. **WSD** (Warmup-Stable-Decay) holds the peak for most of the run and decays only in a short final phase.[^cite-wsd] The loss stays high while the rate is high, then falls sharply during the decay, to about where cosine ends. Since the stable phase does not depend on $T$, any of its checkpoints can be branched off and decayed: one run gives finished models of several lengths, and can be continued later.
+
+[^cite-sgdr]: Loshchilov and Hutter, 2017 [@loshchilov2017]; there, with restarts. LLMs use a single cycle.
+
+[^cite-wsd]: Hu et al., 2024 [@hu2024], in MiniCPM, with a decay of about a tenth of training.
+
+```p5
+// Cosine decay vs WSD over one run (made up): the learning rate above, a
+// made-up loss below (lower as more learning rate has been spent, higher
+// while the rate is high). Drag the knee of WSD to start its decay earlier
+// or later; the dashed line is the stable phase carried on, from which any
+// checkpoint could be decayed instead.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, N = 240, WARM = 0.03, MIN = 0.1;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+let canvas, knee = 0.8, dragging = false;
+
+const setFont = (sz, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(sz);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const reset = { x: W + 16, w: 70, label: "Reset" };
+const onReset = (mx, my) => my >= 1 && my <= 23 && mx >= reset.x && mx <= reset.x + reset.w;
+
+// The two schedules, as fractions of the peak, at fraction f of training.
+const warm = (f) => Math.min(1, f / WARM);
+const cosine = (f) => (f < WARM ? warm(f) : MIN + 0.5 * (1 - MIN) * (1 + Math.cos((Math.PI * (f - WARM)) / (1 - WARM))));
+const wsd = (f) => (f < WARM ? warm(f) : f < knee ? 1 : 1 - (1 - MIN) * ((f - knee) / (1 - knee)));
+// A made-up loss: falls with the data seen and a little with the learning
+// rate spent so far, plus a term for the noise of a high rate.
+const lossOf = (lr) => {
+  let spent = 0;
+  return Array.from({ length: N + 1 }, (_, i) => {
+    const r = lr(i / N);
+    spent += r / N;
+    return 2.1 + 1.3 / Math.sqrt(1 + (30 * i) / N) + 0.3 * r + 0.15 / (1 + 4 * spent);
+  });
+};
+
+// Two panels: the rate on top, the loss under it.
+const PL = 40 * k + 8, PR = W - 10, LT = 22, LB = 92, ST = 118, SB = H - 22;
+const fx = (f) => PL + f * (PR - PL);
+const ly = (r) => LB - r * (LB - LT);
+const LMIN = 2.3, LMAX = 3.6, sy = (l) => SB - ((Math.min(LMAX, l) - LMIN) / (LMAX - LMIN)) * (SB - ST);
+const line = (vals, c, weight, from, to, dashed) => {
+  p.noFill();
+  p.stroke(...c);
+  p.strokeWeight(weight);
+  if (dashed) p.drawingContext.setLineDash([4, 3]);
+  p.beginShape();
+  for (let i = from; i <= to; i++) p.vertex(fx(i / N), vals(i));
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+const setKnee = (mx) => {
+  knee = Math.max(0.3, Math.min(0.95, (mx - PL) / (PR - PL)));
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  if (onReset(mx, my)) knee = 0.8;
+  else if (mx >= PL && mx <= PR && my <= SB) {
+    dragging = true;
+    setKnee(mx);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setKnee(mouse()[0]);
+};
+p.mouseReleased = () => {
+  dragging = false;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), overPlot = mx >= PL && mx <= PR && my >= 0 && my <= SB;
+  p.cursor(onReset(mx, my) ? p.HAND : overPlot || dragging ? (dragging ? "grabbing" : "grab") : p.ARROW);
+  p.background(...theme.paper);
+  const lc = lossOf(cosine), lw = lossOf(wsd), stable = lossOf((f) => (f < WARM ? warm(f) : 1));
+
+  // Axes and labels.
+  setFont(9.5 * Math.max(k, 0.85), false);
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(PL, LB, PR, LB);
+  p.line(PL, SB, PR, SB);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("peak", PL - 5, ly(1));
+  p.text("0", PL - 5, ly(0));
+  for (const l of [2.5, 3.0, 3.5]) p.text(l.toFixed(1), PL - 5, sy(l));
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("learning rate", PL + 4, 4);
+  p.text("loss (made up)", PL + 4, ST - 16);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("training →", (PL + PR) / 2, SB + 6);
+
+  // The stable phase carried on, then cosine and WSD.
+  const K = Math.round(knee * N);
+  line((i) => ly(i / N < WARM ? warm(i / N) : 1), theme.soft.concat(140), 1.2, K, N, true);
+  line((i) => sy(stable[i]), theme.soft.concat(140), 1.2, K, N, true);
+  line((i) => ly(cosine(i / N)), AMBER, 2, 0, N);
+  line((i) => sy(lc[i]), AMBER, 2, 0, N);
+  line((i) => ly(wsd(i / N)), theme.accent, 2.4, 0, N);
+  line((i) => sy(lw[i]), theme.accent, 2.4, 0, N);
+  // The knee, a handle to drag.
+  p.stroke(...theme.accent, 120);
+  p.drawingContext.setLineDash([2, 3]);
+  p.line(fx(knee), LT - 4, fx(knee), SB);
+  p.drawingContext.setLineDash([]);
+  p.fill(...theme.paper);
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.circle(fx(knee), ly(1), 11);
+  // Labels at the ends of the curves.
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.fill(...AMBER);
+  p.text("cosine", fx(0.45), ly(cosine(0.45)) - 4);
+  p.fill(...theme.accent);
+  p.text("WSD", fx(knee) - 8, ly(1) - 4);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  const canReset = Math.abs(knee - 0.8) > 0.005, hitReset = onReset(mx, my);
+  p.fill(...theme.accent, !canReset ? 28 : hitReset ? 255 : 200);
+  p.rect(reset.x, 1, reset.w, 22, 4);
+  p.fill(...(canReset ? theme.paper : theme.accent));
+  setFont(12 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(reset.label, reset.x + reset.w / 2, 12);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`WSD decays from ${Math.round(knee * 100)}%`, W + 16, 34);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `At the end the loss is ${lc[N].toFixed(2)} for cosine and ${lw[N].toFixed(2)} for WSD, about the same. Before its decay, WSD sits higher (${lw[K].toFixed(2)}); the decay itself takes it down. The dashed line is the stable phase carried on: decay it anywhere for a finished model.`,
+    W + 16,
+    52,
+    SIDE - 18,
+  );
+  p.fill(...theme.soft);
+  p.text("Drag the knee.", W + 16, H - 16, SIDE - 18);
+};
+```
+
+Figure: Cosine decay and WSD over one run, with a made-up loss under each; drag the knee to start WSD's decay earlier or later.
