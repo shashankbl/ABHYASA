@@ -132,7 +132,7 @@ Notebooks are edited in Jupyter and added to the repository; they're shown as sa
 
 ## AI prompts
 
-To write **presenter notes** for a slide, put a `notes` block in it, best right under its heading (or, for a section's divider slide, before its first heading):
+To write **presenter notes** for a slide, choose **+ Notes** in the editor: it adds a `notes` block under the heading of the slide the cursor is in (on a note's first slide, the section's divider, after the frontmatter) and selects its placeholder to type over; if that slide has notes already, it selects them instead. Or put a `notes` block in it yourself, best right under its heading (or, for a section's divider slide, before its first heading):
 
 ````
 ```notes

@@ -206,6 +206,49 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
   };
   const slideCount = slide !== undefined ? slidesOf(source, path).length : 0;
 
+  // Presenter notes for the slide the cursor is in: a ```notes block right
+  // under its heading (or, on a note's first slide, the section's divider,
+  // right after the frontmatter), its placeholder selected. A slide that has
+  // notes already gets its notes selected instead.
+  const insertNotes = () => {
+    const el = textarea.current;
+    if (!el) return;
+    const offset = range?.start ?? 0;
+    const cursor = offset + (el.selectionStart ?? 0);
+    const parts = slidesOf(source, path);
+    const part = parts.find((p) => cursor >= p.start && cursor <= p.end) ?? parts[parts.length - 1] ?? { start: 0, end: source.length };
+    const text = source.slice(part.start, part.end);
+    const select = (start: number, end: number) =>
+      requestAnimationFrame(() => {
+        el.focus();
+        el.setSelectionRange(start - offset, end - offset);
+        // Bring the notes into view (a textarea doesn't scroll to a selection by itself).
+        const line = el.value.slice(0, start - offset).split("\n").length - 1;
+        const height = parseFloat(getComputedStyle(el).lineHeight) || 20;
+        el.scrollTop = Math.max(0, line * height - el.clientHeight / 3);
+      });
+    const existing = /^```notes[^\n]*\n([\s\S]*?)^```/m.exec(text);
+    if (existing) {
+      const start = part.start + existing.index + existing[0].indexOf("\n") + 1;
+      select(start, start + existing[1].replace(/\n$/, "").length);
+      setStatus({ kind: "info", text: "This slide has presenter notes already: they're selected." });
+      return;
+    }
+    // After the heading line; else after the frontmatter; else at the slide's top.
+    const heading = /^#{2,3}[ \t].*$/m.exec(text);
+    const frontmatter = /^---\r?\n[\s\S]*?\r?\n---[ \t]*$/m.exec(text);
+    const after = heading ? heading.index + heading[0].length : frontmatter && frontmatter.index === 0 ? frontmatter[0].length : 0;
+    const at = part.start + after;
+    const placeholder = "What to say on this slide, what to point at, and how to lead into the next one.";
+    const block = `${after > 0 ? "\n\n" : ""}\`\`\`notes\n${placeholder}\n\`\`\`${after > 0 ? "" : "\n\n"}`;
+    el.focus();
+    setSource(source.slice(0, at) + block + source.slice(at));
+    if (range) setRange({ start: range.start, end: range.end + block.length });
+    const start = at + block.indexOf(placeholder);
+    select(start, start + placeholder.length);
+    setStatus({ kind: "info", text: "Presenter notes added to this slide: write them over the placeholder, then Save. Press P while presenting to see them." });
+  };
+
   // Put a ```agent block at the cursor, on lines of its own, and select its placeholder.
   const insertPrompt = () => {
     const el = textarea.current;
@@ -508,6 +551,15 @@ export function NoteEditor({ chapters = {} }: { chapters?: Record<string, { slug
             title="Insert a ```agent block: instructions for an AI code editor. Hidden from readers."
           >
             + AI prompt
+          </button>
+          <button
+            type="button"
+            className="editor-insert"
+            onClick={insertNotes}
+            disabled={!loaded || isSettings}
+            title="Add presenter notes to the slide the cursor is in (a ```notes block under its heading). Hidden from readers; press P while presenting to see them."
+          >
+            + Notes
           </button>
           <button type="button" className="editor-save" onClick={save} disabled={saving || (!isNew && !targetPath) || !loaded || (!dirty && !isNew)}>
             {saving ? "Saving…" : !sha ? "Create" : "Save"}
