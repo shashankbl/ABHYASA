@@ -1,0 +1,468 @@
+---
+title: Quantization
+description: Fewer bits per number, so that less has to be read for every token
+date: 2026-12-28
+tags: [LLM]
+order: 2
+---
+
+```notes
+Section 12.2: quantization. Decode is memory-bound, so fewer bytes per weight is directly fewer milliseconds per token.
+- First the weights (and activations): integer and floating-point formats, and the methods that keep accuracy.
+- Then the KV cache, which grows with the context, and the outlier channels that make it hard.
+```
+
+## Post-Training Quantization: INT8, FP8, INT4 (AWQ, GPTQ), and FP4 (NVFP4)
+
+```notes
+Quantization stores each number in fewer bits plus a shared scale. Post-training: no retraining, at most a small calibration set.
+- The formula: scale = largest magnitude / largest integer; round; multiply back.
+- On the figure: INT8 is almost exact; INT4 with one scale for the tensor ruins the small weights because of one large weight; a scale per group of 4 rescues them.
+- The cost of groups: a 16-bit scale per group. Real groups are 64 or 128 weights, so 0.25 or 0.125 extra bits.
+```
+
+**Quantization** stores each number as a small integer $q$ times a **scale** $s$ shared by many numbers. **Post-training quantization** (PTQ) does this to a trained model, without retraining. For $b$-bit symmetric integers,
+
+$$
+s = \frac{\max_i |w_i|}{2^{b-1}-1}, \qquad q_i = \operatorname{round}\!\left(\frac{w_i}{s}\right), \qquad \hat{w}_i = s\,q_i .
+$$
+
+One large value stretches $s$ and the small ones round to zero, so scales are shared at a finer **granularity**: per tensor, per output channel, or per **group** of 64–128 weights.[^ptq-fig]
+
+[^ptq-fig]: Try it: in INT4 with one scale for the tensor, the weight 2.0 sets $s = 2.0/7 \approx 0.29$, and eight of the other fifteen weights round to 0.
+
+```p5
+// Sixteen made-up weights quantized to INT8 or INT4, with one scale for the
+// whole tensor or one per group of four. Top: the weights as bars (outlined)
+// and their dequantized values (filled). Below, as squares: the weights w,
+// the integers q, the dequantized values ŝq, and the error. The pills choose
+// the number of bits and the granularity of the scale.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 184;
+const w = [0.12, -0.31, 0.05, 0.27, -0.08, 2.0, -0.22, 0.03, 0.18, -0.15, 0.09, -0.04, 0.24, -0.29, 0.14, -0.11];
+const N = w.length, G = 4;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const LABEL = 46 * k, X0 = 4 + LABEL, CG = 2, CW = (W - X0 - 4 - (N - 1) * CG) / N, CH = 17;
+const BAR0 = 14, BAR1 = 72, ZERO = (BAR0 + BAR1) / 2, VMAX = 0.6; // bars past 0.6 are cut, marked by a zigzag
+const ROW0 = BAR1 + 14;
+const rowY = (r) => ROW0 + r * (CH + 4);
+let canvas, bits = 1, grouped = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pills = [
+  { set: () => (bits = 0), on: () => bits === 0, x: W + 16, y: 1, w: 56, label: "INT8" },
+  { set: () => (bits = 1), on: () => bits === 1, x: W + 78, y: 1, w: 56, label: "INT4" },
+  { set: () => (grouped = 0), on: () => grouped === 0, x: W + 16, y: 27, w: 80, label: "per tensor" },
+  { set: () => (grouped = 1), on: () => grouped === 1, x: W + 102, y: 27, w: 104, label: "per group of 4" },
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+
+const quantize = () => {
+  const top = bits === 0 ? 127 : 7;
+  const scales = [];
+  const groups = grouped ? N / G : 1, size = N / groups;
+  for (let g = 0; g < groups; g++) scales.push(Math.max(...w.slice(g * size, (g + 1) * size).map(Math.abs)) / top);
+  const q = w.map((v, i) => Math.round(v / scales[Math.floor(i / size)]));
+  const deq = q.map((v, i) => v * scales[Math.floor(i / size)]);
+  return { top, scales, size, q, deq, err: deq.map((v, i) => v - w[i]) };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = pillAt(mx, my);
+  if (c) c.set();
+};
+
+// One square per number, from the paper toward the accent (positive) or amber
+// (negative), deeper as |value| nears the scale.
+const cell = (x, y, value, scale, text) => {
+  const t = Math.min(1, Math.abs(value) / scale), hue = value < 0 ? AMBER : theme.accent;
+  p.stroke(...theme.soft, 90);
+  p.strokeWeight(0.8);
+  p.fill(...hue.map((c, i) => theme.paper[i] + (c - theme.paper[i]) * (0.08 + 0.92 * t)));
+  p.rect(x, y, CW, CH, 2);
+  p.noStroke();
+  p.fill(...(t > 0.55 ? theme.paper : theme.ink));
+  setFont(8.5 * Math.max(k, 0.9), false);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(text, x + CW / 2, y + CH / 2 + 0.5);
+};
+const one = (v, d) => {
+  const s = Math.abs(v) < 0.5 * Math.pow(10, -d) ? 0 : v;
+  return s.toFixed(d);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const { top, scales, size, q, deq, err } = quantize();
+  const yOf = (v) => ZERO - (v / VMAX) * (ZERO - BAR0);
+
+  // The groups: a soft band behind each, with its quantization levels in INT4.
+  for (let g = 0; g < N / size; g++) {
+    const xa = X0 + g * size * (CW + CG) - 1, xb = X0 + ((g + 1) * size - 1) * (CW + CG) + CW + 1;
+    if (bits === 1) {
+      p.stroke(...theme.soft, 45);
+      p.strokeWeight(1);
+      for (let l = -top; l <= top; l++) {
+        const y = yOf(l * scales[g]);
+        if (y >= BAR0 - 2 && y <= BAR1 + 2) p.line(xa, y, xb, y);
+      }
+    }
+    if (grouped) {
+      p.noStroke();
+      p.fill(...theme.soft);
+      setFont(9 * k, false);
+      p.textAlign(p.CENTER, p.TOP);
+      p.text(`s = ${scales[g].toFixed(3)}`, (xa + xb) / 2, BAR1 + 1);
+    }
+  }
+  if (!grouped) {
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(9 * k, false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`one scale for all: s = ${scales[0].toFixed(3)}`, (X0 + W) / 2, BAR1 + 1);
+  }
+  p.stroke(...theme.ink, 120);
+  p.strokeWeight(1);
+  p.line(X0 - 2, ZERO, W - 2, ZERO);
+  // The bars: the weight outlined, its dequantized value filled.
+  w.forEach((v, i) => {
+    const x = X0 + i * (CW + CG), hue = v < 0 ? AMBER : theme.accent;
+    p.noStroke();
+    p.fill(...(deq[i] < 0 ? AMBER : theme.accent), 170);
+    const yd = yOf(Math.max(-VMAX, Math.min(VMAX, deq[i]))), yw = yOf(Math.max(-VMAX, Math.min(VMAX, v)));
+    p.rect(x + CW * 0.3, Math.min(ZERO, yd), CW * 0.4, Math.abs(yd - ZERO));
+    p.noFill();
+    p.stroke(...hue);
+    p.strokeWeight(1.2);
+    p.rect(x + CW * 0.15, Math.min(ZERO, yw), CW * 0.7, Math.max(1, Math.abs(yw - ZERO)));
+    if (Math.abs(v) > VMAX) {
+      // Cut: a zigzag at the top, and the value.
+      p.stroke(...theme.paper);
+      p.strokeWeight(3);
+      p.line(x, yw + 7, x + CW, yw + 3);
+      p.noStroke();
+      p.fill(...hue);
+      setFont(9 * k, true);
+      p.textAlign(p.CENTER, p.BOTTOM);
+      p.text(v.toFixed(1), x + CW / 2, yw - 1);
+    }
+  });
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("weights", X0 - 6, ZERO);
+
+  // The squares: w, q, ŵ and the error.
+  const rows = [
+    ["w", w, 0.6, (v) => one(v, 2)],
+    ["q", q, top, (v) => String(v)],
+    ["s·q", deq, 0.6, (v) => one(v, 2)],
+    ["error", err, 0.1, (v) => one(v, 2)],
+  ];
+  rows.forEach(([name, vals, scale, f], r) => {
+    p.noStroke();
+    p.fill(...(r === 3 ? theme.accent : theme.ink));
+    setFont(10 * k, r === 3);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, X0 - 6, rowY(r) + CH / 2);
+    vals.forEach((v, i) => cell(X0 + i * (CW + CG), rowY(r), v, scale, f(v)));
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.on();
+    p.fill(...theme.accent, on ? 255 : c === hit ? 90 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  }
+  const mae = err.reduce((a, e) => a + Math.abs(e), 0) / N;
+  const zeros = q.filter((v, i) => v === 0 && w[i] !== 0).length;
+  const store = (bits === 0 ? 8 : 4) + (16 * scales.length) / N;
+  const facts = [
+    ["mean |error|", mae.toFixed(3)],
+    ["weights rounded to 0", String(zeros)],
+    ["bits per weight", `${store} (with 16-bit scales)`],
+  ];
+  facts.forEach(([name, value], i) => {
+    const y = 56 + i * 17;
+    setFont(12 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(name, W + 16, y);
+    setFont(12 * Math.max(k, 0.85), true);
+    p.fill(...(i === 0 ? theme.accent : theme.ink));
+    p.textAlign(p.RIGHT, p.TOP);
+    p.text(value, W + SIDE - 6, y);
+  });
+  const ly = 56 + facts.length * 17 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lesson =
+    bits === 0
+      ? "INT8 has 255 levels: even with one scale set by the 2.0, every weight lands within half a step, under 0.01."
+      : grouped
+        ? "Each group has its own scale, so the 2.0 only coarsens its own group; the other twelve weights keep their detail."
+        : "INT4 has only 15 levels, and the single 2.0 spreads them 0.29 apart: half the weights fall below the first level and become 0.";
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(lesson, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Sixteen made-up weights quantized to 8 or 4 bits, with one scale for the tensor or one per group of four: the bars compare each weight (outline) with its quantized value (filled); choose the bits and the granularity.
+
+Fewer bits help in two ways. **Weight-only** quantization (e.g. W4A16: 4-bit weights, 16-bit activations) cuts the bytes read in decode, which is memory-bound; the weights are widened back to 16 bits inside the kernel. Quantizing **weights and activations** (W8A8) also lets prefill use the faster low-precision matrix units.
+
+| Format | Bits | Bytes for 70B weights | Scales |
+|---|--:|--:|---|
+| BF16 / FP16 | 16 | 140 GB | none |
+| INT8 / FP8 (E4M3) | 8 | 70 GB | per tensor or channel |
+| INT4 | 4 | 35 GB + scales | per group of 64–128 |
+| NVFP4 (E2M1) | 4 | 35 GB + scales | FP8 per block of 16, FP32 per tensor |
+
+Table: Weight memory of a 70B-parameter model at each precision (scales add 0.1–0.5 bits per weight).
+
+Activations are harder than weights: a few hidden channels carry values far larger than the rest. **LLM.int8()** keeps those outlier features in 16-bit and multiplies the rest in INT8;[^ptq-int8] **SmoothQuant** divides each activation channel by a factor and multiplies the matching weight row by it, moving the difficulty from activations to weights, where it is easy to absorb.[^ptq-smooth] For 4-bit weights, **GPTQ** quantizes a layer one column at a time and updates the columns not yet quantized to cancel the error, using second-order information from calibration inputs;[^ptq-gptq] **AWQ** finds the 1% or so of **salient** weight channels, those meeting large activations, and scales them up before rounding, so they lose less.[^ptq-awq] **FP8** (Chapter 6) is usually close to 16-bit quality with a simple per-tensor scale. **NVFP4**, on NVIDIA's Blackwell GPUs, stores 4-bit floats (E2M1: $\pm$0, 0.5, 1, 1.5, 2, 3, 4, 6), with an FP8 scale for every block of 16 values and one FP32 scale per tensor: 4.5 bits per value.
+
+[^ptq-int8]: Dettmers et al., 2022 [@dettmers2022].
+
+[^ptq-smooth]: Xiao et al., 2023 [@xiao2023].
+
+[^ptq-gptq]: Frantar et al., 2023 [@frantar2023].
+
+[^ptq-awq]: Lin et al., 2024 [@lin2024].
+
+## KV-Cache Quantization and Outlier Channel Preservation
+
+```notes
+Once weights are small, the KV cache becomes the big reader at long context: every decode step reads the whole cache of every request.
+- The formula and the table: 128 KiB per token for an 8B-shaped model; 16 GiB for one 128k-token request in 16 bits.
+- Quantizing it is like weights, with a twist: keys have outlier channels, large in every token.
+- On the figure: per-token scales let the outlier ruin every row; per-channel scales isolate it; or keep the outlier channel in 16-bit.
+- KIVI: keys per channel, values per token, recent tokens in full precision.
+```
+
+During decode, every step reads the whole KV cache of every request in the batch, and it grows with the context:
+
+$$
+\text{bytes} = 2 \times L \times h_{kv} \times d_h \times \text{bytes per number} \times \text{tokens},
+$$
+
+the 2 for keys and values. A model shaped like many 8B models ($L = 32$ layers, $h_{kv} = 8$ KV heads of $d_h = 128$, with grouped-query attention, Chapter 3) stores $2 \cdot 32 \cdot 8 \cdot 128 \cdot 2 = 131{,}072$ bytes, 128 KiB, per token in 16 bits.
+
+| Context | 16-bit | 8-bit | 4-bit |
+|---|--:|--:|--:|
+| 8k tokens | 1 GiB | 0.5 GiB | 0.25 GiB |
+| 32k tokens | 4 GiB | 2 GiB | 1 GiB |
+| 128k tokens | 16 GiB | 8 GiB | 4 GiB |
+
+Table: KV cache of one request for that model (scales not counted).
+
+The cache is quantized like weights, with one catch: in the keys, a few **channels** are large in every token. A scale shared along a token is then set by its outlier, and the other channels round coarsely, many to zero. **KIVI** quantizes keys per channel and values per token, down to 2 bits, and keeps the most recent tokens in full precision;[^kv-kivi] another remedy, as in LLM.int8(), is to keep the few outlier channels in 16-bit.[^kv-fig]
+
+[^kv-kivi]: Liu et al., 2024 [@liu2024kivi].
+
+[^kv-fig]: Try it: with a scale per token, channel 3 makes every row's step close to 1, so the small keys round to 0 or to about $\pm 1$.
+
+```p5
+// A made-up key matrix, 8 tokens × 10 channels, with an outlier channel (3),
+// quantized to 4 bits in three ways: a scale per token (row), a scale per
+// channel (column), or a scale per token with the outlier channel kept in
+// 16 bits. Left: the keys; right: after quantizing; under each channel, its
+// mean error as a bar. The pills choose the way.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 202;
+const T = 8, C = 10, OUT = 3, TOP = 7;
+const K = [];
+for (let i = 0; i < T; i++) {
+  K.push([]);
+  for (let j = 0; j < C; j++) {
+    const v = j === OUT ? 6 + 1.5 * Math.sin(1.7 * i) : 0.9 * Math.sin(1.3 * i + 2.1 * j + 0.5) + 0.15 * Math.cos(3.1 * i * j);
+    K[i].push(Math.round(v * 10) / 10);
+  }
+}
+const MODES = ["per token", "per channel", "outlier in 16-bit"];
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const LABEL = 22 * k, GAP = 40 * k, CG = 2, CH = 15;
+const CW = (W - 8 - LABEL - GAP - 2 * (C - 1) * CG) / (2 * C);
+const BW = C * (CW + CG) - CG, X = [4 + LABEL, 4 + LABEL + BW + GAP];
+const TITLE = 8, R0 = 22, rowY = (i) => R0 + i * (CH + CG), ERR0 = rowY(T) + 6, ERRH = 24;
+let canvas, mode = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pills = [
+  { m: 0, x: W + 16, y: 1, w: 80 },
+  { m: 1, x: W + 102, y: 1, w: 92 },
+  { m: 2, x: W + 16, y: 27, w: 124 },
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+
+const quantize = (m) => {
+  const Q = K.map((row) => row.slice());
+  const round = (v, s) => (s === 0 ? 0 : Math.max(-TOP, Math.min(TOP, Math.round(v / s))) * s);
+  if (m === 1) {
+    for (let j = 0; j < C; j++) {
+      const s = Math.max(...K.map((r) => Math.abs(r[j]))) / TOP;
+      for (let i = 0; i < T; i++) Q[i][j] = round(K[i][j], s);
+    }
+  } else {
+    for (let i = 0; i < T; i++) {
+      const keep = (j) => m === 2 && j === OUT;
+      const s = Math.max(...K[i].filter((_, j) => !keep(j)).map(Math.abs)) / TOP;
+      for (let j = 0; j < C; j++) if (!keep(j)) Q[i][j] = round(K[i][j], s);
+    }
+  }
+  return Q;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = pillAt(mx, my);
+  if (c) mode = c.m;
+};
+
+const cell = (x, y, value, scale, kept) => {
+  const t = Math.min(1, Math.abs(value) / scale), hue = value < 0 ? AMBER : theme.accent;
+  p.stroke(...(kept ? theme.ink : theme.soft), kept ? 255 : 90);
+  p.strokeWeight(kept ? 1.6 : 0.8);
+  p.fill(...hue.map((c, i) => theme.paper[i] + (c - theme.paper[i]) * (0.08 + 0.92 * t)));
+  p.rect(x, y, CW, CH, 2);
+  p.noStroke();
+  p.fill(...(t > 0.55 ? theme.paper : theme.ink));
+  setFont(8.5 * Math.max(k, 0.9), false);
+  p.textAlign(p.CENTER, p.CENTER);
+  const s = Math.abs(value) < 0.05 ? 0 : value;
+  p.text(s.toFixed(1), x + CW / 2, y + CH / 2 + 0.5);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const Q = quantize(mode);
+  const SCALE = 1; // colours saturate at |1|, so the outlier is the deepest
+
+  [["keys K", K], ["4-bit, " + MODES[mode], Q]].forEach(([title, m], b) => {
+    p.noStroke();
+    p.fill(...(b === 1 ? theme.accent : theme.ink));
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(title, X[b] + BW / 2, TITLE);
+    m.forEach((row, i) => row.forEach((v, j) => cell(X[b] + j * (CW + CG), rowY(i), v, SCALE, b === 1 && mode === 2 && j === OUT)));
+  });
+  // Tokens on the left, channel numbers under the error bars.
+  setFont(9 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let i = 0; i < T; i++) p.text(`t${i + 1}`, X[0] - 4, rowY(i) + CH / 2);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.fill(...theme.ink);
+  setFont(16 * k, true);
+  p.text("→", X[0] + BW + GAP / 2, (R0 + rowY(T)) / 2);
+  // Mean |error| per channel, under the quantized keys.
+  const errs = [];
+  for (let j = 0; j < C; j++) errs.push(K.reduce((a, r, i) => a + Math.abs(Q[i][j] - r[j]), 0) / T);
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(X[1], ERR0 + ERRH, X[1] + BW, ERR0 + ERRH);
+  errs.forEach((e, j) => {
+    const h = Math.min(ERRH, (e / 0.4) * ERRH), x = X[1] + j * (CW + CG);
+    p.noStroke();
+    p.fill(...theme.accent, 200);
+    p.rect(x + CW * 0.2, ERR0 + ERRH - h, CW * 0.6, h);
+    p.fill(...theme.soft);
+    setFont(8.5 * k, false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(String(j), x + CW / 2, ERR0 + ERRH + 2);
+  });
+  p.fill(...theme.ink);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("mean |error| per channel", X[1] - 8, ERR0 + ERRH / 2);
+  p.textAlign(p.CENTER, p.TOP);
+  p.fill(...theme.soft);
+  for (let j = 0; j < C; j++) p.text(String(j), X[0] + j * (CW + CG) + CW / 2, rowY(T) + 1);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.m === mode;
+    p.fill(...theme.accent, on ? 255 : c === hit ? 90 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(MODES[c.m], c.x + c.w / 2, c.y + 11);
+  }
+  const all = errs.reduce((a, e) => a + e, 0) / C;
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("mean |error|", W + 16, 60);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text(all.toFixed(3), W + SIDE - 6, 60);
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 80, W + SIDE - 4, 80);
+  p.noStroke();
+  const lessons = [
+    "Each token's scale is set by channel 3, up to 7.5, so a step is close to 1: the other keys, all under 1, round to 0 or to about ±1.",
+    "Each channel gets its own scale: channel 3's large values no longer coarsen the others, and its own error is small beside its size. KIVI does this for keys.",
+    "Channel 3 stays in 16 bits (outlined); the rest share a per-token scale set by values under 1, and keep their detail.",
+  ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(lessons[mode], W + 16, 85, SIDE - 18);
+};
+```
+
+Figure: A made-up key matrix with an outlier channel, quantized to 4 bits with a scale per token, a scale per channel, or the outlier channel kept in 16 bits; choose a way and compare the errors under the channels.
