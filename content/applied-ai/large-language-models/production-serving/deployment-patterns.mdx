@@ -1,0 +1,310 @@
+---
+title: Large-Scale Deployment Patterns
+description: Splitting prefill from decode, spreading large and MoE models over many GPUs, and the engines that do it
+date: 2026-12-28
+tags: [LLM, Inference, Systems]
+order: 2
+---
+
+```notes
+Section 13.2: from one GPU to a cluster.
+- Three questions: should prompts and answers share GPUs? How do we spread a model too large for one? Which engine?
+```
+
+## Disaggregated Prefill and Decode Clusters
+
+```notes
+Prefill and decode want different things: one is compute-bound, the other memory-bound.
+- On shared GPUs they interfere: a burst of long prompts slows every user's tokens.
+- Disaggregation: a **prefill pool** and a **decode pool**, the KV cache sent across once.
+- Each pool sized and parallelized for its own target: TTFT for prefill, TPOT for decode.
+- Step through the figure, and end on sizing the pools.
+- Caveat: the transfer costs bandwidth; for short prompts, one pool with chunked prefill may be as good.
+```
+
+On shared GPUs, prefill and decode get in each other's way: a burst of long prompts slows every user's next token, and chunked prefill only softens this. **Disaggregated serving** runs them on separate GPUs, a **prefill pool** and a **decode pool**, and sends each prompt's KV cache across once.[^dis-cite] Each pool is then sized, parallelized, even chosen in hardware for its own target: time to first token for prefill, time per output token for decode. DistServe judges the result by **goodput**, the requests per second served within both targets. The price is the transfer and two pools to balance; with short prompts or light traffic, one pool with chunked prefill is often as good.[^dis-try]
+
+[^dis-cite]: DistServe: Zhong et al., 2024 [@zhong2024]; Splitwise: Patel et al., 2024 [@patel2024].
+
+[^dis-try]: **Try it:** step through one request. 2,000 tokens at 128 KiB each make about 250 MiB of cache.
+
+```p5
+// Disaggregated serving: prompts are prefilled on one pool of GPUs, and the
+// tokens are written on another. A request arrives at the router, a prefill
+// GPU computes its KV cache and first token, the cache is sent to a decode
+// GPU, and the decode GPU streams the rest of the answer back, batched with
+// many other requests. The sizes are made up. Back, Next and Play, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const STEPS = ["Arrive", "Prefill", "Send KV cache", "Decode", "Size the pools"];
+const LESSONS = [
+  "A request with a 2,000-token prompt reaches the router, which picks a prefill GPU and a decode GPU for it.",
+  "The prefill GPU runs the whole prompt in one pass, compute-bound, and writes the first token. Its pool is sized for time to first token.",
+  "The prompt’s KV cache, about 250 MiB here, is copied to the decode GPU over NVLink or RDMA networking. This copy is the price of the split.",
+  "The decode GPU writes one token per step for this request and a large batch of others, memory-bound. No long prompt ever lands in its batch.",
+  "Each pool grows with its own load: more prefill GPUs for long prompts, more decode GPUs for long answers. Here 2 prefill serve 4 decode.",
+];
+// The boxes.
+const box = (x, y, w, h) => ({ x, y, w, h, cx: x + w / 2, cy: y + h / 2 });
+const CLIENT = box(4, 78, 60 * k, 40), ROUTER = box(4 + 84 * k, 78, 66 * k, 40);
+const PF = box(ROUTER.x + ROUTER.w + 36 * k, 28, 150 * k, 128);
+const DF = box(PF.x + PF.w + 52 * k, 28, W - (PF.x + PF.w + 52 * k) - 4, 128);
+const GW = (DF.w - 36) / 2;
+const PG = [box(PF.x + 12, 48, PF.w - 24, 40), box(PF.x + 12, 100, PF.w - 24, 40)];
+const DG = [0, 1, 2, 3].map((i) => box(DF.x + 12 + (i % 2) * (GW + 12), 48 + Math.floor(i / 2) * 52, GW, 40));
+const PATHS = [
+  [[CLIENT.x + CLIENT.w, CLIENT.cy], [ROUTER.x, ROUTER.cy]],
+  [[ROUTER.x + ROUTER.w, ROUTER.cy], [ROUTER.x + ROUTER.w + 16 * k, PG[0].cy], [PG[0].x, PG[0].cy]],
+  [[PG[0].x + PG[0].w, PG[0].cy], [DG[0].x, DG[0].cy]],
+  [[DG[0].x, DG[0].y + DG[0].h - 8], [DG[0].x - 6, DG[0].y + DG[0].h - 8], [DG[0].x - 6, H - 22], [CLIENT.cx, H - 22], [CLIENT.cx, CLIENT.y + CLIENT.h]],
+];
+let canvas, step = 0, since = 0, playing = false, stepAt = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+};
+
+// A point a fraction t along a polyline.
+const along = (pts, t) => {
+  const lens = pts.slice(1).map((q, i) => Math.hypot(q[0] - pts[i][0], q[1] - pts[i][1]));
+  let d = t * lens.reduce((a, b) => a + b, 0);
+  for (let i = 0; i < lens.length; i++) {
+    if (d <= lens[i]) return [pts[i][0] + ((pts[i + 1][0] - pts[i][0]) * d) / lens[i], pts[i][1] + ((pts[i + 1][1] - pts[i][1]) * d) / lens[i]];
+    d -= lens[i];
+  }
+  return pts[pts.length - 1];
+};
+const polyline = (pts, c, weight, faint) => {
+  p.noFill();
+  p.stroke(...c, faint ? 70 : 230);
+  p.strokeWeight(weight);
+  p.beginShape();
+  pts.forEach(([x, y]) => p.vertex(x, y));
+  p.endShape();
+  const [a, b] = [pts[pts.length - 2], pts[pts.length - 1]], ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
+  p.line(b[0], b[1], b[0] - 6 * Math.cos(ang - 0.45), b[1] - 6 * Math.sin(ang - 0.45));
+  p.line(b[0], b[1], b[0] - 6 * Math.cos(ang + 0.45), b[1] - 6 * Math.sin(ang + 0.45));
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 2400) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  const all = step === 4;
+
+  // The two pools, framed, with what limits each.
+  [[PF, "Prefill pool", "compute-bound · sets TTFT", AMBER], [DF, "Decode pool", "memory-bound · sets TPOT", GREEN]].forEach(([f, name, note, c]) => {
+    p.noFill();
+    p.stroke(...c, 150);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([4, 3]);
+    p.rect(f.x, f.y, f.w, f.h, 6);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...c);
+    setFont(11.5 * k, true);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(name, f.x + 2, f.y - 4);
+    setFont(10 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(note, f.x + 2, f.y + f.h + 3);
+  });
+
+  // The paths, the current one bold with a moving packet.
+  PATHS.forEach((pts, i) => {
+    const on = step === i;
+    const c = i === 2 ? AMBER : i === 3 ? GREEN : theme.accent;
+    polyline(pts, c, on ? (i === 2 ? 3 : 2) : 1, !on && !all);
+  });
+  const path = step <= 3 ? step : -1;
+  if (path >= 0) {
+    const t = ((p.millis() - stepAt) % 1500) / 1500, pts = PATHS[path];
+    p.noStroke();
+    if (path === 3) {
+      // Tokens stream back one after another.
+      for (let j = 0; j < 4; j++) {
+        const [x, y] = along(pts, (t + j / 4) % 1);
+        p.fill(...GREEN);
+        p.circle(x, y, 7);
+      }
+    } else {
+      const [x, y] = along(pts, t);
+      p.fill(...(path === 2 ? AMBER : theme.accent));
+      if (path === 2) p.rect(x - 9, y - 6, 18, 12, 2);
+      else p.circle(x, y, 9);
+    }
+  }
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("KV cache", (PG[0].x + PG[0].w + DG[0].x) / 2, PG[0].cy - 7);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("tokens, streamed", CLIENT.cx + 8, H - 25);
+
+  // The boxes: client, router, GPUs (busy ones filled).
+  const drawBox = (b, label, c, on, sub) => {
+    p.stroke(...c, on ? 255 : 120);
+    p.strokeWeight(on ? 1.8 : 1);
+    p.fill(...(on ? c : theme.paper), on ? 45 : 255);
+    p.rect(b.x, b.y, b.w, b.h, 5);
+    p.noStroke();
+    p.fill(...(on ? c : theme.ink));
+    setFont(11.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(label, b.cx, sub ? b.cy - 7 : b.cy);
+    if (sub) {
+      setFont(9.5 * k, false);
+      p.fill(...theme.soft);
+      p.text(sub, b.cx, b.cy + 8);
+    }
+  };
+  drawBox(CLIENT, "Client", theme.ink, step === 0 || step === 3);
+  drawBox(ROUTER, "Router", theme.accent, step === 0 || step === 1);
+  PG.forEach((g, i) => drawBox(g, `Prefill GPU ${i + 1}`, AMBER, (i === 0 && (step === 1 || step === 2)) || all, i === 0 && step === 1 ? "2,000 tokens, one pass" : ""));
+  DG.forEach((g, i) => drawBox(g, `Decode GPU ${i + 1}`, GREEN, (i === 0 && step >= 2) || all, i === 0 && step === 3 ? "batch of 64, 1 token/step" : ""));
+
+  // The buttons.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+
+  // The explanation column: the steps, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const perCol = STEPS.length > 4 ? Math.ceil(STEPS.length / 2) : STEPS.length;
+  const colW = (SIDE - 18) / (STEPS.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Disaggregated serving: a prompt is prefilled on one pool, its KV cache sent to a decode GPU, and the answer streamed from there (made-up sizes); step through.
+
+## Serving MoE Models and Tensor-Parallel Replicas
+
+```notes
+A model too large for one GPU is split with tensor parallelism inside a node: that is one **replica**.
+- Throughput grows by adding replicas behind a load balancer, which should send a conversation back to the replica that holds its prefix.
+- Rule of thumb: the smallest TP degree that fits the weights plus a generous KV cache.
+- MoE: few experts per token, so experts are spread with **expert parallelism** and tokens travel by all-to-all.
+- Walk the diagram: attention data-parallel, router, dispatch, experts, combine.
+- Large decode batches keep every expert busy; popular experts get extra copies.
+```
+
+A dense model too large for one GPU is split with **tensor parallelism** (Chapter 7) across the GPUs of a node, where NVLink keeps its all-reduces cheap: that group is one **replica**. Throughput grows by adding replicas behind a load balancer, ideally one that sends a conversation back to the replica holding its prefix cache. Use the smallest tensor-parallel degree that fits the weights with room for a generous KV cache: more GPUs per replica cut the time per token, but add communication.
+
+A Mixture-of-Experts model (Chapter 4) has far more weights than one token uses. Large ones are served with **expert parallelism**: each GPU holds a few experts, and an **all-to-all** sends every token to its chosen experts and back, while attention runs data-parallel, each GPU on its own requests. Decode batches must be large, so that every expert gets enough tokens per step to work efficiently, and the most popular experts can be given extra copies to even out the load.[^moe-ds]
+
+[^moe-ds]: DeepSeek-AI, 2024 [@deepseek2024] describes such a deployment, with separate prefill and decode units and redundant copies of busy experts.
+
+```mermaid
+flowchart LR
+  A["Attention<br/>data-parallel"] --> B["Router<br/>top-k experts per token"]
+  B --> C["All-to-all<br/>dispatch"]
+  C --> D["Experts<br/>a few per GPU"]
+  D --> E["All-to-all<br/>combine"]
+  E --> F["Next layer"]
+```
+
+Figure: One MoE layer served with expert parallelism: attention on each GPU's own requests, then tokens travel to their experts and back.
+
+
+## High-Throughput Engines: vLLM, SGLang, and TensorRT-LLM
+
+```notes
+Three open-source engines dominate, and they share far more than they differ.
+- All have paged KV caches, continuous batching, chunked prefill, prefix caching, quantization, speculative decoding, TP and EP, and an OpenAI-compatible server.
+- Read the table across: vLLM for breadth, SGLang for prefix reuse and structured programs, TensorRT-LLM for peak speed on NVIDIA GPUs.
+- The differences move with every release: benchmark on your own traffic, which the lab does next.
+```
+
+Three open-source engines carry most open-model serving today. They share the ideas of this chapter and the last: paged KV caches, continuous batching, chunked prefill, prefix caching, quantized weights and KV caches, speculative decoding, tensor and expert parallelism, and an HTTP server that speaks the OpenAI API. They differ in emphasis.
+
+Table: Three serving engines, in broad strokes; features move quickly between releases.
+
+| Engine | From | Known for | Prefix reuse |
+| --- | --- | --- | --- |
+| vLLM | The PagedAttention project at UC Berkeley | Breadth: many models and accelerators, multi-LoRA serving, a large community | Automatic prefix caching, by block hashes |
+| SGLang | The RadixAttention project (LMSYS) | Prefix-heavy and agentic workloads, fast structured output, large MoE deployments | RadixAttention, with cache-aware scheduling |
+| TensorRT-LLM | NVIDIA | Peak speed on NVIDIA GPUs: tuned kernels, FP8 and FP4, in-flight batching; served through Triton or its own server | KV-cache block reuse |
+
+Which is fastest depends on the model, the hardware and the traffic, and the answer changes with each release. Choose by what you need (models, hardware, features), then measure on your own requests, which is what the lab does next.
