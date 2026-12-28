@@ -1,0 +1,667 @@
+---
+title: Normalization & Feed-Forward Networks
+description: Where the normalization goes, what it computes, and the gated feed-forward layer of current LLMs
+date: 2026-12-28
+tags: [LLM]
+order: 4
+---
+
+```notes
+Section 3.4: the parts of a block around attention.
+- Where the normalization sits (before or after the sum), what it computes (LayerNorm or RMSNorm), and the feed-forward network, now gated (SwiGLU).
+- Each was a small change that made large models train more stably or score better at the same cost.
+```
+
+## Pre-Norm vs. Post-Norm Dynamics and Training Stability
+
+```notes
+Each block has two sub-layers, each wrapped in a residual connection and a normalization. Where the norm sits matters.
+- Post-norm (2017): norm on the main path, after the sum. Pre-norm (GPT-2 on): norm at the start of each branch.
+- Step through the figure: post-norm's gradients grow toward the output at the start of training, so it needs a learning-rate warm-up; pre-norm's are even, and it trains without one.
+- The cost of pre-norm: the stream keeps growing, so late layers matter less.
+```
+
+A Transformer block has two sub-layers, attention and the feed-forward network, each wrapped in a residual connection and a normalization.[^cite-he] The first Transformer put the normalization after the sum, on the main path (**post-norm**); GPT-2 moved it to the start of each branch (**pre-norm**), with one more at the end of the stack:[^cite-gpt2]
+
+$$
+\text{post-norm: } \mathbf{x}_{l+1} = \text{LN}\big(\mathbf{x}_l + F_l(\mathbf{x}_l)\big) \qquad\qquad \text{pre-norm: } \mathbf{x}_{l+1} = \mathbf{x}_l + F_l\big(\text{LN}(\mathbf{x}_l)\big)
+$$
+
+In pre-norm the main path is a plain sum, $\mathbf{x}_L = \mathbf{x}_0 + \sum_l F_l$, so the gradient reaches every layer along an identity path. In post-norm, every path from the loss back to the input passes through every normalization. At initialization, post-norm's gradients are largest near the output, so large early steps there diverge unless the learning rate is warmed up from near zero; pre-norm's are about the same in every layer, and it trains without warm-up.[^cite-xiong]
+
+[^cite-he]: He et al., 2016 [@he2016].
+
+[^cite-gpt2]: Radford et al., 2019 [@radford2019].
+
+[^cite-xiong]: Xiong et al., 2020 [@xiong2020].
+
+```p5
+// Six layers of a Transformer, drawn left to right along the residual stream:
+// each layer's branch F leaves the stream and is added back at a +. Post-norm
+// puts LN on the stream after each sum; pre-norm puts it on each branch, plus
+// one at the end. The bars are the size of each layer's gradient at the start
+// of training (made up, in the shape Xiong et al. report). Steps: Post-norm,
+// Its gradients, Pre-norm, Its gradients (Back, Next, Reset, or click a step).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222;
+const NL = 6;
+const GPOST = [0.2, 0.28, 0.38, 0.52, 0.72, 1.0], GPRE = [0.46, 0.45, 0.47, 0.44, 0.46, 0.45];
+const STEPS = ["Post-norm", "Its gradients", "Pre-norm", "Its gradients"];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const LEFT = 30 * k, END = 74 * k, LW = (W - LEFT - END) / NL;
+const SY = 96, FY = 34, BASE = H - 22, BARH = 62;
+const cxOf = (l) => LEFT + (l + 0.5) * LW;
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepHit(mx, my, STEPS.length, W, 32), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+// A labelled box: F (a sub-layer) or LN.
+const box = (cx, cy, w, h, label, colour, weight) => {
+  p.stroke(...colour);
+  p.strokeWeight(weight);
+  p.fill(...theme.paper);
+  p.rect(cx - w / 2, cy - h / 2, w, h, 3);
+  p.noStroke();
+  p.fill(...colour);
+  setFont(10 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(label, cx, cy + 0.5);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), pre = step >= 2;
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The residual stream: the accent marks the path a gradient takes straight back.
+  const streamColour = pre ? theme.accent : theme.ink;
+  p.stroke(...streamColour);
+  p.strokeWeight(pre ? 2.6 : 1.6);
+  p.line(LEFT - 14 * k, SY, W - 8, SY);
+  p.noStroke();
+  p.fill(...streamColour);
+  p.triangle(W - 2, SY, W - 10, SY - 4, W - 10, SY + 4);
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("x", LEFT - 22 * k, SY - 11);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("to the head", W - 4, SY + 18);
+  if (pre) {
+    p.fill(...theme.accent);
+    setFont(10 * k, false);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text("identity path: a plain sum", LEFT, SY + 14);
+  }
+
+  for (let l = 0; l < NL; l++) {
+    const cx = cxOf(l), up = cx - 0.41 * LW, fx = cx - 0.18 * LW, down = cx + 0.05 * LW;
+    // The branch: up from the stream, through F (and LN, in pre-norm), back down to the +.
+    p.noFill();
+    p.stroke(...theme.ink, 170);
+    p.strokeWeight(1.2);
+    p.line(up, SY, up, FY);
+    p.line(up, FY, down, FY);
+    p.line(down, FY, down, SY);
+    box(fx, FY, 0.3 * LW, 22, `F${l + 1}`, theme.ink, 1.2);
+    if (pre) box(up, (FY + SY) / 2 + 2, 24 * k + 6, 15, "LN", theme.ink, 1.2);
+    // The +, and post-norm's LN on the stream after it.
+    p.stroke(...streamColour);
+    p.strokeWeight(1.4);
+    p.fill(...theme.paper);
+    p.circle(down, SY, 13);
+    p.noStroke();
+    p.fill(...streamColour);
+    setFont(12 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text("+", down, SY);
+    if (!pre) box(cx + 0.3 * LW, SY, 22 * k + 6, 15, "LN", theme.accent, 1.8);
+  }
+  if (pre) box(LEFT + NL * LW + 14 * k, SY, 24 * k + 6, 15, "LN", theme.ink, 1.2);
+
+  // The gradients: one bar per layer.
+  p.stroke(...theme.soft, 110);
+  p.strokeWeight(0.8);
+  p.line(LEFT, BASE, LEFT + NL * LW, BASE);
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("gradient size", LEFT - 22 * k, BASE - BARH - 8);
+  for (let l = 0; l < NL; l++) {
+    const cx = cxOf(l), bw = 0.22 * LW;
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`layer ${l + 1}`, cx, BASE + 11);
+    if (step === 1 || step === 3) {
+      const g = step === 1 ? GPOST[l] : GPRE[l];
+      if (step === 3) {
+        p.fill(...theme.soft, 70);
+        p.rect(cx - bw - 2, BASE - GPOST[l] * BARH, bw, GPOST[l] * BARH, 2);
+      }
+      p.fill(...theme.accent);
+      p.rect(step === 3 ? cx + 2 : cx - bw / 2, BASE - g * BARH, bw, g * BARH, 2);
+    }
+  }
+  if (step === 3) {
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text("faded: post-norm", LEFT + NL * LW + 60 * k, BASE - BARH - 8);
+  }
+
+  // The explanation column: the buttons, the steps, and what this step shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    `Post-norm: LN sits on the stream, after each sum. Every route from the output back to x passes through all ${NL} norms.`,
+    `At the start of training its gradients grow toward the output. Big early steps there blow up, so the learning rate must warm up from near zero.`,
+    `Pre-norm: LN sits on each branch, with one more at the end. The stream is a plain sum: an identity path from the output to every layer.`,
+    `Its gradients are about even across layers, and it trains without warm-up. The price: the sum keeps growing, so late layers change it less.`,
+  ];
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Post-norm and pre-norm along the residual stream of six layers, with each layer's gradient size at the start of training (made up, in the shape reported by Xiong et al.); step through.
+
+Pre-norm has a cost. Every layer adds to the stream, so it keeps growing, and a late layer's output is a smaller share of the sum: deep pre-norm stacks use their depth less well, and post-norm, when it trains at all, is often reported to end slightly better. Most current LLMs use pre-norm all the same; some also normalize each sub-layer's output before adding it back.
+
+## LayerNorm vs. RMSNorm (Eliminating Mean-Centering)
+
+```notes
+What the norm computes, per token, across its d features (not across the batch).
+- LayerNorm: subtract the mean, divide by the standard deviation, then a learned gain and bias.
+- RMSNorm: skip the mean; divide by the root mean square. One reduction instead of two, no bias.
+- Step through the figure with x, then try x + 2 (only LayerNorm ignores the shift) and 3x (neither cares).
+- Zhang and Sennrich: the re-scaling is what helps; RMSNorm matches LayerNorm and is faster. LLaMA and most later open models use it.
+```
+
+**Layer normalization** normalizes each token's vector on its own, across its $d$ features, not across the batch:[^cite-ba]
+
+$$
+\text{LN}(\mathbf{x}) = \boldsymbol{\gamma} \odot \frac{\mathbf{x} - \mu}{\sqrt{\sigma^2 + \epsilon}} + \boldsymbol{\beta}, \qquad \mu = \frac{1}{d}\sum_{j} x_j, \qquad \sigma^2 = \frac{1}{d}\sum_{j} (x_j - \mu)^2
+$$
+
+It *re-centres* (subtracts the mean) and *re-scales* (divides by the spread), then applies a learned gain $\boldsymbol{\gamma}$ and bias $\boldsymbol{\beta}$; the small $\epsilon$ avoids dividing by zero. **RMSNorm** drops the centring and the bias, and divides by the root mean square:[^cite-rms]
+
+$$
+\text{RMSNorm}(\mathbf{x}) = \boldsymbol{\gamma} \odot \frac{\mathbf{x}}{\sqrt{\frac{1}{d}\sum_{j} x_j^2 + \epsilon}}
+$$
+
+Zhang and Sennrich argued that the re-scaling is what helps, and found RMSNorm about as accurate while faster: one pass over the vector instead of two, and no bias. Both outputs ignore the input's scale; only LayerNorm also ignores a shift of every feature. LLaMA and most later open models use RMSNorm.[^cite-llama]
+
+[^cite-ba]: Ba et al., 2016 [@ba2016].
+
+[^cite-rms]: Zhang and Sennrich, 2019 [@zhang2019].
+
+[^cite-llama]: Touvron et al., 2023 [@touvron2023].
+
+```p5
+// LayerNorm and RMSNorm on one made-up vector of four features (γ = 1, β = 0,
+// ε left out), each number in its own square: the input x, x − μ, LayerNorm's
+// (x − μ)/σ, and RMSNorm's x/rms. Steps: Input, Centre, Scale, RMSNorm (Back,
+// Next, Reset, or click a step); the pills under the buttons change the input
+// to x + 2 (a shift) or 3x (a scale).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 208;
+const X0 = [1, 2, 3, 6];
+const INPUTS = [
+  { label: "x", f: (v) => v },
+  { label: "x + 2", f: (v) => v + 2 },
+  { label: "3x", f: (v) => 3 * v },
+];
+const STEPS = ["Input", "Centre", "Scale", "RMSNorm"];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const LABEL = 92 * k, CW = 72 * k, CH = 24, CG = 4, R0 = 34, RG = 42, STAT = LABEL + 4 * (CW + CG) + 18 * k;
+let canvas, step = 0, input = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const chips = INPUTS.map((c, i) => ({ i, label: c.label, x: W + 16 + [0, 48, 108][i], w: [42, 54, 42][i] }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const chipAt = (mx, my) => (my < 28 || my > 48 ? undefined : chips.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 || input > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const STEPY = 58;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const mean = (v) => v.reduce((a, b) => a + b, 0) / v.length;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepHit(mx, my, STEPS.length, W, STEPY), c = controlAt(mx, my), chip = chipAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (chip) input = chip.i;
+  else if (usable(c)) {
+    if (c.go === 0) {
+      step = 0;
+      input = 0;
+    } else step += c.go;
+  }
+};
+
+// One square per number: paper → accent for positive, paper → amber for negative.
+const cell = (x, y, value, scale, on) => {
+  p.stroke(...(on ? theme.ink : theme.soft), on ? 255 : 90);
+  p.strokeWeight(on ? 1.6 : 0.8);
+  if (value === undefined) {
+    p.noFill();
+    p.rect(x, y, CW, CH, 2);
+    return;
+  }
+  const neg = theme.dark ? [240, 175, 85] : [196, 112, 12], hue = value < 0 ? neg : theme.accent;
+  const t = Math.min(1, Math.abs(value) / scale);
+  p.fill(...hue.map((c, i) => theme.paper[i] + (c - theme.paper[i]) * (0.1 + 0.9 * t)));
+  p.rect(x, y, CW, CH, 2);
+  p.noStroke();
+  p.fill(...(t > 0.55 ? theme.paper : theme.ink));
+  setFont(10 * Math.max(k, 0.85), false);
+  p.textAlign(p.CENTER, p.CENTER);
+  const shown = Math.abs(value) < 0.005 ? 0 : value;
+  p.text(Number.isInteger(shown) ? shown : shown.toFixed(2), x + CW / 2, y + CH / 2 + 0.5);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), chipHit = chipAt(mx, my);
+  p.cursor(usable(hit) || chipHit || stepHit(mx, my, STEPS.length, W, STEPY) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  const x = X0.map(INPUTS[input].f), mu = mean(x), c = x.map((v) => v - mu);
+  const sd = Math.sqrt(mean(c.map((v) => v * v))), rms = Math.sqrt(mean(x.map((v) => v * v)));
+  const big = Math.max(...x.map(Math.abs));
+  const rows = [
+    { label: INPUTS[input].label, v: x, from: 0, scale: big, stat: `μ = ${mu.toFixed(2)}`, statFrom: 1 },
+    { label: "x − μ", v: c, from: 1, scale: big, stat: `σ = ${sd.toFixed(2)}`, statFrom: 2 },
+    { label: "LayerNorm", v: c.map((v) => v / sd), from: 2, scale: 2, stat: "mean 0, variance 1", statFrom: 2 },
+    { label: "RMSNorm", v: x.map((v) => v / rms), from: 3, scale: 2, stat: `rms = ${rms.toFixed(2)}`, statFrom: 3 },
+  ];
+  // Feature labels over the columns.
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.CENTER);
+  X0.forEach((_, j) => p.text(`feature ${j + 1}`, LABEL + j * (CW + CG) + CW / 2, R0 - 14));
+  rows.forEach((row, r) => {
+    const y = R0 + r * RG, on = step === row.from, shownNow = step >= row.from;
+    p.noStroke();
+    setFont(11 * k, true);
+    p.fill(...(on ? theme.accent : shownNow ? theme.ink : theme.soft));
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(row.label, LABEL - 10, y + CH / 2);
+    row.v.forEach((v, j) => cell(LABEL + j * (CW + CG), y, shownNow ? v : undefined, row.scale, on));
+    if (step >= row.statFrom) {
+      p.noStroke();
+      setFont(11 * k, step === row.statFrom);
+      p.fill(...(step === row.statFrom ? theme.accent : theme.ink));
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(row.stat, STAT, y + CH / 2);
+    }
+  });
+  // LayerNorm's two moves, as arrows between the rows.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  [[0, "− μ", 1], [1, "÷ σ", 2]].forEach(([r, t, s]) => {
+    const y1 = R0 + r * RG + CH + 3, y2 = R0 + (r + 1) * RG - 3, x0 = LABEL - 30 * k;
+    if (step < s) return;
+    p.stroke(...theme.soft, 150);
+    p.line(x0, y1, x0, y2);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(9.5 * k, false);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(t, x0 - 4, (y1 + y2) / 2);
+  });
+
+  // The explanation column: the buttons, the inputs, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of controls) {
+    p.fill(...theme.accent, !usable(b) ? 28 : b === hit ? 255 : 200);
+    p.rect(b.x, 1, b.w, 22, 4);
+    p.fill(...(usable(b) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, 12);
+  }
+  for (const b of chips) {
+    const on = b.i === input;
+    p.stroke(...theme.accent, on || b === chipHit ? 255 : 140);
+    p.strokeWeight(1);
+    p.fill(...(on ? theme.accent : theme.paper));
+    p.rect(b.x, 28, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, 38);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, STEPY + i * 15);
+  });
+  const ly = STEPY + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    `One token's vector, ${INPUTS[input].label} = (${x.join(", ")}), made up. Both norms use only this vector, never the rest of the batch.`,
+    `LayerNorm first re-centres: subtract the mean, μ = ${mu.toFixed(2)}. The features now add up to 0.`,
+    `Then it re-scales: divide by the spread, σ = ${sd.toFixed(2)}. Mean 0, variance 1, before γ and β.`,
+    `RMSNorm skips the centring: divide x by its root mean square, ${rms.toFixed(2)}. Try x + 2: only LayerNorm ignores the shift. 3x changes neither.`,
+  ];
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: LayerNorm and RMSNorm on a made-up vector of four features (gain 1, bias 0): LayerNorm centres and scales, RMSNorm only scales; step through, and try the shifted and scaled inputs.
+
+## SwiGLU, GeGLU, and Gated Linear Units
+
+```notes
+The feed-forward network: per token, expand to 4d, a nonlinearity, project back.
+- GLU: multiply one projection by a gate made from another. Shazeer tried several gates: SwiGLU (Swish), GEGLU (GELU), ReGLU (ReLU).
+- Step through the figure: value and gate, the gate's activation (a dimmer on each channel), multiply, project down. Switch the activation with the pills.
+- The cost trick: three matrices instead of two, so the hidden size shrinks to 8d/3 and the parameter count stays 8d².
+```
+
+The **feed-forward network** (FFN) works on each token on its own: it expands the vector to $d_{ff}$ features, usually $4d$, applies a nonlinearity $\phi$ such as ReLU or GELU,[^cite-gelu] and projects back: $\text{FFN}(\mathbf{x}) = \phi(\mathbf{x}\mathbf{W}_1)\,\mathbf{W}_2$ (biases left out). A **gated linear unit** (GLU) multiplies one projection by a gate made from another, $(\mathbf{x}\mathbf{W}) \odot \sigma(\mathbf{x}\mathbf{V})$, with $\sigma$ the sigmoid.[^cite-glu] Shazeer used it as the FFN's first layer, with other activations in the gate:[^cite-shazeer]
+
+$$
+\text{FFN}_{\text{SwiGLU}}(\mathbf{x}) = \big(\text{Swish}(\mathbf{x}\mathbf{W}) \odot \mathbf{x}\mathbf{V}\big)\,\mathbf{W}_2, \qquad \text{Swish}(z) = z\,\sigma(z)
+$$
+
+GEGLU puts GELU in the gate, ReGLU ReLU.[^cite-swish] For each token and each hidden unit, the gate sets how much of the value passes, like a dimmer on every channel.
+
+[^cite-gelu]: Hendrycks and Gimpel, 2016 [@hendrycks2016].
+
+[^cite-glu]: Dauphin et al., 2017 [@dauphin2017].
+
+[^cite-shazeer]: Shazeer, 2020 [@shazeer2020].
+
+[^cite-swish]: Swish: Ramachandran et al., 2017 [@ramachandran2017].
+
+```p5
+// A gated feed-forward network on made-up numbers: x (3 features) is projected
+// twice, to a value xV and a gate xW (4 hidden units each); the gate goes
+// through an activation (Swish, GELU or ReLU: SwiGLU, GEGLU, ReGLU), multiplies
+// the value unit by unit, and W₂ projects the result back to 3 features. The
+// plot on the right is the activation, with each gate unit on it. Steps:
+// Project twice, Gate, Multiply, Project down (Back, Next, Reset, or click a
+// step); the pills under the buttons change the activation.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const X = [0.8, -0.5, 1.2];
+const WG = [[0.9, -1.1, 0.3, 0.6], [0.4, 0.8, -0.7, 1.0], [0.5, -0.6, 0.9, -1.2]];
+const WV = [[0.6, 0.9, -0.5, 1.1], [-0.8, 0.3, 0.6, 0.4], [0.7, 0.5, 0.8, 0.2]];
+const W2 = [[0.5, -0.3, 0.8], [0.9, 0.4, -0.2], [-0.6, 0.7, 0.3], [0.2, -0.5, 0.6]];
+const sigmoid = (z) => 1 / (1 + Math.exp(-z));
+const ACTS = [
+  { label: "Swish", glu: "SwiGLU", f: (z) => z * sigmoid(z) },
+  { label: "GELU", glu: "GEGLU", f: (z) => 0.5 * z * (1 + Math.tanh(Math.sqrt(2 / Math.PI) * (z + 0.044715 * z * z * z))) },
+  { label: "ReLU", glu: "ReGLU", f: (z) => Math.max(0, z) },
+];
+const STEPS = ["Project twice", "Gate", "Multiply", "Project down"];
+const times = (v, M) => M[0].map((_, j) => v.reduce((s, vi, i) => s + vi * M[i][j], 0));
+const A = times(X, WG), V = times(X, WV);
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const LABEL = 78 * k, CW = 44 * k, CH = 20, CG = 3, R0 = 14, RG = 30;
+const PX0 = LABEL + 4 * (CW + CG) + 62 * k, PX1 = W - 12, PY0 = 18, PY1 = H - 22;
+const ZLO = -2.5, ZHI = 2.5, YLO = -0.6, YHI = 2.5;
+const qx = (z) => PX0 + ((z - ZLO) / (ZHI - ZLO)) * (PX1 - PX0);
+const qy = (y) => PY1 - ((y - YLO) / (YHI - YLO)) * (PY1 - PY0);
+let canvas, step = 0, act = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const chips = ACTS.map((a, i) => ({ i, label: a.label, x: W + 16 + i * 62, w: 56 }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const chipAt = (mx, my) => (my < 28 || my > 48 ? undefined : chips.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 || act > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const STEPY = 58;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepHit(mx, my, STEPS.length, W, STEPY), c = controlAt(mx, my), chip = chipAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (chip) act = chip.i;
+  else if (usable(c)) {
+    if (c.go === 0) {
+      step = 0;
+      act = 0;
+    } else step += c.go;
+  }
+};
+
+// One square per number: paper → accent for positive, paper → amber for negative.
+const cell = (x, y, value, on) => {
+  p.stroke(...(on ? theme.ink : theme.soft), on ? 255 : 90);
+  p.strokeWeight(on ? 1.6 : 0.8);
+  if (value === undefined) {
+    p.noFill();
+    p.rect(x, y, CW, CH, 2);
+    return;
+  }
+  const neg = theme.dark ? [240, 175, 85] : [196, 112, 12], hue = value < 0 ? neg : theme.accent;
+  const t = Math.min(1, Math.abs(value) / 2.2);
+  p.fill(...hue.map((c, i) => theme.paper[i] + (c - theme.paper[i]) * (0.1 + 0.9 * t)));
+  p.rect(x, y, CW, CH, 2);
+  p.noStroke();
+  p.fill(...(t > 0.55 ? theme.paper : theme.ink));
+  setFont(9.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.CENTER, p.CENTER);
+  const shown = Math.abs(value) < 0.005 ? 0 : value;
+  p.text(shown.toFixed(2), x + CW / 2, y + CH / 2 + 0.5);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), chipHit = chipAt(mx, my);
+  p.cursor(usable(hit) || chipHit || stepHit(mx, my, STEPS.length, W, STEPY) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  const f = ACTS[act].f, G = A.map(f), Hd = G.map((g, j) => g * V[j]), Y = times(Hd, W2);
+  const rows = [
+    { label: "x", v: X, from: 0, on: false },
+    { label: "value xV", v: V, from: 0, on: step === 0 },
+    { label: "gate xW", v: A, from: 0, on: step === 0 },
+    { label: `${ACTS[act].label}(xW)`, v: G, from: 1, on: step === 1 },
+    { label: "gate ⊙ value", v: Hd, from: 2, on: step === 2 },
+    { label: "out (·W₂)", v: Y, from: 3, on: step === 3 },
+  ];
+  rows.forEach((row, r) => {
+    const y = R0 + r * RG, shownNow = step >= row.from;
+    p.noStroke();
+    setFont(11 * k, true);
+    p.fill(...(row.on ? theme.accent : shownNow ? theme.ink : theme.soft));
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(row.label, LABEL - 8, y + CH / 2);
+    row.v.forEach((v, j) => cell(LABEL + j * (CW + CG), y, shownNow ? v : undefined, row.on));
+  });
+
+  // The activation, with each gate unit on it.
+  p.stroke(...theme.soft, 110);
+  p.strokeWeight(0.8);
+  p.line(PX0, qy(0), PX1, qy(0));
+  p.line(qx(0), PY0, qx(0), PY1);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("gate xW", (PX0 + PX1) / 2, PY1 + 5);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(ACTS[act].label, qx(0) + 6, PY0 - 2);
+  p.noFill();
+  p.stroke(...theme.accent, step >= 1 ? 255 : 110);
+  p.strokeWeight(1.8);
+  p.beginShape();
+  for (let z = ZLO; z <= ZHI + 1e-9; z += 0.05) p.vertex(qx(z), qy(f(z)));
+  p.endShape();
+  if (step >= 1)
+    A.forEach((a, j) => {
+      p.noStroke();
+      p.fill(...theme.ink);
+      p.circle(qx(a), qy(G[j]), 7);
+      setFont(9.5 * k, true);
+      p.textAlign(p.CENTER, p.BOTTOM);
+      p.text(j + 1, qx(a), qy(G[j]) - 5);
+    });
+
+  // The explanation column: the buttons, the activations, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of controls) {
+    p.fill(...theme.accent, !usable(b) ? 28 : b === hit ? 255 : 200);
+    p.rect(b.x, 1, b.w, 22, 4);
+    p.fill(...(usable(b) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, 12);
+  }
+  for (const b of chips) {
+    const on = b.i === act;
+    p.stroke(...theme.accent, on || b === chipHit ? 255 : 140);
+    p.strokeWeight(1);
+    p.fill(...(on ? theme.accent : theme.paper));
+    p.rect(b.x, 28, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, 38);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, STEPY + i * 15);
+  });
+  const ly = STEPY + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  // The most open and the most closed gate, for the explanation.
+  const order = G.map((g, j) => j).sort((a, b) => Math.abs(G[a]) - Math.abs(G[b]));
+  const shut = order[0], open = order[3];
+  const lessons = [
+    `Two projections of the same x: a value xV and a gate xW, 4 hidden units each (real models use 8d/3).`,
+    `${ACTS[act].label} opens gate ${open + 1} (${A[open].toFixed(2)} → ${G[open].toFixed(2)}) and ${G[shut] === 0 ? "shuts" : "nearly shuts"} gate ${shut + 1} (${A[shut].toFixed(2)} → ${G[shut].toFixed(2)}). This is ${ACTS[act].glu}.`,
+    `Unit by unit, gate times value: value ${shut + 1}, ${V[shut].toFixed(2)}, is cut to ${Hd[shut].toFixed(2)}; value ${open + 1} passes, scaled to ${Hd[open].toFixed(2)}.`,
+    `W₂ projects the 4 hidden units back to 3 features, the size of x, ready to be added to the residual stream.`,
+  ];
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A gated feed-forward network on made-up numbers: the gate (Swish, GELU or ReLU) sets how much of each value passes; step through, and switch the activation.
+
+The gated FFN has three matrices instead of two. To keep its parameters and compute equal to the plain FFN's, the hidden size is cut to two-thirds, $d_{ff} = \tfrac{2}{3} \cdot 4d = \tfrac{8}{3}d$, since $3 \cdot d \cdot \tfrac{8}{3}d = 2 \cdot d \cdot 4d = 8d^2$. At equal cost, Shazeer found GEGLU and SwiGLU gave the best results of the variants tried; LLaMA adopted SwiGLU with this hidden size, and it is now the usual choice.
