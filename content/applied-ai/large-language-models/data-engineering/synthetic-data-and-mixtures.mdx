@@ -1,0 +1,664 @@
+---
+title: Synthetic Data & Data Mixtures
+description: Writing more good text, choosing how much of each kind to train on, and packing it into batches
+date: 2026-12-28
+tags: [LLM,Data]
+order: 2
+---
+
+```notes
+Section 5.2: once the web has been filtered, three questions remain.
+- Can we make more good text? (synthetic data)
+- How much of each kind, and when? (mixtures and annealing)
+- How do documents fill fixed-length batches without leaking into each other? (packing)
+```
+
+## Rewriting, Textbook-Style Synthesis, and Code/Math Augmentation
+
+```notes
+When good text runs short, models write more. Three forms.
+- Rewriting: the web page supplies the facts, the LLM the style. Click through the styles on the figure.
+- Textbooks: phi-1, a small code model trained largely on synthetic textbooks and exercises.
+- Code and math: generate many, keep what passes a check. Show the two candidates: one passes, one is dropped.
+- Risks: confident errors, sameness, and models learning mostly from models; real data stays in the mix.
+```
+
+When good text runs short, models write more. **Rewriting** (rephrasing) has an LLM restate real web pages in a cleaner style, as an encyclopedia article or as questions and answers: the source supplies the facts, the model the style. A mix of real and rephrased text reached the same quality in less training.[^cite-maini] **Textbook-style synthesis** writes lessons and exercises from scratch, steered by lists of topics so they don't repeat: phi-1, a 1.3B-parameter code model trained mostly on filtered code and synthetic textbooks, beat much larger models at coding.[^cite-phi] **Code and math augmentation** generates answers that can be *checked*, and keeps only those that pass. The risks are errors stated with confidence, sameness, and a narrowing of style when models learn mostly from models, so real text stays in the mix.
+
+[^cite-maini]: Maini et al., 2024 [@maini2024].
+
+[^cite-phi]: Gunasekar et al., 2023 [@gunasekar2023]: the textbooks and exercises were written by GPT-3.5.
+
+```p5
+// One noisy web page (left) and what an LLM makes of it (right), in four
+// styles: an encyclopedia article, questions and answers, a textbook lesson
+// with an exercise, and code checked by tests (two candidates: the one that
+// passes is kept, the other dropped). The pills pick the style.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 174;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const BAD = theme.dark ? [240, 175, 85] : [196, 112, 12]; // amber: noise, failures
+const OK = theme.dark ? [110, 205, 150] : [36, 135, 82]; // green: passes
+const SOURCE = "BEST money tips!!! >> click here << so basically u earn interest on ur interest lol. like put $100 in at 10% and u get $110, then $121 the next year!! Subscribe 4 more. © 2019 All rights reserved | Cookies | Login";
+const STYLES = [
+  {
+    name: "Encyclopedic",
+    label: "rewritten as an encyclopedia entry",
+    text: "Compound interest is interest calculated on both the initial principal and the interest already earned. At an annual rate of 10%, a deposit of $100 grows to $110 after one year and to $121 after two.",
+    why: "The same facts in an encyclopedia's voice. The ads, slang and links are gone; the numbers are kept.",
+  },
+  {
+    name: "Q&A",
+    label: "rewritten as questions and answers",
+    text: "Q: What is compound interest?\nA: Interest earned on earlier interest as well as on the principal.\nQ: What does $100 at 10% a year become after two years?\nA: $121, since 100 × 1.1 × 1.1 = 121.",
+    why: "The same facts as questions and answers: the shape of what the model will later be asked.",
+  },
+  {
+    name: "Textbook",
+    label: "written as a lesson, with an exercise",
+    text: "Compound interest. A principal P earning a rate r per period becomes P(1 + r)ⁿ after n periods. Example: P = 100, r = 0.1, n = 2 gives 121.\nExercise: what does $100 become after 3 years?  (Answer: 133.10)",
+    why: "Generated as a lesson: a definition, a formula, a worked example and an exercise with its answer.",
+  },
+  {
+    name: "Code + tests",
+    label: "code, generated and then tested",
+    why: "Many candidates are generated and run against tests; only those that pass are kept. Math works the same way, against a known answer.",
+  },
+];
+const CANDIDATES = [
+  { code: ["def compound(p, r, n):", "    return p * (1 + r) ** n"], results: [true, true] },
+  { code: ["def compound(p, r, n):", "    return p * (1 + r * n)"], results: [true, false] },
+];
+const TESTS = ["round(compound(100, 0.1, 1), 2) == 110", "round(compound(100, 0.1, 2), 2) == 121"];
+const HALF = (W - 36) / 2, RX = HALF + 36;
+let canvas, style = 0;
+
+const setFont = (size, bold, mono) => {
+  p.textFont(mono ? "JetBrains Mono" : "Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The four styles as pills, two by two, at the top of the explanation column.
+const pillW = (SIDE - 24) / 2;
+const pills = STYLES.map((s, i) => ({ i, x: W + 16 + (i % 2) * (pillW + 6), y: 1 + Math.floor(i / 2) * 26, w: pillW, label: s.name }));
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) style = c.i;
+};
+
+// A card with a label over it.
+const card = (x, label, hue) => {
+  p.noStroke();
+  setFont(11 * k, true);
+  p.fill(...hue);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(label, x, 2);
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.fill(...theme.soft, 14);
+  p.rect(x, 20, HALF, H - 24, 4);
+  p.noStroke();
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The source page, noise and all.
+  card(0, "web page (source)", theme.soft);
+  setFont(11.5 * k, false);
+  p.fill(...theme.ink, 200);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(SOURCE, 10, 30, HALF - 20);
+  // The arrow, and what came out.
+  p.fill(...theme.accent);
+  setFont(18 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("→", HALF + 18, H / 2);
+  setFont(9.5 * k, false);
+  p.text("LLM", HALF + 18, H / 2 - 16);
+  const s = STYLES[style];
+  card(RX, s.label, theme.accent);
+  p.textAlign(p.LEFT, p.TOP);
+  if (style < 3) {
+    setFont(11.5 * k, false);
+    p.fill(...theme.ink);
+    let y = 30;
+    for (const para of s.text.split("\n")) {
+      p.text(para, RX + 10, y, HALF - 20);
+      const lines = Math.ceil(p.textWidth(para) / (HALF - 24));
+      y += lines * 15 + 3;
+    }
+  } else {
+    // Two candidates, each with its tests.
+    let y = 28;
+    CANDIDATES.forEach((c, n) => {
+      const pass = c.results.every(Boolean);
+      setFont(10 * k, false, true);
+      p.fill(...theme.ink);
+      c.code.forEach((line) => {
+        p.text(line, RX + 10, y);
+        y += 13;
+      });
+      c.results.forEach((r, t) => {
+        p.fill(...(r ? OK : BAD));
+        setFont(9 * k, false, true);
+        p.text(`${r ? "✓" : "✗"} ${TESTS[t]}`, RX + 18, y);
+        y += 12;
+      });
+      setFont(10.5 * k, true);
+      p.fill(...(pass ? OK : BAD));
+      p.text(pass ? `candidate ${n + 1}: passes, kept` : `candidate ${n + 1}: fails, dropped`, RX + 10, y + 1);
+      y += 19;
+    });
+  }
+
+  // The explanation column: the pills, then what this style does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.i === style;
+    p.fill(...theme.accent, on ? 230 : c === hit ? 90 : 28);
+    p.rect(c.x, c.y, c.w, 22, 11);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 57, W + SIDE - 4, 57);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(s.why, W + 16, 63, SIDE - 18);
+};
+```
+
+Figure: One noisy web page and four kinds of synthetic text made from it (made-up example): rewritten as an encyclopedia entry, as questions and answers, as a lesson, and code kept only if it passes its tests; pick a style.
+
+---
+
+## Mid-Training (Annealing) vs. General Pre-Training Mixes
+
+```notes
+A data mixture: the share of training tokens from each domain. It decides what the model is good at.
+- Shares are chosen by small ablations, or optimized on a small proxy model (DoReMi).
+- General mix: most of training, broad, mostly web.
+- Annealing: the last stretch, learning rate falling to zero, mix shifted to code, math, curated text. Analogy: revision before an exam.
+- On the figure, switch to the anneal mix and drag math up: watch the epochs climb past four.
+```
+
+A **data mixture** sets what share of the training tokens comes from each domain: web, code, math, books and papers, other languages. The shares shape what the model is good at, and are chosen by small-scale experiments, or optimized on a small proxy model and reused for the large one, as in DoReMi.[^cite-doremi] A **general pre-training mix** runs for most of training: broad, and mostly web. **Mid-training**, or **annealing**, comes last: as the learning rate decays to zero, the mix shifts towards high-quality sources, more code, math and curated text.[^cite-llama3] Like revising before an exam, it comes after the broad reading: scarce, high-quality data is spent at the end, as the model settles. A short anneal of a model on a candidate dataset is also a cheap test of what that data is worth.[^try-mix]
+
+[^cite-doremi]: Xie et al., 2023 [@xie2023].
+
+[^cite-llama3]: Dubey et al., 2024 [@dubey2024]: Llama 3 ended pre-training by annealing on high-quality sources, and used short anneals to judge new datasets.
+
+[^try-mix]: Try it: switch to the anneal mix and drag *math* up; scarce domains are repeated many times.
+
+```p5
+// A data mixture over a training run (made up: 10T tokens, the last 1T an
+// anneal). The strip on top shows the share of each domain over time, with the
+// learning rate drawn over it; the bars below edit the mix of the chosen phase
+// (drag a bar: the others make room) and give each domain's tokens and how
+// many times its unique data is repeated (epochs, over both phases).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 216;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const DOMAINS = [
+  { name: "Web", hue: theme.accent, unique: 12 },
+  { name: "Code", hue: AMBER, unique: 1.5 },
+  { name: "Math", hue: GREEN, unique: 0.3 },
+  { name: "Books & papers", hue: theme.soft, unique: 0.6 },
+];
+const START = [
+  [0.7, 0.15, 0.05, 0.1],
+  [0.3, 0.3, 0.25, 0.15],
+];
+const TOTAL = 10, ANNEAL = 1; // trillions of tokens
+const PHASES = ["General", "Anneal"];
+const TOPY = 16, STRIP = 46, SPLIT = W * (1 - ANNEAL / TOTAL);
+const LAB = 100 * k, BX = LAB, BW = W - LAB - 150 * k, ROWY = 98, ROWH = 27;
+let canvas, phase = 0, mix = START.map((m) => [...m]), drag = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The two phases and Reset as pills at the top of the explanation column.
+const pills = [
+  { go: 0, x: W + 16, w: 70, label: "General" },
+  { go: 1, x: W + 92, w: 66, label: "Anneal" },
+  { go: -1, x: W + 164, w: 60, label: "Reset" },
+];
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const changed = () => mix.some((m, i) => m.some((v, d) => Math.abs(v - START[i][d]) > 1e-9));
+const usable = (c) => c && (c.go >= 0 || changed());
+const rowAt = (mx, my) => (mx < BX - 4 || mx > BX + BW + 4 || my < ROWY || my >= ROWY + ROWH * DOMAINS.length ? -1 : Math.floor((my - ROWY) / ROWH));
+const stripAt = (mx, my) => (mx >= 0 && mx <= W && my >= TOPY && my <= TOPY + STRIP + 14 ? (mx < SPLIT ? 0 : 1) : -1);
+// Give domain d the share v; the others keep their proportions in what is left.
+const setShare = (d, v) => {
+  const m = mix[phase];
+  v = Math.max(0, Math.min(0.94, v));
+  const rest = m.reduce((a, b, i) => a + (i === d ? 0 : b), 0);
+  m.forEach((x, i) => {
+    m[i] = i === d ? v : rest > 0 ? (x / rest) * (1 - v) : (1 - v) / (m.length - 1);
+  });
+};
+const tokens = (d) => mix[0][d] * (TOTAL - ANNEAL) + mix[1][d] * ANNEAL;
+// The learning rate: a short warm-up, a slow cosine fall, then to zero in the anneal.
+const lr = (t) => {
+  const s = 1 - ANNEAL / TOTAL;
+  if (t < 0.03) return t / 0.03;
+  if (t < s) return 0.35 + 0.65 * 0.5 * (1 + Math.cos((Math.PI * (t - 0.03)) / (s - 0.03)));
+  return 0.35 * (1 - (t - s) / (1 - s));
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my), r = rowAt(mx, my), s = stripAt(mx, my);
+  if (usable(c)) {
+    if (c.go < 0) mix = START.map((m) => [...m]);
+    else phase = c.go;
+  } else if (r >= 0) {
+    drag = r;
+    setShare(r, (mx - BX) / BW);
+  } else if (s >= 0) phase = s;
+};
+p.mouseDragged = () => {
+  if (drag >= 0) setShare(drag, (mouse()[0] - BX) / BW);
+};
+p.mouseReleased = () => {
+  drag = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(usable(hit) || stripAt(mx, my) >= 0 ? p.HAND : rowAt(mx, my) >= 0 || drag >= 0 ? "ew-resize" : p.ARROW);
+  p.background(...theme.paper);
+
+  // The run: each phase's shares, stacked, and the learning rate over them.
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("training tokens →", 0, 1);
+  [[0, SPLIT], [SPLIT, W]].forEach(([x0, x1], ph) => {
+    let y = TOPY;
+    mix[ph].forEach((v, d) => {
+      p.fill(...DOMAINS[d].hue, ph === phase ? 200 : 110);
+      p.rect(x0, y, x1 - x0 - (ph === 0 ? 1 : 0), STRIP * v);
+      y += STRIP * v;
+    });
+  });
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.rect(phase === 0 ? 0 : SPLIT, TOPY - 1, phase === 0 ? SPLIT - 1 : W - SPLIT, STRIP + 2, 2);
+  const curve = (weight, hue) => {
+    p.stroke(...hue);
+    p.strokeWeight(weight);
+    p.noFill();
+    p.beginShape();
+    for (let i = 0; i <= 120; i++) p.vertex((W * i) / 120, TOPY + STRIP - 3 - (STRIP - 8) * lr(i / 120));
+    p.endShape();
+  };
+  curve(4, theme.paper);
+  curve(1.6, theme.ink);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.fill(...theme.soft);
+  p.text("learning rate", W, 1);
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.6);
+  p.line(W - p.textWidth("learning rate") - 26, 7, W - p.textWidth("learning rate") - 6, 7);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.TOP);
+  p.fill(...(phase === 0 ? theme.accent : theme.soft));
+  setFont(10.5 * k, phase === 0);
+  p.text(`general mix: ${TOTAL - ANNEAL}T tokens`, SPLIT / 2, TOPY + STRIP + 4);
+  p.fill(...(phase === 1 ? theme.accent : theme.soft));
+  setFont(10.5 * k, phase === 1);
+  p.text(`anneal: ${ANNEAL}T`, (SPLIT + W) / 2, TOPY + STRIP + 4);
+
+  // The bars: the chosen phase's share of each domain, its tokens and repeats.
+  p.textAlign(p.LEFT, p.CENTER);
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.text(`share of the ${PHASES[phase].toLowerCase()} mix`, BX, ROWY - 9);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("tokens", W - 62 * k, ROWY - 9);
+  p.text("epochs", W - 2, ROWY - 9);
+  DOMAINS.forEach((dm, d) => {
+    const y = ROWY + d * ROWH, v = mix[phase][d], ep = tokens(d) / dm.unique, on = d === drag || rowAt(mx, my) === d;
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, on);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(dm.name, 2, y + ROWH / 2);
+    p.fill(...theme.soft, 40);
+    p.rect(BX, y + 6, BW, ROWH - 12, 3);
+    p.fill(...dm.hue, on ? 255 : 210);
+    p.rect(BX, y + 6, BW * v, ROWH - 12, 3);
+    setFont(11 * k, on);
+    p.fill(...theme.ink);
+    p.text(`${(100 * v).toFixed(0)}%`, BX + BW + 6, y + ROWH / 2);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${(v * (phase === 0 ? TOTAL - ANNEAL : ANNEAL)).toFixed(2)}T`, W - 62 * k, y + ROWH / 2);
+    setFont(11 * k, ep > 4);
+    p.fill(...(ep > 4 ? AMBER : theme.ink));
+    p.text(ep.toFixed(1), W - 2, y + ROWH / 2);
+  });
+
+  // The explanation column: the pills, then what this phase is for.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.go === phase;
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 230 : c === hit ? 90 : 40);
+    p.rect(c.x, 1, c.w, 22, 11);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  const worst = DOMAINS.map((dm, d) => tokens(d) / dm.unique).reduce((a, e, d, all) => (e > all[a] ? d : a), 0);
+  const ep = tokens(worst) / DOMAINS[worst].unique;
+  const text = [
+    `Most of training (${TOTAL - ANNEAL}T tokens, made up): broad and mostly web, for coverage. Drag a bar to change a share; the others make room.`,
+    `The last ${ANNEAL}T tokens, as the learning rate falls to zero: more code, math and curated text, read as the model settles.`,
+  ][phase];
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(text, W + 16, 32, SIDE - 18);
+  setFont(11.5 * Math.max(k, 0.85), ep > 4);
+  p.fill(...(ep > 4 ? AMBER : theme.soft));
+  p.text(
+    `${DOMAINS[worst].name} has ${DOMAINS[worst].unique}T unique tokens and is seen ${ep.toFixed(1)} times.${ep > 4 ? " Past about four, repeats help less: find more, or lower its share." : ""}`,
+    W + 16,
+    122,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: A data mixture over a training run (made-up shares, sizes and schedule): a general mix, then an anneal as the learning rate falls; pick a phase and drag a bar to change its mix.
+
+---
+
+## Packing Sequences and Document-Masking Attention (Avoiding Cross-Document Bleed)
+
+```notes
+Batches are fixed-length; documents are not.
+- Padding wastes compute: on the figure, two thirds of the slots are pads.
+- Packing: concatenate with an end-of-sequence token and cut into fixed lengths; nothing is wasted.
+- But the plain causal mask lets a token read the unrelated documents packed before it: bleed. Switch to Causal, point at "water".
+- Document mask: block-diagonal, each document sees only itself; positions often restart per document.
+- Kernels take the document boundaries directly; Llama 3 found it mattered most for long sequences.
+```
+
+Training runs on batches of sequences of fixed length $L$, say 8,192 tokens, but documents come in every length. Padding each document to $L$ spends compute on pad tokens. **Packing** concatenates documents, each ending in an end-of-sequence token, and cuts the stream into sequences of $L$, so no slot is wasted; smarter packers fit whole documents in, like boxes into bins, so fewer are cut in two. But under the plain [causal mask](/large-language-models/introduction#section-attention), a token can attend to the unrelated documents packed before it: **cross-document bleed**.
+
+```p5
+// Three documents (5, 3 and 4 tokens, end-of-sequence tokens included) in
+// sequences of 12: padded one per sequence, or packed into one; then the
+// packed sequence's attention mask, a row per token that asks and a column per
+// token it may read: the plain causal mask, which lets a document read the
+// ones before it (dark squares: bleed), and the block-diagonal document mask.
+// The pills pick the view; point at a row to follow one token.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const DOCS = [
+  { toks: ["cats", "purr", "when", "calm", "EOS"], hue: theme.accent },
+  { toks: ["stocks", "fell", "EOS"], hue: AMBER },
+  { toks: ["water", "boils", "fast", "EOS"], hue: GREEN },
+];
+const L = 12;
+const toks = DOCS.flatMap((d, n) => d.toks.map((t, i) => ({ t, doc: n, pos: i })));
+const VIEWS = ["Padding", "Causal", "Document"];
+const LAB = 50 * k, CELL = Math.min(14, (H - 34) / L), GX = LAB, GY = 30;
+const INFO = GX + L * CELL + 26;
+let canvas, view = 0, hover = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The three views as pills at the top of the explanation column.
+const pills = [
+  { i: 0, x: W + 16, w: 70 },
+  { i: 1, x: W + 92, w: 62 },
+  { i: 2, x: W + 160, w: 78 },
+];
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const rowAt = (mx, my) => (view === 0 || mx < 0 || mx > GX + L * CELL || my < GY || my >= GY + L * CELL ? -1 : Math.floor((my - GY) / CELL));
+const sees = (i, j) => j <= i && (view === 1 || toks[i].doc === toks[j].doc);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) view = c.i;
+};
+
+// One token in a slot, coloured by its document; a pad is a dashed outline.
+const slot = (x, y, w, tok) => {
+  if (tok) {
+    p.noStroke();
+    p.fill(...DOCS[tok.doc].hue, 60);
+    p.rect(x, y, w - 2, 20, 3);
+    p.fill(...theme.ink);
+    setFont(10 * k, tok.t === "EOS");
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(tok.t, x + (w - 2) / 2, y + 10);
+  } else {
+    p.noFill();
+    p.stroke(...theme.soft, 140);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.rect(x, y, w - 2, 20, 3);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(9.5 * k, false);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text("pad", x + (w - 2) / 2, y + 10);
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  hover = rowAt(mx, my);
+  p.cursor(hit || hover >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  p.textAlign(p.LEFT, p.TOP);
+
+  if (view === 0) {
+    // Padded: one document per sequence. Packed: all three in one.
+    const sw = Math.min(46, (W - LAB) / L);
+    p.noStroke();
+    setFont(11 * k, true);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("padded: one document per sequence", 2, 0);
+    DOCS.forEach((d, n) => {
+      const y = 18 + n * 24;
+      p.noStroke();
+      setFont(10.5 * k, false);
+      p.fill(...theme.soft);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(`seq ${n + 1}`, 2, y + 10);
+      for (let i = 0; i < L; i++) slot(LAB + i * sw, y, sw, i < d.toks.length ? { t: d.toks[i], doc: n } : null);
+    });
+    p.noStroke();
+    setFont(11 * k, true);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("packed: one sequence, end to end", 2, 104);
+    setFont(10.5 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text("seq 1", 2, 132);
+    toks.forEach((tok, i) => slot(LAB + i * sw, 122, sw, tok));
+    p.noStroke();
+    setFont(11.5 * k, false);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`padded: 3 × ${L} = ${3 * L} slots for ${L} tokens, ${2 * L} pads (67% wasted)`, LAB, 158);
+    p.text(`packed: ${L} slots for ${L} tokens, no pads`, LAB, 176);
+  } else {
+    // The packed sequence over the columns, and one row per token.
+    toks.forEach((tok, j) => {
+      p.noStroke();
+      p.fill(...DOCS[tok.doc].hue, 200);
+      p.rect(GX + j * CELL + 1, GY - 12, CELL - 2, 8, 2);
+    });
+    let visible = 0, bleed = 0;
+    toks.forEach((tok, i) => {
+      const y = GY + i * CELL;
+      p.noStroke();
+      setFont(10 * k, i === hover);
+      p.fill(...(i === hover ? theme.accent : theme.ink));
+      p.textAlign(p.RIGHT, p.CENTER);
+      p.text(tok.t, GX - 5, y + CELL / 2);
+      toks.forEach((other, j) => {
+        const x = GX + j * CELL, own = other.doc === tok.doc;
+        p.stroke(...(i === hover ? theme.ink : theme.soft), i === hover ? 255 : 70);
+        p.strokeWeight(i === hover ? 1.4 : 0.6);
+        if (sees(i, j)) {
+          visible++;
+          if (!own) bleed++;
+          p.fill(...(own ? DOCS[tok.doc].hue : theme.ink), own ? 170 : 150);
+        } else p.noFill();
+        p.rect(x + 0.5, y + 0.5, CELL - 1, CELL - 1, 2);
+      });
+    });
+    // Beside the grid: what this mask lets through, and the positions.
+    const ix = INFO, tw = W - INFO;
+    p.noStroke();
+    p.textAlign(p.LEFT, p.TOP);
+    setFont(11.5 * k, true);
+    p.fill(...theme.ink);
+    p.text(view === 1 ? "plain causal mask" : "document mask (block-diagonal)", ix, GY - 14, tw);
+    setFont(11.5 * k, false);
+    p.text(`pairs a token may read: ${visible}`, ix, GY + 10);
+    p.fill(...(bleed > 0 ? AMBER : GREEN));
+    setFont(11.5 * k, bleed > 0);
+    p.text(`across documents (bleed): ${bleed}`, ix, GY + 28);
+    setFont(11.5 * k, false);
+    p.fill(...theme.ink);
+    p.text("positions:", ix, GY + 52);
+    toks.forEach((tok, j) => {
+      p.fill(...DOCS[tok.doc].hue);
+      setFont(10.5 * k, false);
+      p.textAlign(p.CENTER, p.TOP);
+      p.text(view === 1 ? j : tok.pos, ix + 8 + j * Math.min(22, (tw - 10) / L), GY + 70);
+    });
+    p.textAlign(p.LEFT, p.TOP);
+    const r = hover >= 0 ? hover : 8, tok = toks[r];
+    const seen = toks.filter((_, j) => sees(r, j)), foreign = seen.filter((o) => o.doc !== tok.doc);
+    setFont(11.5 * k, hover >= 0);
+    p.fill(...(hover >= 0 ? theme.accent : theme.ink));
+    p.text(
+      `“${tok.t}” (doc ${tok.doc + 1}) reads ${seen.length} token${seen.length > 1 ? "s" : ""}${foreign.length ? `, ${foreign.length} from other documents: ${foreign.map((o) => o.t).join(" ")}` : ", all from its own document"}.`,
+      ix,
+      GY + 96,
+      tw,
+    );
+    if (hover < 0) {
+      setFont(10.5 * k, false);
+      p.fill(...theme.soft);
+      p.text("Point at a row to follow another token.", ix, GY + 150, tw);
+    }
+  }
+
+  // The explanation column: the views, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.i === view;
+    p.fill(...theme.accent, on ? 230 : c === hit ? 90 : 28);
+    p.rect(c.x, 1, c.w, 22, 11);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(VIEWS[c.i], c.x + c.w / 2, 12);
+  }
+  const lessons = [
+    "Each document alone, padded to the full length: two thirds of the slots are pads, compute spent on nothing. Packing fills every slot.",
+    "Packed under the plain causal mask, a token reads everything before it, including the unrelated documents packed earlier: “water” reads about cats and stocks.",
+    "The block-diagonal mask lets each token read only its own document, as if trained alone: the same 12 slots, no bleed. Positions restart too.",
+  ];
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[view], W + 16, 32, SIDE - 18);
+};
+```
+
+Figure: Three documents packed into one sequence of 12 tokens (a toy): padding wastes slots, the plain causal mask lets documents read each other, and the document mask keeps each to itself; pick a view, and point at a row.
+
+A **document mask** makes the mask block-diagonal, so each document is trained as if it were alone: a token may attend only to itself and the earlier tokens of its own document, and positions often restart at 0 for each. The packed sequence costs no more than before, and nothing leaks.[^kernels] Llama 3 used such a mask, and found it mattered most when training on very long sequences.[^cite-llama3-mask] In the terms of the mask $M$ added to the scores:
+
+$$
+M_{ij} = \begin{cases} 0 & \text{if } j \le i \text{ and } \operatorname{doc}(j) = \operatorname{doc}(i) \\ -\infty & \text{otherwise.} \end{cases}
+$$
+
+[^kernels]: Kernels take the document boundaries rather than a full $L \times L$ mask: FlashAttention's variable-length mode, PyTorch's FlexAttention.
+
+[^cite-llama3-mask]: Dubey et al., 2024 [@dubey2024].
