@@ -56,7 +56,9 @@ export function startPresentation(
 
   // Boxes whose children are the blocks: a note's text and notebook cells, a
   // subject page's chapters and their introductions.
-  const CONTAINERS = ".prose, .notebook, .nb-markdown, section.chapter, .chapter-intro, .deck-part";
+  // A chapter's References list too: its entries are blocks, so a long list
+  // runs on to "References (continued)" instead of being shrunk to fit.
+  const CONTAINERS = ".prose, .notebook, .nb-markdown, section.chapter, .chapter-intro, .deck-part, .deck-references ol.references";
   const units: HTMLElement[] = [];
   const containers: HTMLElement[] = [];
   const collect = (parent: HTMLElement) => {
@@ -207,7 +209,8 @@ export function startPresentation(
   // take (with the short rule over the first), in on-screen pixels.
   const notesIn = (blocks: HTMLElement[]) =>
     blocks.flatMap((unit) => (unit.matches(".sidenote, .marginnote") ? [unit] : Array.from(unit.querySelectorAll<HTMLElement>(".sidenote, .marginnote"))))
-      .filter((note) => win.getComputedStyle(note).display !== "none");
+      // (Not an empty one, such as the overview's margin block with only edit-mode links in it.)
+      .filter((note) => win.getComputedStyle(note).display !== "none" && note.getBoundingClientRect().height > 0.5);
   const NOTE_GAP = 3, NOTE_RULE = 8;
   // Footnotes are set in two columns, read down the first, then the second:
   // the split that makes the taller column shortest. Returns where the
