@@ -1,0 +1,626 @@
+---
+title: Self-Attention & Its Evolution
+description: Why attention divides its scores by √d_k, how its heads are laid out as tensors, and how the KV cache that generation needs shrank from MHA to GQA, MQA and MLA
+date: 2026-12-28
+tags: [LLM]
+order: 2
+---
+
+```notes
+Section 3.2: attention again, now as an engineer sees it.
+- Chapter 1 built the intuition (the library, the equation, heads, the mask). Here: the variance argument, the tensor shapes, and the memory cost of generation.
+- The arc: one constant (1/√d_k), one data layout (heads), one cache, and three ways to shrink it.
+```
+
+## Scaled Dot-Product Attention: Queries, Keys, Values, and Scaling
+
+```notes
+The one constant in the attention equation.
+- On the figure first: unscaled, click d_k = 4, 16, 64, 256 and watch the weights collapse onto one key; then switch to scaled, and they stay spread.
+- The derivation: d_k products of unit variance add up to variance d_k, so the scores spread as root d_k, about plus or minus 11 for 128.
+- A near one-hot softmax has slopes p(1 − p) near 0: the head stops learning.
+- Dividing by root d_k is a temperature that keeps the variance at 1 for any head size.
+```
+
+[Chapter 1](/large-language-models/introduction#section-attention) divided the attention scores by $\sqrt{d_k}$, the square root of the key's length. Here is what goes wrong without it, for one random query against 8 random keys, in heads of growing size.[^fig4-try]
+
+[^fig4-try]: **Try it:** every component is random, with variance 1. Unscaled, click $d_k$ from 4 to 256 and the weights pile onto one key; scaled, they stay spread.
+
+```p5
+// Softmax saturation: one random query against 8 random keys, every component
+// independent with mean 0 and variance 1 (drawn once, with a fixed seed). The
+// scores q · k (left) spread as √d_k; their softmax (right) piles onto one key
+// as d_k grows, unless the scores are divided by √d_k. Pills at the top of the
+// explanation column choose d_k and whether to scale.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214, KEYS = 8, DKS = [4, 16, 64, 256];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+
+// A seeded random normal, so the numbers are the same on every load.
+let seed = 11;
+const rand = () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = () => Math.sqrt(-2 * Math.log(rand() + 1e-12)) * Math.cos(2 * Math.PI * rand());
+const softmax = (s) => {
+  const top = Math.max(...s), e = s.map((v) => Math.exp(v - top)), total = e.reduce((a, b) => a + b, 0);
+  return e.map((v) => v / total);
+};
+const cases = DKS.map((d) => {
+  const q = Array.from({ length: d }, normal);
+  const raw = Array.from({ length: KEYS }, () => {
+    const key = Array.from({ length: d }, normal);
+    return key.reduce((s, v, i) => s + v * q[i], 0);
+  });
+  return { d, raw, scaled: raw.map((s) => s / Math.sqrt(d)) };
+});
+let canvas, dAt = 0, scaled = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Pills: the four sizes in the first row, scaled or not in the second.
+const pills = [
+  ...DKS.map((d, i) => ({ label: `${d}`, row: 0, i, n: DKS.length, pick: () => (dAt = i), on: () => dAt === i })),
+  { label: "unscaled", row: 1, i: 0, n: 2, pick: () => (scaled = false), on: () => !scaled },
+  { label: "÷ √d_k", row: 1, i: 1, n: 2, pick: () => (scaled = true), on: () => scaled },
+];
+const box = (pl) => {
+  const x0 = W + 16 + 34, w = (SIDE - 18 - 34 - 6 * (pl.n - 1)) / pl.n;
+  return { x: x0 + pl.i * (w + 6), y: 1 + pl.row * 26, w, h: 22 };
+};
+const pillAt = (mx, my) => pills.find((pl) => {
+  const b = box(pl);
+  return mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h;
+});
+
+// Rows: one per key. Left the scores around 0, right the weights.
+const R0 = 34, RH = (H - R0 - 6) / KEYS, LBL = 8 + 30 * k;
+const SW = (W - LBL) * 0.44, SX = LBL + SW / 2, XW = LBL + SW + 40 * k, WW = W - XW - 44 * k;
+const rowY = (i) => R0 + i * RH;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const hit = pillAt(...mouse());
+  if (hit) hit.pick();
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const c = cases[dAt], s = scaled ? c.scaled : c.raw, w = softmax(s);
+  const range = scaled ? 4 : 40, top = w.indexOf(Math.max(...w));
+
+  // Titles and the axes.
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(scaled ? "score q · k / √d_k" : "score q · k", SX, 9);
+  p.text("softmax weight", XW + WW / 2, 9);
+  setFont(9.5 * k, false);
+  p.fill(...theme.soft);
+  p.text(`−${range}`, LBL, 23);
+  p.text("0", SX, 23);
+  p.text(`+${range}`, LBL + SW, 23);
+  p.text("0%", XW, 23);
+  p.text("100%", XW + WW, 23);
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(SX, R0 - 2, SX, H - 4);
+  p.line(XW, R0 - 2, XW, H - 4);
+
+  s.forEach((v, i) => {
+    const y = rowY(i) + RH / 2, big = i === top;
+    p.noStroke();
+    p.fill(...(big ? theme.accent : theme.ink));
+    setFont(10.5 * k, big);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`key ${i + 1}`, LBL - 6, y);
+    // The score, clipped at the axis with a little arrow.
+    const len = Math.max(-1, Math.min(1, v / range)) * (SW / 2);
+    p.fill(...theme.accent, big ? 255 : 130);
+    p.rect(Math.min(SX, SX + len), y - RH * 0.3, Math.abs(len), RH * 0.6, 2);
+    if (Math.abs(v) > range) {
+      const tip = SX + len + Math.sign(len) * 6;
+      p.triangle(tip, y, SX + len, y - 5, SX + len, y + 5);
+    }
+    p.fill(...theme.soft);
+    setFont(9.5 * k, false);
+    p.textAlign(v < 0 ? p.LEFT : p.RIGHT, p.CENTER);
+    p.text(v.toFixed(1), v < 0 ? SX + 4 : SX - 4, y);
+    // The weight.
+    p.fill(...theme.accent, big ? 255 : 130);
+    p.rect(XW, y - RH * 0.3, Math.max(1, w[i] * WW), RH * 0.6, 2);
+    p.fill(...(big ? theme.accent : theme.ink));
+    setFont(10.5 * k, big);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${(w[i] * 100).toFixed(w[i] < 0.1 ? 1 : 0)}%`, XW + w[i] * WW + 5, y);
+  });
+
+  // The explanation column: the pills, then what they show.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("d_k", W + 16, 12);
+  pills.forEach((pl) => {
+    const b = box(pl), on = pl.on();
+    p.fill(...theme.accent, on ? 255 : pl === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, b.h, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(pl.label, b.x + b.w / 2, b.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 56, W + SIDE - 4, 56);
+  p.noStroke();
+  const m = s.reduce((a, b) => a + b, 0) / KEYS, spread = Math.sqrt(s.reduce((a, b) => a + (b - m) ** 2, 0) / KEYS);
+  const slope = w.reduce((a, pi) => a + pi * (1 - pi), 0);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`d_k = ${c.d}: scores spread ±${spread.toFixed(1)}`, W + 16, 62, SIDE - 18);
+  const say = scaled
+    ? "Divided by √d_k, the scores have variance 1 whatever the head size, and the weights stay spread out and trainable."
+    : c.d >= 16
+      ? "The scores spread as √d_k, the softmax is saturated, and its slopes have almost vanished: the head can barely learn."
+      : "The scores spread as √d_k. A head this small is still fine; click a larger d_k.";
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`The top weight is ${Math.round(w[top] * 100)}%; the slopes p(1 − p) add up to ${slope.toFixed(2)} of at most 0.88. ${say}`, W + 16, 82, SIDE - 18);
+};
+```
+
+Figure: One random query against 8 random keys (unit-variance components, a fixed seed): the scores spread as √d_k and, unscaled, the softmax collapses onto one key; choose d_k and switch the scaling on and off.
+
+In matrix form, for $n$ tokens the projections give $\mathbf{Q}, \mathbf{K} \in \mathbb{R}^{n \times d_k}$ and $\mathbf{V} \in \mathbb{R}^{n \times d_v}$, and attention is $\text{softmax}(\mathbf{Q}\mathbf{K}^\top / \sqrt{d_k} + \mathbf{M})\,\mathbf{V}$. The $n \times n$ matrix $\mathbf{Q}\mathbf{K}^\top$ holds every query against every key, the source of attention's $n^2$ cost, and every score in it is divided by the same constant, whatever the text.
+
+Why $\sqrt{d_k}$? Suppose the components of $\mathbf{q}$ and $\mathbf{k}$ are independent, with mean 0 and variance 1. Each product $q_i k_i$ then has mean 0 and variance $\mathbb{E}[q_i^2]\,\mathbb{E}[k_i^2] = 1$, and a score adds up $d_k$ of them:[^cite-scale]
+
+[^cite-scale]: Vaswani et al., 2017 [@vaswani2017], footnote 4.
+
+$$
+\operatorname{Var}(\mathbf{q} \cdot \mathbf{k}) = \sum_{i=1}^{d_k} \operatorname{Var}(q_i k_i) = d_k .
+$$
+
+Scores spread as $\sqrt{d_k}$, about $\pm 11$ for a head of 128. A softmax over scores that far apart is nearly one-hot, and its slopes, $\partial p_i / \partial s_j = p_i(\delta_{ij} - p_j)$, are then near 0 everywhere: the head stops learning. Dividing by $\sqrt{d_k}$ brings the variance back to 1 for any head size. It works like a **temperature**: a higher one spreads the weights out.
+
+## Multi-Head Attention (MHA) and Causal Masking
+
+```notes
+The data layout of a real attention layer, and what the mask means for generation.
+- On the figure first: Prefill does the whole prompt at once; each Next adds one row of weights and one row of K and V. Earlier rows never change: that is the **KV cache**.
+- Then the table, top to bottom: the stream, split into h heads, n-by-n scores per head, joined back. Four d-by-d matrices: 4 d-squared parameters.
+- One mask for all heads and the batch; in training every position learns at once.
+- Size it: 512 KiB per token for a 7B model; a batch of 32 at 4K tokens is 64 GiB, more than the weights.
+```
+
+Multi-head attention runs $h$ heads side by side under one causal mask. When a model generates text, one token per step, the mask has a useful consequence: a token never attends to later ones, so what the earlier tokens computed never changes, and can be kept.[^fig5-try]
+
+[^fig5-try]: **Try it:** the shades of K and V are only for show; the weights are made up. Each row of the grid is computed once, in the step that adds its token.
+
+```p5
+// Generation with a KV cache, one layer, two heads of 3 numbers (the shades of
+// K and V are only for show; the attention weights are made up). Prefill: the
+// 3-token prompt is processed at once, every row of the causal weights, and
+// its keys and values go into the cache. Then each decoding step feeds one
+// token: one new row of weights (its query against every cached key) and one
+// new row of K and V. Rows from earlier steps are kept, never recomputed.
+// Steps: Prefill, then three decoding steps (Back, Next, Reset, or click a step).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const words = ["the", "cat", "sat", "on", "the", "mat"], NEXT = ["cat", "sat", "on", "the", "mat", "."], N = words.length, PROMPT = 3;
+const S = [
+  [1.0, 0, 0, 0, 0, 0],
+  [0.4, 1.2, 0, 0, 0, 0],
+  [0.2, 1.4, 0.6, 0, 0, 0],
+  [0.1, 0.6, 1.5, 0.5, 0, 0],
+  [0.6, 0.3, 0.4, 1.3, 0.2, 0],
+  [0.9, 0.4, 0.2, 0.5, 1.2, 0.3],
+];
+const A = S.map((row, i) => {
+  const e = row.map((s, j) => (j > i ? 0 : Math.exp(s))), total = e.reduce((a, b) => a + b, 0);
+  return e.map((v) => v / total);
+});
+const STEPS = ["Prefill “the cat sat”", "Decode “on”", "Decode “the”", "Decode “mat”"];
+const lessons = [
+  "The prompt goes through at once: all three rows of causal weights, in parallel, and every token's K and V into the cache. The last row predicts “on”.",
+  "“on” is fed back. Only its row is new: its query meets the 4 cached keys. Earlier rows can't change (the mask hides the future), so they aren't recomputed.",
+  "One more row of weights, one more row of K and V. The work per step grows with the length, and so does the cache.",
+  "6 tokens cached: 2 (K and V) × 2 heads × 3 numbers each, in this one layer. In a real model it is hundreds of kilobytes per token.",
+];
+const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const HEADS = 2, DH = 3;
+const shade = (i, seed) => 60 + 170 * Math.abs(Math.sin(i * 2.4 + seed * 1.7)); // for show
+// Left the weights grid (a row per token that asks), right the K and V caches.
+const CW = 28 * k, CH = 18, CG = 2, R0 = 40, LBL = 8 + 34 * k;
+const rowY = (i) => R0 + i * (CH + CG);
+const GW = N * (CW + CG) - CG, KW = 16 * k, KB = HEADS * DH * (KW + CG) - CG;
+const XK = LBL + GW + 86 * k, XV = XK + KB + 34 * k;
+let canvas, step = 0, startAt = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const fix1 = (x) => (Math.abs(x) < 0.05 ? 0 : x).toFixed(1); // one decimal, and no "-0.0"
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+// The step listed under the mouse in the explanation column (from y = 32).
+const stepHit = (mx, my) => {
+  const i = Math.floor((my - 30) / 15);
+  return mx >= W + 16 && mx <= W + SIDE && i >= 0 && i < STEPS.length ? i : -1;
+};
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  startAt = p.millis();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my);
+  if (listed >= 0) goTo(listed);
+  else if (usable(c)) goTo(c.go === 0 ? 0 : step + c.go);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const rows = step === 0 ? PROMPT : PROMPT + step; // rows done
+  const fresh = (i) => (step === 0 ? i < PROMPT : i === rows - 1); // computed in this step
+  const grow = Math.min(1, (p.millis() - startAt) / 700);
+
+  // Titles.
+  p.noStroke();
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.fill(...theme.ink);
+  p.text("attention weights (one head)", LBL + GW / 2, 9);
+  p.text("K cache", XK + KB / 2, 9);
+  p.text("V cache", XV + KB / 2, 9);
+  setFont(9 * k, false);
+  p.fill(...theme.soft);
+  words.forEach((w, j) => p.text(w, LBL + j * (CW + CG) + CW / 2, R0 - 10));
+  [XK, XV].forEach((x) => {
+    p.fill(...theme.accent);
+    p.text("head 1", x + (DH * (KW + CG)) / 2, R0 - 10);
+    p.fill(...amber);
+    p.text("head 2", x + DH * (KW + CG) + (DH * (KW + CG)) / 2, R0 - 10);
+  });
+
+  for (let i = 0; i < N; i++) {
+    const y = rowY(i), done = i < rows, now = fresh(i), a = now ? grow : 1;
+    // The token that asks.
+    p.noStroke();
+    p.fill(...(now ? theme.accent : done ? theme.ink : theme.soft));
+    setFont(10.5 * k, now);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(words[i], LBL - 6, y + CH / 2);
+    // Its row of weights: masked squares dashed, rows to come empty.
+    for (let j = 0; j < N; j++) {
+      const x = LBL + j * (CW + CG);
+      if (j > i) {
+        p.drawingContext.setLineDash([2, 2]);
+        p.stroke(...theme.soft, 70);
+        p.strokeWeight(0.8);
+        p.noFill();
+        p.rect(x, y, CW, CH, 2);
+        p.drawingContext.setLineDash([]);
+        continue;
+      }
+      p.stroke(...(now ? theme.ink : theme.soft), now ? 255 : 90);
+      p.strokeWeight(now ? 1.6 : 0.8);
+      if (!done) {
+        p.noFill();
+        p.rect(x, y, CW, CH, 2);
+        continue;
+      }
+      const t = A[i][j];
+      p.fill(...theme.accent.map((c, n) => theme.paper[n] + (c - theme.paper[n]) * (0.1 + 0.9 * t * a)), now ? 255 : 170);
+      p.rect(x, y, CW, CH, 2);
+      p.noStroke();
+      p.fill(...(t * a > 0.55 ? theme.paper : now ? theme.ink : theme.soft));
+      setFont(8.5 * Math.max(k, 0.9), false);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(fix1(t), x + CW / 2, y + CH / 2 + 0.5);
+    }
+    // What the last row done predicts.
+    if (i === rows - 1) {
+      p.noStroke();
+      p.fill(...theme.accent, 255 * grow);
+      setFont(10.5 * k, true);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(`→ “${NEXT[i]}”`, LBL + GW + 8 * k, y + CH / 2);
+    }
+    // Its keys and values in the caches.
+    [XK, XV].forEach((x0, kv) => {
+      for (let c = 0; c < HEADS * DH; c++) {
+        const x = x0 + c * (KW + CG), hue = c < DH ? theme.accent : amber;
+        p.stroke(...(now ? theme.ink : theme.soft), now ? 255 : 90);
+        p.strokeWeight(now ? 1.6 : 0.8);
+        if (done) p.fill(...hue, shade(c, i * 3 + kv) * (now ? a : 0.8));
+        else p.noFill();
+        p.rect(x, y, KW, CH, 2);
+      }
+    });
+  }
+
+  // The count, under the grid.
+  const cached = rows * 2 * HEADS * DH, work = step === 0 ? "3 rows, all at once" : `1 row: 1 query × ${rows} keys`;
+  p.noStroke();
+  setFont(11 * k, false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`This step: ${work}.   Cache: ${rows} tokens × 2 × ${HEADS} heads × ${DH} = ${cached} numbers.`, LBL, rowY(N) + 8);
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Generation with a KV cache in one layer (made-up weights): the prompt is processed at once, then each new token adds one row of weights and one row of keys and values; press Next or click a step.
+
+In practice a layer computes all its heads at once, as tensors: $\mathbf{W}_Q$, $\mathbf{W}_K$, $\mathbf{W}_V$ and $\mathbf{W}_O$ are each $d \times d$ ($4d^2$ parameters), and their outputs are split into $h$ heads of $d_h = d / h$ numbers.
+
+Table: The tensors of one multi-head attention layer, for a batch of $B$ sequences of $n$ tokens.
+
+| Tensor | Shape | What it is |
+| --- | --- | --- |
+| Input $\mathbf{X}$ | $B \times n \times d$ | the normalized residual stream |
+| $\mathbf{Q}, \mathbf{K}, \mathbf{V}$ | $B \times h \times n \times d_h$ | $\mathbf{X}\mathbf{W}_Q$, …, split into $h$ heads |
+| Scores, weights | $B \times h \times n \times n$ | $\mathbf{Q}\mathbf{K}^\top / \sqrt{d_h} + \mathbf{M}$, softmax along the last axis |
+| Head outputs | $B \times h \times n \times d_h$ | the weights times $\mathbf{V}$ |
+| Output | $B \times n \times d$ | heads joined, times $\mathbf{W}_O$, added to the stream |
+
+One $n \times n$ mask serves every head and every sequence, and in training all $n$ positions learn their next token at once. In generation, the keys and values of earlier tokens are computed once and kept, in the **KV cache**; each step computes $\mathbf{q}$, $\mathbf{k}$, $\mathbf{v}$ for the new token alone and attends over the cache. The price is memory: $2 \cdot L \cdot h \cdot d_h \cdot b$ bytes per token, for $L$ layers and $b$ bytes per number (the 2 for keys and values). For a 7B model shaped like LLaMA-2 ($L = 32$, $h = 32$, $d_h = 128$, 16-bit numbers) that is 512 KiB per token: 2 GiB for a context of 4,096 tokens, 64 GiB for a batch of 32 such sequences, far more than the model's own 13 GB of weights.
+
+## KV-Cache Compression: MQA, GQA, and Multi-Head Latent Attention (MLA)
+
+```notes
+Decoding is memory-bound: every step reads the whole cache to do a little arithmetic with it. A smaller cache means longer contexts, bigger batches, faster steps.
+- On the figure first: drag the groups slider from 32 (MHA) to 1 (MQA); MLA sits near 2 groups. Drag context to 128K and batch up: MHA passes one 80 GB GPU long before the others. Point at a bar for its formula.
+- MQA: one K and V head for all query heads, h times smaller; some quality loss.
+- GQA: groups in between; LLaMA-2 70B has 64 query heads and 8 groups. MHA models can be converted.
+- MLA: cache a compressed latent, rebuild K and V per head; a small shared key carries the rotary position. 4.5 d_h per token.
+```
+
+Each decoding step reads the whole cache from memory to do a little arithmetic with each number, so generation is limited by memory, not by compute. A smaller cache means longer contexts, larger batches and faster steps. Here are four layouts of the cache on a model of LLaMA-2 7B's shape, the three newer ones sharing keys and values ever more.
+
+```p5
+// The KV cache of a 7B-shaped model (32 layers, 32 query heads of 128
+// numbers, 16-bit) for MHA, GQA, MQA and MLA (with DeepSeek-V2's ratios:
+// a latent of 4 d_h and a rotary key of d_h / 2), as bars in GiB. Sliders at
+// the top of the explanation column set the GQA groups, the context length
+// and the batch; point at a bar for its formula. The dashed line is one 80 GB GPU.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222, LAYERS = 32, HEADS = 32, DH = 128, BYTES = 2;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const GiB = 2 ** 30;
+const sliders = [
+  { name: "GQA groups", values: [1, 2, 4, 8, 16, 32], at: 3, show: (v) => `${v}` },
+  { name: "Context", values: [1, 2, 4, 8, 16, 32, 64, 128].map((v) => v * 1024), at: 5, show: (v) => `${v / 1024}K tokens` },
+  { name: "Batch", values: [1, 2, 4, 8, 16, 32, 64], at: 0, show: (v) => `${v} sequence${v > 1 ? "s" : ""}` },
+];
+const val = (i) => sliders[i].values[sliders[i].at];
+const kinds = [
+  { name: "MHA", per: () => 2 * HEADS * DH, formula: () => `2 · h · d_h = 2 · 32 · 128`, say: () => "Every query head has its own key and value head." },
+  { name: "GQA", per: () => 2 * val(0) * DH, formula: () => `2 · g · d_h = 2 · ${val(0)} · 128`, say: () => (val(0) === HEADS ? "With 32 groups, each query head keeps its own key and value head: this is MHA." : `${HEADS / val(0)} query heads share each key and value head.`) },
+  { name: "MQA", per: () => 2 * DH, formula: () => "2 · d_h = 2 · 128", say: () => "All 32 query heads share one key and one value head." },
+  { name: "MLA", per: () => 4 * DH + DH / 2, formula: () => "d_c + d_h^R = 512 + 64", say: () => "One latent, from which every head's keys and values are rebuilt, plus a shared rotary key." },
+];
+let canvas, dragging = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The sliders: a label and value, then a track with a stop per value.
+const SY = (i) => 2 + i * 36, TX = W + 22, TW = SIDE - 32;
+const stopX = (i, j) => TX + (j / (sliders[i].values.length - 1)) * TW;
+const sliderAt = (mx, my) => sliders.findIndex((_, i) => my >= SY(i) + 12 && my <= SY(i) + 32 && mx >= TX - 10 && mx <= TX + TW + 10);
+const setFrom = (i, mx) => {
+  const n = sliders[i].values.length - 1;
+  sliders[i].at = Math.max(0, Math.min(n, Math.round(((mx - TX) / TW) * n)));
+};
+
+// The bars, one row each.
+const R0 = 30, RH = 44, LBL = 8 + 46 * k, BX = LBL, BW = W - BX - 92 * k;
+const barAt = (mx, my) => (mx < 0 || mx > W || my < R0 - 4 || my >= R0 + kinds.length * RH - 4 ? -1 : Math.floor((my - R0 + 4) / RH));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  dragging = sliderAt(mx, my);
+  if (dragging >= 0) setFrom(dragging, mx);
+};
+p.mouseDragged = () => {
+  if (dragging >= 0) setFrom(dragging, mouse()[0]);
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), over = barAt(mx, my), onSlider = sliderAt(mx, my);
+  p.cursor(onSlider >= 0 || dragging >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const tokens = val(1) * val(2);
+  const sizes = kinds.map((kd) => (kd.per() * LAYERS * BYTES * tokens) / GiB);
+  const top = Math.max(sizes[0], 1), gpu = 80e9 / GiB;
+  const scale = (v) => (v / top) * BW;
+
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`KV cache for ${val(2)} × ${val(1) / 1024}K tokens, all 32 layers`, BX, 10);
+  kinds.forEach((kd, i) => {
+    const y = R0 + i * RH, lit = i === over, gib = sizes[i];
+    p.noStroke();
+    p.fill(...(lit ? theme.accent : theme.ink));
+    setFont(12.5 * k, true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(kd.name, LBL - 8, y + 9);
+    p.fill(...theme.soft, 40);
+    p.rect(BX, y, BW, 18, 3);
+    p.fill(...theme.accent, lit ? 255 : 190);
+    p.rect(BX, y, Math.max(1.5, scale(gib)), 18, 3);
+    p.fill(...(lit ? theme.accent : theme.ink));
+    setFont(11.5 * k, lit);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(gib >= 10 ? `${gib.toFixed(0)} GiB` : gib >= 1 ? `${gib.toFixed(1)} GiB` : `${(gib * 1024).toFixed(0)} MiB`, BX + Math.max(1.5, scale(gib)) + 6, y + 9);
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.text(`${kd.per().toLocaleString("en")} numbers per token per layer  (${kd.formula()})`, BX, y + 28);
+  });
+  // One 80 GB GPU, when it is in range.
+  if (gpu <= top && gpu >= top * 0.03) {
+    const x = BX + scale(gpu);
+    p.stroke(...theme.ink, 150);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(x, R0 - 6, x, R0 + kinds.length * RH - 10);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(9.5 * k, false);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text("one 80 GB GPU", x, H - 1);
+  }
+
+  // The explanation column: the sliders, then the bar pointed at.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  sliders.forEach((s, i) => {
+    const y = SY(i);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(s.name, W + 16, y);
+    p.fill(...theme.accent);
+    p.textAlign(p.RIGHT, p.TOP);
+    p.text(s.show(val(i)), W + SIDE - 6, y);
+    p.stroke(...theme.soft, 140);
+    p.strokeWeight(2);
+    p.line(TX, y + 22, TX + TW, y + 22);
+    p.noStroke();
+    s.values.forEach((_, j) => {
+      p.fill(...theme.soft);
+      p.circle(stopX(i, j), y + 22, 4);
+    });
+    p.fill(...theme.accent);
+    p.circle(stopX(i, s.at), y + 22, i === onSlider || i === dragging ? 14 : 12);
+  });
+  p.stroke(...theme.soft, 110);
+  p.strokeWeight(1);
+  p.line(W + 16, 112, W + SIDE - 4, 112);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  if (over >= 0) {
+    const kd = kinds[over];
+    setFont(12.5 * Math.max(k, 0.85), true);
+    p.fill(...theme.accent);
+    const ratio = sizes[0] / sizes[over];
+    p.text(over === 0 ? "MHA: the baseline" : ratio < 1.01 ? `${kd.name}: the same as MHA` : `${kd.name}: ${ratio.toFixed(1)}× smaller than MHA`, W + 16, 118, SIDE - 18);
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.text(kd.say(), W + 16, 138, SIDE - 18);
+  } else {
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.soft);
+    p.text("Point at a bar. Drag the sliders: the cache grows with context and batch, and shrinks as fewer key and value heads are kept.", W + 16, 118, SIDE - 18);
+  }
+};
+```
+
+Figure: The KV cache of a 7B-shaped model (32 layers, 32 heads of 128, 16-bit) under MHA, GQA, MQA and MLA; drag the sliders for groups, context and batch, and point at a bar for its formula.
+
+- **Multi-Query Attention** (MQA): all $h$ query heads share one key head and one value head, $2 d_h$ numbers, $h$ times fewer, at some cost in quality.[^cite-mqa]
+- **Grouped-Query Attention** (GQA): the query heads are split into $g$ groups, each sharing one key and value head, $2 g d_h$ numbers; $g = h$ is MHA and $g = 1$ is MQA. A trained MHA model can be converted by averaging its key and value heads within each group, then trained a little more. LLaMA-2 70B has 64 query heads and 8 groups.[^cite-gqa]
+- **Multi-Head Latent Attention** (MLA): DeepSeek-V2 caches one compressed vector $\mathbf{c} = \mathbf{x}\mathbf{W}_{DKV}$ of $d_c$ numbers, and rebuilds every head's keys and values from it with up-projections. At inference these can be folded into $\mathbf{W}_Q$ and $\mathbf{W}_O$, so attention runs on the latent itself. Rotary positions (Section 3.3) would prevent that folding, so a small extra key of $d_h^R$ numbers, shared by the heads, carries them: $d_c + d_h^R$ numbers in all.[^cite-mla]
+
+[^cite-mqa]: Shazeer, 2019 [@shazeer2019].
+
+[^cite-gqa]: Ainslie et al., 2023 [@ainslie2023].
+
+[^cite-mla]: DeepSeek-AI, 2024 [@deepseek2024].
+
+DeepSeek-V2 set $d_c = 4 d_h$ and $d_h^R = d_h / 2$: $4.5\, d_h$ numbers per token and layer, as small as GQA with 2.25 groups, and it reported stronger results than MHA.
