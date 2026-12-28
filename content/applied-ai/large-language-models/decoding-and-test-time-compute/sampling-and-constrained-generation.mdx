@@ -1,0 +1,653 @@
+---
+title: Sampling & Constrained Generation
+description: Turning a next-token distribution into text, and keeping that text valid
+date: 2026-12-28
+tags: [LLM]
+order: 1
+---
+
+```notes
+Section 11.1: from a distribution to a token.
+- First the decoding rules: search (greedy, beam) and sampling (temperature and the truncation rules).
+- Then constrained decoding: masking tokens so the output always matches a pattern or a schema.
+```
+
+## Greedy, Beam Search, Temperature, Top-K, Top-P, and Min-P Sampling
+
+```notes
+The model gives logits; softmax gives the distribution; a **decoding strategy** picks a token.
+- Two families: **search** for the likeliest text (greedy, beam) and **sampling**.
+- Greedy is short-sighted; beam search keeps B options alive.
+- On the figure, switch Greedy and Beam and step through: greedy ends at 0.20, beam finds 0.36.
+- But likeliest is not best for open-ended text: it is bland and repetitive. That leads to sampling.
+```
+
+At each step the model gives **logits** $z_i$, one per token of the vocabulary $V$, and the softmax turns them into probabilities $p_i$. A **decoding strategy** picks the next token from them: *search* looks for the likeliest text, *sampling* draws at random.
+
+**Greedy decoding** takes the likeliest token every time, which is short-sighted. **Beam search** keeps the $B$ best partial texts (*beams*), scored by $\sum_t \log p(y_t \mid y_{\lt t})$, extends each by every token and keeps the $B$ best again.[^beam-len] It suits tasks with one right answer, such as translation; in open-ended writing the likeliest text is bland and repetitive.[^cite-holtzman]
+
+[^beam-len]: Summed log-probabilities favour short texts, so beam scores are often divided by a power of the length.
+
+[^cite-holtzman]: Holtzman et al., 2020 [@holtzman2020].
+
+```p5
+// Greedy decoding and beam search (B = 2) on a made-up tree of next-token
+// probabilities after "The": three first words, three second words each.
+// Greedy keeps the single likeliest token at each step; beam search keeps the
+// two likeliest partial texts. Steps: Start, First word, Second word, Result
+// (Back, Next, Reset, or click a step); the pills switch Greedy and Beam.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const tree = [
+  { w: "nice", p: 0.5, kids: [["woman", 0.4], ["house", 0.3], ["guy", 0.3]] },
+  { w: "dog", p: 0.4, kids: [["has", 0.9], ["runs", 0.05], ["and", 0.05]] },
+  { w: "car", p: 0.1, kids: [["drives", 0.5], ["is", 0.3], ["turns", 0.2]] },
+];
+const STEPS = ["Start", "First word", "Second word", "Result"];
+const MODES = ["Greedy", "Beam (B = 2)"];
+// What each mode keeps: first words, then [first, second] pairs; the winner.
+const KEEP1 = [[0], [0, 1]];
+const KEEP2 = [[[0, 0]], [[1, 0], [0, 0]]];
+const BEST = [[0, 0], [1, 0]];
+const TOP = 12, LH = (H - 2 * TOP) / 8; // nine second words, one row each
+const leafY = (i, j) => TOP + (3 * i + j) * LH;
+const X0 = 6, X1 = W * 0.3, X2 = W * 0.6;
+let canvas, step = 0, mode = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const PILL = (SIDE - 18 - 6) / 2, PILLY = 28;
+const modeAt = (mx, my) => (my < PILLY || my > PILLY + 22 || mx < W + 16 ? -1 : [0, 1].find((i) => mx <= W + 16 + i * (PILL + 6) + PILL) ?? -1);
+const STEPY = 58;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE - 4 || my < STEPY - 2 || my > STEPY + 4 * 15 - 2) return -1;
+  return Math.floor((my - STEPY + 2) / 15);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = controlAt(mx, my), m = modeAt(mx, my), s = stepAt(mx, my);
+  if (m >= 0) mode = m;
+  else if (s >= 0) step = s;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+// The state of a first word i, or of a second word (i, j).
+const has = (list, i, j) => list.some(([a, b]) => a === i && b === j);
+const state1 = (i) => {
+  if (step < 1) return "off";
+  if (step === 3 && BEST[mode][0] === i) return "best";
+  return KEEP1[mode].includes(i) ? "kept" : "dropped";
+};
+const expanded = (i) => step >= 2 && KEEP1[mode].includes(i);
+const state2 = (i, j) => {
+  if (!expanded(i)) return "off";
+  if (step === 3 && BEST[mode][0] === i && BEST[mode][1] === j) return "best";
+  return has(KEEP2[mode], i, j) ? "kept" : "dropped";
+};
+
+const boxW = (label) => {
+  setFont(12.5 * k, true);
+  return p.textWidth(label) + 14 * k;
+};
+const node = (x, y, label, state) => {
+  const w = boxW(label), h = 18;
+  p.strokeWeight(1);
+  if (state === "best") {
+    p.noStroke();
+    p.fill(...theme.accent);
+  } else if (state === "kept") {
+    p.stroke(...theme.accent);
+    p.fill(...theme.accent, 40);
+  } else if (state === "dropped") {
+    p.stroke(...theme.soft, 160);
+    p.fill(...theme.paper);
+  } else {
+    p.stroke(...theme.soft, 150);
+    p.fill(...theme.paper);
+    p.drawingContext.setLineDash([3, 3]);
+  }
+  p.rect(x, y - h / 2, w, h, 4);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...(state === "best" ? theme.paper : state === "kept" ? theme.ink : theme.soft), state === "off" ? 190 : 255);
+  setFont(12.5 * k, state === "best" || state === "kept");
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(label, x + 7 * k, y + 0.5);
+};
+const edge = (x1, y1, x2, y2, prob, state) => {
+  const on = state === "best" || state === "kept";
+  p.stroke(...(on ? theme.accent : theme.soft), state === "off" ? 120 : on ? 255 : 150);
+  p.strokeWeight(state === "best" ? 2.6 : on ? 1.6 : 1);
+  if (state === "off") p.drawingContext.setLineDash([3, 3]);
+  p.line(x1, y1, x2, y2);
+  p.drawingContext.setLineDash([]);
+  // The probability, just before the box it leads to.
+  p.noStroke();
+  setFont(10 * k, on);
+  p.fill(...(on ? theme.accent : theme.soft), state === "off" ? 190 : 255);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  const t = 0.8;
+  p.text(prob.toFixed(2), x1 + (x2 - x1) * t - 2, y1 + (y2 - y1) * t - 2);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || modeAt(mx, my) >= 0 || stepAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  const rootY = leafY(1, 1), rootW = boxW("The");
+  tree.forEach((first, i) => {
+    const y1 = leafY(i, 1), w1 = boxW(first.w);
+    edge(X0 + rootW, rootY, X1, y1, first.p, state1(i));
+    first.kids.forEach(([word, q], j) => {
+      const y2 = leafY(i, j), s = state2(i, j);
+      edge(X1 + w1, y1, X2, y2, q, s);
+      node(X2, y2, word, s);
+      // The score of the two-word text, once it is worked out.
+      if (s !== "off") {
+        const on = s === "best" || s === "kept";
+        setFont(11 * k, on);
+        p.fill(...(s === "best" ? theme.accent : on ? theme.ink : theme.soft));
+        p.textAlign(p.LEFT, p.CENTER);
+        p.text(`${first.p.toFixed(2)} × ${q.toFixed(2)} = ${(first.p * q).toFixed(2)}`, X2 + boxW(word) + 10 * k, y2 + 0.5);
+      }
+    });
+    node(X1, y1, first.w, state1(i));
+  });
+  node(X0, rootY, "The", step === 3 ? "best" : "kept");
+
+  // The explanation column: the buttons, the modes, the steps, and the lesson.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  const over = modeAt(mx, my);
+  MODES.forEach((name, i) => {
+    const x = W + 16 + i * (PILL + 6);
+    p.fill(...theme.accent, i === mode ? 255 : i === over ? 70 : 28);
+    p.rect(x, PILLY, PILL, 22, 4);
+    p.fill(...(i === mode ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(name, x + PILL / 2, PILLY + 11);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, STEPY + i * 15);
+  });
+  const ly = STEPY + 4 * 15 + 6;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 4, W + SIDE - 4, ly - 4);
+  p.noStroke();
+  const lessons = [
+    [
+      "Start from “The”. Greedy decoding takes the single likeliest token at every step.",
+      "“nice” (0.50) beats “dog” (0.40) and “car” (0.10). Greedy keeps only “nice”.",
+      "After “nice”, the likeliest is “woman” (0.40): “The nice woman” scores 0.50 × 0.40 = 0.20.",
+      "Greedy ends at 0.20. It never looked past “dog”, where “has” (0.90) was waiting: 0.40 × 0.90 = 0.36.",
+    ],
+    [
+      "Start from “The”. Beam search keeps the B = 2 likeliest partial texts at every step.",
+      "Keep “nice” (0.50) and “dog” (0.40); drop “car”.",
+      "Extend both beams: six texts. Keep the two best: “dog has” (0.36) and “nice woman” (0.20).",
+      "Beam search returns “The dog has” (0.36), likelier than greedy's 0.20, by keeping a second option alive.",
+    ],
+  ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[mode][step], W + 16, ly + 2, SIDE - 18);
+};
+```
+
+Figure: Greedy decoding and beam search with $B = 2$ on a made-up tree of next-token probabilities; switch Greedy and Beam, and step through.
+
+**Sampling** draws the token at random, after reshaping the distribution. **Temperature** $T$ divides the logits, $p_i \propto \exp(z_i / T)$: $T \lt 1$ sharpens it (greedy as $T \to 0$), $T \gt 1$ flattens it. One token from the long tail can derail a text, so **truncation** keeps only the head, then renormalizes:[^order]
+
+- **Top-k** keeps the $k$ likeliest tokens,[^cite-fan] too many when one is clearly right, too few when many are fine.
+- **Top-p** (*nucleus*) keeps the fewest likeliest tokens whose probabilities add up to $p$ or more.[^cite-nucleus]
+- **Min-p** keeps every token with $p_i \ge p_{\min} \cdot \max_j p_j$, a bar that rises with the top token.[^cite-minp]
+
+[^order]: Libraries differ in the order of these steps; temperature first, then truncation, is common.
+
+[^cite-fan]: Fan et al., 2018 [@fan2018].
+
+[^cite-nucleus]: Holtzman et al., 2020 [@holtzman2020].
+
+[^cite-minp]: Nguyen et al., 2025 [@nguyen2025].
+
+```p5
+// Temperature and truncation on a made-up next-token distribution: ten tokens
+// after a prompt whose answer is clear ("Peaked") or open ("Flat"). The pills
+// set the prompt, the temperature T and the rule (none, top-k with k = 3,
+// top-p with p = 0.9, min-p with 0.1). Each bar is a token's probability after
+// T, in the accent when the rule keeps it, faded when it drops it; the outline
+// above a kept bar is its renormalized probability, written over it.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 188;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const PROMPTS = [
+  {
+    name: "Peaked",
+    text: "The capital of France is …",
+    toks: ["Paris", "the", "a", "located", "Lyon", "now", "not", "also", "in", "home"],
+    z: [6, 3, 2.5, 2.2, 1.5, 1.2, 1, 0.8, 0.5, 0.3],
+  },
+  {
+    name: "Flat",
+    text: "My favourite colour is …",
+    toks: ["blue", "green", "red", "purple", "black", "yellow", "orange", "pink", "white", "grey"],
+    z: [2, 1.8, 1.7, 1.5, 1.3, 1.2, 1, 0.9, 0.7, 0.5],
+  },
+];
+const TS = [0.5, 1, 1.5];
+const RULES = ["None", "Top-k", "Top-p", "Min-p"];
+const K = 3, P = 0.9, MINP = 0.1;
+const N = 10, TOPY = 26, BASE = H - 30, BARH = BASE - TOPY - 16;
+const colX = (i) => 4 + (i + 0.5) * ((W - 8) / N);
+const BW = Math.min(30, ((W - 8) / N) * 0.5);
+let canvas, prompt = 0, ti = 1, rule = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Three rows of pills at the top of the explanation column.
+const rows = [
+  { y: 1, labels: PROMPTS.map((q) => q.name), get: () => prompt, set: (i) => (prompt = i) },
+  { y: 27, labels: TS.map((t) => `T = ${t}`), get: () => ti, set: (i) => (ti = i) },
+  { y: 53, labels: RULES, get: () => rule, set: (i) => (rule = i) },
+];
+const pillW = (row) => (SIDE - 18 - 4 * (row.labels.length - 1)) / row.labels.length;
+const pillAt = (mx, my) => {
+  for (const row of rows) {
+    if (my < row.y || my > row.y + 22) continue;
+    const w = pillW(row), i = Math.floor((mx - W - 16) / (w + 4));
+    if (mx >= W + 16 && i >= 0 && i < row.labels.length && mx - W - 16 - i * (w + 4) <= w) return { row, i };
+  }
+  return undefined;
+};
+
+// The distribution after T, what the rule keeps, and the kept tokens renormalized.
+const shape = () => {
+  const { z } = PROMPTS[prompt], T = TS[ti];
+  const e = z.map((v) => Math.exp(v / T)), total = e.reduce((a, b) => a + b, 0);
+  const prob = e.map((v) => v / total); // the tokens are listed likeliest first
+  let before = 0;
+  const kept = prob.map((q, i) => {
+    const keep =
+      rule === 0 ? true
+      : rule === 1 ? i < K
+      : rule === 2 ? before < P
+      : q >= MINP * prob[0];
+    before += q;
+    return keep;
+  });
+  const mass = prob.reduce((a, q, i) => a + (kept[i] ? q : 0), 0);
+  return { prob, kept, renorm: prob.map((q, i) => (kept[i] ? q / mass : 0)), mass };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const hit = pillAt(...mouse());
+  if (hit) hit.row.set(hit.i);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const { toks, text } = PROMPTS[prompt];
+  const { prob, kept, renorm, mass } = shape();
+  const y = (q) => BASE - q * BARH;
+
+  // The prompt, and a scale from 0 to 1.
+  p.noStroke();
+  setFont(13 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(text, 4, 9);
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  [0.5, 1].forEach((q) => p.line(4, y(q), W - 4, y(q)));
+  p.noStroke();
+  setFont(9.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  [0.5, 1].forEach((q) => p.text(q.toFixed(1), W - 4, y(q) - 1));
+  // Min-p's threshold, a tenth of the top token's probability.
+  if (rule === 3) {
+    p.stroke(...theme.accent, 160);
+    p.drawingContext.setLineDash([4, 3]);
+    p.line(4, y(MINP * prob[0]), W - 4, y(MINP * prob[0]));
+    p.drawingContext.setLineDash([]);
+  }
+
+  toks.forEach((tok, i) => {
+    const x = colX(i);
+    p.noStroke();
+    p.fill(...(kept[i] ? theme.accent : theme.soft), kept[i] ? 230 : 90);
+    p.rect(x - BW / 2, y(prob[i]), BW, Math.max(1, prob[i] * BARH));
+    if (kept[i] && rule > 0) {
+      p.noFill();
+      p.stroke(...theme.accent);
+      p.strokeWeight(1.2);
+      p.rect(x - BW / 2, y(renorm[i]), BW, renorm[i] * BARH);
+    }
+    p.noStroke();
+    setFont(10.5 * k, kept[i] && i === 0);
+    p.fill(...(kept[i] ? theme.accent : theme.soft));
+    p.textAlign(p.CENTER, p.BOTTOM);
+    const shown = rule > 0 ? renorm[i] : prob[i];
+    p.text(kept[i] ? `${Math.round(shown * 100)}%` : "–", x, y(Math.max(shown, prob[i])) - 3);
+    setFont(11.5 * k, i === 0);
+    p.fill(...(kept[i] ? theme.ink : theme.soft));
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(tok, x, BASE + 6);
+  });
+  p.stroke(...theme.ink);
+  p.strokeWeight(1);
+  p.line(4, BASE, W - 4, BASE);
+
+  // The explanation column: three rows of pills, then what they do.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const row of rows) {
+    const w = pillW(row);
+    row.labels.forEach((label, i) => {
+      const x = W + 16 + i * (w + 4), on = row.get() === i, over = hit && hit.row === row && hit.i === i;
+      p.fill(...theme.accent, on ? 255 : over ? 70 : 28);
+      p.rect(x, row.y, w, 22, 4);
+      p.fill(...(on ? theme.paper : theme.accent));
+      setFont(11 * Math.max(k, 0.85), true);
+      p.text(label, x + w / 2, row.y + 11);
+    });
+  }
+  const n = kept.filter(Boolean).length, T = TS[ti];
+  const temp =
+    T < 1 ? `T = ${T} sharpens the distribution: “${toks[0]}” rises to ${Math.round(prob[0] * 100)}%.`
+    : T > 1 ? `T = ${T} flattens it: “${toks[0]}” falls to ${Math.round(prob[0] * 100)}%, and the tail gains.`
+    : `T = 1 leaves the model's distribution as it is: “${toks[0]}” has ${Math.round(prob[0] * 100)}%.`;
+  const tail = prob.slice(5).reduce((a, b) => a + b, 0);
+  const cut = [
+    `With no rule, the five least likely tokens still get ${Math.round(tail * 100)}% between them.`,
+    `Top-k keeps the ${K} likeliest, whatever the shape: ${n} of ${N} tokens.`,
+    `Top-p keeps the fewest likeliest tokens that add up to ${P}: here ${n} of ${N}.`,
+    `Min-p keeps tokens with a tenth of the top one's probability or more (the dashed line): ${n} of ${N}.`,
+  ];
+  const after = rule > 0 ? ` They held ${Math.round(mass * 100)}%; renormalized, “${toks[0]}” gets ${Math.round(renorm[0] * 100)}%.` : "";
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`${temp} ${cut[rule]}${after}`, W + 16, 84, SIDE - 18);
+};
+```
+
+Figure: Temperature, top-k ($k = 3$), top-p ($p = 0.9$) and min-p ($0.1$) on made-up distributions; pick a prompt, a temperature and a rule: faded tokens are dropped, outlines show the kept ones renormalized.
+
+## Grammar-Constrained Decoding (Finite State Machines, Regex, JSON)
+
+```notes
+Problem: a program needs output it can parse; sampling gives no guarantee.
+- Fix: at each step, **mask** every token that can't continue a valid string (logit to minus infinity), then pick as usual.
+- Regex → finite state machine; precompute which tokens each state allows, so each step is a lookup.
+- JSON schema → regex → FSM; nested grammars need a stack (pushdown automaton).
+- On the figure, step through: "Sure" is masked at step 1, "name" at step 2; the output parses by construction.
+- Caveat: masking changes the distribution; tool calling and formats in training are in Chapter 8.
+```
+
+A program reading the output needs it to parse: valid JSON, a date, one of five labels. Prompting and fine-tuning make that likely, never certain.[^ch8] **Constrained decoding** makes it certain: at each step, every token that cannot continue a valid output gets the logit $-\infty$, so its probability is 0, and decoding goes on as usual among the rest.
+
+For a **regular expression**, the valid outputs are recognized by a **finite state machine** (FSM): a few states, and transitions labelled with characters. A token is allowed in a state if walking its characters through the machine never fails. Since a token can span several transitions, this is worked out once, ahead of time: an index from each state to its allowed tokens, so each step is a lookup.[^cite-outlines] A **JSON schema** is compiled to a regular expression, then to an FSM. Nested structures, such as arbitrary JSON or code, need a **context-free grammar**, recognized by an automaton with a stack.
+
+[^ch8]: Formats and tool calls in training are in Chapter 8 (Supervised Fine-Tuning).
+
+[^cite-outlines]: Willard and Louf, 2023 [@willard2023].
+
+```p5
+// Constrained decoding with a finite state machine for the pattern
+// \{"age":[0-9]+\}, over a made-up vocabulary of nine tokens. At each step the
+// machine's state allows some tokens; the rest are masked (logit −∞). Each
+// token shows the model's own probability (faded) beside the probability
+// after the mask and renormalization (accent); the likeliest allowed token is
+// taken. Steps: Open, Key, Value, Close, Stop (Back, Next, Reset, or click).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const VOCAB = ["Sure", "{", '"name":', '"age":', "4", "2", "42", "}", "<eos>"];
+// Which tokens each state allows, and the model's own probabilities (made up).
+const ALLOW = [[1], [3], [4, 5, 6], [4, 5, 6, 7], [8]];
+const RAW = [
+  [0.55, 0.25, 0.02, 0.02, 0.03, 0.02, 0.03, 0.03, 0.05],
+  [0.05, 0.03, 0.5, 0.3, 0.03, 0.02, 0.04, 0.01, 0.02],
+  [0.02, 0.01, 0.02, 0.01, 0.3, 0.05, 0.4, 0.04, 0.15],
+  [0.01, 0.01, 0.03, 0.02, 0.05, 0.08, 0.02, 0.7, 0.08],
+  [0.02, 0.01, 0.01, 0.01, 0.02, 0.01, 0.01, 0.01, 0.9],
+];
+const STEPS = ["Open", "Key", "Value", "Close", "Stop"];
+// The machine: five states in a row; 3 loops on digits; 4 accepts.
+const EDGES = ["{", '"age":', "[0-9]", "}"];
+const R = 13, SY = 46;
+const stateX = (s) => 24 + s * ((W - 48) / 4);
+const BASE = H - 26, BARH = 84, OUTY = 88;
+const colX = (i) => 4 + (i + 0.5) * ((W - 8) / VOCAB.length);
+const BW = Math.min(16, ((W - 8) / VOCAB.length) * 0.25);
+let canvas, step = 0;
+
+const setFont = (size, bold, mono) => {
+  p.textFont(mono ? "JetBrains Mono" : "Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const colW = (SIDE - 18) / 2, STEPY = 32, PER = 3;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < STEPY - 2 || my > STEPY + PER * 15 - 2) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * PER + Math.floor((my - STEPY + 2) / 15);
+  return i < STEPS.length ? i : -1;
+};
+
+// After the mask: allowed tokens renormalized, the rest 0; the likeliest is taken.
+const masked = (s) => {
+  const mass = ALLOW[s].reduce((a, i) => a + RAW[s][i], 0);
+  return RAW[s].map((q, i) => (ALLOW[s].includes(i) ? q / mass : 0));
+};
+const chosen = (s) => ALLOW[s].reduce((best, i) => (RAW[s][i] > RAW[s][best] ? i : best), ALLOW[s][0]);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The machine: transitions taken so far in ink, this step's in the accent.
+  EDGES.forEach((label, s) => {
+    const a = stateX(s) + R, b = stateX(s + 1) - R, done = s < step, now = s === step;
+    p.stroke(...(now ? theme.accent : done ? theme.ink : theme.soft), done || now ? 255 : 150);
+    p.strokeWeight(done || now ? 1.6 : 1);
+    p.line(a, SY, b - 2, SY);
+    p.noStroke();
+    p.fill(...(now ? theme.accent : done ? theme.ink : theme.soft));
+    p.triangle(b, SY, b - 7, SY - 4, b - 7, SY + 4);
+    setFont(11 * k, done || now, true);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(label, (a + b) / 2, SY - 4);
+  });
+  // State 3 loops on digits.
+  p.noFill();
+  p.stroke(...(step >= 3 ? theme.ink : theme.soft), step >= 3 ? 200 : 150);
+  p.strokeWeight(1);
+  p.arc(stateX(3), SY - R - 6, 22, 18, p.PI * 0.85, p.PI * 2.15);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false, true);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("[0-9]", stateX(3), SY - R - 18);
+  for (let s = 0; s < 5; s++) {
+    const now = s === step;
+    p.stroke(...(now ? theme.accent : s < step ? theme.ink : theme.soft));
+    p.strokeWeight(now ? 2 : 1);
+    p.fill(...(now ? theme.accent : theme.paper));
+    p.circle(stateX(s), SY, 2 * R);
+    if (s === 4) {
+      p.noFill();
+      p.circle(stateX(s), SY, 2 * R - 6);
+    }
+    p.noStroke();
+    p.fill(...(now ? theme.paper : s < step ? theme.ink : theme.soft));
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(s, stateX(s), SY + 0.5);
+  }
+
+  // The output so far, and the token this step adds.
+  const pick = chosen(step);
+  const done = Array.from({ length: step }, (_, s) => VOCAB[chosen(s)]).join("");
+  p.textAlign(p.LEFT, p.CENTER);
+  setFont(11.5 * k, true);
+  p.fill(...theme.soft);
+  p.text("Output", 4, OUTY);
+  setFont(12.5 * k, false, true);
+  p.fill(...theme.ink);
+  const ox = 4 + 56 * k;
+  p.text(done, ox, OUTY);
+  p.fill(...theme.accent);
+  setFont(12.5 * k, true, true);
+  p.text(pick === 8 ? "  (end)" : VOCAB[pick], ox + p.textWidth(done), OUTY);
+  // A key for the two bars.
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.fill(...theme.soft);
+  p.text("faded: the model's own probability   accent: after the mask", W - 4, OUTY);
+
+  const after = masked(step);
+  VOCAB.forEach((tok, i) => {
+    const x = colX(i), ok = ALLOW[step].includes(i);
+    p.noStroke();
+    p.fill(...theme.soft, 110);
+    p.rect(x - BW - 1, BASE - RAW[step][i] * BARH, BW, RAW[step][i] * BARH);
+    p.fill(...theme.accent);
+    if (ok) p.rect(x + 1, BASE - after[i] * BARH, BW, after[i] * BARH);
+    setFont(10 * k, ok);
+    p.fill(...(ok ? theme.accent : theme.soft));
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(ok ? `${Math.round(after[i] * 100)}%` : `${Math.round(RAW[step][i] * 100)}%`, x, BASE - Math.max(RAW[step][i], after[i]) * BARH - 3);
+    setFont(11 * k, i === pick, true);
+    p.fill(...(i === pick ? theme.accent : ok ? theme.ink : theme.soft), ok ? 255 : 150);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(tok, x, BASE + 5);
+    if (!ok) {
+      // Masked: struck through.
+      const w = p.textWidth(tok);
+      p.stroke(...theme.soft, 200);
+      p.strokeWeight(1);
+      p.line(x - w / 2 - 1, BASE + 9.5, x + w / 2 + 1, BASE + 9.5);
+    }
+  });
+  p.stroke(...theme.ink);
+  p.strokeWeight(1);
+  p.line(4, BASE, W - 4, BASE);
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / PER) * colW, STEPY + (i % PER) * 15);
+  });
+  const ly = STEPY + PER * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    "State 0: the output must open with “{”. Every other token is masked, so “Sure” (55%) can't be chosen; “{” gets 100%.",
+    "State 1: the schema has one key. The model prefers the key \"name\" (50%), but only \"age\" leads to a valid object.",
+    "State 2: the value starts with a digit. “4”, “2” and “42” survive, renormalized; the likeliest, “42”, takes 53%.",
+    "State 3: another digit, or “}” to close. “}” had 70%; after the mask it has 82%.",
+    "State 4 accepts: only the end-of-sequence token is allowed. The output {\"age\":42} parses, by construction.",
+  ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Constrained decoding with a finite state machine for `\{"age":[0-9]+\}` over a made-up vocabulary of nine tokens and made-up probabilities; step through to see which tokens each state masks.
+
+The mask changes the distribution: it removes what the model wanted, and renormalizes what is left. A constraint that fights the model can hurt the content of a valid answer, so the format is best also taught or shown in the prompt.
