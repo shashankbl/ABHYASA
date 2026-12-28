@@ -1,0 +1,756 @@
+---
+title: Mixture-of-Experts (MoE)
+description: Many feed-forward experts, a router that picks a few for each token, and the tricks that keep them all busy
+date: 2026-12-28
+tags: [LLM]
+order: 1
+---
+
+```notes
+Section 4.1: mixture-of-experts, the main way frontier models grow their parameters without growing the work per token.
+- One sentence to frame it: many feed-forward networks, and each token uses only a few.
+- Three parts: how tokens are routed, how the load is kept even, and how training is kept stable.
+```
+
+## Sparse Routing: Top-K Gating, Shared and Fine-Grained Experts
+
+```notes
+Start from the dense block of Chapter 3: every token goes through the same FFN.
+- MoE keeps E FFNs, the **experts**, and a small **router** that picks k of them per token.
+- Analogy: a hospital's triage desk sends each patient to two specialists; everyone also sees the GP (the shared expert).
+- On the figure: click a token, step through Score, Top-k, Weigh, Shared + sum. Switch k between 1 and 2.
+- Point at "enzyme" and "glucose": they pick the same experts (made up, but specialization like this is the hope).
+```
+
+In the dense block of Chapter 3, every token passes through the same feed-forward network (FFN). A **mixture-of-experts (MoE)** layer keeps $E$ of them, the **experts**, and a small **router** that sends each token to only $k$ of them.[^cite-shazeer] Think of a hospital's triage desk: each patient sees the two specialists that fit, not every doctor in the building. The parameters grow with $E$; the work per token grows only with $k$.[^fig1-try]
+
+[^cite-shazeer]: Further reading: the sparsely-gated MoE layer [@shazeer2017], and MoE in the Transformer [@lepikhin2021].
+
+[^fig1-try]: **Try it.** Click a token to route it, set $k$, and step through. A **shared expert** (green) sees every token, like a GP.
+
+```p5
+// A mixture-of-experts layer routing one token: the router scores 8 experts,
+// keeps the top k, renormalizes their probabilities into gates, and adds a
+// shared expert that every token uses. Router logits are made up. Steps:
+// Score, Top-k, Weigh, Shared + sum (Back, Next, or click a step); k = 1 or
+// 2 with the pills; click a token on the left to route it.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222, TOP = 22, E = 8;
+const tokens = ["the", "enzyme", "binds", "glucose"];
+const LOGITS = [
+  [1.3, 0.4, 0.1, 1.0, 0.2, 0.5, 0.0, 0.7],
+  [0.1, 0.4, 2.0, 0.3, 1.4, 0.2, 0.6, 0.0],
+  [0.5, 1.8, 0.2, 0.1, 0.3, 1.2, 0.4, 0.2],
+  [0.0, 0.3, 1.7, 0.2, 1.9, 0.1, 0.5, 0.3],
+];
+const PROBS = LOGITS.map((row) => {
+  const e = row.map(Math.exp), s = e.reduce((a, b) => a + b, 0);
+  return e.map((x) => x / s);
+});
+const STEPS = ["Score", "Top-k", "Weigh", "Shared + sum"];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+let canvas, step = 0, tok = 1, kk = 2;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { k: 1, x: W + 140, w: 40, label: "k = 1" },
+  { k: 2, x: W + 184, w: 40, label: "k = 2" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.k ? c.k !== kk : step + c.go >= 0 && step + c.go < STEPS.length);
+// The step listed under the mouse in the explanation column (from y = 32).
+const stepHit = (mx, my) => {
+  const i = Math.floor((my - 30) / 15);
+  return mx >= W + 16 && mx <= W + SIDE && i >= 0 && i < STEPS.length ? i : -1;
+};
+
+// Columns, left to right: tokens, the router, the scores, the experts, y.
+const RH = (H - TOP - 6) / (E + 1);
+const rowY = (r) => TOP + r * RH + RH / 2; // row 0 is the shared expert
+const TX = 6, TW = 62 * k, RX = TX + TW + 26 * k, RW = 30 * k;
+const LX = RX + RW + 14 * k, BX = LX + 24 * k, BL = W * 0.26;
+const FW = 66 * k, FX = W - 40 * k - 26 * k - FW, OX = W - 22 * k;
+const tokY = (i) => rowY(1) + ((rowY(E) - rowY(1)) * (i + 0.5)) / tokens.length;
+const tokenAt = (mx, my) => (mx < TX || mx > TX + TW ? -1 : tokens.findIndex((_, i) => Math.abs(my - tokY(i)) < 10));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my), t = tokenAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (t >= 0) tok = t;
+  else if (usable(c)) {
+    if (c.k) kk = c.k;
+    else step += c.go;
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my) >= 0 || tokenAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  const probs = PROBS[tok];
+  const order = probs.map((_, i) => i).sort((a, b) => probs[b] - probs[a]);
+  const chosen = order.slice(0, kk), sum = chosen.reduce((a, i) => a + probs[i], 0);
+  const gate = (i) => (chosen.includes(i) ? probs[i] / sum : 0);
+
+  // Column titles.
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  const title = (name, x, s) => {
+    p.fill(...(s === step ? theme.accent : theme.soft));
+    setFont(11 * k, s === step);
+    p.text(name, x, 9);
+  };
+  title("token x", TX + TW / 2, -1);
+  title("router", RX + RW / 2, 0);
+  title("probabilities p", BX + BL / 2, 1);
+  title("experts", FX + FW / 2, 2);
+  title("y", OX, 3);
+
+  // The tokens; the routed one in the accent.
+  tokens.forEach((w, i) => {
+    const on = i === tok;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : 0);
+    if (on) p.rect(TX, tokY(i) - 9, TW, 18, 9);
+    p.fill(...(on ? theme.paper : theme.ink));
+    setFont(11.5 * k, on);
+    p.text(w, TX + TW / 2, tokY(i));
+  });
+  // Token → router.
+  p.stroke(...theme.ink, 120);
+  p.strokeWeight(1.2);
+  p.line(TX + TW + 3, tokY(tok), RX - 3, tokY(tok));
+  // The router: one small matrix.
+  p.stroke(...(step === 0 ? theme.accent : theme.soft));
+  p.strokeWeight(step === 0 ? 1.6 : 1);
+  p.noFill();
+  p.rect(RX, rowY(1) - RH / 2 + 2, RW, rowY(E) - rowY(1) + RH - 4, 4);
+  p.noStroke();
+  p.fill(...(step === 0 ? theme.accent : theme.soft));
+  setFont(13 * k, true);
+  p.text("W", RX + RW / 2 - 3 * k, (rowY(1) + rowY(E)) / 2);
+  setFont(9 * k, true);
+  p.text("r", RX + RW / 2 + 7 * k, (rowY(1) + rowY(E)) / 2 + 5);
+
+  // One row per expert: its probability, its box, and its line to y.
+  for (let i = 0; i < E; i++) {
+    const y = rowY(i + 1), on = step >= 1 && chosen.includes(i), off = step >= 1 && !on;
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink), off ? 90 : 255);
+    setFont(10.5 * k, on);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`E${i + 1}`, LX, y);
+    p.fill(...theme.accent, off ? 45 : on ? 255 : 150);
+    p.rect(BX, y - 6, Math.max(1, (BL * probs[i]) / 0.45), 12, 2);
+    p.fill(...theme.ink, off ? 90 : 255);
+    setFont(10 * k, false);
+    p.text(probs[i].toFixed(2), BX + (BL * probs[i]) / 0.45 + 5, y);
+    if (on) {
+      p.stroke(...theme.accent, 160);
+      p.strokeWeight(1.2);
+      p.line(BX + (BL * probs[i]) / 0.45 + 34 * k, y, FX - 3, y);
+    }
+    p.stroke(...(on ? theme.accent : theme.soft), on ? 255 : off ? 60 : 140);
+    p.strokeWeight(on ? 1.6 : 1);
+    if (on) p.fill(...theme.accent, 40);
+    else p.noFill();
+    p.rect(FX, y - RH / 2 + 2, FW, RH - 4, 3);
+    p.noStroke();
+    p.fill(...(on ? theme.ink : theme.soft), off ? 110 : 255);
+    setFont(10 * k, false);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(step >= 2 && on ? `FFN ${i + 1} × ${gate(i).toFixed(2)}` : `FFN ${i + 1}`, FX + FW / 2, y);
+    if (step >= 2 && on) {
+      p.stroke(...theme.accent, 200);
+      p.strokeWeight(1 + 4 * gate(i));
+      p.line(FX + FW + 3, y, OX - 12 * k, rowY(4.5));
+    }
+  }
+  // The shared expert: no router, every token.
+  const sy = rowY(0), shared = step >= 3;
+  p.stroke(...GREEN, shared ? 255 : 90);
+  p.strokeWeight(shared ? 1.6 : 1);
+  if (shared) p.fill(...GREEN, 40);
+  else p.noFill();
+  p.rect(FX, sy - RH / 2 + 2, FW, RH - 4, 3);
+  p.noStroke();
+  p.fill(...GREEN, shared ? 255 : 120);
+  setFont(10 * k, shared);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("shared", FX + FW / 2, sy);
+  if (shared) {
+    p.stroke(...GREEN, 200);
+    p.strokeWeight(1.2);
+    p.noFill();
+    p.line(TX + TW / 2, tokY(0) - 12, TX + TW / 2, sy);
+    p.line(TX + TW / 2, sy, FX - 3, sy);
+    p.strokeWeight(2.5);
+    p.line(FX + FW + 3, sy, OX - 12 * k, rowY(4.5));
+  }
+  // The output.
+  p.stroke(...(step >= 2 ? theme.accent : theme.soft));
+  p.strokeWeight(step >= 2 ? 1.6 : 1);
+  p.fill(...theme.paper);
+  p.circle(OX, rowY(4.5), 22 * k);
+  p.noStroke();
+  p.fill(...(step >= 2 ? theme.accent : theme.soft));
+  setFont(14 * k, true);
+  p.text("Σ", OX, rowY(4.5));
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    if (c.k) {
+      // A choice: filled when chosen, outlined when not.
+      const on = c.k === kk;
+      p.stroke(...theme.accent, 160);
+      p.strokeWeight(1);
+      p.fill(...theme.accent, on ? 255 : c === hit ? 60 : 0);
+      p.rect(c.x, 2, c.w, 20, 10);
+      p.noStroke();
+      p.fill(...(on ? theme.paper : theme.accent));
+      setFont(11.5 * Math.max(k, 0.85), on);
+      p.text(c.label, c.x + c.w / 2, 12);
+      continue;
+    }
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const w = tokens[tok], names = chosen.map((i) => `E${i + 1}`).join(" and ");
+  const lessons = [
+    `The router, one small matrix, gives “${w}” a score for each of the ${E} experts; a softmax turns the scores into probabilities.`,
+    `Only the top ${kk} ${kk === 1 ? "expert is" : "are"} kept: ${names}. The other ${E - kk} do no work for “${w}”.`,
+    `The kept probabilities are rescaled to add up to 1 (${chosen.map((i) => gate(i).toFixed(2)).join(" + ")}), and weigh the chosen experts' outputs.`,
+    `A shared expert runs for every token, without the router. It learns what all tokens need, so the routed ones can specialize.`,
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: An MoE layer routing one token (made-up router scores): scores for 8 experts, the top $k$ kept, their probabilities rescaled into gates, and a shared expert added; click a token, choose $k$, and step through.
+
+$$
+\mathbf{p} = \operatorname{softmax}(\mathbf{W}_r \mathbf{x}), \qquad \mathbf{y} = \sum_{i \in \mathcal{T}} g_i\, E_i(\mathbf{x}), \qquad g_i = \frac{p_i}{\sum_{j \in \mathcal{T}} p_j},
+$$
+
+where $\mathbf{W}_r$ are the router's weights and $\mathcal{T}$ holds the indices of the $k$ largest $p_i$. The Switch Transformer used $k = 1$;[^cite-switch] Mixtral uses $k = 2$ of 8 experts, so of its 47 billion parameters about 13 billion work on each token.[^cite-mixtral]
+
+Two refinements are now common. **Fine-grained experts** split each expert into $m$ smaller ones and route to $mk$ of them: the same work, but far more combinations. With 16 experts and $k = 2$ there are $\binom{16}{2} = 120$ ways to route a token; with 64 quarter-size experts and $k = 8$ there are $\binom{64}{8} \approx 4.4$ billion. **Shared experts** run for every token, so common knowledge is learned once instead of copied into every routed expert.[^cite-dsmoe] DeepSeek-V3 has one shared and 256 routed experts per layer, picks 8, and uses 37 billion of its 671 billion parameters per token.[^cite-dsv3]
+
+[^cite-switch]: Fedus et al., 2022 [@fedus2022].
+
+[^cite-mixtral]: Jiang et al., 2024 [@jiang2024mixtral].
+
+[^cite-dsmoe]: Dai et al., 2024 [@dai2024].
+
+[^cite-dsv3]: DeepSeek-AI, 2024 [@deepseekv3].
+
+## Load Balancing: Auxiliary Losses vs. Loss-Free Routing
+
+```notes
+The router has a failure mode: **routing collapse**. Experts that win early get more training, get better, win more.
+- Also a systems problem: experts live on different devices, and the busiest one sets the pace.
+- On the figure: choose "No balancing" and press Play: two experts take everything.
+- Then "Auxiliary loss": loads even out, but the fix is a gradient that competes with the language loss.
+- Then "Loss-free bias": a bias that only affects the choice, nudged each round. Loads even out; the gates are untouched.
+```
+
+Left alone, a router tends to **collapse**: experts that win a few tokens early get more training, become better, and win more, while the rest sit idle. Uneven loads also waste hardware, since experts live on different devices and the busiest one sets the pace.[^fig2-try]
+
+[^fig2-try]: **Try it.** Pick a method and press Play. The bars are tokens per expert in one round; the dashed line is an even load. The routing is a toy simulation with made-up numbers.
+
+```p5
+// Load balancing over training rounds: 96 made-up tokens pick their top 2 of
+// 8 experts by affinity (a per-expert preference plus per-token noise). With
+// no balancing the busy experts get busier (collapse); an auxiliary loss
+// pushes the router's preferences toward even loads; the loss-free method
+// adds a bias to each expert's score for the choice only, nudged down when
+// the expert is busy and up when it is idle. Bars are tokens per expert; the
+// dashed line is an even load. Back, Next, Play move through the rounds; the
+// pills pick the method.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214, E = 8, T = 96, K = 2, ROUNDS = 12;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const noise = (t, i) => {
+  const s = Math.sin(t * 12.9898 + i * 78.233) * 43758.5453;
+  return (s - Math.floor(s)) * 1.6;
+};
+const START = [0.9, 0.2, 0.6, 0.0, 0.35, 0.1, 0.7, 0.25]; // made-up preferences
+// One round: route every token, count the load per expert.
+const route = (pref, bias) => {
+  const load = new Array(E).fill(0);
+  for (let t = 0; t < T; t++) {
+    const s = pref.map((v, i) => v + noise(t, i) + bias[i]);
+    s.map((v, i) => [v, i]).sort((a, b) => b[0] - a[0]).slice(0, K).forEach(([, i]) => load[i]++);
+  }
+  return load;
+};
+// Every method's history, worked out once: rounds 0 … ROUNDS.
+const MEAN = (T * K) / E;
+const simulate = (method) => {
+  let pref = START.slice(), bias = new Array(E).fill(0);
+  const out = [];
+  for (let r = 0; r <= ROUNDS; r++) {
+    const load = route(pref, bias);
+    out.push({ load, bias: bias.slice() });
+    if (method === 0) pref = pref.map((v, i) => v + 0.12 * (load[i] / MEAN - 1));
+    if (method === 1) pref = pref.map((v, i) => v - 0.1 * (load[i] / MEAN - 1));
+    if (method === 2) bias = bias.map((b, i) => b + (load[i] > MEAN ? -0.08 : load[i] < MEAN ? 0.08 : 0));
+  }
+  return out;
+};
+const METHODS = ["No balancing", "Auxiliary loss", "Loss-free bias"];
+const HISTORY = METHODS.map((_, m) => simulate(m));
+const ROUND_MS = 900;
+let canvas, round = 0, method = 1, playing = false, lastAt = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Play" },
+];
+const PILLY = 32;
+const pills = METHODS.map((label, m) => ({ m, x: W + 16, y: PILLY + m * 24, w: Math.min(150, SIDE - 30), label }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 20);
+const usable = (c) => c && (c.go === 0 || (round + c.go >= 0 && round + c.go <= ROUNDS));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), q = pillAt(mx, my);
+  if (q) {
+    method = q.m;
+    round = 0;
+    playing = false;
+  } else if (usable(c)) {
+    if (c.go) {
+      playing = false;
+      round += c.go;
+    } else {
+      playing = !playing;
+      if (playing && round === ROUNDS) round = 0;
+      lastAt = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), hitPill = pillAt(mx, my);
+  p.cursor(usable(hit) || hitPill ? p.HAND : p.ARROW);
+  if (playing && p.millis() - lastAt > ROUND_MS) {
+    lastAt = p.millis();
+    if (round === ROUNDS) playing = false;
+    else round++;
+  }
+  p.background(...theme.paper);
+  const { load, bias } = HISTORY[method][round];
+  const most = Math.max(...load), ratio = most / MEAN;
+
+  // The bars: tokens per expert, an even load dashed.
+  const X0 = 40 * k, BASE = method === 2 ? H - 58 : H - 26, TOPY = 34, top = 4.2 * MEAN;
+  const slot = (W - X0 - 10) / E, bw = slot * 0.56;
+  const yOf = (v) => BASE - ((BASE - TOPY) * Math.min(v, top)) / top;
+  p.noStroke();
+  p.textAlign(p.LEFT, p.CENTER);
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.text(`Round ${round} of ${ROUNDS}`, 4, 10);
+  setFont(11 * k, false);
+  p.fill(...(ratio > 1.5 ? AMBER : theme.ink));
+  p.text(`busiest expert: ${ratio.toFixed(1)}× an even load`, 120 * k, 10);
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(X0 - 4, BASE, W - 6, BASE);
+  // The axis: tokens.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, MEAN, 2 * MEAN, 4 * MEAN].forEach((v) => p.text(v, X0 - 8, yOf(v)));
+  load.forEach((v, i) => {
+    const x = X0 + i * slot + (slot - bw) / 2, over = v > 1.5 * MEAN;
+    p.noStroke();
+    p.fill(...(over ? AMBER : theme.accent), 210);
+    p.rect(x, yOf(v), bw, BASE - yOf(v), 2, 2, 0, 0);
+    p.fill(...theme.ink);
+    setFont(10 * k, false);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(v, x + bw / 2, yOf(v) - 2);
+    p.textAlign(p.CENTER, p.TOP);
+    setFont(10.5 * k, true);
+    p.text(`E${i + 1}`, x + bw / 2, BASE + 4);
+    // The bias of each expert, under its label.
+    if (method === 2) {
+      const b = bias[i], bh = Math.min(16, Math.abs(b) * 40), mid = BASE + 36;
+      p.fill(...(b < 0 ? AMBER : GREEN), 210);
+      p.rect(x + bw * 0.2, b < 0 ? mid : mid - bh, bw * 0.6, bh, 1);
+      p.fill(...theme.soft);
+      setFont(9 * k, false);
+      p.textAlign(p.LEFT, p.CENTER);
+      if (i === 0) p.text("bias", 4, mid);
+    }
+  });
+  p.stroke(...theme.ink, 150);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(X0 - 4, yOf(MEAN), W - 6, yOf(MEAN));
+  p.drawingContext.setLineDash([]);
+  if (method === 2) {
+    p.stroke(...theme.soft, 120);
+    p.line(X0 - 4, BASE + 36, W - 6, BASE + 36);
+  }
+
+  // The explanation column: the buttons, the methods, and what this one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.go === 0 && playing;
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(on ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  for (const q of pills) {
+    const on = q.m === method;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : q === hitPill ? 60 : 0);
+    p.stroke(...theme.accent, 160);
+    p.strokeWeight(1);
+    p.rect(q.x, q.y, q.w, 20, 10);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), on);
+    p.text(q.label, q.x + q.w / 2, q.y + 10);
+  }
+  const ly = PILLY + METHODS.length * 24 + 6;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 4, W + SIDE - 4, ly - 4);
+  p.noStroke();
+  const lessons = [
+    "Busy experts get more training, so the router likes them more, and they get busier still: routing collapse. Idle experts are wasted parameters.",
+    "A small loss term rewards even loads. It works, but its gradient also pulls the router away from what the language loss wants.",
+    "Each expert gets a bias, added to its score only to choose, never to weigh. After each round it goes down if the expert was busy, up if idle.",
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(lessons[method], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Tokens per expert over twelve rounds of a toy simulation (made-up numbers): no balancing collapses onto two experts; an auxiliary loss and a loss-free bias both even the load; choose a method and press Play.
+
+The classic fix is an **auxiliary loss**, $\mathcal{L}_{\text{bal}} = \alpha E \sum_{i=1}^{E} f_i P_i$, added to the language-modelling loss,[^cite-aux] where $f_i$ is the fraction of tokens sent to expert $i$ and $P_i$ the router's average probability for it. It is smallest when both are even. A made-up example: with 4 experts and $f = P = (0.4, 0.3, 0.2, 0.1)$, $E \sum f_i P_i = 4 \times 0.30 = 1.2$, against $1.0$ for an even split. The count $f_i$ has no gradient, so the push goes through $P_i$. The catch: with $\alpha$ too small the load stays uneven, too large and it fights the language loss, and quality drops.
+
+**Auxiliary-loss-free balancing** leaves the loss alone.[^cite-lossfree] Each expert gets a bias $b_i$ that is added to its score $s_i$ only to *choose* the top $k$, never to weigh the outputs. After each training step, $b_i$ goes down by a small $\gamma$ if expert $i$ was overloaded and up by $\gamma$ if it was underloaded. Busy experts become slightly harder to pick, and no gradient competes with the language loss. DeepSeek-V3 keeps only a very small sequence-level balance loss beside it, as a safeguard.
+
+[^cite-aux]: Fedus et al., 2022 [@fedus2022]; $\alpha = 10^{-2}$ there.
+
+[^cite-lossfree]: DeepSeek-AI, 2024 [@deepseekv3].
+
+## Router Z-Loss, Capacity Factors, and Expert Dropping
+
+```notes
+Two engineering details that decide whether an MoE trains well.
+- Capacity: experts on different devices exchange tokens in fixed-size buffers, so each expert takes at most C tokens.
+- On the figure: step Route, Fill, Overflow at factor 1: three tokens are dropped and skip the layer. Raise the factor to 2: nothing dropped, but 16 empty slots.
+- Modern MoEs avoid dropping (grouped kernels plus good balancing); DeepSeek-V3 drops none.
+- Z-loss: keeps router logits small, because exponentials of big numbers lose precision in bfloat16.
+```
+
+Experts on different devices swap tokens in an all-to-all exchange, and fixed-size buffers are the simplest to send. So each expert gets a **capacity**,[^cite-capacity] the most tokens it takes from a batch of $T$:[^fig3-try]
+
+$$
+C = \text{capacity factor} \times \frac{T}{E} \quad (\times\, k \text{ with top-}k).
+$$
+
+Tokens past the capacity are **dropped**: they skip the expert and go on unchanged through the residual connection.
+
+[^cite-capacity]: Lepikhin et al., 2021 [@lepikhin2021]; Fedus et al., 2022 [@fedus2022].
+
+[^fig3-try]: **Try it.** Step through at factor 1, then raise it. Dropped tokens are amber; dashed slots are beyond capacity.
+
+```p5
+// Expert capacity, Switch-style (top-1): 16 made-up tokens, 4 experts, each
+// with room for capacity = factor × 16 / 4 tokens. Tokens fill their
+// expert's slots in order; the ones that find it full are dropped: they skip
+// the layer and go on through the residual connection. Steps: Route, Fill,
+// Overflow (Back, Next, or click a step); the pills set the capacity factor.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222, T = 16, E = 4;
+const ROUTE = [0, 1, 0, 2, 0, 0, 3, 1, 0, 2, 0, 1, 0, 3, 2, 1]; // made up: E1 is popular
+const FACTORS = [1, 1.25, 1.5, 2];
+const STEPS = ["Route", "Fill", "Overflow"];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const hue = (e) => [theme.accent, AMBER, GREEN, theme.ink][e];
+let canvas, step = 0, factor = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const pw = (SIDE - 18 - 3 * 4) / 4;
+const pills = FACTORS.map((f, i) => ({ f, x: W + 16 + i * (pw + 4), y: 96, w: pw, label: `${f}` }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 20);
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+const stepHit = (mx, my) => {
+  const i = Math.floor((my - 30) / 15);
+  return mx >= W + 16 && mx <= W + SIDE && i >= 0 && i < STEPS.length ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), q = pillAt(mx, my), listed = stepHit(mx, my);
+  if (listed >= 0) step = listed;
+  else if (q) factor = q.f;
+  else if (usable(c)) step += c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), hitPill = pillAt(mx, my);
+  p.cursor(usable(hit) || hitPill || stepHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const cap = Math.floor((factor * T) / E);
+  // Where each token lands: a slot of its expert, or dropped.
+  const fill = new Array(E).fill(0), place = [], dropped = [];
+  ROUTE.forEach((e, t) => {
+    if (fill[e] < cap) place.push({ t, e, slot: fill[e]++ });
+    else {
+      place.push({ t, e, slot: -1 });
+      dropped.push(t);
+    }
+  });
+  const empty = E * cap - (T - dropped.length);
+
+  // The batch: one chip per token, coloured by its expert from step 1.
+  const CW = Math.min(30 * k, (W - 8) / T - 4), CH = 18, ROWY = 22;
+  const chipX = (t) => 4 + t * (CW + 4);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("a batch of 16 tokens, in order; each picks one expert", 4, 9);
+  const chip = (x, y, t, e, faded) => {
+    p.stroke(...(e >= 0 ? hue(e) : theme.soft), faded ? 70 : 220);
+    p.strokeWeight(1.2);
+    p.fill(...(e >= 0 ? hue(e) : theme.paper), e >= 0 ? (faded ? 30 : 60) : 0);
+    p.rect(x, y, CW, CH, 3);
+    p.noStroke();
+    p.fill(...theme.ink, faded ? 110 : 255);
+    setFont(9.5 * k, false);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`t${t + 1}`, x + CW / 2, y + CH / 2 + 0.5);
+  };
+  ROUTE.forEach((e, t) => chip(chipX(t), ROWY, t, step >= 0 ? e : -1, step >= 1));
+
+  // The experts: one column of slots each; capacity slots outlined.
+  const BOX = 64 * k, GAP = 26 * k, SLOT = 14, BY = 72, LAB = H - 12;
+  const binX = (e) => 4 + e * (BOX + GAP);
+  for (let e = 0; e < E; e++) {
+    const x = binX(e);
+    for (let s = 0; s < 8; s++) {
+      const y = BY + (7 - s) * (SLOT + 1.5), inCap = s < cap;
+      p.stroke(...(inCap ? theme.ink : theme.soft), inCap ? 130 : 40);
+      p.strokeWeight(1);
+      if (!inCap) p.drawingContext.setLineDash([2, 3]);
+      p.noFill();
+      p.rect(x, y, BOX, SLOT, 2);
+      p.drawingContext.setLineDash([]);
+    }
+    p.noStroke();
+    p.fill(...hue(e));
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    const n = ROUTE.filter((r) => r === e).length;
+    p.text(`E${e + 1}`, x + BOX / 2, LAB);
+    setFont(9.5 * k, false);
+    p.fill(...theme.soft);
+    p.text(`${n} sent`, x + BOX / 2, BY - 10);
+  }
+  // Tokens in their slots (step 1 on), the dropped ones shown at step 2.
+  if (step >= 1) {
+    place.forEach(({ t, e, slot }) => {
+      if (slot < 0) return;
+      const x = binX(e), y = BY + (7 - slot) * (SLOT + 1.5);
+      p.noStroke();
+      p.fill(...hue(e), 70);
+      p.rect(x, y, BOX, SLOT, 2);
+      p.fill(...theme.ink);
+      setFont(9.5 * k, false);
+      p.text(`t${t + 1}`, x + BOX / 2, y + SLOT / 2 + 0.5);
+    });
+  }
+  // The residual lane: dropped tokens pass the layer by.
+  const DX = binX(E) + 6 * k, DW = W - DX - 4;
+  if (step >= 2) {
+    p.stroke(...AMBER, 200);
+    p.strokeWeight(1.2);
+    p.noFill();
+    p.drawingContext.setLineDash([4, 3]);
+    p.rect(DX, BY, DW, 8 * (SLOT + 1.5), 4);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...AMBER);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`dropped: ${dropped.length}`, DX + DW / 2, BY - 10);
+    p.text("→ residual", DX + DW / 2, LAB);
+    const per = Math.max(1, Math.floor((DW - 8) / (CW + 4)));
+    dropped.forEach((t, i) => chip(DX + 5 + (i % per) * (CW + 4), BY + 6 + Math.floor(i / per) * (CH + 4), t, ROUTE[t], false));
+    if (!dropped.length) {
+      p.fill(...theme.soft);
+      setFont(10 * k, false);
+      p.text("none", DX + DW / 2, BY + 4 * (SLOT + 1.5));
+    }
+  }
+
+  // The explanation column: the buttons, the steps, the factor, and the lesson.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  setFont(11 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("capacity factor", W + 16, 82);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const q of pills) {
+    const on = q.f === factor;
+    p.fill(...theme.accent, on ? 255 : q === hitPill ? 60 : 0);
+    p.stroke(...theme.accent, 160);
+    p.strokeWeight(1);
+    p.rect(q.x, q.y, q.w, 20, 10);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), on);
+    p.text(q.label, q.x + q.w / 2, q.y + 10);
+  }
+  const ly = 128;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    `Each token picks one expert. E1 is popular: it is sent ${ROUTE.filter((r) => r === 0).length} of the 16, nearly twice its fair share of 4.`,
+    `Capacity = ${factor} × 16 / 4 = ${cap} slots per expert. Tokens take them in order until the expert is full.`,
+    dropped.length
+      ? `${dropped.length} token${dropped.length > 1 ? "s" : ""} found ${dropped.length > 1 ? "their" : "its"} expert full and skip the layer; ${empty} slot${empty === 1 ? "" : "s"} stay empty. A larger factor drops fewer, but pads more.`
+      : `Nothing is dropped, but ${empty} slots are empty: padding that is still computed and sent.`,
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Expert capacity with top-1 routing (16 made-up tokens, 4 experts): tokens fill their expert's slots in order, and those that find it full skip the layer; choose a capacity factor and step through.
+
+A factor above 1 leaves slack, at the price of padding that is computed and sent all the same. Recent MoEs avoid dropping altogether, with kernels that handle uneven group sizes and routing that keeps the load even; DeepSeek-V3 drops no tokens, in training or at inference.[^cite-nodrop]
+
+The router also needs care with numbers. Its softmax exponentiates logits, and in low precision such as bfloat16, $e^{x}$ for a large $x$ is badly rounded; a small error in the router changes which expert a token goes to. The **router z-loss** keeps the logits small:[^cite-zloss]
+
+$$
+\mathcal{L}_z = \frac{1}{B} \sum_{j=1}^{B} \Big( \log \sum_{i=1}^{E} e^{x_{ji}} \Big)^2,
+$$
+
+over the $B$ tokens of a batch, with router logits $x_{ji}$. With a small weight ($10^{-3}$) it made training stable without hurting quality.
+
+[^cite-nodrop]: DeepSeek-AI, 2024 [@deepseekv3].
+
+[^cite-zloss]: Zoph et al., 2022 [@zoph2022].
