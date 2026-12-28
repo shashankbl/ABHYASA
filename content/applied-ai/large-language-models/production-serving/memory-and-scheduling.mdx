@@ -1,0 +1,809 @@
+---
+title: Memory & Scheduling
+description: Paging the KV cache, scheduling the batch one token at a time, and reusing shared prefixes
+date: 2026-12-28
+tags: [LLM, Inference, Systems]
+order: 1
+---
+
+```notes
+Section 13.1: how one GPU serves many requests at once.
+- Three ideas, each borrowed from operating systems or databases: **paging** memory, **scheduling** at every step, **caching** shared work.
+- Keep one number in mind: how many requests fit in the KV cache decides the throughput.
+```
+
+## PagedAttention and Non-Contiguous KV-Cache Management
+
+```notes
+Start from the KV cache of Chapter 3: every token a request holds costs memory in every layer.
+- Work the example: 128 KiB per token, half a gigabyte for a 4,096-token chat.
+- The old way reserved a slab per request for its longest answer: most of it empty.
+- PagedAttention is virtual memory for the KV cache: **blocks**, a **block table**, blocks on demand.
+- Step through the figure: slabs leave C waiting; pages fit all three; B's blocks are reused by D; C's two samples share blocks until one writes (copy-on-write).
+```
+
+Every running request holds a **KV cache** (Chapter 3), and its size sets how many requests fit. For a model shaped like Llama 3 8B (32 layers, 8 KV heads of 128 numbers, 16-bit) it is $2 \times 32 \times 8 \times 128 \times 2$ bytes, 128 KiB per token: 512 MiB for a 4,096-token chat. Early servers reserved one contiguous slab per request, sized for its longest possible answer, and most of it sat empty.[^paged-waste]
+
+**PagedAttention** pages the cache as an operating system pages memory:[^paged-cite] fixed-size **blocks** (16 tokens in vLLM) anywhere in GPU memory, a **block table** per request from its logical blocks to physical ones, and a new block only when the last is full. At most one block per request is partly empty, and samples of one prompt share blocks, copying one only when a sample writes to it (**copy-on-write**).[^paged-try]
+
+[^paged-waste]: Kwon et al. measured that in earlier systems only about 20–40% of the KV-cache memory held actual tokens.
+
+[^paged-cite]: Kwon et al., 2023 [@kwon2023], the paper behind vLLM.
+
+[^paged-try]: **Try it:** step through; four tokens per block here, to fit the figure. The numbers under a logical block are its block table: the physical block it maps to.
+
+```p5
+// PagedAttention: the KV cache of each request is cut into blocks of four
+// tokens (sixteen in vLLM). On the left, each request's logical blocks, its
+// tokens filled in; on the right, the physical blocks of GPU memory, joined to
+// them by the request's block table. Step 1 shows the old way, a contiguous
+// slab reserved per request for its longest answer; the later steps page the
+// cache: blocks anywhere, taken on demand, freed and reused, and shared
+// between two samples of one prompt (copy-on-write). The numbers are made up.
+// Back, Next and Play, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 198, B = 4, COLS = 8, NB = 24;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const hues = { A: theme.accent, B: AMBER, C: GREEN, D: theme.ink };
+// Each step: the requests (tokens held, block table, blocks reserved but empty).
+const STATES = [
+  [
+    { name: "A", tokens: 10, table: [0, 1, 2], reserved: [3, 4, 5, 6, 7, 8, 9] },
+    { name: "B", tokens: 6, table: [10, 11], reserved: [12, 13, 14, 15, 16, 17, 18, 19] },
+    { name: "C", tokens: 7, table: [], waiting: true },
+  ],
+  [
+    { name: "A", tokens: 10, table: [7, 1, 12] },
+    { name: "B", tokens: 6, table: [3, 17] },
+    { name: "C", tokens: 7, table: [20, 9] },
+  ],
+  [
+    { name: "A", tokens: 13, table: [7, 1, 12, 5], grew: 3 },
+    { name: "B", tokens: 8, table: [3, 17] },
+    { name: "C", tokens: 9, table: [20, 9, 14], grew: 2 },
+  ],
+  [
+    { name: "A", tokens: 14, table: [7, 1, 12, 5] },
+    { name: "D", tokens: 9, table: [3, 17, 22], fresh: true },
+    { name: "C", tokens: 10, table: [20, 9, 14] },
+  ],
+  [
+    { name: "A", tokens: 15, table: [7, 1, 12, 5] },
+    { name: "D", tokens: 10, table: [3, 17, 22] },
+    { name: "C", label: "C·1", tokens: 11, table: [20, 9, 14] },
+    { name: "C", label: "C·2", tokens: 11, table: [20, 9, 0], grew: 2 },
+  ],
+];
+const STEPS = ["Reserved slabs", "Paged blocks", "Grow on demand", "Free and reuse", "Share (copy)"];
+const LESSONS = [
+  "The old way: each request reserves one slab for the longest answer it might write. A and B hold 16 tokens in 80 slots, and C must wait: 4 blocks are free, but not 10 in a row.",
+  "Paged: the cache is cut into blocks, placed anywhere. Each request's block table maps its logical blocks to physical ones. All three fit, with 5 slots to spare.",
+  "A request takes a new block only when its last one is full: A's fourth, C's third. At most one block per request is partly empty.",
+  "B finishes, and its blocks go back to the free list at once. D arrives and reuses them, plus one more, wherever it is.",
+  "C is sampled twice. Both samples point to its prompt's blocks (×2, counted by reference); when C·2 writes into the shared last block, that block is copied first.",
+];
+const LX = 4, LABEL = 30 * k, CELL = 10 * k, GAP = 6 * k;
+const BW = B * CELL, GX = LABEL + 4 * (BW + GAP) + 64 * k; // the grid of physical blocks starts here
+const PW = (W - GX - 4 - (COLS - 1) * GAP) / COLS; // a physical block's width
+const TOP = 34, ROW = 36, PROW = 40;
+let canvas, step = 0, since = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => (step = Math.max(0, Math.min(STEPS.length - 1, s)));
+
+const physXY = (b) => [GX + (b % COLS) * (PW + GAP), TOP + Math.floor(b / COLS) * PROW];
+const logX = (j) => LX + LABEL + j * (BW + GAP);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+// A dark edge round a block that is new in this step.
+const edge = (x, y, w) => {
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.6);
+  p.rect(x - 2, y - 2, w + 3, CELL * 1.3 + 4, 3);
+};
+// Cells of one block: n of its B tokens filled, in hue c (outlined when empty).
+const block = (x, y, w, n, c, dashed, fade) => {
+  const cw = w / B;
+  for (let t = 0; t < B; t++) {
+    p.stroke(...c, fade ? 70 : 150);
+    p.strokeWeight(1);
+    if (dashed) p.drawingContext.setLineDash([2, 2]);
+    if (t < n) p.fill(...c, fade ? 70 : 200);
+    else p.noFill();
+    p.rect(x + t * cw + 0.5, y, cw - 1, CELL * 1.3, 1.5);
+    p.drawingContext.setLineDash([]);
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 2200) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  const rows = STATES[step];
+
+  // What each physical block holds: its owner, tokens, how many requests share it.
+  const phys = Array.from({ length: NB }, () => ({ owner: null, n: 0, refs: 0, reserved: false }));
+  rows.forEach((r) => {
+    r.table.forEach((b, j) => {
+      phys[b].owner = r.name;
+      phys[b].n = Math.max(phys[b].n, Math.min(B, r.tokens - j * B));
+      phys[b].refs += 1;
+    });
+    (r.reserved ?? []).forEach((b) => Object.assign(phys[b], { owner: r.name, reserved: true }));
+  });
+
+  const fresh = new Set(rows.flatMap((r) => (r.fresh ? r.table : r.grew !== undefined ? [r.table[r.grew]] : [])));
+
+  // Titles over the two halves.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("Logical blocks, per request", LX, 14);
+  p.text("Physical blocks in GPU memory", GX, 14);
+
+  // The block-table links, behind everything.
+  p.noFill();
+  rows.forEach((r, i) => {
+    const y = TOP + i * ROW + CELL * 0.65;
+    r.table.forEach((b, j) => {
+      const [px, py] = physXY(b), x1 = logX(j) + BW / 2, y1 = y + CELL * 0.65 + 1;
+      p.stroke(...hues[r.name], 110);
+      p.strokeWeight(1);
+      p.bezier(x1, y1, x1 + 40, y1 + 20, px - 40, py + CELL * 0.65, px, py + CELL * 0.65);
+    });
+  });
+
+  // The requests: a label and their logical blocks.
+  rows.forEach((r, i) => {
+    const y = TOP + i * ROW, c = hues[r.name];
+    p.noStroke();
+    p.fill(...c);
+    setFont(12.5 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(r.label ?? r.name, LX, y + CELL * 0.65);
+    if (r.waiting) {
+      setFont(11 * k, false);
+      p.fill(...theme.soft);
+      p.text("waiting: needs 10 free blocks in a row", logX(0), y + CELL * 0.65);
+      return;
+    }
+    const nBlocks = Math.ceil(r.tokens / B);
+    for (let j = 0; j < nBlocks; j++) {
+      block(logX(j), y, BW, Math.min(B, r.tokens - j * B), c, false, false);
+      if (r.grew === j || r.fresh) edge(logX(j), y, BW);
+    }
+    // The block table, as numbers under the blocks.
+    setFont(9.5 * k, false);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    r.table.forEach((b, j) => {
+      const label = `→ ${b}`, tw = p.textWidth(label) + 4;
+      p.fill(...theme.paper);
+      p.rect(logX(j) + BW / 2 - tw / 2, y + CELL * 1.3 + 1, tw, 11 * k);
+      p.fill(...theme.soft);
+      p.text(label, logX(j) + BW / 2, y + CELL * 1.3 + 2);
+    });
+    if (r.reserved) {
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(`+ ${r.reserved.length} reserved`, logX(nBlocks) + 2, y + CELL * 0.65);
+    }
+  });
+
+  // The physical blocks: numbered, coloured by owner; free ones faint.
+  phys.forEach((b, i) => {
+    const [x, y] = physXY(i), c = b.owner ? hues[b.owner] : theme.soft;
+    block(x, y, PW, b.reserved ? 0 : b.n, c, b.reserved || !b.owner, !b.owner);
+    if (fresh.has(i)) edge(x, y, PW);
+    p.noStroke();
+    setFont(9.5 * k, b.refs > 1);
+    p.fill(...(b.refs > 1 ? hues[b.owner] : theme.soft));
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(b.refs > 1 ? `${i}  ×${b.refs}` : `${i}`, x + 1, y + CELL * 1.3 + 2);
+  });
+
+  // Under the grid: how full memory is.
+  const taken = phys.filter((b) => b.owner).length, held = phys.reduce((s, b) => s + (b.reserved ? 0 : b.n), 0);
+  const sy = TOP + 3 * PROW + 10;
+  setFont(11.5 * k, false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`${taken} of ${NB} blocks taken: ${held} tokens in ${taken * B} slots, ${taken * B - held} empty.`, GX, sy);
+  p.fill(...theme.soft);
+  p.text("Free blocks are faint; dashed ones are reserved but empty.", GX, sy + 16);
+
+  // The buttons.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+
+  // The explanation column: the steps, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const perCol = STEPS.length > 4 ? Math.ceil(STEPS.length / 2) : STEPS.length;
+  const colW = (SIDE - 18) / (STEPS.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: PagedAttention: each request's logical KV blocks map through its block table to physical blocks anywhere in GPU memory (made-up requests, four tokens per block); step through.
+
+## Continuous Batching and Chunked Prefill
+
+```notes
+Batching is what makes decoding efficient: one pass over the weights serves the whole batch.
+- **Static** batching: the batch lives as long as its longest request; idle slots, long waits.
+- **Continuous** (iteration-level) batching, from Orca: the batch is re-formed at every step.
+- The catch: a long prompt's prefill in one step stalls every decode. **Chunked prefill** cuts it to a token budget per step.
+- On the figure, switch Static → Continuous → + Chunked and watch the end time and the amber stall band; point at R6.
+```
+
+Decoding is memory-bound (Chapter 12): a step reads all the weights to write one token per request, so a batch of 64 costs little more than one. **Static batching** runs a batch until its longest request ends, while finished slots idle and newcomers wait. **Continuous batching**, or **iteration-level scheduling**, re-forms the batch at every step: a finished request leaves, and a waiting one joins on the next step.[^cb-orca]
+
+A newcomer must first **prefill** its prompt, a large compute-bound step; run whole, a long prompt stalls every decode in the batch. **Chunked prefill** cuts it into chunks that fit a per-step **token budget**, run beside the decodes.[^cb-sarathi][^cb-try]
+
+[^cb-orca]: Yu et al., 2022 [@yu2022], who named it iteration-level scheduling; TensorRT-LLM calls it in-flight batching.
+
+[^cb-sarathi]: Agrawal et al., 2024 [@agrawal2024], who call it stall-free batching. In vLLM the budget is `--max-num-batched-tokens`.
+
+[^cb-try]: **Try it:** switch the scheduler; dark bars are prefill, light ones decode steps. Point at a request for its timings.
+
+```p5
+// Static vs continuous batching, and chunked prefill, on a GPU with four
+// batch slots. Time runs left to right; each row is a slot. A request first
+// prefills its prompt (dark), then writes one token per step (light). Static
+// batching runs a batch until its longest request ends; continuous batching
+// lets a waiting request take a slot as soon as it frees; chunked prefill cuts
+// the long prompt of R6 into chunks that share steps with the decodes, so they
+// never stall. The requests and costs are made up. Choose a scheduler with the
+// pills; point at a request to see its timings.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 194, SLOTS = 4;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+// Arrival time, prompt cost (in steps of work), tokens to write after the prompt.
+const REQS = [
+  [0, 0.25, 3], [0, 0.25, 7], [0, 0.25, 4], [0, 0.25, 9],
+  [1, 0.25, 4], [2, 3, 3], [3, 0.25, 5], [4, 0.25, 3],
+].map(([arrive, prompt, out], i) => ({ id: `R${i + 1}`, arrive, prompt, out, long: prompt > 1 }));
+const MODES = ["Static", "Continuous", "+ Chunked"];
+const LESSONS = [
+  "A batch runs until its longest request ends. Slots whose request is done sit idle (dashed), and R5–R8 wait for the whole batch, though slots free up early.",
+  "The batch is re-formed at every step: a finished request leaves, and a waiting one takes its slot on the next step. But R6's long prompt makes one step three times longer, and every decode stalls behind it (amber).",
+  "R6's prompt is cut into chunks of one step's token budget, run beside the decodes. No step is longer than the rest, so no one's next token waits.",
+];
+
+// Run a scheduler; return each request's pieces of work: [slot, t0, t1, kind].
+const simulate = (mode) => {
+  const reqs = REQS.map((r) => ({ ...r, left: r.prompt, toWrite: r.out, pieces: [], slot: -1 }));
+  const slots = Array(SLOTS).fill(null), stalls = [];
+  let t = 0, batchOpen = true, idle = 0;
+  for (let guard = 0; guard < 200 && reqs.some((r) => r.toWrite > 0); guard++) {
+    // Admit waiting requests to free slots (static: only when the batch is empty).
+    const empty = slots.every((s) => s === null);
+    if (mode > 0 || empty) {
+      for (let s = 0; s < SLOTS; s++) {
+        if (slots[s]) continue;
+        const next = reqs.find((r) => r.slot < 0 && r.arrive <= t);
+        if (!next) continue;
+        Object.assign(next, { slot: s, start: t });
+        slots[s] = next;
+      }
+    }
+    if (slots.every((s) => s === null)) {
+      t = Math.min(...reqs.filter((r) => r.slot < 0).map((r) => r.arrive));
+      continue;
+    }
+    // One step: prompts (whole, or chunks within a budget of 1), then decodes.
+    let budget = 1, work = 0;
+    const did = slots.map((r) => {
+      if (!r || r.toWrite === 0) return null;
+      if (r.left > 0) {
+        const take = mode === 2 ? Math.min(r.left, Math.max(budget, 0)) : r.left;
+        if (take <= 0) return null;
+        budget -= take;
+        work += take;
+        r.left -= take;
+        return "prefill";
+      }
+      r.toWrite -= 1;
+      return "decode";
+    });
+    const dur = Math.max(1, work);
+    if (dur > 1.01) stalls.push([t, t + dur]);
+    slots.forEach((r, s) => {
+      if (!r) return;
+      if (did[s]) r.pieces.push([s, t, t + dur, did[s]]);
+      else if (r.toWrite === 0) {
+        r.pieces.push([s, t, t + dur, "idle"]);
+        idle += dur;
+      }
+      if (r.toWrite === 0 && did[s] === "decode") r.end = t + dur;
+    });
+    t += dur;
+    // Free the slots: continuous at once, static when the whole batch is done.
+    if (mode > 0) slots.forEach((r, s) => r && r.toWrite === 0 && (slots[s] = null));
+    else if (slots.every((r) => !r || r.toWrite === 0)) slots.fill(null);
+  }
+  const waits = reqs.map((r) => r.start - r.arrive);
+  return { reqs, stalls, end: t, idle, meanWait: waits.reduce((a, b) => a + b, 0) / reqs.length };
+};
+const runs = [0, 1, 2].map(simulate);
+const TMAX = Math.ceil(Math.max(...runs.map((r) => r.end)));
+const LABEL = 44 * k, X0 = LABEL, XW = W - LABEL - 6, TOP = 44, ROW = 28;
+const tx = (t) => X0 + (t / TMAX) * XW;
+let canvas, mode = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The three schedulers, side by side at the top of the explanation column.
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const buttonAt = (mx, my) => (my < 1 || my > 23 ? -1 : MODES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+// The request under the mouse, if any.
+const pieceAt = (mx, my) => {
+  for (const r of runs[mode].reqs)
+    for (const [s, t0, t1] of r.pieces) if (mx >= tx(t0) && mx <= tx(t1) && my >= TOP + s * ROW && my <= TOP + s * ROW + ROW - 6) return r;
+  return undefined;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const hit = buttonAt(mx, my);
+  if (hit >= 0) mode = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = buttonAt(mx, my), run = runs[mode], over = pieceAt(mx, my);
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Arrivals along the top: a tick per request.
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  const seen = {};
+  run.reqs.forEach((r) => {
+    const n = (seen[r.arrive] = (seen[r.arrive] ?? 0) + 1);
+    p.noStroke();
+    p.fill(...(r === over ? theme.accent : r.long ? AMBER : theme.soft));
+    if (n === 1 && r.arrive > 0) p.text(r.id, tx(r.arrive), 26);
+    p.stroke(...(r.long ? AMBER : theme.soft));
+    p.line(tx(r.arrive), 29, tx(r.arrive), 35);
+  });
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("arrive", 4, 26);
+
+  // Stalled steps: a band behind the slots.
+  run.stalls.forEach(([a, b]) => {
+    p.noStroke();
+    p.fill(...AMBER, 40);
+    p.rect(tx(a), TOP - 4, tx(b) - tx(a), SLOTS * ROW);
+  });
+
+  // The slots and the work in them.
+  for (let s = 0; s < SLOTS; s++) {
+    const y = TOP + s * ROW;
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(11 * k, false);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`slot ${s + 1}`, 4, y + (ROW - 6) / 2);
+  }
+  run.reqs.forEach((r) => {
+    const c = r.long ? AMBER : theme.accent, hot = r === over;
+    r.pieces.forEach(([s, t0, t1, kind], i) => {
+      const y = TOP + s * ROW, x = tx(t0) + 0.5, w = tx(t1) - tx(t0) - 1;
+      if (kind === "idle") {
+        p.noFill();
+        p.stroke(...theme.soft, 150);
+        p.drawingContext.setLineDash([2, 2]);
+        p.rect(x, y + 3, w, ROW - 12, 2);
+        p.drawingContext.setLineDash([]);
+        return;
+      }
+      p.noStroke();
+      p.fill(...c, kind === "prefill" ? (hot ? 255 : 220) : hot ? 150 : 80);
+      p.rect(x, y, w, ROW - 6, 2);
+      // The request's name on its first piece.
+      if (i === 0) {
+        p.fill(...(kind === "prefill" && w > 18 ? theme.paper : theme.ink));
+        setFont(10.5 * k, true);
+        p.textAlign(p.LEFT, p.CENTER);
+        p.text(r.id, x + 3, y + (ROW - 6) / 2);
+      }
+    });
+  });
+
+  // The time axis.
+  const ay = TOP + SLOTS * ROW;
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(X0, ay, X0 + XW, ay);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= TMAX; t += 2) p.text(t, tx(t), ay + 3);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("time (steps of one token)", X0, ay + 17);
+  p.stroke(...theme.ink);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(tx(run.end), TOP - 6, tx(run.end), ay);
+  p.drawingContext.setLineDash([]);
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  MODES.forEach((name, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === mode ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === mode ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(name, pillX(i) + PILL / 2, 12);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  if (over) {
+    setFont(12.5 * Math.max(k, 0.85), true);
+    p.fill(...theme.accent);
+    p.text(`${over.id}${over.long ? ", a long prompt" : ""}`, W + 16, 32);
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.text(`Arrived at ${over.arrive}, started at ${+over.start.toFixed(2)} (waited ${+(over.start - over.arrive).toFixed(2)}), finished at ${+over.end.toFixed(2)}; it wrote ${over.out + 1} tokens.`, W + 16, 50, SIDE - 18);
+  } else {
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.text(LESSONS[mode], W + 16, 32, SIDE - 18);
+  }
+  const fy = H - 36;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, fy - 5, W + SIDE - 4, fy - 5);
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`All done at ${+run.end.toFixed(2)}; mean wait ${run.meanWait.toFixed(1)}.`, W + 16, fy);
+  p.fill(...theme.soft);
+  p.text(`Idle slot time ${+run.idle.toFixed(1)}; stalled steps ${run.stalls.length}.`, W + 16, fy + 15);
+};
+```
+
+Figure: Four batch slots under three schedulers, with made-up requests and costs; switch the scheduler, and point at a request to see when it arrived, started and finished.
+
+## Prefix Caching (RadixAttention) for Shared Prompts and Multi-Turn Agents
+
+```notes
+Many requests start the same way: system prompt, tool definitions, few-shot examples, and in chat the whole history resent every turn.
+- Causal attention means the KV cache of a prefix depends on nothing after it, so it can be reused exactly.
+- RadixAttention keeps finished caches in a **radix tree**; requests walk it, reuse the match, compute the rest.
+- Eviction: least recently used leaves first.
+- Step through: first request, shared system prompt (the node splits), the next turn (a long hit), eviction.
+- Practical rule: stable text first, changing text last.
+```
+
+Requests often begin alike: the same system prompt and tools, the same few-shot examples, and in a chat or agent loop the whole conversation so far, resent every turn. Attention is causal, so a prefix's KV cache depends on nothing after it and can be reused exactly. **Prefix caching** keeps the cache of finished requests; a request starting with a cached prefix prefills only the rest.
+
+SGLang's **RadixAttention** keeps the cached prefixes in a **radix tree**, each node holding the KV blocks of a run of tokens.[^rx-cite] A request walks down as far as its tokens match, computes the rest and adds it as a branch; the **least recently used** leaves are evicted first.[^rx-vllm][^rx-try] Put what is stable first and what changes last: a timestamp atop a system prompt makes every request miss.
+
+[^rx-cite]: Zheng et al., 2024 [@zheng2024]. A leaf still used by a running request is never evicted.
+
+[^rx-vllm]: vLLM's automatic prefix caching does the same with a hash of each full block and all the tokens before it.
+
+[^rx-try]: **Try it:** step through four requests; accent nodes are hits, green ones computed now. Token counts are made up.
+
+```p5
+// RadixAttention: the KV cache of finished requests kept in a radix tree.
+// Each node holds the cache of a run of tokens; a request walks down the tree
+// as far as its tokens match (a hit, in the accent), computes only the rest
+// (green), and adds it as a new branch, splitting a node where it diverges.
+// When memory runs short, the least recently used leaf is evicted (dashed).
+// Token counts are made up. Back, Next and Play, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196, CAP = 2400;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+// Each step: the nodes (label, tokens, depth, row, parent, state, last used).
+const STATES = [
+  { hit: 0, prompt: 1050, nodes: [
+    { id: "a", label: "System + Q1 + A1", tokens: 1250, depth: 0, y: 58, state: "new", used: 1 },
+  ] },
+  { hit: 1000, prompt: 1060, nodes: [
+    { id: "s", label: "System prompt", tokens: 1000, depth: 0, y: 58, state: "hit", used: 2 },
+    { id: "a", label: "Q1 + A1", tokens: 250, depth: 1, y: 22, parent: "s", state: "cached", used: 1 },
+    { id: "b", label: "Q2 + A2", tokens: 210, depth: 1, y: 94, parent: "s", state: "new", used: 2 },
+  ] },
+  { hit: 1250, prompt: 1290, nodes: [
+    { id: "s", label: "System prompt", tokens: 1000, depth: 0, y: 58, state: "hit", used: 3 },
+    { id: "a", label: "Q1 + A1", tokens: 250, depth: 1, y: 22, parent: "s", state: "hit", used: 3 },
+    { id: "b", label: "Q2 + A2", tokens: 210, depth: 1, y: 94, parent: "s", state: "cached", used: 2 },
+    { id: "c", label: "Q3 + A3", tokens: 220, depth: 2, y: 22, parent: "a", state: "new", used: 3 },
+  ] },
+  { hit: 0, prompt: 830, nodes: [
+    { id: "s", label: "System prompt", tokens: 1000, depth: 0, y: 58, state: "cached", used: 3 },
+    { id: "a", label: "Q1 + A1", tokens: 250, depth: 1, y: 22, parent: "s", state: "cached", used: 3 },
+    { id: "b", label: "Q2 + A2", tokens: 210, depth: 1, y: 94, parent: "s", state: "evicted", used: 2 },
+    { id: "c", label: "Q3 + A3", tokens: 220, depth: 2, y: 22, parent: "a", state: "cached", used: 3 },
+    { id: "d", label: "Other system + Q4", tokens: 830, depth: 0, y: 110, state: "new", used: 4 },
+  ] },
+];
+const STEPS = ["First request", "Shared prefix", "Next turn", "Evict (LRU)"];
+const LESSONS = [
+  "Request 1 finds the tree empty, prefills all 1,050 prompt tokens, and writes 200. Its whole cache is kept as one node.",
+  "Request 2 has the same system prompt. It matches 1,000 tokens and prefills only its 60-token question. The node splits where the two diverge.",
+  "The next turn of chat 1 resends the whole conversation. It matches 1,250 tokens down to Q1 + A1, and adds its new turn below.",
+  "A request with another system prompt needs 830 tokens, more than is free. The least recently used leaf, Q2 + A2 (last used at time 2), is evicted.",
+];
+const BW = 150 * k, BH = 32, X0 = 42 * k, DX = 178 * k;
+let canvas, step = 0, since = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => (step = Math.max(0, Math.min(STEPS.length - 1, s)));
+const nodeX = (n) => X0 + n.depth * DX;
+const fmt = (n) => n.toLocaleString("en-US");
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 2400) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  const { nodes, hit: hits, prompt } = STATES[step];
+  const byId = Object.fromEntries(nodes.map((n) => [n.id, n]));
+  const colour = (n) => (n.state === "hit" ? theme.accent : n.state === "new" ? GREEN : n.state === "evicted" ? theme.soft : theme.ink);
+
+  // The root, and the edges from each node's parent.
+  const RX = 10, RY = 58 + BH / 2;
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.circle(RX, RY, 8);
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("root", RX, RY - 6);
+  nodes.forEach((n) => {
+    const parent = n.parent ? byId[n.parent] : null;
+    const x1 = parent ? nodeX(parent) + BW : RX + 4, y1 = parent ? parent.y + BH / 2 : RY;
+    const x2 = nodeX(n), y2 = n.y + BH / 2, on = n.state === "hit" || n.state === "new";
+    p.noFill();
+    p.stroke(...colour(n), n.state === "evicted" ? 90 : 200);
+    p.strokeWeight(on ? 2 : 1);
+    if (n.state === "evicted") p.drawingContext.setLineDash([3, 3]);
+    p.bezier(x1, y1, (x1 + x2) / 2, y1, (x1 + x2) / 2, y2, x2, y2);
+    p.drawingContext.setLineDash([]);
+  });
+
+  // The nodes: a box per run of tokens, with its size and when it was last used.
+  nodes.forEach((n) => {
+    const x = nodeX(n), c = colour(n), filled = n.state === "hit" || n.state === "new";
+    p.stroke(...c, n.state === "evicted" ? 110 : 255);
+    p.strokeWeight(filled ? 1.6 : 1);
+    if (n.state === "evicted") p.drawingContext.setLineDash([3, 3]);
+    p.fill(...(filled ? c : theme.paper), filled ? 40 : 255);
+    p.rect(x, n.y, BW, BH, 5);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.textAlign(p.LEFT, p.TOP);
+    setFont(11.5 * k, true);
+    p.fill(...(n.state === "evicted" ? theme.soft : filled ? c : theme.ink));
+    p.text(n.label, x + 7, n.y + 3);
+    setFont(10 * k, false);
+    p.fill(...theme.soft);
+    p.text(n.state === "evicted" ? `${fmt(n.tokens)} tokens · evicted` : `${fmt(n.tokens)} tokens · used at ${n.used}`, x + 7, n.y + 18);
+  });
+
+  // The KV-cache memory, as a bar: one piece per cached node.
+  const by = H - 30, bx = 4, bw = W - 8;
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.BOTTOM);
+  const used = nodes.filter((n) => n.state !== "evicted").reduce((s, n) => s + n.tokens, 0);
+  p.text(`KV-cache memory: ${fmt(used)} of ${fmt(CAP)} tokens`, bx, by - 3);
+  p.stroke(...theme.soft);
+  p.noFill();
+  p.rect(bx, by, bw, 12, 2);
+  let x = bx;
+  nodes.filter((n) => n.state !== "evicted").forEach((n) => {
+    const w = (n.tokens / CAP) * bw;
+    p.stroke(...theme.paper);
+    p.fill(...colour(n), n.state === "cached" ? 60 : 170);
+    p.rect(x, by, w, 12);
+    x += w;
+  });
+  // The legend.
+  setFont(10.5 * k, false);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  [["hit, reused", theme.accent], ["computed now", GREEN], ["cached", theme.ink]].forEach(([name, c], i) => {
+    const lx = bx + i * 110 * k;
+    p.fill(...c, 170);
+    p.rect(lx, by + 16, 9, 9, 2);
+    p.fill(...theme.soft);
+    p.text(name, lx + 13, by + 15);
+  });
+
+  // The buttons.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+
+  // The explanation column: the steps, what this one shows, and the hit.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Hit ${fmt(hits)} of ${fmt(prompt)} prompt tokens`, W + 16, H - 18);
+};
+```
+
+Figure: A radix tree of cached prefixes (made-up token counts): hits are reused, the rest computed and added, the oldest leaf evicted; step through.
