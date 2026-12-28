@@ -71,8 +71,8 @@ export function startPresentation(
   };
   collect(root);
 
-  // Headings, and what readers don't see (edit-mode links, the Present buttons).
-  const minor = (el: HTMLElement) => /^H[1-6]$/.test(el.tagName) || el.matches(".edit-only, .present-row");
+  // Headings, and what readers don't see (edit-mode links, the Present buttons, presenter notes).
+  const minor = (el: HTMLElement) => /^H[1-6]$/.test(el.tagName) || el.matches(".edit-only, .present-row, .presenter-notes");
   // Parts follow the source (lib/slide-source.ts cuts the file at the same places).
   const parts: HTMLElement[][] = [];
   let current: HTMLElement[] = [];
@@ -394,7 +394,7 @@ export function startPresentation(
   // (continued)", added in front of its first block while the slides are cut.
   const titles: HTMLElement[] = [];
   const isTitle = (el: HTMLElement) => el.matches("header.note-header, h1, h2, h3, h4, .slide-title-gen");
-  const unseen = (el: HTMLElement) => el.matches(".edit-only, .present-row");
+  const unseen = (el: HTMLElement) => el.matches(".edit-only, .present-row, .presenter-notes");
   const continuedTitle = (unit: HTMLElement, part: HTMLElement[]) => {
     const before = part.slice(0, part.indexOf(unit)).reverse();
     const heading = before.find((el) => /^H[2-4]$/.test(el.tagName));
@@ -483,6 +483,7 @@ export function startPresentation(
     }
     paginating = false;
     cutAt = Date.now();
+    syncPresenter(true);
   };
 
   // The slide holding an element, or the first slide inside it (a deck's section article).
@@ -538,6 +539,7 @@ export function startPresentation(
     stage();
     // Something grew since the slides were cut (a diagram drawn, an image loaded): cut again.
     if (regrown()) paginate();
+    syncPresenter();
   }
 
   // The host is SLIDE_W wide in its own pixels, scaled to fit both the
@@ -578,7 +580,10 @@ export function startPresentation(
     if (now !== "page" || scrollFrame) return;
     scrollFrame = win.requestAnimationFrame(() => {
       scrollFrame = 0;
-      if (!paginating && frames.length > 0) index = currentInStack();
+      if (!paginating && frames.length > 0) {
+        index = currentInStack();
+        syncPresenter();
+      }
     });
   };
 
@@ -631,10 +636,147 @@ export function startPresentation(
       scrollToSlide(index, false);
     }
     host.dispatchEvent(new CustomEvent("abhyasa-slides", { detail: next }));
+    syncPresenter(true);
   }
 
   // From the window or full screen, back to where the slides started.
   const leave = () => (base === "page" ? setMode("page") : stop());
+
+  /* The presenter tab ------------------------------------------------------ */
+
+  // P opens (or brings back) a tab of presenter notes: what was written for
+  // the slide on screen (```notes fences, hidden on the slides; a slide cut
+  // from a longer part shares that part's notes), its title, the next slide's
+  // and a clock. It follows the slides, and its own arrow keys drive them, so
+  // it can sit on a second screen. The tab is kept on the window, so the next
+  // page's slides pick it up after a client-side navigation.
+  type Shared = { abhyasaPresenter?: Window | null; abhyasaPresenterKey?: (key: string) => boolean };
+  const shared = win as Window & Shared;
+  const presenter = () => {
+    const pw = shared.abhyasaPresenter;
+    return pw && !pw.closed && pw.document.getElementById("presenter") ? pw : null;
+  };
+  const textOf = (el: Element | null | undefined) => (el?.textContent ?? "").replace(/\s+/g, " ").trim();
+  const slideTitle = (i: number) => {
+    for (const unit of slides[i]?.units ?? []) {
+      if (unit.matches(".presenter-notes, .edit-only, .present-row")) continue;
+      const heading = unit.matches("h1, h2, h3, h4, .slide-title-gen") ? unit : unit.querySelector("h1, h2, h3");
+      if (heading) return textOf(heading);
+    }
+    return "";
+  };
+  const PRESENTER_STYLE = `
+    :root { color-scheme: light; --paper: #f5f8fc; --ink: #111; --soft: #555; --accent: #1f5fa8; --rule: #d5dde8; }
+    :root[data-theme="dark"] { color-scheme: dark; --paper: #121822; --ink: #ddd; --soft: #9b9b95; --accent: #7fb0ea; --rule: #2a3442; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--paper); color: var(--ink); font: 18px/1.5 Lato, "Noto Sans", -apple-system, "Segoe UI", Roboto, sans-serif; }
+    #presenter { display: flex; flex-direction: column; min-height: 100vh; padding: 1.4rem 2rem; gap: 1rem; }
+    header, footer { display: flex; gap: 1.5rem; align-items: baseline; color: var(--soft); font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.06em; }
+    header { border-bottom: 1px solid var(--rule); padding-bottom: 0.6rem; }
+    #count { color: var(--accent); font-weight: 700; }
+    #clock { margin-left: auto; font-variant-numeric: tabular-nums; font-size: 1.1rem; color: var(--ink); }
+    h1 { margin: 0; font-size: 1.7rem; line-height: 1.25; }
+    #notes { flex: 1; font-size: 1.45rem; line-height: 1.55; max-width: 60rem; }
+    #notes p, #notes ul, #notes ol { margin: 0 0 0.8rem; }
+    #notes li { margin: 0.25rem 0; }
+    #notes strong { color: var(--accent); }
+    #notes .none { color: var(--soft); font-style: italic; }
+    footer { border-top: 1px solid var(--rule); padding-top: 0.6rem; text-transform: none; letter-spacing: 0; font-size: 1rem; }
+    footer b { text-transform: uppercase; letter-spacing: 0.06em; font-size: 0.8rem; }
+    #next { color: var(--ink); }
+    .keys { margin-left: auto; font-size: 0.8rem; }`;
+  // The covers a deck draws itself (no Markdown to write notes in) get notes
+  // made from what they show.
+  const esc = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const coverNotes = (i: number) => {
+    const units = slides[i]?.units ?? [];
+    const cover = units.find((unit) => unit.matches("header.deck-cover, header.deck-title"));
+    const inReferences = units.some((unit) => unit.closest(".deck-references"));
+    const lede = textOf(cover?.querySelector(".deck-cover-lede"));
+    const title = textOf(cover?.querySelector("h1, h2"));
+    const sectionTitles = Array.from(root.querySelectorAll("header.deck-section"), (h) => textOf(h.querySelector("h1, h2"))).filter(Boolean);
+    const list = (items: string[]) => (items.length ? `<ul>${items.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : "");
+    if (inReferences) return "<p>The chapter's sources, numbered in the order they are first cited.</p><ul><li>Each title opens its paper in a new tab.</li><li>Point out one or two worth reading first.</li></ul>";
+    if (!cover) return "";
+    if (cover.matches(".deck-end")) {
+      const next = textOf(cover.querySelector("a"));
+      return `<p>${esc(textOf(cover.querySelector(".deck-cover-subject")) || "The end")}: thank the audience and take questions.</p>` +
+        (sectionTitles.length ? `<p>Recap the sections:</p>${list(sectionTitles)}` : "") + (next ? `<p>Next time: ${esc(next)}.</p>` : "");
+    }
+    if (cover.matches(".notes-cover")) return `<p>Welcome. These are the notes on <strong>${esc(title)}</strong>.</p>${lede ? `<p>${esc(lede)}</p>` : ""}`;
+    if (cover.matches(".deck-section")) return `<p>${esc(textOf(cover.querySelector(".deck-cover-chapter")))}: <strong>${esc(title)}</strong>.</p>${lede ? `<p>${esc(lede)}</p>` : ""}`;
+    if (cover.matches(".deck-title")) return "";
+    return `<p>${esc(textOf(cover.querySelector(".deck-cover-chapter")))}: <strong>${esc(title)}</strong>. Say what this chapter covers:</p>${list(sectionTitles)}`;
+  };
+  let inPresenter = -1;
+  const syncPresenter = (force = false) => {
+    const pw = presenter();
+    if (!pw || (!force && inPresenter === index)) return;
+    inPresenter = index;
+    const d = pw.document;
+    d.documentElement.dataset.theme = html.dataset.theme === "dark" ? "dark" : "light";
+    const slide = slides[index];
+    const own = slides.filter((s) => s.part === slide?.part);
+    const k = own.indexOf(slide!) + 1;
+    d.getElementById("count")!.textContent = `Slide ${index + 1} of ${slides.length}`;
+    d.getElementById("part")!.textContent = own.length > 1 ? `notes shared by ${own.length} slides (${k} of ${own.length})` : "";
+    d.getElementById("title")!.textContent = slideTitle(index) || "Untitled slide";
+    const notes = slide ? parts[slide.part].filter((unit) => unit.matches(".presenter-notes")) : [];
+    d.getElementById("notes")!.innerHTML = notes.length
+      ? notes.map((note) => note.innerHTML).join("")
+      : coverNotes(index) || '<p class="none">No presenter notes for this slide.</p>';
+    d.getElementById("next")!.textContent = index + 1 < slides.length ? slideTitle(index + 1) || "Untitled slide" : "End of the slides";
+    d.title = `Notes: ${slideTitle(index) || "slide " + (index + 1)}`;
+  };
+  // The clock: time since the tab was opened.
+  const clock = win.setInterval(() => {
+    const pw = presenter();
+    const started = Number(pw?.document.body.dataset.started);
+    if (!pw || !started) return;
+    const s = Math.floor((Date.now() - started) / 1000);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    pw.document.getElementById("clock")!.textContent = `${s >= 3600 ? `${Math.floor(s / 3600)}:` : ""}${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}`;
+  }, 1000);
+  // Keys pressed in the presenter tab move the slides.
+  const presenterKey = (key: string) => {
+    if (!host.isConnected || stopped) return false;
+    const at = now === "page" ? currentInStack() : index;
+    let to: number;
+    if (key === "ArrowRight" || key === "PageDown" || key === " " || key === "n") to = at + 1;
+    else if (key === "ArrowLeft" || key === "PageUp" || key === "Backspace") to = at - 1;
+    else if (key === "Home") to = 0;
+    else if (key === "End") to = slides.length - 1;
+    else return false;
+    show(to);
+    syncPresenter();
+    return true;
+  };
+  shared.abhyasaPresenterKey = presenterKey;
+  const openPresenter = () => {
+    let pw = presenter();
+    if (!pw) {
+      pw = win.open("", "abhyasa-presenter");
+      if (!pw) return;
+      shared.abhyasaPresenter = pw;
+      const d = pw.document;
+      d.open();
+      d.write(
+        `<!doctype html><html lang="en" translate="no"><head><meta charset="utf-8"><title>Presenter notes</title><style>${PRESENTER_STYLE}</style></head>` +
+          `<body><div id="presenter"><header><span id="count"></span><span id="part"></span><span id="clock">00:00</span></header>` +
+          `<h1 id="title"></h1><main id="notes"></main>` +
+          `<footer><b>Next</b><span id="next"></span><span class="keys">← → move the slides</span></footer></div></body></html>`,
+      );
+      d.close();
+      d.body.dataset.started = String(Date.now());
+      // Whichever page's slides are running now answers the keys.
+      d.addEventListener("keydown", (event) => {
+        if (event.ctrlKey || event.metaKey || event.altKey) return;
+        if (shared.abhyasaPresenterKey?.(event.key)) event.preventDefault();
+      });
+    }
+    syncPresenter(true);
+    pw.focus();
+  };
 
   /* Input ------------------------------------------------------------------ */
 
@@ -649,13 +791,14 @@ export function startPresentation(
     const target = event.target as HTMLElement | null;
     if (target?.closest("input, textarea, select, [contenteditable]")) return;
     const key = event.key;
-    if (now === "page") {
+    if (key === "p" || key === "P") openPresenter();
+    else if (now === "page") {
       // In the stack the page scrolls as usual; the arrow keys go slide by slide.
       if (key === "ArrowRight") show(currentInStack() + 1);
       else if (key === "ArrowLeft") show(currentInStack() - 1);
       else return;
     } else if (key === "ArrowRight" || key === "PageDown" || key === " " || key === "n") show(index + 1);
-    else if (key === "ArrowLeft" || key === "PageUp" || key === "Backspace" || key === "p") show(index - 1);
+    else if (key === "ArrowLeft" || key === "PageUp" || key === "Backspace") show(index - 1);
     else if (key === "Home") show(0);
     else if (key === "End") show(slides.length - 1);
     else if (key === "f" && doc.fullscreenEnabled) setMode(now === "full" ? "window" : "full");
@@ -737,6 +880,8 @@ export function startPresentation(
     win.removeEventListener("hashchange", openAtHash);
     clearTimeout(resizeTimer);
     clearTimeout(checkTimer);
+    win.clearInterval(clock);
+    if (shared.abhyasaPresenterKey === presenterKey) delete shared.abhyasaPresenterKey;
     win.removeEventListener("scroll", onScroll);
     watcher?.disconnect();
     clearStack();

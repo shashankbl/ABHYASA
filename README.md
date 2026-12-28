@@ -180,7 +180,7 @@ A section's document can be a folder of slide files instead of one long file, li
 
 ### Presenting
 
-**Present** and **Full screen** sit at the top of the left menu. They show one slide at a time exactly as it looks on the page, scaled to the window or the screen, starting from the slide you clicked (it gets an outline) or the one you're reading. Use **→**, **Space** or **N** for next, **←** or **P** for previous, **Home** / **End** for first and last, and swipe on a phone. **Esc**, or a click beside the slide, goes back.
+**Present** and **Full screen** sit at the top of the left menu. They show one slide at a time exactly as it looks on the page, scaled to the window or the screen, starting from the slide you clicked (it gets an outline) or the one you're reading. Use **→**, **Space** or **N** for next, **←** or **Backspace** for previous, **P** for the presenter-notes tab (it follows the slides; write notes in ```` ```notes ```` blocks), **Home** / **End** for first and last, and swipe on a phone. **Esc**, or a click beside the slide, goes back.
 
 ### Downloads
 

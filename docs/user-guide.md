@@ -39,7 +39,8 @@ A subject is a collection of chapters, and **each chapter is one slide deck plus
 Every document opens as slides too. **Notebooks are not slides:** they read as notebooks, one scrolling page of cells. Think of the note as a scroll and the slides as a window you move along it: nothing is copied, so diagrams stay live, sketches still answer the mouse, and every number (sections, figures, equations, sidenotes) is the same as on the page.
 
 - **On the page** (always the view): the slides follow one another down the page, each in its own frame the height of the window, like slides laid out in a column on a light table. Scroll from one to the next (the page settles on a slide), or press **← / →**. Each frame's header line names the notes, the chapter and the section with their numbers ("Machine Learning | 1. Optimization | 1.1 Gradient descent"), and its footer has © Shashank Bangalore Lakshman and the slide's number out of the total (`3/12`). Links in the menu (a heading, a chapter) scroll to their slide.
-- **Present** and **Full screen** are icon buttons at the top of the left sidebar. In edit mode they're greyed out (presenting is for reading). They show one slide at a time exactly as it looks on the page, the same frame, layout and type, centred on a plain background: **Present** scaled to fit the browser window, **Full screen** to fill the screen (press **F** to switch). They start from the slide you selected (click a slide on the page: its frame is outlined), else the one you're reading. **→**, **Space**, **Page Down** or **N** is next, **←**, **Page Up** or **P** previous, **Home** / **End** first / last; on a phone, swipe. **Esc**, or a click or tap beside the slide, goes back to the page. While presenting, the pointer is a red laser dot, and text can't be selected.
+- **Present** and **Full screen** are icon buttons at the top of the left sidebar. In edit mode they're greyed out (presenting is for reading). They show one slide at a time exactly as it looks on the page, the same frame, layout and type, centred on a plain background: **Present** scaled to fit the browser window, **Full screen** to fill the screen (press **F** to switch). They start from the slide you selected (click a slide on the page: its frame is outlined), else the one you're reading. **→**, **Space**, **Page Down** or **N** is next, **←**, **Page Up** or **Backspace** previous, **Home** / **End** first / last; on a phone, swipe. **Esc**, or a click or tap beside the slide, goes back to the page. While presenting, the pointer is a red laser dot, and text can't be selected.
+- **Presenter notes:** press **P** (presenting, or on the page) to open a separate tab with the notes for the slide on screen, its title, the next slide's title and a clock since you opened it. It follows the slides as you move, and its own **← →** (and **Space**, **Home**, **End**) move the slides too, so you can keep it on a second screen. A slide cut from a longer part shares that part's notes; the covers, the References slide and the closing slide get notes made from what they show. Press **P** again to bring the tab back.
 - Every slide has a small header line at the top of its frame: the notes, the chapter and, where there is one, the section (for example MACHINE LEARNING · OPTIMIZATION · GRADIENT DESCENT).
 - Every slide opens with a title, then its content: its own heading, or, where a section runs on to the next slide, the heading it continues with "(continued)". All slide titles share one style: bold, left-aligned, with a rule under them (the covers keep their large titles).
 - Nothing inside a slide scrolls. Content that doesn't fit the space goes on to the next slide, split between paragraphs, figures or tables (a heading always stays with what follows it). A single table or figure that is too tall on its own is shrunk to fit. Slides are **16:9 widescreen** at one fixed size (as if 1024 × 576), shown scaled to fit the window, so they look and break the same on every screen: a phone shows the same slides as a laptop, only smaller (zoom in with your fingers to read closer).
@@ -130,6 +131,17 @@ Notes are typeset like an academic paper: a serif text face, justified and hyphe
 Notebooks are edited in Jupyter and added to the repository; they're shown as saved, never run.
 
 ## AI prompts
+
+To write **presenter notes** for a slide, put a `notes` block in it, best right under its heading (or, for a section's divider slide, before its first heading):
+
+````
+```notes
+Open with the question: how does *it* find *dog*?
+- point at the arcs on the figure
+```
+````
+
+Readers never see it, on the page, on the slides or in downloads; the editor's preview shows it, labelled. Its text is Markdown (emphasis, lists, links), shown in the presenter tab (**P**).
 
 To leave an instruction for an AI code editor (such as Claude Code), choose **+ AI prompt** in the editor, or write an `agent` block where the result should go:
 

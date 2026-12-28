@@ -5,6 +5,7 @@ import rehypeSlug from "rehype-slug";
 import type { PluggableList } from "unified";
 import { rehypeAcademic, type ReferenceEntry } from "./academic";
 import { rehypeShiki } from "./highlight";
+import { remarkPresenterNotes } from "./presenter-notes";
 import { rehypeSidenotes } from "./sidenotes";
 
 /**
@@ -12,7 +13,8 @@ import { rehypeSidenotes } from "./sidenotes";
  * downloaded HTML (lib/export.ts) and when listing headings (lib/toc.ts),
  * so all three agree.
  */
-export const remarkPlugins: PluggableList = [remarkGfm, remarkMath];
+// (```notes fences become hidden presenter notes: lib/presenter-notes.ts.)
+export const remarkPlugins: PluggableList = [remarkGfm, remarkMath, remarkPresenterNotes];
 
 /** Runs first: gives headings the ids the contents menu links to. */
 export const headingPlugins: PluggableList = [rehypeSlug];
