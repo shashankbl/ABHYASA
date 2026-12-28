@@ -1,0 +1,512 @@
+---
+title: Speculative Decoding
+description: Guessing several tokens cheaply, and checking them all in one pass of the large model
+date: 2026-12-28
+tags: [LLM]
+order: 3
+---
+
+```notes
+Section 12.3: speculative decoding. Decode is memory-bound, so the large model can check several tokens for the price of one.
+- First the classic form: a small draft model guesses, the large model verifies, and a rejection rule keeps the output exact.
+- Then drafts that come from the large model itself: Medusa heads, EAGLE, multi-token prediction.
+```
+
+## Draft-and-Verify with Lossless Rejection Sampling
+
+```notes
+The key fact from section 12.1: a decode step reads all the weights for one token, so scoring five tokens costs about the same as one.
+- A cheap draft model q guesses γ tokens; the large model p scores all of them in one pass.
+- The rule: accept with probability min(1, p/q); at the first rejection, resample from max(0, p − q), normalized. Derive that the result is exactly p.
+- Walk the figure: Draft, Verify, three tokens (accept, accept, reject), Resample. Three tokens for one pass.
+- Expected tokens per pass: (1 − α^(γ+1)) / (1 − α); with α = 0.8, γ = 4: 3.36.
+```
+
+A decode step reads every weight to produce one token, so scoring a few tokens at once costs about the same. **Speculative decoding** uses this.[^spec-cite] A small **draft model** $q$ guesses $\gamma$ tokens, one by one; the large **target model** $p$ then scores all of them in a single pass. Each guess $x$, in order, is accepted with probability $\min(1, p(x)/q(x))$. At the first rejection, a token is drawn instead from the **residual** distribution
+
+$$
+r(x) = \frac{\max(0,\, p(x) - q(x))}{\sum_y \max(0,\, p(y) - q(y))},
+$$
+
+and the rest is discarded; if all $\gamma$ are accepted, the pass yields one more token from $p$. The output is distributed exactly as $p$: a token comes out either by acceptance, with probability $\min(q, p)$, or by resampling, with probability $\big(1 - \sum_y \min(p, q)\big)\, r(x) = \max(0, p - q)$, and the two add up to $p(x)$.[^spec-fig]
+
+[^spec-cite]: Found independently by Leviathan et al., 2023 [@leviathan2023], and Chen et al., 2023 [@chen2023].
+
+[^spec-fig]: Try it: the figure's probabilities and random draws $u$ are made up; a guess is accepted when $u$ falls below $\min(1, p/q)$.
+
+```p5
+// Speculative sampling on made-up numbers. After "my dog", a draft model
+// guesses four tokens with probabilities q; the target model scores them all
+// in one pass (p). Each guess is accepted when a random u falls below
+// min(1, p/q); at the first rejection the rest is discarded, and a token is
+// drawn from the residual max(0, p − q), normalized (bars, bottom). Steps:
+// Draft, Verify, Token 1, Token 2, Token 3, Resample.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232;
+const CONTEXT = "my dog";
+const guesses = [
+  { word: "is", q: 0.7, p: 0.8, u: 0.55 },
+  { word: "very", q: 0.4, p: 0.3, u: 0.42 },
+  { word: "sleepy", q: 0.5, p: 0.1, u: 0.63 },
+  { word: "today", q: 0.6, p: 0.5, u: null },
+];
+// The vocabulary at the third position: what each model gives each word.
+const VOCAB = ["sleepy", "happy", "old", "cute", "big"];
+const QV = [0.5, 0.2, 0.1, 0.1, 0.1], PV = [0.1, 0.4, 0.2, 0.2, 0.1];
+const RES = PV.map((v, i) => Math.max(0, v - QV[i])), RSUM = RES.reduce((a, b) => a + b, 0);
+const STEPS = ["Draft", "Verify", "Token 1", "Token 2", "Token 3", "Resample"];
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const LABEL = 92 * k, X0 = 4 + LABEL, TW = (W - X0 - 8) / 5, BOXH = 24, BY = 6;
+const ROWS = ["draft q(x)", "target p(x)", "min(1, p/q)", "random u"], RY0 = BY + BOXH + 10, RH = 17;
+const CH0 = RY0 + ROWS.length * RH + 12, CH1 = H - 18; // the residual chart
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepHit(mx, my, STEPS.length, W, 32), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+// What has been decided about guess i by this step.
+const verdict = (i) => {
+  if (step < 2 + i || i > 2) return i === 3 && step >= 4 ? "dropped" : null;
+  const g = guesses[i];
+  return g.u < Math.min(1, g.p / g.q) ? "accept" : "reject";
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The context, then the four guesses (and, at the end, the resampled token).
+  p.noStroke();
+  setFont(11.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text(CONTEXT, X0 - 8, BY + BOXH / 2);
+  guesses.forEach((g, i) => {
+    const x = X0 + i * TW, v = verdict(i), now = step === 2 + i;
+    const hue = v === "accept" ? GREEN : v === "reject" ? AMBER : theme.accent;
+    p.stroke(...hue, v === "dropped" ? 70 : 255);
+    p.strokeWeight(now ? 2 : 1.2);
+    if (v === "dropped") p.drawingContext.setLineDash([3, 3]);
+    p.fill(...hue, v === "accept" ? 40 : v === "reject" ? 35 : 0);
+    p.rect(x + 4, BY, TW - 8, BOXH, 4);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...(v === "dropped" ? theme.soft : theme.ink));
+    setFont(12 * k, now);
+    p.textAlign(p.CENTER, p.CENTER);
+    const mark = v === "accept" ? "  ✓" : v === "reject" ? "  ✗" : "";
+    p.text(g.word + mark, x + TW / 2, BY + BOXH / 2);
+    // The numbers under each guess, as the steps reveal them.
+    const cells = [
+      g.q.toFixed(1),
+      step >= 1 ? g.p.toFixed(1) : "",
+      step >= 2 + i && i < 3 ? Math.min(1, g.p / g.q).toFixed(2) : "",
+      step >= 2 + i && i < 3 && g.p < g.q ? g.u.toFixed(2) : step >= 2 + i && i < 3 ? "—" : "",
+    ];
+    cells.forEach((t, r) => {
+      p.fill(...(r === 2 && now ? theme.accent : v === "dropped" ? theme.soft : theme.ink));
+      setFont(11 * k, r === 2 && now);
+      p.text(t, x + TW / 2, RY0 + r * RH + RH / 2);
+    });
+  });
+  // The resampled token, in the fifth place.
+  if (step >= 5) {
+    const x = X0 + 4 * TW;
+    p.stroke(...theme.accent);
+    p.strokeWeight(2);
+    p.fill(...theme.accent, 40);
+    p.rect(x + 4, BY, TW - 8, BOXH, 4);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(12 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text("→ happy", x + TW / 2, BY + BOXH / 2);
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.text("resampled at place 3", x + TW / 2, RY0 + RH / 2);
+  }
+  ROWS.forEach((name, r) => {
+    p.fill(...(r === 0 ? AMBER : r === 1 ? theme.accent : theme.ink));
+    setFont(10.5 * k, false);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, X0 - 8, RY0 + r * RH + RH / 2);
+  });
+
+  // The third place's vocabulary: q from the start, p from Verify, the residual at the end.
+  {
+    const n = VOCAB.length, gw = (W - X0 - 8) / n, top = CH0 + 10, base = CH1, scale = (base - top) / 0.6;
+    p.noStroke();
+    p.fill(...(step === 4 || step === 5 ? theme.accent : theme.ink));
+    setFont(10.5 * k, true);
+    p.textAlign(p.RIGHT, p.TOP);
+    p.text("at place 3:", X0 - 8, top);
+    setFont(10 * k, false);
+    [["q", AMBER], ["p", theme.accent], ["max(0, p − q)", GREEN]].forEach(([t, c], i) => {
+      p.fill(...c);
+      p.text(t, X0 - 8, top + 15 + i * 13);
+    });
+    p.stroke(...theme.soft, 120);
+    p.strokeWeight(1);
+    p.line(X0, base, W - 8, base);
+    VOCAB.forEach((word, i) => {
+      const x = X0 + i * gw, bw = Math.min(16, gw / 5);
+      const bars = [[QV[i], AMBER], [step >= 1 ? PV[i] : 0, theme.accent], [step >= 5 ? RES[i] : 0, GREEN]];
+      bars.forEach(([v, c], b) => {
+        p.noStroke();
+        p.fill(...c, 210);
+        p.rect(x + gw / 2 - 1.5 * bw - 3 + b * (bw + 3), base - v * scale, bw, v * scale);
+      });
+      p.fill(...(step >= 5 && word === "happy" ? theme.accent : theme.ink));
+      setFont(10 * k, step >= 5 && word === "happy");
+      p.textAlign(p.CENTER, p.TOP);
+      p.text(word, x + gw / 2, base + 3);
+      if (step >= 5 && RES[i] > 0) {
+        p.fill(...GREEN);
+        setFont(9.5 * k, true);
+        p.textAlign(p.CENTER, p.BOTTOM);
+        p.text(`${Math.round((100 * RES[i]) / RSUM)}%`, x + gw / 2 + bw + 3, base - RES[i] * scale - 2);
+      }
+    });
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = 3, colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    "A small draft model writes four tokens, one after another, each with its probability q. Each costs a fraction of a large-model step.",
+    "The large model reads all four guesses in one pass, like a short prefill, and gives its own probability p at every place.",
+    "p ≥ q: the large model likes “is” at least as much as the draft did. Accepted for sure, with no draw.",
+    "p/q = 0.75: accept three times in four. The draw u = 0.42 is below it: accepted.",
+    "p/q = 0.2, and u = 0.63 is above it: rejected. “today” was built on “sleepy”, so it is dropped too.",
+    "Draw from max(0, p − q), normalized: the words the large model wanted more than the draft offered. Three tokens from one large pass, distributed exactly as p.",
+  ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Speculative sampling on made-up numbers: the draft guesses four tokens, the target checks them in one pass, two are accepted, the third is rejected and replaced from the residual; step through with Next, or click a step.
+
+The gain depends on the **acceptance rate** $\alpha$. If each guess is accepted independently with probability $\alpha$, one pass of the target yields on average $(1 - \alpha^{\gamma+1})/(1 - \alpha)$ tokens: with $\alpha = 0.8$ and $\gamma = 4$, $(1 - 0.8^5)/0.2 \approx 3.4$ tokens instead of 1. Drafting is not free: if a draft step costs a fraction $c$ of a target step, the time per token falls by $(1 - \alpha^{\gamma+1}) / \big((1-\alpha)(\gamma c + 1)\big)$, about 2.8 with $c = 0.05$. A longer draft pays only while $\alpha$ is high.
+
+## Self-Speculative Decoding: Medusa Heads, EAGLE, and Multi-Token Prediction (MTP)
+
+```notes
+A separate draft model is a burden: another model to train, serve and keep in step, with the same tokenizer. So draft from the large model itself.
+- Medusa: extra heads on the last hidden state, head k guesses the token k + 1 places ahead; their top choices form a tree, checked in one pass with tree attention.
+- Walk the figure: heads guess, tree, one pass with the mask (each node sees only its ancestors), accept the longest matching path.
+- EAGLE: drafts features, not tokens: one light layer predicts the next hidden state, the big model's own head turns it into a token.
+- MTP: train the model to predict several tokens ahead; DeepSeek-V3 reuses its MTP module as a draft.
+```
+
+A separate draft model must share the tokenizer, take memory, and be trained and served alongside the target. **Self-speculative** methods draft from the target itself. **Medusa** adds a few **decoding heads** on the last hidden state: head $k$ guesses the token $k+1$ places ahead.[^self-medusa] Their top choices are combined into a **tree** of candidate continuations, and **tree attention**, a mask in which each candidate sees only its own ancestors, verifies every branch in one pass. The longest branch the target agrees with is kept, plus one token of its own.[^self-fig]
+
+[^self-medusa]: Cai et al., 2024 [@cai2024]; the idea of guessing several tokens with extra heads goes back to blockwise parallel decoding [@stern2018].
+
+[^self-fig]: Try it: the tokens are made up; here a guess is kept when it is the target's own top choice (greedy). Medusa can also use rejection sampling, or a looser rule that trades exactness for speed.
+
+```p5
+// Medusa on made-up tokens. After "the cat sat", the language-model head has
+// chosen "on"; three Medusa heads, reading the same last hidden state, guess
+// the tokens two, three and four places ahead (their top two each). The
+// guesses form a tree of seven candidates; tree attention lets each candidate
+// see only its ancestors (the mask, right), so one pass checks every branch.
+// The longest branch matching the target's own choices is kept, plus one
+// token. Steps: Heads guess, Tree, One pass, Accept.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const STEPS = ["Heads guess", "Tree", "One pass", "Accept"];
+const HEADS = [
+  { name: "LM head", ahead: "+1", top: ["on"] },
+  { name: "head 1", ahead: "+2", top: ["the", "a"] },
+  { name: "head 2", ahead: "+3", top: ["mat", "rug"] },
+  { name: "head 3", ahead: "+4", top: [",", "."] },
+];
+// The tree: a parent per candidate (−1: the root, "on"), and its depth.
+const NODES = [
+  { word: "the", parent: -1 },
+  { word: "a", parent: -1 },
+  { word: "mat", parent: 0 },
+  { word: "rug", parent: 0 },
+  { word: "mat", parent: 1 },
+  { word: ",", parent: 2 },
+  { word: ".", parent: 2 },
+];
+const depth = (i) => (i < 0 ? 0 : 1 + depth(NODES[i].parent));
+const NODE_Y = [70, 152, 36, 104, 152, 16, 56], ROOT_Y = 104; // laid out so no branches cross
+const ancestor = (a, i) => i === a || (i >= 0 && NODES[i].parent >= 0 && ancestor(a, NODES[i].parent));
+const KEPT = [0, 2, 5], BONUS = "and"; // the target's choices: the, mat, ",", then "and"
+const k = Math.min(1, W / 680);
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+// Three areas: the heads (left), the tree (middle), the mask (right).
+const HX = 4, HW = 170 * k, TX = HX + HW + 24 * k, MCELL = Math.min(15, 15 * k + 2), MW = 16 * k + 7 * MCELL, MX = W - MW - 4;
+const TXW = MX - TX - 20 * k, LV = TXW / 4.5;
+const nodeXY = (i) => (i < 0 ? [TX + 20 * k, ROOT_Y] : [TX + 20 * k + depth(i) * LV, NODE_Y[i]]);
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepHit(mx, my, STEPS.length, W, 32), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+const pill = (x, y, word, stroke, fill, bold, faded) => {
+  setFont(11.5 * k, bold);
+  const w = Math.max(26 * k, p.textWidth(word) + 14);
+  p.stroke(...stroke, faded ? 70 : 255);
+  p.strokeWeight(bold ? 1.8 : 1);
+  p.fill(...fill);
+  p.rect(x - w / 2, y - 10, w, 20, 10);
+  p.noStroke();
+  p.fill(...(faded ? theme.soft : theme.ink));
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(word, x, y);
+  return w;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const kept = (i) => step >= 3 && KEPT.includes(i);
+
+  // The heads: the backbone's last hidden state feeds all of them.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("the cat sat → backbone → h", HX, 4);
+  HEADS.forEach((h, i) => {
+    const y = 34 + i * 44;
+    p.fill(...(i === 0 ? theme.ink : step === 0 ? theme.accent : theme.ink));
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(h.name, HX, y);
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.text(`${h.ahead} place${h.ahead === "+1" ? "" : "s"}`, HX, y + 14);
+    let x = HX + 66 * k;
+    h.top.forEach((w) => {
+      setFont(11.5 * k, false);
+      const ww = Math.max(26 * k, p.textWidth(w) + 14);
+      pill(x + ww / 2, y + 6, w, i === 0 ? theme.ink : theme.accent, theme.paper, false, false);
+      x += ww + 6;
+    });
+  });
+
+  // The tree, from step 2.
+  if (step >= 1) {
+    p.strokeWeight(1.2);
+    NODES.forEach((n, i) => {
+      const [x0, y0] = nodeXY(n.parent), [x1, y1] = nodeXY(i);
+      p.stroke(...(kept(i) ? GREEN : theme.soft), step >= 3 && !kept(i) ? 70 : 200);
+      p.strokeWeight(kept(i) ? 2.4 : 1.2);
+      p.line(x0 + 14, y0, x1 - 16, y1);
+    });
+    const [rx, ry] = nodeXY(-1);
+    pill(rx, ry, "on", theme.ink, theme.paper, true, false);
+    NODES.forEach((n, i) => {
+      const [x, y] = nodeXY(i), rejected = step >= 3 && !kept(i);
+      pill(x, y, n.word, kept(i) ? GREEN : theme.accent, kept(i) ? GREEN.map((c, j) => theme.paper[j] + (c - theme.paper[j]) * 0.2) : theme.paper, kept(i), rejected);
+      if (step >= 2) {
+        p.noStroke();
+        p.fill(...theme.soft);
+        setFont(8.5 * k, false);
+        p.textAlign(p.CENTER, p.TOP);
+        p.text(String(i + 1), x, y + 11);
+      }
+    });
+    if (step >= 3) {
+      const [x, y] = nodeXY(5);
+      p.stroke(...GREEN);
+      p.strokeWeight(2.4);
+      p.line(x + 12, y, x + LV - 30, y);
+      pill(x + LV - 12, y, BONUS, theme.accent, theme.paper, true, false);
+      p.noStroke();
+      p.fill(...theme.accent);
+      setFont(9 * k, false);
+      p.textAlign(p.CENTER, p.TOP);
+      p.text("target's own", x + LV - 12, y + 12);
+    }
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(9.5 * k, false);
+    p.textAlign(p.CENTER, p.TOP);
+    ["+2", "+3", "+4"].forEach((t, d) => p.text(t, TX + 20 * k + (d + 1) * LV, H - 12));
+  }
+
+  // The tree-attention mask, from step 3: row i may see column j if j is i or an ancestor.
+  if (step >= 2) {
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text("tree attention", MX + MW / 2, 4);
+    const x0 = MX + 16 * k, y0 = 40;
+    setFont(8.5 * k, false);
+    p.fill(...theme.soft);
+    for (let j = 0; j < NODES.length; j++) {
+      p.textAlign(p.CENTER, p.BOTTOM);
+      p.text(String(j + 1), x0 + j * MCELL + MCELL / 2, y0 - 2);
+      p.textAlign(p.RIGHT, p.CENTER);
+      p.text(String(j + 1), x0 - 3, y0 + j * MCELL + MCELL / 2);
+    }
+    NODES.forEach((_, i) =>
+      NODES.forEach((__, j) => {
+        const sees = ancestor(j, i);
+        p.stroke(...theme.soft, 90);
+        p.strokeWeight(0.6);
+        p.fill(...(sees ? theme.accent : theme.paper), sees ? 200 : 255);
+        p.rect(x0 + j * MCELL, y0 + i * MCELL, MCELL - 1, MCELL - 1, 1.5);
+      }),
+    );
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(9 * k, false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text("row: a candidate;", MX + MW / 2, y0 + 7 * MCELL + 6);
+    p.text("filled: may see it", MX + MW / 2, y0 + 7 * MCELL + 18);
+    p.text("(all see the text)", MX + MW / 2, y0 + 7 * MCELL + 30);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    "The model's own head picks the next token, “on”. Three small heads read the same hidden state and guess two, three and four places ahead.",
+    "Their top guesses form a tree of seven candidates: every branch is one possible continuation of “on”.",
+    "All seven go through the model in one pass. The mask lets each candidate see only the branch it sits on.",
+    "The target's own choices are “the”, “mat”, “,”: that branch is kept, and the pass adds “and”. Four tokens from one pass.",
+  ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Medusa on made-up tokens: three heads guess further ahead, their guesses form a tree, tree attention checks every branch in one pass, and the longest branch the target agrees with is kept; step through with Next.
+
+**EAGLE** drafts one level down, in features rather than tokens: a single light Transformer layer takes the target's last hidden states (the features its output head reads) and the tokens already chosen, predicts the next feature, and the target's own output head turns it into a token; verification is speculative sampling, so the output is exact.[^self-eagle] **Multi-token prediction** (MTP) trains the model itself to predict several tokens ahead, with extra output heads on a shared trunk; besides helping training, the heads make ready-made drafts.[^self-mtp] DeepSeek-V3 trains with one MTP module and reuses it at inference to propose a second token, which is accepted 85–90% of the time.[^self-ds]
+
+[^self-eagle]: Li et al., 2024 [@li2024eagle].
+
+[^self-mtp]: Gloeckle et al., 2024 [@gloeckle2024].
+
+[^self-ds]: DeepSeek-AI, 2024 [@deepseek2024].
+
+| Method | Where the guesses come from | Trained for it | Same output as the target |
+|---|---|---|---|
+| Speculative decoding | a separate small model | nothing, if a small model exists | yes |
+| Medusa | extra heads on the last hidden state | the heads | yes, unless a looser rule is chosen |
+| EAGLE | one light layer over the target's features | that layer | yes |
+| MTP | heads trained with the model itself | part of training | with verification |
+
+Table: Where the draft comes from, in four methods of speculative decoding.

@@ -1,0 +1,416 @@
+---
+title: The Two Phases of Inference
+description: Reading the prompt is limited by arithmetic, writing the answer by memory bandwidth
+date: 2026-12-28
+tags: [LLM]
+order: 1
+---
+
+```notes
+Section 12.1: what actually limits the speed of a model that is answering.
+- Two phases with two different bottlenecks: prefill (the prompt) and decode (the answer).
+- Then the numbers that users and operators watch: TTFT, TPOT and throughput.
+```
+
+## Prefill (Compute-Bound) vs. Decode (Memory-Bandwidth-Bound)
+
+```notes
+Generation has two phases. Prefill: the whole prompt in one pass. Decode: one token per pass.
+- Count bytes and FLOPs per weight: decode does 2 FLOPs per 2 bytes read, 1 FLOP per byte.
+- Worked example: 8B model in BF16 is 16 GB; at 3.3 TB/s, about 5 ms per token whatever the chip's FLOPs.
+- On the figure: the roof, decode at batch 1 near the floor, batching slides it up the slope, prefill sits past the ridge.
+- Point along the plot to read off any batch size.
+```
+
+A model generates in two phases. In **prefill** it reads the whole prompt in one forward pass and stores each layer's keys and values in the KV cache (Chapter 3); in **decode** it writes one token per pass, as in [Chapter 1](/large-language-models/introduction#section-attention). Each BF16 weight (2 bytes) does one multiply-add (2 FLOPs) per token, so a decode pass does about 1 FLOP per byte it reads. This **arithmetic intensity** is far below what keeps a GPU busy (Chapter 7's roofline): decode is **memory-bandwidth-bound**. Prefill shares each weight read among its $T$ prompt tokens, about $T$ FLOPs per byte: it is **compute-bound**. An 8B model in BF16 is 16 GB, so on a chip that reads 3.3 TB/s[^roof-chip] a decode step takes at least 4.8 ms: about 200 tokens a second for one user, however fast the arithmetic. **Batching** requests lets them share each weight read; their KV caches, one per request, cannot be shared.[^roof-read]
+
+[^roof-chip]: Round numbers, close to a current data-centre GPU: 1,000 TFLOP/s of dense BF16 arithmetic and 3.3 TB/s of memory bandwidth.
+
+[^roof-read]: Further reading: a detailed account of the costs of Transformer inference [@pope2023].
+
+```p5
+// A roofline for one weight matrix (d = 4096, BF16) on a made-up chip:
+// 1,000 TFLOP/s of arithmetic and 3.3 TB/s of memory bandwidth. The x axis is
+// the arithmetic intensity (FLOPs per byte read), the y axis the TFLOP/s the
+// chip can reach, both logarithmic. Steps: the roof, decode at batch 1,
+// batching, prefill. Pointing along the plot reads off any batch size.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const PEAK = 1000, BW = 3.3, D = 4096; // TFLOP/s, TB/s, model width
+const RIDGE = PEAK / BW;
+// b tokens through a d × d matrix: 2bd² FLOPs; bytes: 2d² of weights + 4bd of activations in and out.
+const intensity = (b) => b / (1 + (2 * b) / D);
+const reach = (i) => Math.min(PEAK, BW * i);
+const STEPS = ["The roof", "Decode, batch 1", "Batching", "Prefill"];
+const k = Math.min(1, W / 680);
+const X0 = 52 * k + 10, X1 = W - 16, Y0 = 12, Y1 = H - 34;
+const IMIN = 0.5, IMAX = 4000, PMIN = 1, PMAX = 2000;
+const xOf = (i) => X0 + ((Math.log10(i) - Math.log10(IMIN)) / (Math.log10(IMAX) - Math.log10(IMIN))) * (X1 - X0);
+const yOf = (v) => Y1 - ((Math.log10(v) - Math.log10(PMIN)) / (Math.log10(PMAX) - Math.log10(PMIN))) * (Y1 - Y0);
+const iOfX = (x) => Math.pow(10, Math.log10(IMIN) + ((x - X0) / (X1 - X0)) * (Math.log10(IMAX) - Math.log10(IMIN)));
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+let canvas, step = 0, pointed = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+// The batch size whose intensity is under the mouse, when it is over the plot.
+const batchAt = (mx, my) => {
+  if (mx < X0 || mx > X1 || my < Y0 || my > Y1) return -1;
+  const i = iOfX(mx);
+  if (i >= D / 2 - 1) return -1;
+  return Math.max(1, Math.round(i / (1 - (2 * i) / D)));
+};
+const fmt = (v) => (v >= 100 ? Math.round(v).toLocaleString("en") : v >= 10 ? v.toFixed(0) : v.toFixed(1));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepHit(mx, my, STEPS.length, W, 32), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+const dot = (b, hue, label) => {
+  const i = intensity(b), v = reach(i), x = xOf(i), y = yOf(v);
+  p.noStroke();
+  p.fill(...hue);
+  p.circle(x, y, 9);
+  // The label to the lower right of its dot, clear of the rising roof.
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(label, Math.min(x + 7, X1 - p.textWidth(label)), y + 4);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  pointed = batchAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes and grid: powers of ten.
+  setFont(9.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  [1, 10, 100, 1000].forEach((i) => {
+    p.stroke(...theme.soft, 50);
+    p.strokeWeight(1);
+    p.line(xOf(i), Y0, xOf(i), Y1);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(i.toLocaleString("en"), xOf(i), Y1 + 4);
+  });
+  p.textAlign(p.RIGHT, p.CENTER);
+  [1, 10, 100, 1000].forEach((v) => {
+    p.stroke(...theme.soft, 50);
+    p.line(X0, yOf(v), X1, yOf(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(v.toLocaleString("en"), X0 - 5, yOf(v));
+  });
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("arithmetic intensity: FLOPs per byte read", (X0 + X1) / 2, Y1 + 17);
+  p.push();
+  p.translate(10, (Y0 + Y1) / 2);
+  p.rotate(-p.HALF_PI);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("TFLOP/s", 0, 0);
+  p.pop();
+
+  // The roof: the slope of bandwidth, then the flat peak.
+  p.noFill();
+  p.stroke(...(step === 0 ? theme.accent : theme.ink));
+  p.strokeWeight(2.2);
+  p.beginShape();
+  for (let x = X0; x <= X1; x += 2) p.vertex(x, yOf(reach(iOfX(x))));
+  p.endShape();
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  // Above the slope, ending where it meets the line, clear of the dots' labels below it.
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text("memory-bound: 3.3 TB/s × intensity", xOf(40), yOf(reach(40)) - 6);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text("compute-bound: 1,000 TFLOP/s", X1, yOf(PEAK) - 4);
+  // The ridge.
+  p.stroke(...theme.soft, 140);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(xOf(RIDGE), yOf(PEAK), xOf(RIDGE), Y1);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("ridge ≈ 300", xOf(RIDGE) + 4, Y1 - 2);
+
+  if (step >= 1) dot(1, step === 1 ? theme.accent : AMBER, "decode, 1 request");
+  if (step >= 2) {
+    [8, 64].forEach((b) => dot(b, step === 2 ? theme.accent : AMBER, `${b} requests`));
+  }
+  if (step >= 3) dot(2000, theme.accent, "prefill, 2,000 tokens");
+
+  // Pointing: any batch size.
+  if (pointed > 0) {
+    const i = intensity(pointed), v = reach(i), x = xOf(i), y = yOf(v);
+    p.stroke(...GREEN);
+    p.strokeWeight(1);
+    p.line(x, y, x, Y1);
+    p.noStroke();
+    p.fill(...GREEN);
+    p.circle(x, y, 8);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  if (pointed > 0) {
+    const i = intensity(pointed), v = reach(i);
+    setFont(12.5 * Math.max(k, 0.85), true);
+    p.fill(...GREEN);
+    p.text(`${pointed.toLocaleString("en")} token${pointed > 1 ? "s" : ""} per pass`, W + 16, ly);
+    setFont(12 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.text(
+      `${fmt(i)} FLOPs per byte, ${fmt(v)} TFLOP/s: ${v >= PEAK ? "compute-bound, the chip is busy" : `${fmt((100 * v) / PEAK)}% of the chip's arithmetic`}.`,
+      W + 16,
+      ly + 18,
+      SIDE - 18,
+    );
+    return;
+  }
+  const lessons = [
+    "The chip can do at most 1,000 TFLOP/s, and no more than its memory feeds: 3.3 TB/s × FLOPs per byte. The two limits meet at the ridge.",
+    "One token per pass: each 2-byte weight is read for one multiply-add, 2 FLOPs. About 1 FLOP per byte: 3.3 TFLOP/s, 0.3% of the chip.",
+    "b requests in one step share every weight read: about b FLOPs per byte. 64 requests reach a fifth of the chip.",
+    "A 2,000-token prompt in one pass: past the ridge. Prefill keeps the arithmetic busy. Point along the plot to try any size.",
+  ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A roofline for one $4096 \times 4096$ weight matrix in BF16 on a made-up chip: decode with one request sits near the floor, batching slides it up the slope, prefill sits past the ridge; step through, and point along the plot to read off any number of tokens per pass.
+
+## Metrics: TTFT, TPOT, and Throughput
+
+```notes
+Three numbers. TTFT: waiting plus prefill, what the user feels before anything appears. TPOT: the gap between later tokens, how fast the text streams.
+- Latency of a whole answer = TTFT + (n − 1) × TPOT.
+- Throughput is the operator's number: tokens per second over all requests, i.e. cost per token.
+- On the figure: batch 1, 8, 32. Throughput grows about 16×, but TTFT and TPOT grow too: the trade-off.
+- Continuous batching and PagedAttention: how real servers keep the batch full without the waiting.
+```
+
+Users and operators watch different numbers. **Time to first token** (TTFT) is the wait before anything appears: queueing plus prefill. **Time per output token** (TPOT) is the gap between later tokens, how fast the answer streams; an answer of $n$ tokens takes $\text{TTFT} + (n-1)\,\text{TPOT}$. **Throughput**, tokens per second summed over all requests, sets the cost per token. Batching trades one against the other: more requests per step means more tokens per second for the server, but each step does more work, so every user waits a little longer per token.[^ttft-batch] Real servers schedule per step: **continuous batching** lets a request join or leave the batch after any decode step, instead of waiting for a whole batch to finish,[^ttft-orca] and **PagedAttention** stores the KV cache in fixed-size blocks, like pages of virtual memory, so that more requests fit in memory at once.[^ttft-vllm]
+
+[^ttft-batch]: Try it: the figure's numbers are made up, but the shape is typical: throughput grows almost with the batch, TPOT only slowly.
+
+[^ttft-orca]: Iteration-level scheduling, Yu et al., 2022 [@yu2022].
+
+[^ttft-vllm]: Kwon et al., 2023 [@kwon2023].
+
+```p5
+// One static batch of requests on a made-up server, along a time axis: every
+// request arrives at 0, the prompts are read together (prefill), then each
+// decode step emits one token for every request. The pills choose the batch
+// size; the first request is measured: its time to first token (TTFT) and the
+// gap between its tokens (TPOT). Throughput is decode tokens per second.
+// Made-up costs: prefill 0.04 ms per prompt token (500 tokens each), a
+// decode step 8 ms + 0.25 ms per request.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const SIZES = [1, 8, 32], OUT = 16, PROMPT = 500, TMAX = 1000;
+const k = Math.min(1, W / 680);
+const ROWS = 6, X0 = 70 * k + 6, X1 = W - 26, RY = 18, RH = 17, AXIS = RY + ROWS * (RH + 5) + 22;
+const xOf = (t) => X0 + (t / TMAX) * (X1 - X0);
+const cost = (b) => ({ prefill: 0.04 * PROMPT * b, tpot: 8 + 0.25 * b });
+let canvas, choice = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pills = SIZES.map((b, i) => ({ i, x: W + 16 + i * 62, w: 56, label: `batch ${b}` }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = pillAt(mx, my);
+  if (c) choice = c.i;
+};
+
+const bracket = (xa, xb, y, label, hue) => {
+  p.stroke(...hue);
+  p.strokeWeight(1.2);
+  p.line(xa, y, xb, y);
+  p.line(xa, y - 3, xa, y + 3);
+  p.line(xb, y - 3, xb, y + 3);
+  p.noStroke();
+  p.fill(...hue);
+  setFont(10 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(label, (xa + xb) / 2, y + 3);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const b = SIZES[choice], { prefill, tpot } = cost(b);
+  const shown = Math.min(b, ROWS);
+
+  // The time axis.
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(X0, AXIS, X1, AXIS);
+  setFont(9.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= TMAX; t += 200) {
+    p.stroke(...theme.soft, 120);
+    p.line(xOf(t), AXIS, xOf(t), AXIS + 3);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(`${t} ms`, xOf(t), AXIS + 5);
+  }
+
+  // One row per request: prefill, then a token per decode step.
+  for (let r = 0; r < shown; r++) {
+    const y = RY + r * (RH + 5), first = r === 0;
+    p.noStroke();
+    setFont(10.5 * k, first);
+    p.fill(...(first ? theme.accent : theme.ink));
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`request ${r + 1}`, X0 - 6, y + RH / 2);
+    p.fill(...theme.soft, 70);
+    p.rect(xOf(0), y, xOf(prefill) - xOf(0), RH, 2);
+    if (r === 0 && xOf(prefill) - xOf(0) > 46 * k) {
+      p.fill(...theme.ink);
+      setFont(9.5 * k, false);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text("prefill", (xOf(0) + xOf(prefill)) / 2, y + RH / 2);
+    }
+    for (let j = 0; j < OUT; j++) {
+      const t = prefill + j * tpot;
+      p.fill(...theme.accent, first ? 255 : 150);
+      p.rect(xOf(t) - 2.5, y + 3, 5, RH - 6, 1);
+    }
+  }
+  if (b > shown) {
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.textAlign(p.LEFT, p.CENTER);
+    const y = RY + (shown - 1) * (RH + 5) + RH / 2;
+    p.text(`+ ${b - shown} more`, xOf(prefill + OUT * tpot) + 6, y);
+  }
+  // TTFT and TPOT of the first request, under its row.
+  const by = RY + shown * (RH + 5) - 3;
+  bracket(xOf(0), xOf(prefill), by, "TTFT", theme.accent);
+  const tx = xOf(prefill + 10 * tpot), tw = Math.max(xOf(prefill + 11 * tpot), tx + 6);
+  bracket(tx, tw, by, "TPOT", theme.accent);
+
+  // The explanation column: the pills, the numbers, a sentence.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.i === choice;
+    p.fill(...theme.accent, on ? 255 : c === hit ? 90 : 40);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  const rows = [
+    ["TTFT", `${Math.round(prefill)} ms`],
+    ["TPOT", `${tpot.toFixed(1)} ms`],
+    ["answer of 16 tokens", `${Math.round(prefill + (OUT - 1) * tpot)} ms`],
+    ["throughput", `${Math.round((1000 * b) / tpot).toLocaleString("en")} tokens/s`],
+  ];
+  rows.forEach(([name, value], i) => {
+    const y = 36 + i * 17;
+    setFont(12 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(name, W + 16, y);
+    setFont(12 * Math.max(k, 0.85), true);
+    p.fill(...(i === 3 ? theme.accent : theme.ink));
+    p.textAlign(p.RIGHT, p.TOP);
+    p.text(value, W + SIDE - 6, y);
+  });
+  const ly = 36 + rows.length * 17 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    "One request alone: the quickest answer, but each step reads all the weights for a single token.",
+    "Eight requests share each step: TPOT barely moves, and the server writes almost seven times as many tokens.",
+    "Thirty-two: sixteen times the throughput of one, but every prompt waits for the others' prefill, and every token comes a little later.",
+  ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(lessons[choice], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A static batch on a made-up server: the prompts are read together, then each decode step writes one token per request; choose the batch size and watch TTFT, TPOT and throughput change (all costs made up).
