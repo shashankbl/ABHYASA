@@ -1,0 +1,740 @@
+---
+title: Preference Alignment
+description: Turning judgements between two answers into a training signal, from reward models and PPO to direct methods
+date: 2026-12-28
+tags: [LLM]
+order: 1
+---
+
+```notes
+Section 9.1: learning from preferences, people's judgements of which of two answers is better.
+- The arc: a reward model plus PPO (RLHF), then losses that use the pairs directly (DPO, SimPO, ORPO).
+- Close with where the data comes from: fixed sets (offline) or the model's own answers (online).
+```
+
+## Reward Modeling (Bradley–Terry Loss) and Classic PPO Limitations
+
+```notes
+Comparing is easier than writing: preference data is a prompt, a chosen answer and a rejected one.
+- A **reward model** is an LLM with one number as output, trained so the chosen answer scores higher.
+- **Bradley–Terry**: the probability of winning is the sigmoid of the reward gap, like Elo in chess.
+- On the figure: drag the gap below 0 (wrong order, big loss, strong push), then press Train and watch the push fade once the order is clear.
+- Second slide: the policy maximizes reward minus a KL to the SFT model, solved with PPO. Its costs: four models in memory, many knobs, reward hacking.
+```
+
+After supervised fine-tuning (Chapter 8), a model answers in the right form, but it only imitates. People find it far easier to *compare* two answers than to write a perfect one. **Preference data** records exactly that: a prompt $x$, two responses, and which one a person preferred, the **chosen** $y_w$ and the **rejected** $y_l$.[^read-rlhf]
+
+[^read-rlhf]: Further reading: RL from human preferences [@christiano2017], applied to summaries [@stiennon2020], and InstructGPT [@ouyang2022].
+
+**Reinforcement learning from human feedback** (RLHF) first trains a **reward model** $r_\phi(x, y)$, an LLM with one number as output, to score chosen answers above rejected ones. The **Bradley–Terry model** turns the gap between two scores into a probability, as Elo ratings do for chess players:[^cite-bt][^fig1-try]
+
+[^cite-bt]: Bradley and Terry, 1952 [@bradley1952].
+
+[^fig1-try]: **Try it:** drag across the plot to set the gap, or press Train. Only the gap counts: adding a constant to every reward changes nothing.
+
+$$
+P(y_w \succ y_l \mid x) = \sigma\big(r_\phi(x, y_w) - r_\phi(x, y_l)\big), \qquad \mathcal{L}_{\text{RM}} = -\log \sigma\big(r_\phi(x, y_w) - r_\phi(x, y_l)\big)
+$$
+
+```p5
+// The Bradley–Terry model: a reward model scores a chosen and a rejected
+// answer; the probability that the chosen one wins is the sigmoid of the gap
+// between their rewards, and the loss −log σ(gap) pushes the gap open, with a
+// force 1 − σ(gap) that fades once the order is clear. Drag across the plot to
+// set the gap; Train takes gradient steps on it. The rewards are made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12]; // the rejected answer
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82]; // the chosen answer
+const PX0 = 30, PX1 = W * 0.5, PY0 = 16, PY1 = H - 40, DMAX = 5; // the plot
+const AX = PX1 + 34 * k, CW = W - 4 - AX; // the two answers
+const START = -1.5;
+const answers = [
+  { label: "Chosen", text: "Sunlight scatters off air molecules, and blue light scatters most.", c: GREEN, y: 30 },
+  { label: "Rejected", text: "Because the sky reflects the colour of the ocean.", c: AMBER, y: 100 },
+];
+let canvas, gap = START, training = false, since = 0, steps = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const sig = (z) => 1 / (1 + Math.exp(-z));
+const toX = (d) => PX0 + ((d + DMAX) / (2 * DMAX)) * (PX1 - PX0);
+const toY = (v) => PY1 - v * (PY1 - PY0);
+const fromX = (x) => Math.max(-DMAX, Math.min(DMAX, ((x - PX0) / (PX1 - PX0)) * 2 * DMAX - DMAX));
+const inPlot = (mx, my) => mx >= PX0 - 8 && mx <= PX1 + 8 && my >= PY0 - 8 && my <= PY1 + 16;
+// Train and Reset at the top of the explanation column.
+const controls = [
+  { kind: "train", x: W + 16, w: 70, label: "Train" },
+  { kind: "reset", x: W + 92, w: 62, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.kind === "train" || gap !== START);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my);
+  if (usable(c)) {
+    if (c.kind === "train") {
+      training = !training;
+      since = p.millis();
+    } else {
+      training = false;
+      gap = START;
+      steps = 0;
+    }
+  } else if (inPlot(mx, my)) {
+    training = false;
+    gap = fromX(mx);
+  }
+};
+p.mouseDragged = () => {
+  const [mx, my] = mouse();
+  if (inPlot(mx, my)) {
+    training = false;
+    gap = fromX(mx);
+  }
+};
+
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || inPlot(mx, my) ? p.HAND : p.ARROW);
+  // One gradient step on the gap every 0.4 s: d loss / d gap = −(1 − σ(gap)).
+  if (training && p.millis() - since > 400) {
+    gap = Math.min(DMAX, gap + 1.2 * (1 - sig(gap)));
+    steps += 1;
+    since = p.millis();
+    if (1 - sig(gap) < 0.04 || gap >= DMAX) training = false;
+  }
+  const P = sig(gap), loss = -Math.log(P), push = 1 - P;
+  p.background(...theme.paper);
+
+  // The plot: σ(gap) against the gap.
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(PX0, PY1, PX1, PY1);
+  p.line(PX0, PY0, PX0, PY1);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(PX0, toY(0.5), PX1, toY(0.5));
+  p.line(toX(0), PY0, toX(0), PY1);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  [-4, -2, 0, 2, 4].forEach((d) => p.text(d, toX(d), PY1 + 4));
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 0.5, 1].forEach((v) => p.text(v, PX0 - 5, toY(v)));
+  setFont(10.5 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("reward gap  r(chosen) − r(rejected)", (PX0 + PX1) / 2, PY1 + 18);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("P(chosen wins)", PX0 + 6, PY0 - 12);
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.beginShape();
+  for (let x = PX0; x <= PX1; x += 2) p.vertex(x, toY(sig(fromX(x))));
+  p.endShape();
+  // Where the pair is, and the push the loss gives its gap.
+  const gx = toX(gap), gy = toY(P);
+  p.stroke(...theme.accent, 120);
+  p.strokeWeight(1);
+  p.line(gx, gy, gx, PY1);
+  p.stroke(...GREEN);
+  p.strokeWeight(2.5);
+  if (push > 0.03) arrow(gx, PY1 - 8, gx + push * 46 * k, PY1 - 8, 6);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(gx, gy, 9);
+
+  // The two answers and their rewards, the gap split evenly about 0.5.
+  const reward = [0.5 + gap / 2, 0.5 - gap / 2];
+  setFont(11 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Prompt: Why is the sky blue?", AX, 6);
+  answers.forEach(({ label, text, c, y }, i) => {
+    p.stroke(...c);
+    p.strokeWeight(1.2);
+    p.fill(...c, 22);
+    p.rect(AX, y, CW, 46, 5);
+    p.noStroke();
+    p.fill(...c);
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(label, AX + 8, y + 5);
+    p.textAlign(p.RIGHT, p.TOP);
+    p.text(`r = ${reward[i].toFixed(2)}`, AX + CW - 8, y + 5);
+    p.fill(...theme.ink);
+    setFont(10.5 * k, false);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(text, AX + 8, y + 19, CW - 16);
+    // A bar for the reward, from 0 in the middle of the card.
+    const mid = AX + CW / 2, scale = (CW / 2 - 6) / 3;
+    p.stroke(...theme.soft, 120);
+    p.strokeWeight(1);
+    p.line(mid, y + 50, mid, y + 60);
+    p.noStroke();
+    p.fill(...c);
+    const r = Math.max(-3, Math.min(3, reward[i]));
+    p.rect(Math.min(mid, mid + r * scale), y + 52, Math.abs(r * scale), 6, 2);
+  });
+
+  // The explanation column: the buttons, the numbers, what they mean.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "train" && training;
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(on ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`P(chosen wins) = ${P.toFixed(2)}`, W + 16, 32);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`loss  −log σ = ${loss.toFixed(2)}`, W + 16, 50);
+  p.fill(...GREEN);
+  p.text(`push  1 − σ = ${push.toFixed(2)}${steps ? `   (step ${steps})` : ""}`, W + 16, 66);
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 86, W + SIDE - 4, 86);
+  p.noStroke();
+  const lesson =
+    gap < -0.2 ? "The model scores the rejected answer higher. The loss is large, and the push on the gap is strong."
+    : gap <= 0.2 ? "A coin toss: the model can't tell the two apart, and the loss is log 2 ≈ 0.69."
+    : gap < 2.5 ? "The order is right but not yet clear, so training keeps pushing the gap open."
+    : "Clearly right: the push fades toward 0, so the gap stops growing.";
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, 92, SIDE - 18);
+  setFont(11 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("Drag across the plot, or press Train.", W + 16, H - 18, SIDE - 18);
+};
+```
+
+Figure: The Bradley–Terry model with made-up rewards: the chance that the chosen answer wins is the sigmoid of the reward gap, and the loss pushes the gap open, hard when the order is wrong and hardly at all once it is clear; drag across the plot, or press Train.
+
+The policy is then tuned to earn reward while staying close to the SFT model, the **reference** $\pi_{\text{ref}}$, with a KL penalty of weight $\beta$:
+
+$$
+\max_{\pi_\theta}\; \mathbb{E}_{x,\; y \sim \pi_\theta}\big[r_\phi(x, y)\big] - \beta\, \mathbb{D}_{\text{KL}}\big[\pi_\theta(y \mid x) \,\|\, \pi_{\text{ref}}(y \mid x)\big]
+$$
+
+InstructGPT solved it with **PPO**:[^cite-ppo] it updates on answers the policy has just written, clips the ratio $\pi_\theta / \pi_{\text{old}}$ to $[1 - \varepsilon, 1 + \varepsilon]$ so each step stays small, and gets each token's advantage from a learned **critic** $V_\psi$ with GAE.[^cite-gae] It works, but it is costly and fragile:
+
+[^cite-ppo]: Schulman et al., 2017 [@schulman2017].
+
+[^cite-gae]: Generalized advantage estimation: Schulman et al., 2016 [@schulman2016].
+
+- *Four models.* Policy, reference, reward model and critic, often each as large as the policy, are in memory at once.
+- *Many knobs.* The clip range, the KL weight, GAE's $\lambda$, the critic's learning rate: training is sensitive to all of them.
+- *Reward hacking.* The reward model is only a proxy. Optimized hard, its score keeps rising while true quality falls.[^cite-gao]
+
+[^cite-gao]: Reward model overoptimization: Gao et al., 2023 [@gao2023].
+
+## Direct Preference Optimization (DPO), SimPO, and ORPO
+
+```notes
+DPO's trick: the KL-regularized objective has a closed-form best policy, so a reward can be written in terms of the policy itself.
+- The partition function depends only on the prompt and cancels in the Bradley–Terry difference.
+- Result: a logistic loss on pairs. No reward model, no critic, no sampling.
+- SimPO and ORPO go further and drop the reference model.
+- On the figure, click through the four methods and count the boxes: four, two, one, one.
+```
+
+**DPO**[^cite-dpo] skips the reward model and the RL loop. The KL-regularized objective above has a closed-form best policy, $\pi^*(y \mid x) \propto \pi_{\text{ref}}(y \mid x)\, e^{r(x, y) / \beta}$. Turned around, a policy defines an **implicit reward**, $\beta \log \frac{\pi_\theta(y \mid x)}{\pi_{\text{ref}}(y \mid x)}$, plus a term that depends only on $x$ and cancels in the Bradley–Terry gap. What remains is a classification loss on the pairs:
+
+[^cite-dpo]: Rafailov et al., 2023 [@rafailov2023].
+
+$$
+\mathcal{L}_{\text{DPO}} = -\log \sigma\Big(\beta \log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \beta \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}\Big)
+$$
+
+Two successors drop the reference model as well:[^fig2-try]
+
+- **SimPO**[^cite-simpo] takes as reward the average log-probability per token, $\frac{\beta}{|y|} \log \pi_\theta(y \mid x)$, so length alone doesn't decide, and asks the chosen answer to win by a margin $\gamma$.
+- **ORPO**[^cite-orpo] adds to the SFT loss on $y_w$ a term $-\lambda \log \sigma\big(\log \frac{\text{odds}(y_w)}{\text{odds}(y_l)}\big)$, with $\text{odds}(y) = \frac{P(y \mid x)}{1 - P(y \mid x)}$: fine-tuning and alignment in one stage.
+
+[^fig2-try]: **Try it:** pick a method. Solid boxes are in memory while it trains: accent ones are trained, ink ones frozen.
+
+[^cite-simpo]: Meng et al., 2024 [@meng2024].
+
+[^cite-orpo]: Hong et al., 2024 [@hong2024].
+
+```p5
+// What each preference method keeps in memory while it trains: the policy,
+// a frozen reference, a reward model and a critic (PPO); the policy and the
+// reference (DPO); the policy alone (SimPO, ORPO). Below: the stages of
+// training, the data, and the model copies in memory. Pick a method.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 186;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const MODELS = [
+  { name: "Policy", sym: "π", sub: "θ", role: "writes the answers" },
+  { name: "Reference", sym: "π", sub: "ref", role: "the SFT model" },
+  { name: "Reward model", sym: "r", sub: "φ", role: "scores answers" },
+  { name: "Critic", sym: "V", sub: "ψ", role: "values each token" },
+];
+const PAIRS = "fixed pairs (x, chosen, rejected), collected before training";
+const METHODS = [
+  {
+    name: "PPO", full: "RLHF with PPO", models: ["trained", "frozen", "frozen", "trained"], stages: ["SFT", "Reward model", "PPO"],
+    data: "prompts; the policy writes answers as it trains",
+    lesson: "Online RL: the policy samples, the reward model scores, the critic turns scores into per-token advantages. Four large models at once.",
+  },
+  {
+    name: "DPO", full: "Direct Preference Optimization", models: ["trained", "frozen", null, null], stages: ["SFT", "DPO"], data: PAIRS,
+    lesson: "A loss on pairs: raise the log-ratio of policy to reference on the chosen answer, lower it on the rejected one. No reward model, critic or sampling.",
+  },
+  {
+    name: "SimPO", full: "Simple Preference Optimization", models: ["trained", null, null, null], stages: ["SFT", "SimPO"], data: PAIRS,
+    lesson: "Reward = β × the average log-probability per token, and the chosen answer must win by a margin γ. No reference: one model.",
+  },
+  {
+    name: "ORPO", full: "Odds Ratio Preference Optimization", models: ["trained", null, null, null], stages: ["SFT + odds ratio, one stage"], data: PAIRS,
+    lesson: "The SFT loss on the chosen answer, plus a term that raises its odds over the rejected one's. No reference, and no separate SFT stage.",
+  },
+];
+let canvas, chosen = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The four methods, two by two at the top of the explanation column.
+const PILL = (SIDE - 24) / 2;
+const pill = (i) => ({ x: W + 16 + (i % 2) * (PILL + 6), y: 1 + Math.floor(i / 2) * 26 });
+const pillAt = (mx, my) => METHODS.findIndex((_, i) => { const b = pill(i); return mx >= b.x && mx <= b.x + PILL && my >= b.y && my <= b.y + 22; });
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const hit = pillAt(...mouse());
+  if (hit >= 0) chosen = hit;
+};
+
+// A symbol with a subscript, centred at x.
+const symbol = (sym, sub, x, y, c) => {
+  setFont(15 * k, true);
+  const w1 = p.textWidth(sym);
+  setFont(10 * k, false);
+  const w2 = p.textWidth(sub);
+  const x0 = x - (w1 + w2 + 1) / 2;
+  p.fill(...c);
+  p.textAlign(p.LEFT, p.CENTER);
+  setFont(15 * k, true);
+  p.text(sym, x0, y);
+  setFont(10 * k, false);
+  p.text(sub, x0 + w1 + 1, y + 5);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), m = METHODS[chosen];
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The four models: solid when in memory (accent if trained), dashed if not needed.
+  setFont(11 * k, true);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("In memory while training", 4, 2);
+  const BW = (W - 8 - 3 * 10) / 4;
+  MODELS.forEach((model, i) => {
+    const x = 4 + i * (BW + 10), y = 20, state = m.models[i];
+    const c = state === "trained" ? theme.accent : state === "frozen" ? theme.ink : theme.soft;
+    p.stroke(...c, state ? 255 : 110);
+    p.strokeWeight(state ? 1.6 : 1);
+    if (!state) p.drawingContext.setLineDash([4, 3]);
+    p.fill(...(state === "trained" ? [...theme.accent, 30] : [...theme.paper]));
+    p.rect(x, y, BW, 66, 6);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    const alpha = state ? 255 : 110;
+    p.fill(...c, alpha);
+    setFont(12 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(model.name, x + BW / 2, y + 6);
+    p.drawingContext.globalAlpha = state ? 1 : 0.45;
+    symbol(model.sym, model.sub, x + BW / 2, y + 32, c);
+    p.drawingContext.globalAlpha = 1;
+    setFont(10 * k, !!state);
+    p.fill(...c, alpha);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(state ? `${state}: ${model.role}` : "not needed", x + BW / 2, y + 48);
+  });
+
+  // The stages, the data and the memory.
+  const LABEL = 70 * k;
+  const row = (title, y) => {
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(title, 4, y);
+  };
+  row("Stages", 108);
+  let x = 4 + LABEL;
+  m.stages.forEach((stage, i) => {
+    setFont(11 * k, true);
+    const w = p.textWidth(stage) + 16;
+    const last = i === m.stages.length - 1;
+    p.noStroke();
+    p.fill(...(last ? theme.accent : theme.soft), last ? 255 : 60);
+    p.rect(x, 97, w, 22, 11);
+    p.fill(...(last ? theme.paper : theme.ink));
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(stage, x + w / 2, 108);
+    x += w;
+    if (!last) {
+      p.fill(...theme.soft);
+      p.text("→", x + 10, 108);
+      x += 20;
+    }
+  });
+  row("Data", 138);
+  setFont(11.5 * k, false);
+  p.fill(...theme.ink);
+  p.text(m.data, 4 + LABEL, 138);
+  row("Memory", 166);
+  const n = m.models.filter(Boolean).length, UW = (W - 8 - LABEL - 120 * k) / 4;
+  for (let i = 0; i < 4; i++) {
+    p.stroke(...theme.soft, 110);
+    p.strokeWeight(1);
+    if (i < n) p.fill(...(m.models[i] === "trained" || i === 0 ? theme.accent : theme.ink), i === 0 ? 200 : 120);
+    else p.noFill();
+    if (i >= n) p.drawingContext.setLineDash([3, 3]);
+    p.rect(4 + LABEL + i * UW, 158, UW - 6, 16, 3);
+    p.drawingContext.setLineDash([]);
+  }
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11.5 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`${n} model${n > 1 ? "s" : ""}`, 4 + LABEL + 4 * UW + 4, 166);
+
+  // The explanation column: the methods, then what the chosen one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  METHODS.forEach((method, i) => {
+    const b = pill(i);
+    p.fill(...theme.accent, i === chosen ? 255 : i === hit ? 70 : 28);
+    p.rect(b.x, b.y, PILL, 22, 4);
+    p.fill(...(i === chosen ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(method.name, b.x + PILL / 2, b.y + 11);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(m.full, W + 16, 58, SIDE - 18);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(m.lesson, W + 16, 78, SIDE - 18);
+};
+```
+
+Figure: What each method keeps in memory while it trains, and the stages it takes: PPO needs four models, DPO two, SimPO and ORPO one; pick a method.
+
+## Online vs. Offline Alignment and Distribution Shift
+
+```notes
+Where the pairs come from matters as much as the loss.
+- **Offline**: a fixed set, collected once. **Online**: the policy's own answers, labelled as it trains.
+- **Distribution shift**: the policy moves to answers the data never covered; the loss is silent about them.
+- On the figure, run Offline to Round 3 (hollow dots: no data near them; it overshoots), then switch to Online (green labels follow it).
+- Iterative DPO is the practical middle way.
+```
+
+Preference pairs come two ways. **Offline**: a fixed set, collected once, often of other models' answers. **Online**: the current policy writes the answers, a judge (people, a reward model, a checker) labels them, and the policy trains on them, round after round. PPO is online by design; DPO and its successors usually run offline.
+
+Offline training meets **distribution shift**: the policy moves to answers unlike any in the data, and the loss, which only orders the pairs it has, says nothing about them.[^shift] Online labels follow the policy. A middle way is **iterative DPO**: sample pairs from the current policy, label them, run DPO, repeat.[^fig3-map]
+
+[^shift]: A reward model in PPO meets the same limit from the other side: scoring answers unlike its training data, it is easily fooled.
+
+[^fig3-map]: **The map.** Each dot is an answer, placed by what it says (made up). Amber: the fixed data; green: the policy's answers, labelled; blue: what the policy writes now, hollow where no data is near.
+
+```p5
+// Offline vs. online preference training on a made-up map of answers. Each dot
+// is an answer. The fixed dataset (amber) stays where it was collected; the
+// policy's answers (blue) move round by round. Offline, the policy leaves the
+// region the data covers (hollow dots: no data near them) and overshoots the
+// answers people prefer (the ring). Online, each round labels the policy's own
+// answers (green) and it settles in the ring. Back, Next, Play; Offline/Online.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 204;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const STEPS = ["SFT policy", "Round 1", "Round 2", "Round 3"];
+const MODES = ["Offline", "Online"];
+// The policy's centre after each round, as fractions of the map.
+const PATHS = [
+  [[0.2, 0.62], [0.36, 0.52], [0.56, 0.4], [0.8, 0.22]],
+  [[0.2, 0.62], [0.33, 0.54], [0.46, 0.46], [0.56, 0.4]],
+];
+const TARGET = [0.58, 0.38];
+const lessons = [
+  [
+    "The policy starts as the SFT model, near the answers in the dataset. Every pair was collected before training.",
+    "One round on the fixed pairs moves the policy toward the chosen answers. It is still near the data.",
+    "The policy now writes answers the data barely covers (hollow): the loss says nothing about them.",
+    "Nothing holds it back: it overshoots the answers people prefer, into answers no one has judged.",
+  ],
+  [
+    "The policy starts as the SFT model. Each round, its own answers will be sampled and labelled.",
+    "Its answers are labelled (green), and it trains on them: a step toward the preferred answers.",
+    "The labels follow the policy, so its new answers are always near data that judges them.",
+    "It settles where the labels say people's preferences are, with data all along its path.",
+  ],
+];
+const MOVE_MS = 1200;
+let canvas, step = 0, mode = 0, from = PATHS[0][0], startAt = 0, playing = false, since = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const rnd = (i, s) => { const v = Math.sin(i * 12.9898 + s * 78.233) * 43758.5453; return v - Math.floor(v); };
+// The map, in pixels.
+const MX = 10, MY = 8, MW = W - 20, MH = H - 34;
+const at = ([u, v]) => [MX + u * MW, MY + v * MH];
+const cloud = (centre, n, r, seed) =>
+  Array.from({ length: n }, (_, i) => {
+    const a = 2 * Math.PI * rnd(i, seed), d = r * Math.sqrt(rnd(i, seed + 1)), [x, y] = at(centre);
+    return [x + d * Math.cos(a) * 1.4, y + d * Math.sin(a)];
+  });
+const DATA = cloud(PATHS[0][0], 22, 30, 1);
+// Online: each round, the answers the policy writes are labelled.
+const LABELLED = [1, 2, 3].map((r) => cloud(PATHS[1][r], 10, 26, 10 + r));
+
+// Back, Next and Play; the two modes under them; the steps under those.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PILL + 6);
+const modeAt = (mx, my) => (my < 28 || my > 50 ? -1 : MODES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const STEPY = 58;
+const stepHit = (mx, my) => {
+  const i = Math.floor((my - STEPY + 2) / 15);
+  return mx >= W + 16 && mx <= W + SIDE && i >= 0 && i < STEPS.length ? i : -1;
+};
+const centreNow = () => {
+  const t = ease((p.millis() - startAt) / MOVE_MS), to = PATHS[mode][step];
+  return [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t];
+};
+const goTo = (s) => {
+  from = centreNow();
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  startAt = p.millis();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), m = modeAt(mx, my), listed = stepHit(mx, my);
+  if (m >= 0) {
+    playing = false;
+    from = centreNow();
+    mode = m;
+    startAt = p.millis();
+  } else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      playing = false;
+      goTo(step + c.go);
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), overMode = modeAt(mx, my);
+  p.cursor(usable(hit) || overMode >= 0 || stepHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 1700) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+
+  // The answers people prefer most: a ring.
+  const [tx, ty] = at(TARGET);
+  p.noFill();
+  p.stroke(...theme.ink, 120);
+  p.strokeWeight(1.2);
+  p.ellipse(tx, ty, 92, 64);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10.5 * k, true);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("answers people prefer", tx, ty - 34);
+
+  // The data: the fixed set, and (online) the labelled answers of past rounds.
+  // The newest batch fades in as the policy reaches it.
+  const arrived = ease((p.millis() - startAt) / MOVE_MS);
+  const batches = mode === 1 ? LABELLED.slice(0, step) : [];
+  const known = [...DATA, ...batches.flat()];
+  p.noStroke();
+  DATA.forEach(([x, y]) => {
+    p.fill(...AMBER, 200);
+    p.circle(x, y, 7);
+  });
+  batches.forEach((batch, r) =>
+    batch.forEach(([x, y]) => {
+      p.fill(...GREEN, 210 * (r === step - 1 ? arrived : 1));
+      p.circle(x, y, 7);
+    }),
+  );
+  setFont(10.5 * k, true);
+  p.fill(...AMBER);
+  p.textAlign(p.RIGHT, p.CENTER);
+  const [dx, dy] = at(PATHS[0][0]);
+  p.text("fixed dataset", dx - 50, dy);
+
+  // The policy: its path so far, and the answers it writes now.
+  const c = centreNow(), [cx, cy] = at(c);
+  p.stroke(...theme.accent, 110);
+  p.strokeWeight(1.5);
+  p.drawingContext.setLineDash([4, 3]);
+  p.noFill();
+  p.beginShape();
+  PATHS[mode].slice(0, step).forEach((pt) => p.vertex(...at(pt)));
+  p.vertex(cx, cy);
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+  cloud(c, 14, 22, 40).forEach(([x, y]) => {
+    const near = known.some(([u, v]) => Math.hypot(u - x, v - y) < 26);
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.5);
+    if (near) p.fill(...theme.accent);
+    else p.noFill();
+    p.circle(x, y, 8);
+  });
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("policy", cx, cy + 30);
+
+  // The legend, under the map.
+  const legend = [
+    [AMBER, "fixed dataset", true],
+    [GREEN, "policy answers, labelled", true],
+    [theme.accent, "policy's answers now (hollow: no data near)", true],
+  ];
+  let lx = 8;
+  setFont(10.5 * k, false);
+  legend.forEach(([col, name]) => {
+    p.fill(...col);
+    p.circle(lx + 4, H - 12, 7);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, lx + 12, H - 12);
+    lx += p.textWidth(name) + 30;
+  });
+
+  // The explanation column: buttons, modes, steps, and what this round does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of controls) {
+    const on = b.kind === "play" && playing;
+    p.fill(...theme.accent, !usable(b) ? 28 : on || b === hit ? 255 : 200);
+    p.rect(b.x, 1, b.w, 22, 4);
+    p.fill(...(usable(b) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(on ? "Pause" : b.label, b.x + b.w / 2, 12);
+  }
+  MODES.forEach((name, i) => {
+    p.fill(...theme.accent, i === mode ? 255 : i === overMode ? 70 : 28);
+    p.rect(pillX(i), 28, PILL, 22, 4);
+    p.fill(...(i === mode ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(name, pillX(i) + PILL / 2, 39);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, STEPY + i * 15);
+  });
+  const ly = STEPY + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[mode][step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Offline vs. online preference training on a made-up map of answers: offline, the policy leaves the region its fixed data covers and overshoots; online, each round labels the policy's own answers, and it settles where people's preferences are; pick a mode, then press Next or Play.
