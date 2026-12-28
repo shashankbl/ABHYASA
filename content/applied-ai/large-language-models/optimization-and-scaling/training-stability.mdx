@@ -1,0 +1,585 @@
+---
+title: Training Stability & Precision
+description: Training in 16 and 8 bits, keeping a run from blowing up, and choosing hyperparameters that carry over from a small model to a large one
+date: 2026-12-28
+tags: [LLM]
+order: 2
+---
+
+```notes
+Section 6.2: keeping a long run alive.
+- Low precision makes training fast and cheap, but numbers can overflow, underflow or round away.
+- Loss spikes can wreck weeks of work; clipping and rewinding contain them.
+- μP lets us tune on a small model and trust the settings on a big one.
+```
+
+## Mixed Precision Training: BF16, FP16 Loss Scaling, and FP8 (E4M3 / E5M2)
+
+```notes
+A float is sign, exponent, mantissa: the exponent bits buy range, the mantissa bits buy precision.
+- BF16 keeps FP32's 8 exponent bits: same range, less precision. The default for LLM training.
+- FP16 has 5: tiny gradients underflow to 0, hence loss scaling.
+- Master weights in FP32: in BF16, 1 + 0.001 is still 1.
+- FP8: E4M3 forward, E5M2 for gradients, each tensor with its own scale.
+- On the figure, click the numbers: 3.14159 (π), 70 000, 0.001, 2e-8, 1.001.
+```
+
+A floating-point number is a **sign**, an **exponent** and a **mantissa**: $(-1)^s \times 1.m \times 2^{e - \text{bias}}$. Exponent bits buy range; mantissa bits buy precision. Training in 16 bits halves memory and traffic and runs much faster on tensor cores, so matrix products run in 16 bits while a master copy of the weights and the optimizer's state stay in FP32.[^cite-mp]
+
+- **BF16** keeps FP32's 8 exponent bits: the same range, with 7 mantissa bits. It is the default for LLMs.
+- **FP16** has 5 exponent bits: gradients below about $6 \times 10^{-8}$ round to 0. **Loss scaling** multiplies the loss by a factor $S$ (say 1024), so every gradient is $S$ times larger, and divides by $S$ before the update; dynamic scaling lowers $S$ and skips the step when an overflow appears.
+- **FP8** comes in two kinds: **E4M3** (max 448, more precision) for weights and activations, **E5M2** (max 57,344, more range) for gradients.[^cite-fp8] Each tensor, or block of a tensor, gets its own scale factor to fit, and products are summed in higher precision.
+
+[^cite-mp]: Micikevicius et al., 2018 [@micikevicius2018].
+
+[^cite-fp8]: Micikevicius et al., 2022 [@micikevicius2022].
+
+```p5
+// The bit layouts of five floating-point formats, and how each stores a
+// chosen number: the sign (ink), the exponent (amber) and the mantissa
+// (accent), with the bits filled in, the largest number the format holds, the
+// number as stored, and its error. Rounding is to the nearest; values below
+// the smallest number round to 0 (underflow), above the largest overflow.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const FORMATS = [
+  { name: "FP32", e: 8, m: 23 },
+  { name: "BF16", e: 8, m: 7 },
+  { name: "FP16", e: 5, m: 10 },
+  { name: "E4M3", e: 4, m: 3, max: 448 },
+  { name: "E5M2", e: 5, m: 2 },
+];
+const NUMBERS = [
+  { label: "3.14159", x: Math.PI, text: "Precision: FP32 keeps 7 digits, BF16 and FP16 about 3, FP8 only one. E4M3's extra mantissa bit helps." },
+  { label: "70 000", x: 70000, text: "Range: past 65,504, FP16 overflows, and so does E5M2; E4M3 stops at 448. BF16 has FP32's range." },
+  { label: "0.001", x: 0.001, text: "A small activation: fine in 16 bits; E4M3 can only keep it as a coarse step above 0." },
+  { label: "2·10^-8", x: 2e-8, text: "A tiny gradient: FP16 rounds it to 0. Loss scaling by 1024 makes it about 2·10^-5, which FP16 keeps." },
+  { label: "1.001", x: 1.001, text: "A small update to a weight of 1: BF16's step near 1 is 1/128, so 1.001 is stored as 1. Hence FP32 master weights." },
+];
+let canvas, pick = 0;
+
+const setFont = (sz, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(sz);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The numbers as pills, three to a row, at the top of the column.
+const PW = (SIDE - 30) / 3;
+const pills = NUMBERS.map((n, i) => ({ i, x: W + 16 + (i % 3) * (PW + 6), y: 1 + Math.floor(i / 3) * 27, w: PW, label: n.label }));
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+
+// A format's numbers: bias, largest, smallest (subnormal) step.
+const bias = (f) => 2 ** (f.e - 1) - 1;
+const maxOf = (f) => f.max || (2 - 2 ** -f.m) * 2 ** (2 ** f.e - 2 - bias(f));
+// Store x: round to the nearest representable value; the bits too.
+const store = (f, x) => {
+  const b = bias(f), E = Math.max(Math.floor(Math.log2(Math.abs(x))), 1 - b), ulp = 2 ** (E - f.m);
+  const v = Math.round(x / ulp) * ulp;
+  if (v > maxOf(f)) return { over: true };
+  if (v === 0) return { v: 0, bits: "0".repeat(1 + f.e + f.m) };
+  const E2 = Math.max(Math.floor(Math.log2(v)), 1 - b), sub = Math.log2(v) < 1 - b;
+  const expField = sub ? 0 : E2 + b, mant = sub ? Math.round(v / 2 ** (1 - b - f.m)) : Math.round((v / 2 ** E2 - 1) * 2 ** f.m);
+  return { v, bits: "0" + expField.toString(2).padStart(f.e, "0") + mant.toString(2).padStart(f.m, "0") };
+};
+const fmt = (x) => {
+  if (x === 0) return "0";
+  const a = Math.abs(x);
+  if (a >= 1e5 || a < 1e-3) return x.toExponential(2).replace("e-", "·10^-").replace("e+", "·10^");
+  return String(Number(x.toPrecision(8)));
+};
+
+// Columns: name, bits, largest, stored, error.
+const NAME = 44 * k, TOP = 28, ROW = (H - TOP - 26) / FORMATS.length;
+const BW = Math.min(11, (W * 0.5) / 32), BH = Math.min(16, ROW - 10);
+const XB = NAME + 8, XMAX = XB + 32 * BW + 12 * k, XV = XMAX + 64 * k, XERR = W - 4;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) pick = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), x = NUMBERS[pick].x;
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Column titles.
+  setFont(10 * Math.max(k, 0.85), true);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`bits (storing ${NUMBERS[pick].label})`, XB, 10);
+  p.text("largest", XMAX, 10);
+  p.text("stored as", XV, 10);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("error", XERR, 10);
+
+  FORMATS.forEach((f, r) => {
+    const y = TOP + r * ROW + (ROW - BH) / 2, s = store(f, x);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(f.name, NAME, y + BH / 2);
+    // One square per bit: sign, exponent, mantissa.
+    const n = 1 + f.e + f.m;
+    for (let i = 0; i < n; i++) {
+      const c = i === 0 ? theme.ink : i <= f.e ? AMBER : theme.accent, bit = s.bits ? s.bits[i] : "";
+      p.stroke(...c, 200);
+      p.strokeWeight(1);
+      p.fill(...c, bit === "1" ? 200 : 30);
+      p.rect(XB + i * BW, y, BW - 1.5, BH, 2);
+      if (bit && BW >= 9) {
+        p.noStroke();
+        p.fill(...(bit === "1" ? theme.paper : theme.soft));
+        setFont(8 * Math.max(k, 0.85), false);
+        p.textAlign(p.CENTER, p.CENTER);
+        p.text(bit, XB + i * BW + (BW - 1.5) / 2, y + BH / 2 + 0.5);
+      }
+    }
+    p.noStroke();
+    setFont(10.5 * k, false);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.fill(...theme.soft);
+    p.text(fmt(maxOf(f)), XMAX, y + BH / 2);
+    const bad = s.over || s.v === 0;
+    p.fill(...(bad ? AMBER : theme.ink));
+    setFont(10.5 * k, bad);
+    p.text(s.over ? "overflow" : s.v === 0 ? "0 (underflow)" : fmt(s.v), XV, y + BH / 2);
+    p.textAlign(p.RIGHT, p.CENTER);
+    const err = s.over ? "—" : `${((Math.abs(s.v - x) / x) * 100).toPrecision(2)}%`;
+    p.text(s.over || s.v === 0 ? "—" : Math.abs(s.v - x) / x < 5e-7 ? "< 0.0001%" : err, XERR, y + BH / 2);
+  });
+  // A legend of the bits.
+  let lx = XB;
+  [["sign", theme.ink], ["exponent: range", AMBER], ["mantissa: precision", theme.accent]].forEach(([name, c]) => {
+    p.noStroke();
+    p.fill(...c, 200);
+    p.rect(lx, H - 15, 10, 10, 2);
+    p.fill(...theme.ink);
+    setFont(10 * Math.max(k, 0.85), false);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, lx + 14, H - 10);
+    lx += 14 + p.textWidth(name) + 16;
+  });
+
+  // The explanation column: the numbers, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.i === pick;
+    p.fill(...theme.accent, on ? 255 : c === hit ? 90 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(NUMBERS[pick].text, W + 16, 62, SIDE - 18);
+};
+```
+
+Figure: Five floating-point formats storing one number: its bits, the largest number each format holds, the value stored and the error; click a number to store another.
+
+## Gradient Clipping, Loss Spikes, and Weight/Activation Outliers
+
+```notes
+Large runs sometimes see the loss jump suddenly: a loss spike.
+- Causes: a bad batch, a weight whose gradient was quiet for a long time (small v, so a huge Adam step), attention logits growing.
+- Clipping by the global norm caps the step's size but keeps its direction.
+- When a spike gets through anyway: rewind to an earlier checkpoint and skip the batches around it (PaLM did this).
+- Outliers: a few hidden dimensions carry much larger activations; one per-tensor scale can't serve them and the rest.
+- On the figure, try the three remedies.
+```
+
+**Gradient clipping** caps the size of a step. All gradients are seen as one vector $g$; if its norm exceeds a threshold $c$ (often 1.0), it is scaled down, keeping its direction:[^cite-pascanu]
+
+$$
+g \leftarrow g \cdot \min\!\left(1, \frac{c}{\lVert g \rVert}\right)
+$$
+
+A **loss spike** is a sudden jump of the loss, sometimes never recovered. Causes include a bad batch, a weight whose gradient was near 0 for a long time (a tiny $v$, so a huge Adam step when it wakes) and growing attention logits. When one gets through, large runs **rewind**: restart from a checkpoint before it and skip the batches around it.[^cite-palm] Related are **outlier features**: in models of several billion parameters, a few hidden dimensions carry activations far larger than the rest.[^cite-dettmers] With one scale per tensor, as in FP8, an outlier sets the scale and the small values round to 0; hence scales per block.
+
+[^cite-pascanu]: Pascanu et al., 2013 [@pascanu2013].
+
+[^cite-palm]: Chowdhery et al., 2022 [@chowdhery2022]: about 100 steps back, skipping a few hundred batches.
+
+[^cite-dettmers]: Dettmers et al., 2022 [@dettmers2022].
+
+```p5
+// A run with one bad batch at step 120 (made up): the loss above, the norm of
+// the gradient below (log scale, the clipping threshold dashed). Three
+// remedies: none (the spike, and a slow recovery), clipping at 1.0 (a bump),
+// and rewinding to the checkpoint at step 100 and skipping the bad batches.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 250, T = 200, BAD = 120, CKPT = 100, SEEN = 135;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const MODES = ["No clipping", "Clip at 1.0", "Rewind"];
+const lessons = [
+  "A bad batch at step 120 gives a gradient of norm 30. Adam takes a huge step, the loss jumps by 2, and recovery takes a hundred steps or more; sometimes it never comes.",
+  "The same gradient is scaled down to norm 1.0, keeping its direction. The step is no bigger than usual, and the loss only bumps.",
+  "The spike is seen at step 135. The run restarts from the checkpoint at step 100 and skips the batches around 120: the new run never meets them.",
+];
+let canvas, mode = 0;
+
+const setFont = (sz, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(sz);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILLW = [86, 80, 66];
+const pills = MODES.map((label, i) => ({ i, x: W + 16 + PILLW.slice(0, i).reduce((a, b) => a + b + 6, 0), w: PILLW[i], label }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+
+// Made-up curves, with a fixed pseudo-random noise.
+const noise = (t) => {
+  const s = Math.sin(t * 78.233 + 1.3) * 43758.5453;
+  return (s - Math.floor(s)) * 2 - 1;
+};
+const base = (t, seed = 0) => 2.4 + 2.0 * Math.exp(-t / 50) + 0.04 * noise(t + seed);
+const normBase = (t, seed = 0) => 0.45 + 0.35 * Math.exp(-t / 40) + 0.12 * noise(t * 1.7 + seed);
+const loss = (t) => {
+  if (mode === 1) return base(t) + (t > BAD ? 0.14 * Math.exp(-(t - BAD - 1) / 6) : 0);
+  return base(t) + (t > BAD ? 2.2 * Math.exp(-(t - BAD - 1) / 28) : 0);
+};
+const rawNorm = (t) => (t === BAD ? 30 : normBase(t) + (mode !== 1 && t > BAD ? 2.5 * Math.exp(-(t - BAD - 1) / 18) : 0));
+
+// Two panels.
+const PL = 34 * k + 8, PR = W - 10, LT = 8, LB = 120, NT = 156, NB = H - 22;
+const tx = (t) => PL + (t / T) * (PR - PL);
+const LMIN = 2.3, LMAX = 4.9, ly = (l) => LB - ((Math.min(LMAX, l) - LMIN) / (LMAX - LMIN)) * (LB - LT);
+const NMIN = Math.log10(0.2), NMAX = Math.log10(40), ny = (n) => NB - ((Math.log10(n) - NMIN) / (NMAX - NMIN)) * (NB - NT);
+const plot = (f, from, to, c, weight) => {
+  p.noFill();
+  p.stroke(...c);
+  p.strokeWeight(weight);
+  p.beginShape();
+  for (let t = from; t <= to; t++) p.vertex(tx(t), f(t));
+  p.endShape();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) mode = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes.
+  setFont(9.5 * Math.max(k, 0.85), false);
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(PL, LB, PR, LB);
+  p.line(PL, NB, PR, NB);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const l of [2.5, 3.5, 4.5]) p.text(l.toFixed(1), PL - 5, ly(l));
+  for (const n of [0.3, 1, 10]) p.text(`${n}`, PL - 5, ny(n));
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("loss", PL + 4, LT);
+  p.text("gradient norm (log scale)", PL + 4, NT - 14);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("training step →", (PL + PR) / 2, NB + 6);
+  // The bad batch.
+  p.stroke(...AMBER, 110);
+  p.drawingContext.setLineDash([2, 3]);
+  p.line(tx(BAD), LT, tx(BAD), NB);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...AMBER);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("bad batch", tx(BAD) - 4, LT);
+  // The clipping threshold.
+  p.stroke(...theme.accent, mode === 1 ? 220 : 90);
+  p.drawingContext.setLineDash([5, 3]);
+  p.line(PL, ny(1), PR, ny(1));
+  p.drawingContext.setLineDash([]);
+
+  if (mode === 2) {
+    // The first run, up to where the spike is seen, faded; then the rerun.
+    plot((t) => ly(base(t) + (t > BAD ? 2.2 * Math.exp(-(t - BAD - 1) / 28) : 0)), 0, SEEN, theme.ink.concat(70), 1.4);
+    plot((t) => ny(t === BAD ? 30 : normBase(t) + (t > BAD ? 2.5 * Math.exp(-(t - BAD - 1) / 18) : 0)), 0, SEEN, theme.ink.concat(70), 1.2);
+    plot((t) => ly(base(t, 7)), CKPT, T, theme.accent, 2.2);
+    plot((t) => ny(normBase(t, 5)), CKPT, T, theme.accent, 1.6);
+    // The jump back, and the skipped batches.
+    const yS = ly(base(SEEN) + 2.2 * Math.exp(-(SEEN - BAD - 1) / 28)), yC = ly(base(CKPT));
+    p.noFill();
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.4);
+    p.bezier(tx(SEEN), yS, tx(SEEN) - 10, yS - 22, tx(CKPT) + 10, yC - 40, tx(CKPT), yC - 6);
+    p.line(tx(CKPT), yC - 6, tx(CKPT) - 3, yC - 13);
+    p.line(tx(CKPT), yC - 6, tx(CKPT) + 5, yC - 11);
+    p.noStroke();
+    p.fill(...AMBER, 40);
+    p.rect(tx(BAD - 5), NT, tx(BAD + 5) - tx(BAD - 5), NB - NT);
+    p.fill(...theme.accent);
+    p.circle(tx(CKPT), yC, 6);
+    setFont(10 * Math.max(k, 0.85), true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("batches skipped", tx(BAD + 5) + 4, NT + 2);
+  } else {
+    plot((t) => ly(loss(t)), 0, T, theme.accent, 2.2);
+    plot((t) => ny(mode === 1 ? Math.min(1, rawNorm(t)) : rawNorm(t)), 0, T, theme.accent, 1.6);
+    if (mode === 1) {
+      // The raw norm of the bad batch, and its clipped value.
+      p.noStroke();
+      p.fill(...AMBER);
+      p.circle(tx(BAD), ny(30), 7);
+      p.stroke(...AMBER);
+      p.strokeWeight(1.2);
+      p.line(tx(BAD), ny(30) + 5, tx(BAD), ny(1) - 4);
+      p.line(tx(BAD), ny(1) - 4, tx(BAD) - 3, ny(1) - 9);
+      p.line(tx(BAD), ny(1) - 4, tx(BAD) + 3, ny(1) - 9);
+      p.noStroke();
+      setFont(10 * Math.max(k, 0.85), false);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text("30 → 1.0", tx(BAD) + 7, ny(30));
+    }
+  }
+
+  // The explanation column: the remedies, then what this one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.i === mode;
+    p.fill(...theme.accent, on ? 255 : c === hit ? 90 : 40);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[mode], W + 16, 34, SIDE - 18);
+};
+```
+
+Figure: One bad batch in a made-up run: the loss and the gradient norm with no clipping, with clipping at 1.0, and with a rewind to an earlier checkpoint; click a remedy.
+
+## Maximal Update Parameterization (μP) for Zero-Shot Hyperparameter Transfer
+
+```notes
+The problem: the best learning rate depends on the model's width, so tuning a small model tells you little about a big one.
+- In the standard parameterization the optimum drifts with width (show SP on the figure).
+- μP rescales initialization and per-layer learning rates with width so that every layer's updates stay the same size.
+- Then the optimum stays put (show μP): tune a small proxy, copy the settings to the big model. This is μTransfer.
+- Tensor Programs V: tuned on a small proxy, transferred to a 6.7B GPT-3.
+```
+
+A large run can't be tuned by trial and error: each try costs as much as the run. The hope is to tune a small model and reuse its settings. In the **standard parameterization** (SP), the usual initialization (Core Transformer Mechanics, Chapter 3) with one global learning rate, that fails: as the model gets wider, each layer's update grows with its width, and the best learning rate drifts lower.
+
+**μP** (Maximal Update Parameterization) scales the initialization, the learning rate and some multipliers of each layer with the width, so that every layer's activations change by about the same amount per step at any width.[^cite-mup] With Adam, for example, hidden matrices take a learning rate proportional to $1/\text{width}$, the output layer is scaled down by $1/\text{width}$, and attention divides its scores by $d_k$ rather than $\sqrt{d_k}$. The best hyperparameters then stay put as the model grows (**μTransfer**): the authors tuned a small proxy and transferred its settings to a GPT-3 of 6.7B parameters.
+
+[^cite-mup]: Yang et al., 2021 [@yang2021].
+
+```p5
+// The loss after training against the learning rate (log scale), for five
+// widths (made up), in the standard parameterization and in μP. Darker is
+// wider; a dot marks each width's best learning rate. In SP the best rate
+// drifts lower as the width grows; in μP it stays put, and wider is always
+// better. Point at a curve to read its width and best rate.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 210;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const WIDTHS = [256, 512, 1024, 2048, 4096];
+const MODES = ["Standard (SP)", "μP"];
+let canvas, mode = 0, hover = -1;
+
+const setFont = (sz, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(sz);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pills = MODES.map((label, i) => ({ i, x: W + 16 + i * 108, w: 102, label }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+
+// Made-up curves: a valley in log₂(learning rate), steeper on the high side.
+const best = (i) => (mode === 0 ? -8 - 0.9 * i : -9.5);
+const floor = (i) => (mode === 0 ? 3.3 - 0.1 * i + (i === 4 ? 0.06 : 0) : 3.3 - 0.13 * i);
+const lossAt = (i, x) => {
+  const d = x - best(i);
+  return floor(i) + 0.012 * d * d + (d > 0 ? 0.03 * d * d : 0);
+};
+const X0 = -14, X1 = -5, LMIN = 2.7, LMAX = 4.0;
+const PL = 34 * k + 8, PR = W - 10, PT = 10, PB = H - 34;
+const px = (x) => PL + ((x - X0) / (X1 - X0)) * (PR - PL);
+const py = (l) => PB - ((l - LMIN) / (LMAX - LMIN)) * (PB - PT);
+const xOf = (mx) => X0 + ((mx - PL) / (PR - PL)) * (X1 - X0);
+const shadeOf = (i) => 70 + (185 * i) / (WIDTHS.length - 1);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) mode = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  // The curve nearest the mouse, within 12 px.
+  hover = -1;
+  if (mx >= PL && mx <= PR && my >= PT && my <= PB) {
+    let bestD = 12;
+    WIDTHS.forEach((_, i) => {
+      const d = Math.abs(py(lossAt(i, xOf(mx))) - my);
+      if (d < bestD) {
+        bestD = d;
+        hover = i;
+      }
+    });
+  }
+  p.background(...theme.paper);
+
+  // Axes.
+  setFont(9.5 * Math.max(k, 0.85), false);
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(PL, PB, PR, PB);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let x = X0; x <= X1; x += 2) p.text(`2^${x}`, px(x), PB + 4);
+  p.text("learning rate (log scale) →", (PL + PR) / 2, PB + 18);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const l of [3.0, 3.5]) p.text(l.toFixed(1), PL - 5, py(l));
+  p.push();
+  p.translate(10, (PT + PB) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("loss", 0, 0);
+  p.pop();
+
+  // One curve per width, darker for wider; the best rate as a dot.
+  p.drawingContext.save();
+  p.drawingContext.beginPath();
+  p.drawingContext.rect(PL, PT, PR - PL, PB - PT);
+  p.drawingContext.clip();
+  WIDTHS.forEach((w, i) => {
+    const on = hover === i, a = hover >= 0 && !on ? 60 : shadeOf(i);
+    p.noFill();
+    p.stroke(...theme.accent, a);
+    p.strokeWeight(on ? 2.8 : 1.8);
+    p.beginShape();
+    for (let x = X0; x <= X1 + 1e-9; x += 0.1) p.vertex(px(x), py(lossAt(i, x)));
+    p.endShape();
+    p.noStroke();
+    p.fill(...theme.accent, a);
+    p.circle(px(best(i)), py(floor(i)), on ? 9 : 7);
+    // The width, beside its best rate.
+    setFont(10 * k, on);
+    p.textAlign(p.LEFT, p.TOP);
+    p.fill(...(on ? theme.accent : theme.ink), on || hover < 0 ? 255 : 110);
+    p.text(`${w}`, px(best(i)) + 5, py(floor(i)) + 1);
+  });
+  p.drawingContext.restore();
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("fainter = narrower (width 256 to 4096)", PL + 4, PB - 3);
+  // The drift of the best rate, in SP.
+  if (mode === 0) {
+    p.stroke(...theme.ink, 120);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(px(best(0)), py(floor(0)), px(best(4)), py(floor(4)));
+    p.drawingContext.setLineDash([]);
+  } else {
+    p.stroke(...theme.ink, 120);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(px(-9.5), PT, px(-9.5), PB);
+    p.drawingContext.setLineDash([]);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.i === mode;
+    p.fill(...theme.accent, on ? 255 : c === hit ? 90 : 40);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  let y = 34;
+  if (hover >= 0) {
+    setFont(12.5 * Math.max(k, 0.85), true);
+    p.fill(...theme.accent);
+    p.text(`Width ${WIDTHS[hover]}: best rate 2^${best(hover).toFixed(1)}`, W + 16, y, SIDE - 18);
+    y += 22;
+  }
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    mode === 0
+      ? "The best learning rate drifts from 2^-8 at width 256 to 2^-11.6 at width 4096. The rate tuned on the small model would make the big one diverge."
+      : "The best learning rate is 2^-9.5 at every width, and at any rate a wider model does better. Tune the small model, and copy its settings.",
+    W + 16,
+    y,
+    SIDE - 18,
+  );
+  if (hover < 0) {
+    p.fill(...theme.soft);
+    p.text("Point at a curve.", W + 16, H - 16, SIDE - 18);
+  }
+};
+```
+
+Figure: Loss against learning rate for five widths (made up): in the standard parameterization the best rate drifts with width, in μP it stays put; switch between them, and point at a curve.
