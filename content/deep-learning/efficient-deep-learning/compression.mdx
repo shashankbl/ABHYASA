@@ -1,0 +1,543 @@
+---
+title: Model Compression
+description: Making a trained network smaller and faster by removing weights, using fewer bits, and teaching a smaller student
+date: 2026-12-29
+tags: [Deep Learning, Efficiency]
+order: 1
+---
+
+```notes
+Section 9.1: three ways to shrink a trained model, which combine.
+- Pruning removes weights, quantization stores the rest in fewer bits, distillation trains a smaller model to imitate the big one.
+```
+
+## Pruning and Sparsity
+
+```notes
+Trained networks are over-parameterized; many weights do little.
+- Magnitude pruning: zero the smallest |w|, fine-tune, repeat. The hedge-trimming analogy.
+- Unstructured vs structured, and the 2:4 pattern GPUs can skip.
+- On the figure: Dense → 50% → 75% → 90%: the output error grows slowly, then fast. Then 2:4: same count as 50%, in a hardware-friendly pattern.
+- Lottery tickets: the sparse network was there from the start.
+```
+
+Trained networks are **over-parameterized**: many of their weights are close to zero and change the output very little. **Pruning** cuts them away, like trimming a hedge: remove the small branches, let the rest grow back into the gaps, and the shape survives. Early work ranked weights by their effect on the loss, from its second derivatives;[^cite-obd] today the usual rank is simply the magnitude $|w|$.
+
+> **Definition** (Pruning). A mask $\mathbf{m} \in \{0, 1\}^n$ keeps the weights $\mathbf{w}' = \mathbf{m} \odot \mathbf{w}$; the **sparsity** is the fraction of zeros. **Magnitude pruning** keeps the largest $|w_i|$. **Unstructured** pruning removes single weights; **structured** pruning removes whole rows, channels or attention heads, or follows a pattern such as **2:4**: two of every four neighbouring weights.
+
+Pruning is done in rounds: cut a fraction, fine-tune so the remaining weights make up for it, and cut again. Pruned this way, the large convolutional networks of the early 2010s lost about nine tenths of their weights at no loss of accuracy, and adding quantization and coding shrank AlexNet 35-fold.[^cite-han]
+
+> **Remark** (Lottery tickets). The sparse network that survives was there from the start: reset to its *initial* weights and trained alone, it reaches the accuracy of the dense one. Training a large network is, in part, a search for such a subnetwork.[^cite-lottery]
+
+[^cite-obd]: Optimal brain damage: LeCun et al., 1990 [@lecun1990].
+[^cite-han]: Han et al., 2016 [@han2016].
+[^cite-lottery]: The lottery ticket hypothesis: Frankle and Carbin, 2019 [@frankle2019].
+
+> **Example** (Made-up numbers). A unit has weights $(0.9, -0.05, 0.3, -0.02)$ and input $(1, 1, 1, 1)$: output $1.13$. Pruning to 50% zeroes $-0.05$ and $-0.02$, and the output becomes $1.20$: half the weights gone, an error of 6%.
+
+The figure prunes a made-up layer of 128 weights.[^fig-prune]
+
+[^fig-prune]: Try it: choose a sparsity. The output columns compare the layer's answer before and after; 2:4 keeps the same number of weights as 50%, in groups of four.
+
+```p5
+// Magnitude pruning of a made-up layer: 8 outputs × 16 inputs (seeded
+// weights, a quarter large and the rest small, as in trained layers; blue positive, amber negative, darker for larger |w|). Pruned
+// weights are empty outlines. The two columns on the right are the layer's
+// outputs y = W x for a fixed made-up input: dense, and after pruning. Pills:
+// Dense, 50%, 75%, 90% (unstructured, the smallest |w| of the whole matrix)
+// and 2:4 (the two largest of every four neighbours in a row).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 190;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const r = rng(23);
+const gauss = () => Math.sqrt(-2 * Math.log(r() || 1e-9)) * Math.cos(2 * Math.PI * r());
+const R = 8, C = 16;
+const WM = Array.from({ length: R }, () => Array.from({ length: C }, () => (r() < 0.25 ? 0.5 : 0.07) * gauss()));
+const XIN = Array.from({ length: C }, () => 0.8 * gauss());
+const MAXW = Math.max(...WM.flat().map(Math.abs));
+const MODES = [
+  { label: "Dense", s: 0 },
+  { label: "50%", s: 0.5 },
+  { label: "75%", s: 0.75 },
+  { label: "90%", s: 0.9 },
+  { label: "2:4", s: 0.5, nm: true },
+];
+const maskFor = (m) => {
+  if (m.nm)
+    return WM.map((row) => {
+      const keep = new Array(C).fill(0);
+      for (let g = 0; g < C; g += 4) {
+        const idx = [g, g + 1, g + 2, g + 3].sort((a, b) => Math.abs(row[b]) - Math.abs(row[a]));
+        keep[idx[0]] = keep[idx[1]] = 1;
+      }
+      return keep;
+    });
+  const all = WM.flat().map(Math.abs).sort((a, b) => b - a), kept = Math.round((1 - m.s) * R * C);
+  const cut = kept > 0 ? all[kept - 1] : Infinity;
+  return WM.map((row) => row.map((w) => (Math.abs(w) >= cut ? 1 : 0)));
+};
+const out = (mask) => WM.map((row, i) => row.reduce((s, w, j) => s + w * mask[i][j] * XIN[j], 0));
+const DENSE = out(WM.map((row) => row.map(() => 1)));
+const RESULTS = MODES.map((m) => {
+  const mask = maskFor(m), y = out(mask);
+  const err = Math.hypot(...y.map((v, i) => v - DENSE[i])) / Math.hypot(...DENSE);
+  return { mask, y, err, kept: mask.flat().reduce((a, b) => a + b, 0) };
+});
+// Layout: the matrix, then the two output columns.
+const CG = 2, MX = 4, MY = 22, CH = 17;
+const OW = 40 * Math.max(k, 0.8), OGAP = 8;
+const CW = (W - MX - 34 - 2 * OW - OGAP - (C - 1) * CG) / C;
+const colX = (j) => MX + j * (CW + CG), rowY = (i) => MY + i * (CH + CG);
+const OX = colX(C - 1) + CW + 34;
+let canvas, mode = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = Math.min(52, (SIDE - 18 - 18) / 4);
+const pillBox = (i) => (i < 4 ? [W + 16 + i * (PILL + 6), 1] : [W + 16, 27]);
+const pillAt = (mx, my) =>
+  MODES.findIndex((_, i) => {
+    const [x, y] = pillBox(i);
+    return mx >= x && mx <= x + PILL && my >= y && my <= y + 22;
+  });
+const shade = (v, scale) => {
+  const t = Math.min(1, Math.abs(v) / scale), hue = v < 0 ? AMBER : theme.accent;
+  return [hue.map((c, i) => theme.paper[i] + (c - theme.paper[i]) * (0.1 + 0.9 * t)), t > 0.55];
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  if (hit >= 0) mode = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const { mask, y, err, kept } = RESULTS[mode];
+
+  // The weight matrix.
+  p.noStroke();
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(`weights W: ${R} × ${C}`, MX, MY - 5);
+  for (let i = 0; i < R; i++)
+    for (let j = 0; j < C; j++) {
+      const x = colX(j), yy = rowY(i);
+      if (mask[i][j]) {
+        const [fill] = shade(WM[i][j], MAXW);
+        p.noStroke();
+        p.fill(...fill);
+      } else {
+        p.noFill();
+        p.stroke(...theme.soft, 110);
+        p.strokeWeight(0.8);
+      }
+      p.rect(x, yy, CW, CH, 2);
+    }
+  // The groups of four, for 2:4.
+  if (MODES[mode].nm) {
+    p.stroke(...theme.ink, 150);
+    p.strokeWeight(1);
+    for (let g = 4; g < C; g += 4) p.line(colX(g) - CG / 2, MY - 2, colX(g) - CG / 2, rowY(R - 1) + CH + 2);
+  }
+  // The outputs: dense and pruned, one square per output, with its value.
+  p.noStroke();
+  setFont(14 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("→", OX - 17, rowY(R / 2) - CG / 2);
+  setFont(10.5 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("y dense", OX + OW / 2, MY - 5);
+  p.text("y pruned", OX + OW + OGAP + OW / 2, MY - 5);
+  const scale = Math.max(...DENSE.map(Math.abs));
+  [DENSE, y].forEach((col, c) =>
+    col.forEach((v, i) => {
+      const [fill, dark] = shade(v, scale), x = OX + c * (OW + OGAP);
+      p.noStroke();
+      p.fill(...fill);
+      p.rect(x, rowY(i), OW, CH, 2);
+      p.fill(...(dark ? theme.paper : theme.ink));
+      setFont(9.5 * Math.max(k, 0.85), false);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text((Math.abs(v) < 0.05 ? 0 : v).toFixed(1), x + OW / 2, rowY(i) + CH / 2 + 0.5);
+    }),
+  );
+
+  // The explanation column: the pills, then what this choice does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  MODES.forEach((m, i) => {
+    const [x, yy] = pillBox(i), on = i === mode;
+    p.fill(...theme.accent, on ? 255 : i === hit ? 70 : 28);
+    p.rect(x, yy, PILL, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(m.label, x + PILL / 2, yy + 11);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${kept} of ${R * C} kept · error ${Math.round(100 * err)}%`, W + 16 + PILL + 8, 31);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const lessons = [
+    "All 128 weights. Darker squares are larger weights: blue positive, amber negative.",
+    `The 64 smallest weights are gone, and the outputs barely move: they came mostly from the large weights.`,
+    `Three quarters gone. The error grows, but slowly; fine-tuning would win most of it back.`,
+    `Only ${kept} weights left, and the outputs drift: pruning this far needs rounds of fine-tuning.`,
+    `Two of every four neighbours: the count of 50%, in a pattern hardware can skip. Large weights that share a group are lost, so the error is higher than 50%'s ${Math.round(100 * RESULTS[1].err)}%.`,
+  ];
+  p.text(lessons[mode], W + 16, 58, SIDE - 18);
+};
+```
+
+Figure: Magnitude pruning of a made-up layer of 128 weights, with its outputs before and after; choose a sparsity, or the 2:4 pattern.
+
+**In practice.** Unstructured sparsity saves storage but rarely time on GPUs, whose arithmetic wants dense blocks. Real speed-ups come from structured pruning, which leaves a smaller dense network, and from 2:4 sparsity, which recent GPUs execute at up to twice the speed of dense arithmetic. Large language models can be pruned to about half their weights in one pass, with little loss.
+
+## Quantization
+
+```notes
+Quantization: fewer bits per number, a shared scale.
+- The formula: s = max|w| / (2^(b−1) − 1); q = round(w/s); ŵ = s q. Error at most s/2.
+- Each bit halves the step and quarters the squared error.
+- On the figure: 8 → 4 → 3 → 2 bits; then switch on the outlier and watch small weights collapse to zero.
+- PTQ vs QAT; the straight-through estimator.
+```
+
+**Quantization** stores each number in fewer bits: 32-bit floats become 8-bit or 4-bit integers, plus a **scale** shared by many numbers. A model in INT8 is four times smaller than in FP32, and integer arithmetic is faster and uses less energy. It is like quoting prices in whole euros: every amount moves to the nearest step, and the step size is the scale.[^cite-jacob]
+
+> **Definition** (Symmetric uniform quantization). With $b$ bits, the scale $s = \max_i |w_i| \,/\, (2^{b-1} - 1)$, the integer $q_i = \operatorname{round}(w_i / s)$ and the dequantized value $\hat{w}_i = s\, q_i$. Each weight moves by at most $s/2$. An **affine** version adds an integer zero point $z$, $\hat{w} = s(q - z)$, for values that are not centred on zero.
+
+> **Remark** (One bit at a time). Rounding errors are roughly uniform on $[-s/2, s/2]$, so their mean square is $s^2/12$. Each extra bit halves $s$ and quarters the squared error: about 6 dB of signal-to-noise per bit.
+
+**Post-training quantization** (PTQ) quantizes a trained model, using a small calibration set to choose the scales of the activations. **Quantization-aware training** (QAT) rounds in the forward pass during fine-tuning, so the network learns to live with it; rounding has zero gradient almost everywhere, so the backward pass treats it as the identity, the **straight-through estimator**.
+
+> **Example** (Made-up numbers). Weights $(0.42, -0.17, 0.03, -0.90)$ in 4 bits: $s = 0.90 / 7 \approx 0.129$, so $q = (3, -1, 0, -7)$ and $\hat{w} = (0.39, -0.13, 0, -0.90)$. The errors are $0.03$, $0.04$, $0.03$ and $0$, all within $s/2 \approx 0.064$.
+
+The figure rounds made-up weights onto the grid of levels.[^fig-quant]
+
+[^cite-jacob]: Integer-only inference and QAT: Jacob et al., 2018 [@jacob2018].
+[^fig-quant]: Try it: choose the bits, then switch on the outlier. One large weight stretches the scale, and the small weights round to zero.
+
+```p5
+// Symmetric quantization of 24 made-up weights (seeded), with an optional
+// outlier. The ticks on the axis are the levels s·q the integers can take;
+// each weight (a dot above) drops to its nearest level (a dot on the axis).
+// Weights that round to zero are amber. Pills: the number of bits, and the
+// outlier. The column gives the scale, the error and the memory saved.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 170;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const r = rng(4);
+const gauss = () => Math.sqrt(-2 * Math.log(r() || 1e-9)) * Math.cos(2 * Math.PI * r());
+const BASE = Array.from({ length: 24 }, () => Math.max(-0.75, Math.min(0.75, 0.28 * gauss())));
+const OUTLIER = 1.6;
+const BITS = [8, 4, 3, 2];
+const RANGE = 1.75, X0 = 10, X1 = W - 10, AX = H - 52;
+const sx = (v) => X0 + ((v + RANGE) / (2 * RANGE)) * (X1 - X0);
+let canvas, bi = 1, outlier = false, since = -1e4;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = Math.min(52, (SIDE - 18 - 18) / 4);
+const pillBox = (i) => (i < 4 ? [W + 16 + i * (PILL + 6), 1, PILL] : [W + 16, 27, 2 * PILL + 6]);
+const pillAt = (mx, my) =>
+  [0, 1, 2, 3, 4].findIndex((i) => {
+    const [x, y, w] = pillBox(i);
+    return mx >= x && mx <= x + w && my >= y && my <= y + 22;
+  });
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const quantize = (ws, b) => {
+  const qmax = 2 ** (b - 1) - 1, s = Math.max(...ws.map(Math.abs)) / qmax;
+  const q = ws.map((w) => Math.max(-qmax, Math.min(qmax, Math.round(w / s))));
+  return { s, qmax, q, hat: q.map((v) => v * s) };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  if (hit < 0) return;
+  if (hit === 4) outlier = !outlier;
+  else bi = hit;
+  since = p.millis();
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const ws = outlier ? [...BASE, OUTLIER] : BASE, b = BITS[bi];
+  const { s, qmax, q, hat } = quantize(ws, b), t = ease(Math.min(1, (p.millis() - since) / 700));
+
+  // The levels the integers can take.
+  const dense = 2 * qmax + 1 > 60;
+  p.stroke(...theme.accent, dense ? 45 : 150);
+  p.strokeWeight(1);
+  for (let v = -qmax; v <= qmax; v++) p.line(sx(v * s), AX - (dense ? 4 : 7), sx(v * s), AX + (dense ? 4 : 7));
+  p.stroke(...theme.soft);
+  p.line(X0, AX, X1, AX);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  [-1.5, -1, -0.5, 0, 0.5, 1, 1.5].forEach((v) => p.text(v.toFixed(1), sx(v), AX + 12));
+  p.text(dense ? `${2 * qmax + 1} levels (too close to draw one by one)` : `${2 * qmax + 1} levels, ${s.toFixed(3)} apart`, (X0 + X1) / 2, AX + 26);
+
+  // Each weight, and the level it rounds to.
+  ws.forEach((w, i) => {
+    const yy = 16 + (i % 4) * 16, zero = q[i] === 0, hue = zero ? AMBER : theme.accent;
+    const landing = sx(w) + (sx(hat[i]) - sx(w)) * t;
+    p.stroke(...hue, 120);
+    p.strokeWeight(1);
+    p.line(sx(w), yy, landing, AX);
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.circle(sx(w), yy, i === ws.length - 1 && outlier ? 9 : 6);
+    p.fill(...hue);
+    p.circle(landing, AX, 7);
+  });
+  if (outlier) {
+    p.noStroke();
+    setFont(10.5 * k, true);
+    p.fill(...theme.ink);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text("outlier", sx(OUTLIER) - 8, 16 + ((ws.length - 1) % 4) * 16);
+  }
+
+  // The explanation column: the pills, then the numbers.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  [0, 1, 2, 3, 4].forEach((i) => {
+    const [x, yy, w] = pillBox(i), on = i === 4 ? outlier : i === bi;
+    p.fill(...theme.accent, on ? 255 : i === hit ? 70 : 28);
+    p.rect(x, yy, w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(i === 4 ? "Outlier" : `${BITS[i]}-bit`, x + w / 2, yy + 11);
+  });
+  const mse = ws.reduce((a, w, i) => a + (w - hat[i]) ** 2, 0) / ws.length, zeros = q.filter((v) => v === 0).length;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`s = ${s.toFixed(3)} · RMS error ${Math.sqrt(mse).toFixed(3)}`, W + 16, 56);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `${Number.isInteger(32 / b) ? 32 / b : (32 / b).toFixed(1)}× smaller than FP32. ${zeros} of ${ws.length} weights round to 0 (amber).${outlier ? " The outlier sets the scale, so the levels near zero are far apart." : ""}`,
+    W + 16,
+    76,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: Symmetric quantization of made-up weights onto the levels of 8, 4, 3 or 2 bits; choose the bits, and switch on an outlier to see it stretch the scale.
+
+**In practice.** INT8 inference is routine on phones and in data centres, and 4-bit weights are common for large language models, where a scale per small group of weights keeps the outliers in check ([LLM quantization](/large-language-models/inference-optimization#section-quantization)). Accelerators are built around low precision: their throughput doubles with each halving of the bits.
+
+## Knowledge Distillation
+
+```notes
+A small student learns from a large teacher's full output, not only from the label.
+- Dark knowledge: a cat that looks a bit like a fox and nothing like a truck.
+- Temperature softens the teacher; the loss mixes the soft targets with the true label; T² keeps the gradients in scale.
+- On the figure: T = 1 is almost one-hot; T = 4 shows the similarities.
+- DistilBERT as the classic example; LLMs distil from larger ones today.
+```
+
+A label says only *cat*. A trained teacher network says more: *cat, a little like a fox or a dog, nothing like a truck*. **Knowledge distillation** trains a small **student** to match the teacher's whole output distribution, so it learns these similarities, often called **dark knowledge**.[^cite-hinton] An apprentice learns more from watching a master weigh the options than from an answer key.
+
+The teacher is usually very sure, so its probabilities are softened with a **temperature** $T$: $p_k = \exp(z_k / T) / \sum_j \exp(z_j / T)$.
+
+> **Definition** (Distillation loss). With student logits $\mathbf{z}_s$, teacher logits $\mathbf{z}_t$, the label $y$ and a weight $\lambda$: $\mathcal{L} = (1 - \lambda)\, \text{CE}\big(y, \operatorname{softmax}(\mathbf{z}_s)\big) + \lambda\, T^2\, \text{KL}\big(\operatorname{softmax}(\mathbf{z}_t / T) \,\Vert\, \operatorname{softmax}(\mathbf{z}_s / T)\big)$. The gradients of the soft term shrink as $1/T^2$; the factor $T^2$ restores them.
+
+> **Example** (Made-up numbers). Teacher logits for *cat, dog, fox, car, truck*: $(6, 3.5, 2.8, -1, -1.5)$. At $T = 1$ the softmax is $(0.89, 0.07, 0.04, 0.00, 0.00)$, nearly the label. At $T = 4$ it is $(0.43, 0.23, 0.19, 0.08, 0.07)$: the animals stand apart from the vehicles.
+
+The loss in PyTorch:[^fig-kd]
+
+```python
+def distill_loss(s_logits, t_logits, y, T=4.0, lam=0.9):
+    soft = F.kl_div(F.log_softmax(s_logits / T, -1),      # student, softened
+                    F.softmax(t_logits / T, -1),          # teacher, softened
+                    reduction="batchmean")
+    return lam * T * T * soft + (1 - lam) * F.cross_entropy(s_logits, y)
+```
+
+[^cite-hinton]: Hinton et al., 2015 [@hinton2015].
+[^fig-kd]: Try it: raise the temperature, and watch the teacher's preferences among the wrong classes appear.
+
+```p5
+// The targets a student learns from: the hard label (an outline: 1 for cat,
+// 0 elsewhere) and the teacher's softmax at temperature T (filled bars),
+// for made-up teacher logits over five classes. Pills choose T; the bars
+// ease between temperatures. The column gives the entropy of the targets.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 170;
+const k = Math.min(1, W / 680);
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const CLASSES = ["cat", "dog", "fox", "car", "truck"], Z = [6, 3.5, 2.8, -1, -1.5];
+const TEMPS = [1, 2, 4, 8];
+const soft = (T) => {
+  const e = Z.map((z) => Math.exp(z / T)), s = e.reduce((a, b) => a + b, 0);
+  return e.map((v) => v / s);
+};
+const entropy = (pr) => -pr.reduce((a, v) => a + (v > 0 ? v * Math.log2(v) : 0), 0);
+const Y0 = 22, Y1 = H - 24, GW = (W - 20) / CLASSES.length;
+let canvas, ti = 0, prev = soft(1), since = -1e4;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = Math.min(52, (SIDE - 18 - 18) / 4);
+const pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : TEMPS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  if (hit < 0 || hit === ti) return;
+  const t = ease(Math.min(1, (p.millis() - since) / 700)), now = soft(TEMPS[ti]);
+  prev = prev.map((v, i) => v + (now[i] - v) * t);
+  ti = hit;
+  since = p.millis();
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const target = soft(TEMPS[ti]), t = ease(Math.min(1, (p.millis() - since) / 700));
+  const shown = prev.map((v, i) => v + (target[i] - v) * t);
+  const hy = (v) => (Y1 - Y0) * v;
+
+  // A bar per class: the hard label as an outline, the teacher's soft target filled.
+  CLASSES.forEach((name, i) => {
+    const x = 10 + i * GW, bw = GW * 0.34;
+    p.noFill();
+    p.stroke(...theme.ink, 170);
+    p.strokeWeight(1.2);
+    p.drawingContext.setLineDash([3, 3]);
+    if (i === 0) p.rect(x + GW * 0.12, Y0, bw, hy(1));
+    else p.line(x + GW * 0.12, Y1, x + GW * 0.12 + bw, Y1);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...(i < 3 ? theme.accent : GREEN));
+    p.rect(x + GW * 0.12 + bw + 4, Y1 - hy(shown[i]), bw, hy(shown[i]));
+    setFont(10.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(shown[i].toFixed(2), x + GW * 0.12 + 1.5 * bw + 4, Y1 - hy(shown[i]) - 2);
+    setFont(11.5 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(name, x + GW * 0.12 + bw + 2, Y1 + 4);
+  });
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(4, Y1, W - 4, Y1);
+  // The legend.
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text(`dashed: the label · filled: the teacher at T = ${TEMPS[ti]} (animals blue, vehicles green)`, W - 6, 2);
+
+  // The explanation column: the temperatures, then what they do.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  TEMPS.forEach((T, i) => {
+    const on = i === ti;
+    p.fill(...theme.accent, on ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(`T = ${T}`, pillX(i) + PILL / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Entropy ${entropy(target).toFixed(2)} bits (label: 0)`, W + 16, 34);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const lessons = [
+    "At T = 1 the teacher is almost as blunt as the label: cat, and little else to learn.",
+    "Softer: dog and fox start to show. The student learns which mistakes are reasonable.",
+    "The similarities are clear: a cat is far more like a dog or a fox than a car or a truck.",
+    "Too soft: every class drifts toward 0.2 and the signal fades. Typical choices are 2 to 5.",
+  ];
+  p.text(lessons[ti], W + 16, 54, SIDE - 18);
+};
+```
+
+Figure: The hard label and the teacher's soft targets at four temperatures, for made-up logits; choose a temperature to see what the student would learn from.
+
+**In practice.** DistilBERT keeps 97% of BERT's language understanding with 40% fewer parameters, running 60% faster.[^cite-distilbert] Distillation also compresses ensembles into one network, and turns a model that needs many steps into one that needs few. Today's small language models are routinely distilled from larger ones, on logits or on generated text ([LLM distillation](/large-language-models/distillation-and-evaluation#section-distillation-and-merging)).
+
+[^cite-distilbert]: Sanh et al., 2019 [@sanh2019].

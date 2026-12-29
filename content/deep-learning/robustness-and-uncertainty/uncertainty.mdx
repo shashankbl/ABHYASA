@@ -1,0 +1,618 @@
+---
+title: Uncertainty in Deep Learning
+description: Where a network's uncertainty comes from, how to estimate it, and how to make its confidence honest
+date: 2026-12-29
+tags: [Deep Learning, Uncertainty]
+order: 2
+---
+
+```notes
+Section 8.2: a model that must sometimes be wrong should say how sure it is.
+- Two kinds of uncertainty, then two practical ways to estimate the second kind, then calibration: making the stated probabilities match reality.
+```
+
+## Aleatoric and Epistemic Uncertainty
+
+```notes
+Two reasons to be unsure, with the forecaster analogy.
+- Aleatoric: noise in the data; more data does not remove it. Epistemic: ignorance; more data does.
+- The decomposition: total variance = mean of the members' variances + variance of their means.
+- On the figure: step through; then point at the gap between the two clusters of data: epistemic dominates there; on the right, aleatoric dominates.
+- Worked example: 5 members, mostly aleatoric.
+```
+
+A prediction can be uncertain for two reasons. A weather forecaster cannot be sure it will rain tomorrow, however good the model: the weather itself is noisy. A forecaster who has just moved to a new city is unsure for another reason: too little experience there. The first is **aleatoric** uncertainty, noise in the data, which no amount of data removes. The second is **epistemic** uncertainty, ignorance about the model, which more data reduces.[^cite-kendall]
+
+> **Definition** (Predictive distribution). With a distribution $p(\theta \mid \mathcal{D})$ over the weights after seeing the data $\mathcal{D}$, a prediction averages over models: $p(y \mid \mathbf{x}, \mathcal{D}) = \int p(y \mid \mathbf{x}, \theta)\, p(\theta \mid \mathcal{D})\, d\theta$.
+
+> **Proposition** (Decomposition of variance). If each model predicts a mean $\mu_\theta(\mathbf{x})$ and a variance $\sigma^2_\theta(\mathbf{x})$, then $\operatorname{Var}[y \mid \mathbf{x}, \mathcal{D}] = \mathbb{E}_\theta[\sigma^2_\theta(\mathbf{x})] + \operatorname{Var}_\theta[\mu_\theta(\mathbf{x})]$: the expected noise (aleatoric) plus the disagreement of the means (epistemic).
+
+> **Proof**. The law of total variance, conditioning on $\theta$.
+
+A network learns its aleatoric part by predicting $\sigma^2(\mathbf{x})$ beside $\mu(\mathbf{x})$ and minimizing the Gaussian negative log-likelihood $\frac{(y - \mu)^2}{2\sigma^2} + \frac{1}{2}\log \sigma^2$: where the data are noisy, a large $\sigma^2$ is the cheaper excuse.[^fig-alea]
+
+[^cite-kendall]: The two kinds in deep learning: Kendall and Gal, 2017 [@kendall2017].
+[^fig-alea]: Try it: step through, then point anywhere on the plot to read the two parts at that $x$. Compare the gap in the middle with the noisy right-hand end.
+
+```p5
+// Made-up regression data (30 points, seeded) in two clusters, with noise
+// that grows to the right. Five made-up ensemble members agree where there
+// are data and fan out in the gap between the clusters. Steps: the data,
+// the aleatoric band (±2σ of the noise), the members (epistemic), and the
+// total band. Point anywhere on the plot to read the two parts at that x.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const r = rng(11);
+const gauss = () => Math.sqrt(-2 * Math.log(r() || 1e-9)) * Math.cos(2 * Math.PI * r());
+const f = (x) => 1.1 * Math.sin(0.75 * x) + 0.12 * x;
+const noise = (x) => 0.06 + 0.055 * x; // σ of the aleatoric noise
+const gap = (x) => Math.exp(-(((x - 5) / 1.25) ** 2));
+const C = [-0.95, -0.45, 0.05, 0.5, 0.9];
+const member = (m, x) => f(x) + C[m] * gap(x) + 0.04 * Math.sin(1.7 * x + m);
+const DATA = Array.from({ length: 30 }, (_, i) => {
+  const x = i < 15 ? 0.3 + 3.3 * r() : 6.4 + 3.3 * r();
+  return [x, f(x) + noise(x) * gauss()];
+});
+const epi = (x) => {
+  const ms = C.map((_, m) => member(m, x)), mean = ms.reduce((a, b) => a + b, 0) / ms.length;
+  return Math.sqrt(ms.reduce((a, b) => a + (b - mean) ** 2, 0) / ms.length);
+};
+const mean = (x) => C.reduce((a, _, m) => a + member(m, x), 0) / C.length;
+const STEPS = ["Data", "Aleatoric", "Epistemic", "Both"];
+const XMAX = 10, YLO = -1.7, YHI = 3.8;
+const X0 = 4, X1 = W - 6, Y0 = 6, Y1 = H - 20;
+const sx = (x) => X0 + (x / XMAX) * (X1 - X0), sy = (y) => Y1 - ((y - YLO) / (YHI - YLO)) * (Y1 - Y0);
+let canvas, step = 0, readX = 5;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const STEPY = 32;
+const stepAt = (mx, my) => (mx < W + 16 || mx > W + SIDE || my < STEPY - 2 || my > STEPY + STEPS.length * 15 - 2 ? -1 : Math.floor((my - STEPY + 2) / 15));
+const band = (lo, hi, hue, alpha) => {
+  p.noStroke();
+  p.fill(...hue, alpha);
+  p.beginShape();
+  for (let x = 0; x <= XMAX; x += 0.1) p.vertex(sx(x), sy(lo(x)));
+  for (let x = XMAX; x >= 0; x -= 0.1) p.vertex(sx(x), sy(hi(x)));
+  p.endShape(p.CLOSE);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my);
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  const onPlot = mx >= X0 && mx <= X1 && my >= 0 && my <= H;
+  if (onPlot) readX = Math.max(0, Math.min(XMAX, ((mx - X0) / (X1 - X0)) * XMAX));
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 ? p.HAND : p.CROSS);
+  p.background(...theme.paper);
+
+  // The bands: aleatoric (amber), then the total (accent) around the mean.
+  if (step === 3) band((x) => mean(x) - 2 * Math.hypot(noise(x), epi(x)), (x) => mean(x) + 2 * Math.hypot(noise(x), epi(x)), theme.accent, 34);
+  if (step === 1 || step === 3) band((x) => mean(x) - 2 * noise(x), (x) => mean(x) + 2 * noise(x), AMBER, 60);
+  // The members, fanning out where there are no data.
+  if (step >= 2) {
+    p.noFill();
+    C.forEach((_, m) => {
+      p.stroke(...theme.accent, step === 2 ? 200 : 110);
+      p.strokeWeight(1.2);
+      p.beginShape();
+      for (let x = 0; x <= XMAX; x += 0.1) p.vertex(sx(x), sy(member(m, x)));
+      p.endShape();
+    });
+  }
+  if (step === 1) {
+    p.noFill();
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.4);
+    p.beginShape();
+    for (let x = 0; x <= XMAX; x += 0.1) p.vertex(sx(x), sy(mean(x)));
+    p.endShape();
+  }
+  // The data.
+  p.stroke(...theme.paper);
+  p.strokeWeight(1);
+  p.fill(...theme.ink);
+  DATA.forEach(([x, y]) => p.circle(sx(x), sy(y), 7));
+  // The axis, and the place being read.
+  p.stroke(...theme.soft);
+  p.line(X0, Y1, X1, Y1);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  [0, 2, 4, 6, 8, 10].forEach((x) => p.text(x, sx(x), Y1 + 3));
+  p.stroke(...theme.ink, 120);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(sx(readX), Y0, sx(readX), Y1);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  setFont(11 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("no data here", sx(5), Y0 + 2);
+
+  // The explanation column: the buttons, the steps, what this step shows,
+  // and the two parts at the x being read.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, STEPY + i * 15);
+  });
+  const ly = STEPY + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    "Thirty noisy measurements, in two clusters. Between them: nothing.",
+    "The noise band (±2σ) widens to the right, where the data are noisier. More data would not narrow it.",
+    "Five networks, trained differently, agree where there are data and fan out in the gap: ignorance.",
+    "The total band adds both. Point at the plot to read the parts at any x.",
+  ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...AMBER);
+  p.text(`aleatoric σ ${noise(readX).toFixed(2)}`, W + 16, H - 34);
+  p.fill(...theme.accent);
+  p.text(`epistemic σ ${epi(readX).toFixed(2)}   at x = ${readX.toFixed(1)}`, W + 16, H - 17);
+};
+```
+
+Figure: Aleatoric and epistemic uncertainty on made-up data: noise grows to the right, and five made-up networks disagree in the gap; step through, and point at the plot to read both at any $x$.
+
+> **Example** (Made-up numbers). At one input, five networks predict means $2.1, 1.9, 2.0, 2.2, 1.8$ and variances $0.30, 0.25, 0.35, 0.30, 0.30$. Aleatoric: the mean variance, $0.30$. Epistemic: the variance of the means around $2.0$, $(0.01 + 0.01 + 0 + 0.04 + 0.04)/5 = 0.02$. The total is $0.32$, almost all noise: more data would not help here.
+
+**In practice.** Aleatoric heads are common where the noise varies with the input, as in depth estimation and the boxes of object detectors. Epistemic uncertainty decides where to look next: **active learning** labels the inputs the model is most unsure of, and OOD detection flags inputs far from the data (Section 8.1). For language models the same split separates a question that is ambiguous from one the model simply does not know, the root of many hallucinations.
+
+## Ensembles and MC Dropout
+
+```notes
+Two practical ways to get epistemic uncertainty from a network.
+- Deep ensembles: M networks, different random starts; average the outputs, read the disagreement.
+- MC dropout: keep dropout on at test time; each pass is a different thinned network; average T passes.
+- On the figure: press Pass or Play; watch the dots spread; the mean settles near the deterministic output.
+- Worked example: three members, 0.9 / 0.2 / 0.6 versus 0.55 / 0.55 / 0.55.
+```
+
+The most reliable estimate of epistemic uncertainty is also the simplest. A **deep ensemble** trains $M$ copies of a network from different random initializations, and averages them, $p(y \mid \mathbf{x}) = \frac{1}{M} \sum_{m=1}^{M} p(y \mid \mathbf{x}, \theta_m)$.[^cite-ensembles] Where the data pin the function down, the copies agree; away from the data, each extrapolates in its own way, and their disagreement measures what the data left open. It is a committee of experts: trust the verdict when they agree.
+
+**MC dropout** gets a committee from a single network. Dropout ([Chapter 2](/deep-learning/regularization-and-stability)) is left on at test time, so each forward pass uses a different random thinning of the network; $T$ passes are averaged like an ensemble.[^cite-mcdropout] It approximates Bayesian inference over the weights, at the cost of $T$ forward passes and no extra training.
+
+> **Example** (Made-up numbers). Three members give $p(\text{cat}) = 0.9, 0.2, 0.6$: the mean is $0.57$, and the spread says the members disagree (epistemic). Three members that each give $0.55$ have almost the same mean, but agree: the input itself is ambiguous (aleatoric).
+
+> **Remark** (Classification). For class probabilities, the entropy of the mean splits the same way: $\mathcal{H}\big[\bar{p}\big] = \mathbb{E}_\theta\, \mathcal{H}\big[p_\theta\big] + \mathcal{I}(y; \theta)$, the expected entropy (aleatoric) plus the mutual information between label and weights (epistemic), which is large only when members disagree.
+
+In PyTorch, MC dropout is a loop over passes with dropout switched on:[^fn-bn]
+
+```python
+model.eval()
+for m in model.modules():                 # dropout on, everything else in eval mode
+    if isinstance(m, torch.nn.Dropout):
+        m.train()
+with torch.no_grad():
+    probs = torch.stack([model(x).softmax(-1) for _ in range(30)])   # T = 30 passes
+mean, spread = probs.mean(0), probs.var(0).sum(-1)    # prediction, disagreement
+```
+
+[^cite-ensembles]: Lakshminarayanan et al., 2017 [@lakshminarayanan2017].
+[^cite-mcdropout]: Gal and Ghahramani, 2016 [@gal2016].
+[^fn-bn]: Calling `model.train()` instead would also put batch normalization in training mode, which changes its statistics.
+
+The figure runs MC dropout on a tiny made-up network.[^fig-mc]
+
+[^fig-mc]: Try it: press Pass for one forward pass, or Play. Crossed units are dropped in this pass; each dot is one pass's output.
+
+```p5
+// MC dropout on a tiny made-up network (3 inputs, two hidden layers of 6,
+// one output; seeded weights). Each pass drops every hidden unit with
+// probability 0.5 (crossed), scales the rest by 2, and adds one dot to the
+// plot of outputs on the right. The mean and ±1 std of the passes so far
+// are marked, beside the output with dropout off. Pass, Play, Reset.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const r = rng(8);
+const SIZES = [3, 6, 6, 1], X = [0.8, -0.4, 0.6], P = 0.5, T = 40;
+const Wts = SIZES.slice(1).map((n, l) => Array.from({ length: n }, () => Array.from({ length: SIZES[l] }, () => (r() * 2 - 1) * 1.1)));
+const forward = (masks) => {
+  let a = X;
+  Wts.forEach((Wl, l) => {
+    const z = Wl.map((row) => row.reduce((s, w, j) => s + w * a[j], 0));
+    a = l < Wts.length - 1 ? z.map((v, i) => Math.max(0, v) * (masks ? masks[l][i] / (1 - P) : 1)) : z;
+  });
+  return a[0];
+};
+const MASKS = Array.from({ length: T }, () => [0, 1].map((l) => Array.from({ length: SIZES[l + 1] }, () => (r() < P ? 0 : 1))));
+const OUT = MASKS.map((m) => forward(m)), DET = forward(null);
+const LO = Math.min(...OUT, DET) - 0.15, HI = Math.max(...OUT, DET) + 0.15;
+// Layout: the network on the left, the outputs on the right.
+const NETW = W * 0.42, colX = (l) => 18 + (l * (NETW - 36)) / 3;
+const nodeY = (l, i) => H / 2 + (i - (SIZES[l] - 1) / 2) * 27;
+const PX0 = NETW + 20, PX1 = W - 10, AXY = H - 34;
+const vx = (v) => PX0 + ((v - LO) / (HI - LO)) * (PX1 - PX0);
+let canvas, n = 0, playing = false, last = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { id: "pass", x: W + 16, w: 56, label: "Pass" },
+  { id: "play", x: W + 78, w: 56, label: "Play" },
+  { id: "reset", x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.id === "reset" ? n > 0 : n < T);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = controlAt(mx, my);
+  if (mx < 0 || mx > width || my < 0 || my > H || !usable(c)) return;
+  if (c.id === "pass") {
+    n++;
+    playing = false;
+  } else if (c.id === "play") {
+    playing = !playing;
+    last = p.millis();
+  } else {
+    n = 0;
+    playing = false;
+  }
+};
+
+p.draw = () => {
+  if (playing && p.millis() - last > 260) {
+    n = Math.min(T, n + 1);
+    last = p.millis();
+    if (n === T) playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const mask = n > 0 ? MASKS[n - 1] : null;
+  const on = (l, i) => !mask || l === 0 || l === 3 || mask[l - 1][i] === 1;
+
+  // The network: edges first, then units; dropped units are hollow and crossed.
+  for (let l = 0; l < 3; l++)
+    for (let i = 0; i < SIZES[l]; i++)
+      for (let j = 0; j < SIZES[l + 1]; j++) {
+        const w = Wts[l][j][i], live = on(l, i) && on(l + 1, j);
+        p.stroke(...(w > 0 ? theme.accent : AMBER), live ? 150 : 22);
+        p.strokeWeight(live ? 0.6 + 1.2 * Math.abs(w) : 0.6);
+        p.line(colX(l), nodeY(l, i), colX(l + 1), nodeY(l + 1, j));
+      }
+  for (let l = 0; l < 4; l++)
+    for (let i = 0; i < SIZES[l]; i++) {
+      const x = colX(l), y = nodeY(l, i), live = on(l, i);
+      p.stroke(...theme.ink, live ? 255 : 90);
+      p.strokeWeight(1.2);
+      p.fill(...(live ? (l === 3 ? theme.accent : theme.paper) : theme.paper));
+      p.circle(x, y, 13);
+      if (!live) {
+        p.stroke(...theme.ink, 140);
+        p.line(x - 5, y - 5, x + 5, y + 5);
+        p.line(x - 5, y + 5, x + 5, y - 5);
+      }
+    }
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  ["input", "hidden", "hidden", "output"].forEach((s, l) => p.text(s, colX(l), H - 16));
+
+  // The outputs of the passes so far, stacked where they fall.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(PX0, AXY, PX1, AXY);
+  const stacks = {};
+  for (let t = 0; t < n; t++) {
+    const b = Math.round((vx(OUT[t]) - PX0) / 9), h = (stacks[b] = (stacks[b] || 0) + 1);
+    p.noStroke();
+    p.fill(...theme.accent, t === n - 1 ? 255 : 150);
+    p.circle(PX0 + b * 9, AXY - 5 - (h - 1) * 9, 8);
+  }
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let v = Math.ceil(LO * 2) / 2; v <= HI; v += 0.5) p.text(v.toFixed(1), vx(v), AXY + 3);
+  p.text("output of each pass", (PX0 + PX1) / 2, AXY + 16);
+  // Dropout off: one fixed output.
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.4);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(vx(DET), 14, vx(DET), AXY);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("dropout off", vx(DET), 12);
+  // The mean and ±1 std of the passes.
+  const seen = OUT.slice(0, n), mu = seen.reduce((a, b) => a + b, 0) / Math.max(1, n);
+  const sd = Math.sqrt(seen.reduce((a, b) => a + (b - mu) ** 2, 0) / Math.max(1, n));
+  if (n >= 2) {
+    p.stroke(...AMBER);
+    p.strokeWeight(2);
+    p.line(vx(mu - sd), 30, vx(mu + sd), 30);
+    p.line(vx(mu), 24, vx(mu), 36);
+    p.noStroke();
+    p.fill(...AMBER);
+    setFont(10.5 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text("mean ± std", vx(mu + sd) + 5, 30);
+  }
+
+  // The explanation column: the buttons, the count, what it means.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const label = c.id === "play" && playing ? "Pause" : c.label;
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(n === 0 ? "No passes yet" : `T = ${n}: mean ${mu.toFixed(2)}, std ${sd.toFixed(2)}`, W + 16, 34);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const text =
+    n === 0
+      ? `With dropout off, the network always answers ${DET.toFixed(2)}. Press Pass to run it with dropout on.`
+      : n < 8
+        ? "Each pass drops half the hidden units (crossed) and doubles the rest, so each is a different network with its own answer."
+        : `The answers spread around ${mu.toFixed(2)}. Their spread, ${sd.toFixed(2)}, estimates the epistemic uncertainty; the mean is the prediction.`;
+  p.text(text, W + 16, 56, SIDE - 18);
+};
+```
+
+Figure: MC dropout on a tiny made-up network: each pass drops half the hidden units and gives its own output; press Pass or Play, and watch the mean and spread settle.
+
+**In practice.** Ensembles of five or so networks are the strongest simple baseline for uncertainty, and they degrade most gracefully under distribution shift; MC dropout is cheaper and weaker.[^cite-ovadia] Their cost, $M$ times the training and inference, is cut by sharing most weights between members. Language models use the same idea without the name: sample several answers and check whether they agree ([test-time compute](/large-language-models/decoding-and-test-time-compute#section-test-time-compute)).
+
+[^cite-ovadia]: Ovadia et al., 2019 [@ovadia2019].
+
+## Calibration of Neural Networks
+
+```notes
+Calibration: confidence 80% should mean right 80% of the time.
+- Modern deep networks are overconfident: big, trained long on NLL.
+- ECE: bin by confidence, average |accuracy − confidence| weighted by bin size.
+- Temperature scaling: divide logits by one number T, fitted on validation data. Argmax unchanged, so accuracy unchanged.
+- On the figure: T = 1 bars below the diagonal (overconfident); T = 2.5 on it; T = 4 above it (underconfident).
+```
+
+A classifier is **calibrated** if its confidence means what it says: of all the predictions made with confidence 0.8, about 80% are right. Modern deep networks, large and trained long on the log-loss, tend to be **overconfident**: right less often than they claim.[^cite-guo] Calibration in general, for any classifier, is covered in [Machine Learning](/machine-learning); here we look at the fix that deep networks use.
+
+> **Definition** (Expected calibration error). Sort $n$ predictions into bins $B_1, \dots, B_M$ by confidence. With $\operatorname{acc}(B_b)$ the fraction right in bin $b$ and $\operatorname{conf}(B_b)$ its mean confidence, $\text{ECE} = \sum_{b=1}^{M} \frac{|B_b|}{n} \, \big| \operatorname{acc}(B_b) - \operatorname{conf}(B_b) \big|$.
+
+> **Definition** (Temperature scaling). Divide the logits $\mathbf{z}$ by one number $T > 0$, fitted by minimizing the log-loss on a held-out validation set: $\hat{p} = \operatorname{softmax}(\mathbf{z} / T)$. $T > 1$ softens overconfident predictions; the largest logit stays the largest, so accuracy is unchanged.
+
+Plotting accuracy against confidence, bin by bin, gives a **reliability diagram**: a calibrated model lies on the diagonal.[^fig-calib]
+
+[^cite-guo]: Guo et al., 2017 [@guo2017], who also found temperature scaling the most effective simple fix.
+[^fig-calib]: Try it: choose a temperature. Bars below the diagonal are overconfident; the amber part of each bar is its gap to the diagonal.
+
+```p5
+// A reliability diagram for 2,000 made-up binary predictions (seeded). Each
+// has a true chance of being right, q; the network's logit is 2.5 times too
+// large, so at T = 1 it is overconfident, and T = 2.5 calibrates it. Bars:
+// the accuracy in each confidence bin, with the gap between accuracy and
+// confidence in amber (light: missing accuracy; solid: accuracy to spare). The
+// pills choose the temperature; the column shows ECE, accuracy and the mean
+// confidence, worked out live.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const r = rng(3), N = 2000;
+const DATA = Array.from({ length: N }, () => {
+  const q = 0.5 + 0.49 * Math.pow(r(), 0.6), z = 2.5 * Math.log(q / (1 - q));
+  return { z, right: r() < q };
+});
+const TEMPS = [1, 1.5, 2.5, 4], BINS = 10;
+const stats = (T) => {
+  const bins = Array.from({ length: BINS }, () => ({ n: 0, ok: 0, conf: 0 }));
+  DATA.forEach(({ z, right }) => {
+    const c = 1 / (1 + Math.exp(-z / T)), b = bins[Math.min(BINS - 1, Math.floor((c - 0.5) * 2 * BINS))];
+    b.n++;
+    b.ok += right;
+    b.conf += c;
+  });
+  const ece = bins.reduce((s, b) => s + (b.n ? (b.n / N) * Math.abs(b.ok / b.n - b.conf / b.n) : 0), 0);
+  const conf = bins.reduce((s, b) => s + b.conf, 0) / N, acc = bins.reduce((s, b) => s + b.ok, 0) / N;
+  return { bins, ece, conf, acc };
+};
+const STATS = TEMPS.map(stats);
+// The diagram: confidence 0.5 … 1 across, accuracy 0.5 … 1 up.
+const SZ = Math.min(H - 34, W * 0.6), X0 = (W - SZ) / 2 + 20 * k, Y1 = H - 26, Y0 = Y1 - SZ;
+const gx = (c) => X0 + ((c - 0.5) / 0.5) * SZ, gy = (a) => Y1 - ((Math.max(0.5, a) - 0.5) / 0.5) * SZ;
+let canvas, ti = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = Math.min(52, (SIDE - 18 - 18) / 4);
+const pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : TEMPS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  if (hit >= 0) ti = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const { bins, ece, conf, acc } = STATS[ti], bw = SZ / BINS;
+
+  // The frame and the diagonal of perfect calibration.
+  p.noFill();
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.rect(X0, Y0, SZ, SZ);
+  p.stroke(...theme.ink, 160);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(X0, Y1, X0 + SZ, Y0);
+  p.drawingContext.setLineDash([]);
+  // The bars: accuracy per bin, and the gap to the bin's mean confidence.
+  bins.forEach((b, i) => {
+    if (!b.n) return;
+    const x = X0 + i * bw, a = b.ok / b.n, c = b.conf / b.n;
+    p.noStroke();
+    p.fill(...theme.accent, 200);
+    p.rect(x + 1, gy(Math.min(a, c)), bw - 2, Y1 - gy(Math.min(a, c)));
+    p.fill(...AMBER, a < c ? 110 : 200);
+    p.rect(x + 1, Math.min(gy(a), gy(c)), bw - 2, Math.abs(gy(a) - gy(c)));
+  });
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  [0.5, 0.75, 1].forEach((c) => p.text(c.toFixed(2), gx(c), Y1 + 3));
+  p.text("confidence", X0 + SZ / 2, Y1 + 13);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0.5, 0.75, 1].forEach((a) => p.text(a.toFixed(2), X0 - 4, gy(a)));
+  p.push();
+  p.translate(X0 - 34 * k, Y0 + SZ / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("accuracy", 0, 0);
+  p.pop();
+
+  // The explanation column: the temperatures, then the numbers.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  TEMPS.forEach((T, i) => {
+    const on = i === ti;
+    p.fill(...theme.accent, on ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(`T = ${T}`, pillX(i) + PILL / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`ECE ${(100 * ece).toFixed(1)}%`, W + 16, 34);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const verdict = TEMPS[ti] < 2.5 ? "Overconfident: the bars sit below the diagonal." : TEMPS[ti] > 2.5 ? "Underconfident: the bars rise above the diagonal." : "Calibrated: the bars follow the diagonal.";
+  p.text(`Accuracy ${(100 * acc).toFixed(0)}%, mean confidence ${(100 * conf).toFixed(0)}%. ${verdict} The accuracy is the same at every T.`, W + 16, 54, SIDE - 18);
+};
+```
+
+Figure: A reliability diagram for made-up predictions whose logits are 2.5 times too large; choose a temperature, and watch the bars meet the diagonal at $T = 2.5$ while the accuracy stays put.
+
+Fitting $T$ takes a few lines, on logits saved from the validation set:
+
+```python
+T = torch.ones(1, requires_grad=True)
+opt = torch.optim.LBFGS([T], lr=0.1, max_iter=50)
+def closure():
+    opt.zero_grad()
+    loss = F.cross_entropy(val_logits / T, val_labels)
+    loss.backward()
+    return loss
+opt.step(closure)                       # then predict with softmax(logits / T)
+```
+
+> **Example** (Made-up numbers). A bin holds 200 predictions with mean confidence 0.92, of which 156 are right: accuracy 0.78, a gap of 0.14. If it holds a quarter of all predictions, it adds $0.25 \times 0.14 = 0.035$ to the ECE.
+
+**In practice.** Temperature scaling is the standard last step after training a classifier; it costs one parameter and cannot hurt accuracy. Calibration matters wherever a probability is acted on: a doctor's triage threshold, a self-driving car's caution, a system that defers to a person when unsure. It also degrades under shift, so it is re-checked on fresh data. Language models are asked the same question about their stated confidence, and sampling temperature is the same knob ([decoding](/large-language-models/decoding-and-test-time-compute#section-sampling-and-constrained-generation)).
