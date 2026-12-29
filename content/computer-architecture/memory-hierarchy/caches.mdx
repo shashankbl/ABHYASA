@@ -1,0 +1,839 @@
+---
+title: Caches
+description: Small, fast memories that keep the data a program is about to use close to the core
+date: 2026-12-29
+tags: [Architecture, Memory]
+order: 1
+---
+
+```notes
+Section 3.1: caches, the top of the memory hierarchy.
+- Four steps: why a hierarchy works (locality), how a cache is organized, how it misses and writes, and how to write code it likes.
+```
+
+## Locality and the Memory Hierarchy
+
+```notes
+Start from the memory wall: a load from DRAM costs hundreds of cycles.
+- Locality is what saves us: **temporal** (used again soon) and **spatial** (neighbours used soon).
+- Read the table top to bottom: every level is about 10× bigger and 3–10× slower.
+- On the figure, point at each level; the "if a register read took a second" column makes the gaps human: DRAM is five minutes, the SSD three and a half days.
+- Kitchen analogy throughout the chapter.
+```
+
+Programs don't touch memory at random. They show **locality**: **temporal locality**, an item used now is likely to be used again soon (a loop counter, the top of the stack), and **spatial locality**, an item's neighbours are likely to be used soon (the next element of an array, the next instruction).[^cite-smith] A **memory hierarchy** exploits both. It keeps recently used data, and whole blocks around it, in small memories close to the core, and goes further out only when it must. Each level is larger, slower and cheaper per byte than the one above it.
+
+[^cite-smith]: Smith, 1982 [@smith1982]. Further reading: Hennessy and Patterson, 2017, ch. 2 [@hennessy2017].
+
+Table: A typical desktop or server core of the 2020s (rounded and typical; every chip differs). Bandwidth is what one core can draw from each level.
+
+| Level | Size | Latency | Bandwidth per core |
+| --- | --- | --- | --- |
+| Registers | about 1 KiB | 1 cycle (about 0.3 ns) | several operands per cycle |
+| L1 data cache | 32–64 KiB | about 4 cycles (1 ns) | 2–3 loads of up to 64 B per cycle |
+| L2 cache | 0.5–2 MiB | about 14 cycles (4 ns) | about one 64 B line per cycle |
+| L3 cache (shared) | 8–64 MiB | 40–50 cycles (13 ns) | tens of GB/s |
+| DRAM | 16–512 GiB | about 300 cycles (90 ns) | 10–20 GB/s (the chip's channels are shared) |
+| SSD | 1–8 TB | about 100 µs | a few GB/s |
+
+The hierarchy works when most accesses hit the top levels. A loop over an array reads each 64-byte block from DRAM once and then finds the next seven 8-byte numbers in it already in the L1, at a few cycles each.[^fig1-try]
+
+[^fig1-try]: **Try it:** point at a level. The middle column turns cycles into human time: if a register read took one second.
+
+```p5
+// The memory hierarchy of a typical core, with rounded, typical numbers (every
+// chip differs). Left: a pyramid, small and fast at the top, large and slow
+// at the bottom. Right: each level's latency in cycles, on a log scale.
+// Point at a level to see its size, its latency, how long it would feel if a
+// register read took one second, and where it sits in the kitchen.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const TOP = 6, ROW = 30, H = TOP + 6 * ROW + 24;
+const LEVELS = [
+  { name: "Registers", size: "about 1 KiB per core", cyc: 1, ns: "0.3 ns", feel: "1 second", kitchen: "The knife in your hand: nothing to reach for." },
+  { name: "L1 cache", size: "32–64 KiB per core", cyc: 4, ns: "about 1 ns", feel: "4 seconds", kitchen: "The countertop: an arm's length away." },
+  { name: "L2 cache", size: "0.5–2 MiB per core", cyc: 14, ns: "about 4 ns", feel: "14 seconds", kitchen: "The shelf above the counter: a step to the side." },
+  { name: "L3 cache", size: "8–64 MiB, shared by the cores", cyc: 45, ns: "about 13 ns", feel: "45 seconds", kitchen: "The pantry: a walk to the back of the kitchen." },
+  { name: "DRAM", size: "16–512 GiB", cyc: 300, ns: "about 90 ns", feel: "5 minutes", kitchen: "The corner shop: shoes on and out of the door." },
+  { name: "SSD", size: "1–8 TB", cyc: 300000, ns: "about 100 µs", feel: "3½ days", kitchen: "A warehouse in another town: order, and wait for the delivery." },
+];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const PW = W * 0.36, BX = PW + 18, BR = W - 92; // the pyramid, then the latency bars
+let canvas, sel = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const rowAt = (mx, my) => (mx < 0 || mx > W || my < TOP || my >= TOP + 6 * ROW ? -1 : Math.floor((my - TOP) / ROW));
+const half = (i) => (PW * (0.16 + (0.84 * i) / 6)) / 2; // half the pyramid's width at the top of row i
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), over = rowAt(mx, my);
+  if (over >= 0) sel = over;
+  p.cursor(over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  LEVELS.forEach((l, i) => {
+    const y = TOP + i * ROW, on = i === sel, cx = PW / 2;
+    // The pyramid's layer: a trapezoid, wider further down.
+    p.stroke(...theme.accent, on ? 255 : 120);
+    p.strokeWeight(1);
+    p.fill(...theme.accent, on ? 255 : 18 + i * 8);
+    p.quad(cx - half(i), y + 2, cx + half(i), y + 2, cx + half(i + 1), y + ROW - 2, cx - half(i + 1), y + ROW - 2);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.ink));
+    setFont(12 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(l.name, cx, y + ROW / 2);
+    // Its latency: a bar on a log scale.
+    const len = Math.max(4, (Math.log10(l.cyc) / Math.log10(300000)) * (BR - BX));
+    p.fill(...theme.accent, on ? 255 : 110);
+    p.rect(BX, y + ROW / 2 - 6, len, 12, 2);
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(11 * k, on);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${l.cyc.toLocaleString("en")} cycle${l.cyc > 1 ? "s" : ""}`, BX + len + 6, y + ROW / 2);
+  });
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("latency in cycles, log scale →", BX, TOP + 6 * ROW + 6);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("faster, smaller ↑   slower, larger ↓", PW / 2, TOP + 6 * ROW + 6);
+
+  // The explanation column: the level pointed at.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  const l = LEVELS[sel], x = W + 16, tw = SIDE - 18, fs = 12.5 * Math.max(k, 0.85);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(13 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(l.name, x, 2);
+  setFont(fs, false);
+  p.fill(...theme.ink);
+  p.text(`Size: ${l.size}`, x, 24, tw);
+  p.text(`Latency: ${l.cyc.toLocaleString("en")} cycle${l.cyc > 1 ? "s" : ""}, ${l.ns}`, x, 42, tw);
+  p.text(`If a register read took 1 s: ${l.feel}`, x, 60, tw);
+  p.text(l.kitchen, x, 92, tw);
+  p.fill(...theme.soft);
+  p.text("Point at a level.", x, H - 20);
+};
+```
+
+Figure: The memory hierarchy of a typical core, with rounded numbers; point at a level to see its size, its latency in cycles and in human time, and its place in the kitchen.
+
+**In machine learning.** An accelerator has the same pyramid with different proportions: registers, a few hundred KiB of on-chip SRAM per multiprocessor, an L2 of tens of MiB, then tens of GB of high-bandwidth memory. Fast kernels such as FlashAttention are designed around it, keeping tiles in SRAM and reading each byte from HBM once ([Hardware-Aware Kernels](/large-language-models/distributed-training#section-hardware-aware-kernels)).
+
+## Cache Organization
+
+```notes
+A cache stores **blocks** (lines) of 64 bytes, never single bytes: that's spatial locality built in.
+- The address splits into **tag, index, offset**. Offset: which byte in the block; index: which set; tag: which block of all those that share the set.
+- Three shapes: direct-mapped (one place), set-associative (n places), fully associative (anywhere).
+- Do the worked example: 32 KiB, 64 B lines, 8-way gives 6 offset bits, 6 index bits.
+- On the figure, step through with Direct, then switch to 2-way: 0x00 and 0x80 fight over set 0 in the direct-mapped cache, and live together in the 2-way one.
+```
+
+A cache holds copies of memory in **blocks** (or **lines**), typically 64 bytes: a miss brings in the whole block, so its neighbours come along. Its lines are grouped into **sets**, and a block may live only in one set. The address says where to look, read in three fields:
+
+- the **offset**, the low $\log_2(\text{block size})$ bits, picks the byte within the block;
+- the **index**, the next $\log_2(\text{sets})$ bits, picks the set;
+- the **tag**, the rest, is stored with the line and compared on a lookup, to tell which of the many blocks that share the set it is. A **valid bit** says whether the line holds anything.
+
+A **direct-mapped** cache has one line per set: each block has exactly one place. An **$n$-way set-associative** cache has $n$ lines per set, checked in parallel. A **fully associative** cache is one set: a block can go anywhere, but every tag must be compared. For example, an L1 of 32 KiB with 64 B lines has 512 lines; 8-way, that is 64 sets, so 6 offset bits, 6 index bits, and the rest of the address is the tag.[^cite-ph-cache]
+
+[^cite-ph-cache]: Patterson and Hennessy, 2020, ch. 5 [@patterson2020].
+
+The figure runs ten accesses through a toy cache of 8 lines of 16 bytes, with 8-bit addresses.[^fig2-try]
+
+[^fig2-try]: **Try it:** step through in the direct-mapped cache, then switch to 2-way. Blocks 0 and 8 (0x00 and 0x80) both map to set 0 of the direct-mapped cache and keep evicting each other.
+
+```p5
+// A toy cache: 8 lines of 16 bytes, 8-bit addresses, LRU replacement. Ten
+// accesses stream through it; each address splits into tag, index and offset
+// according to the cache's shape: direct-mapped (8 sets of 1 line), 2-way
+// (4 sets of 2) or fully associative (1 set of 8). Back, Next, Play, or click
+// an access in the trace; switch the shape at any point. Misses are labelled
+// compulsory, conflict or capacity (against a fully associative cache of the same size).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236, GY = 98;
+const TRACE = [0x00, 0x04, 0x80, 0x08, 0x84, 0x14, 0x00, 0x90, 0x18, 0x80];
+const ORGS = [
+  { name: "Direct", sets: 8, ways: 1, idx: 3, long: "direct-mapped" },
+  { name: "2-way", sets: 4, ways: 2, idx: 2, long: "2-way set-associative" },
+  { name: "Full", sets: 1, ways: 8, idx: 0, long: "fully associative" },
+];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, org = 0, playing = false, since = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const hex = (n) => `0x${n.toString(16).toUpperCase().padStart(2, "0")}`;
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const orgAt = (mx, my) => (my < 29 || my > 51 ? -1 : ORGS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go <= TRACE.length));
+const CW = Math.min(54, (W - 8) / TRACE.length - 5);
+const chipAt = (mx, my) => (my < 2 || my > 26 || mx > W ? -1 : TRACE.findIndex((_, i) => mx >= 4 + i * (CW + 5) && mx <= 4 + i * (CW + 5) + CW));
+
+// Run the first n accesses through a cache of shape o (LRU), beside a fully
+// associative cache of the same size that tells conflict from capacity misses.
+const run = (o, n) => {
+  const sets = Array.from({ length: o.sets }, () => []), full = [], seen = new Set(), out = [];
+  const lru = (lines) => lines.reduce((a, l, i) => (l.used < lines[a].used ? i : a), 0);
+  for (let t = 0; t < n; t++) {
+    const block = TRACE[t] >> 4, s = block % o.sets, tag = block >> o.idx, set = sets[s];
+    let way = set.findIndex((l) => l.block === block), evicted;
+    const hit = way >= 0;
+    const kind = hit ? "hit" : !seen.has(block) ? "compulsory" : full.some((l) => l.block === block) ? "conflict" : "capacity";
+    if (hit) set[way].used = t;
+    else if (set.length < o.ways) {
+      way = set.length;
+      set.push({ block, used: t });
+    } else {
+      way = lru(set);
+      evicted = set[way].block;
+      set[way] = { block, used: t };
+    }
+    const f = full.findIndex((l) => l.block === block);
+    if (f >= 0) full[f].used = t;
+    else if (full.length < 8) full.push({ block, used: t });
+    else full[lru(full)] = { block, used: t };
+    seen.add(block);
+    out.push({ addr: TRACE[t], block, s, tag, way, hit, kind, evicted });
+  }
+  return { sets, out };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), o = orgAt(mx, my), chip = chipAt(mx, my);
+  if (o >= 0) org = o;
+  else if (chip >= 0) {
+    step = chip + 1;
+    playing = false;
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      step += c.go;
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === TRACE.length) step = 0;
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), overOrg = orgAt(mx, my), overChip = chipAt(mx, my);
+  p.cursor(usable(hit) || overOrg >= 0 || overChip >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 900) {
+    if (step < TRACE.length) step++;
+    if (step === TRACE.length) playing = false;
+    since = p.millis();
+  }
+  const o = ORGS[org], { sets, out } = run(o, step), cur = step > 0 ? out[step - 1] : undefined;
+  p.background(...theme.paper);
+
+  // The trace: one chip per access, marked hit or miss once it has run.
+  TRACE.forEach((a, i) => {
+    const x = 4 + i * (CW + 5), done = i < step, now = i === step - 1;
+    p.stroke(...(now ? theme.accent : theme.soft), done ? 255 : 120);
+    p.strokeWeight(now ? 2 : 1);
+    p.fill(...(now ? theme.accent : theme.paper));
+    if (i === overChip && !now) p.fill(...theme.accent, 30);
+    p.rect(x, 3, CW, 22, 4);
+    p.noStroke();
+    p.fill(...(now ? theme.paper : done ? theme.ink : theme.soft));
+    setFont(11.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(hex(a), x + CW / 2, 14);
+    if (done) {
+      setFont(10 * k, now);
+      p.fill(...(out[i].hit ? green() : amber()));
+      p.text(out[i].hit ? "hit" : "miss", x + CW / 2, 34);
+    }
+  });
+
+  // The address of the current access (or the first), bit by bit.
+  const a = cur ? cur.addr : TRACE[0], tagBits = 4 - o.idx, BOX = 17 * Math.max(k, 0.8), AX = 66;
+  setFont(11 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(cur ? `access ${step}` : "address", 4, 62);
+  for (let b = 0; b < 8; b++) {
+    const bit = (a >> (7 - b)) & 1, field = b < tagBits ? 0 : b < 4 ? 1 : 2;
+    const c = field === 0 ? amber() : field === 1 ? green() : theme.soft;
+    p.stroke(...c);
+    p.strokeWeight(1.2);
+    p.fill(...c, 40);
+    p.rect(AX + b * (BOX + 2), 53, BOX, 18, 2);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(bit, AX + b * (BOX + 2) + BOX / 2, 62);
+  }
+  const fieldMid = (from, to) => AX + ((from + to) / 2) * (BOX + 2) - 1;
+  setFont(10.5 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  if (tagBits > 0) {
+    p.fill(...amber());
+    p.text(`tag ${a >> (4 + o.idx)}`, fieldMid(0, tagBits), 74);
+  }
+  if (o.idx > 0) {
+    p.fill(...green());
+    p.text(`set ${(a >> 4) % o.sets}`, fieldMid(tagBits, 4), 74);
+  }
+  p.fill(...theme.soft);
+  p.text(`offset ${a & 15}`, fieldMid(4, 8), 74);
+  setFont(11.5 * k, false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(
+    `${hex(a)} = block ${a >> 4} (address ÷ 16)` + (o.sets > 1 ? `, set ${(a >> 4) % o.sets} (block mod ${o.sets})` : ", any line"),
+    AX + 8 * (BOX + 2) + 14,
+    62,
+  );
+
+  // The cache: one row per set, one column per way.
+  const LX = 44, rowH = Math.min(34, (H - 2 - GY) / o.sets), colW = (W - 4 - LX) / o.ways;
+  for (let s = 0; s < o.sets; s++) {
+    const y = GY + s * rowH, active = cur && cur.s === s;
+    if (active) {
+      p.noStroke();
+      p.fill(...theme.accent, 22);
+      p.rect(0, y, W - 2, rowH, 3);
+    }
+    p.noStroke();
+    p.fill(...(active ? theme.accent : theme.soft));
+    setFont(10.5 * k, active);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(o.sets > 1 ? `set ${s}` : "one set", 4, y + rowH / 2);
+    for (let w = 0; w < o.ways; w++) {
+      const line = sets[s][w], x = LX + w * colW, now = active && cur.way === w;
+      p.stroke(...(now ? (cur.hit ? green() : amber()) : theme.soft));
+      p.strokeWeight(now ? 1.8 : 1);
+      if (!line) p.drawingContext.setLineDash([3, 3]);
+      p.fill(...(now ? [...(cur.hit ? green() : amber()), 60] : theme.paper));
+      p.rect(x + 2, y + 2, colW - 4, rowH - 4, 3);
+      p.drawingContext.setLineDash([]);
+      p.noStroke();
+      setFont(10.5 * k, now);
+      p.fill(...(line ? theme.ink : theme.soft));
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(line ? `${hex(line.block << 4)} · tag ${line.block >> o.idx}` : "empty", x + colW / 2, y + rowH / 2);
+    }
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(on ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  ORGS.forEach((g, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === org ? 255 : i === overOrg ? 70 : 28);
+    p.rect(pillX(i), 29, PILL, 22, 4);
+    p.fill(...(i === org ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(g.name, pillX(i) + PILL / 2, 40);
+  });
+  const x = W + 16, tw = SIDE - 18, fs = 12.5 * Math.max(k, 0.85);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(fs, false);
+  p.fill(...theme.ink);
+  let say;
+  if (!cur) say = `A ${o.long} cache: ${o.sets} set${o.sets > 1 ? "s" : ""} of ${o.ways} line${o.ways > 1 ? "s" : ""}. An address splits into a 4-bit offset (16 bytes), ${o.idx ? `a ${o.idx}-bit index` : "no index"} and a ${tagBits}-bit tag. Press Next.`;
+  else if (cur.hit) say = `${hex(cur.addr)}: hit. Block ${cur.block} is already in ${o.sets > 1 ? `set ${cur.s}` : "the cache"}.`;
+  else {
+    const why = { compulsory: "compulsory, the first touch of this block", conflict: "conflict: it was evicted from its set, though a fully associative cache would still hold it", capacity: "capacity: the cache is too small for what is in use" }[cur.kind];
+    say = `${hex(cur.addr)}: miss (${why}).` + (cur.evicted !== undefined ? ` It evicts block ${cur.evicted}, the least recently used.` : "");
+  }
+  p.text(say, x, 60, tw);
+  if (cur) {
+    const hits = out.filter((r) => r.hit).length;
+    setFont(fs, true);
+    p.fill(...theme.accent);
+    p.text(`Hits: ${hits} of ${step}`, x, H - 20);
+  }
+};
+```
+
+Figure: Ten accesses through a toy cache of 8 lines of 16 bytes (made-up trace); step through, click an access, and switch between direct-mapped, 2-way and fully associative.
+
+**In machine learning.** GPU kernels see the same geometry: memory moves in fixed-size transactions and cache lines, so threads that read neighbouring addresses together (coalesced access) are served by one transaction, and scattered reads by many.
+
+## Misses, Replacement and Write Policies
+
+```notes
+Classify misses with the **3 Cs**: compulsory, capacity, conflict. Each has its own cure: bigger blocks or prefetching, a bigger cache, more ways.
+- Replacement: LRU or an approximation; random isn't far behind.
+- Writes: write-through (simple, lots of traffic) vs write-back (dirty bit, write on eviction). Today's caches are write-back.
+- AMAT is the one formula of the section. Do the worked example aloud: 6.6 cycles with an L2, 14 without.
+- On the figure, drag the L1 miss rate up and watch the DRAM part grow.
+```
+
+Misses come in three kinds, the **3 Cs**:[^cite-3c] **compulsory** misses, the first touch of a block (fewer with larger blocks or prefetching); **capacity** misses, when what is in use doesn't fit (fewer with a larger cache); and **conflict** misses, when too many blocks map to one set (fewer with more ways). On a miss in a full set, a **replacement policy** picks the victim: **LRU** (least recently used) or a cheap approximation of it in hardware; random replacement is not far behind for large caches. Multicore chips add a fourth C, **coherence** misses, when another core writes a shared line; [Parallel Programming](/parallel-programming) covers its cost.
+
+[^cite-3c]: Hill and Smith, 1989 [@hill1989].
+
+Writes need a policy too. A **write-through** cache writes every store to the next level as well (simple, but heavy traffic, eased by a write buffer). A **write-back** cache writes only the line, marks it **dirty**, and writes it out when it is evicted; nearly all caches today are write-back. On a write miss, **write-allocate** fetches the line first; **no-write-allocate** sends the write past the cache.
+
+How fast is memory, then? The **average memory access time** is the hit time plus the time misses add:
+
+$$
+\text{AMAT} = t_{\text{hit}} + m \times t_{\text{miss}}, \qquad \text{with an L2:}\quad \text{AMAT} = t_{1} + m_1\,(t_{2} + m_2\, t_{\text{DRAM}})
+$$
+
+With made-up but typical numbers, an L1 hit of 4 cycles, an L1 miss rate of 5%, an L2 hit of 12 cycles that misses 20% of what reaches it, and 200 cycles to DRAM: $\text{AMAT} = 4 + 0.05\,(12 + 0.2 \times 200) = 6.6$ cycles. Without the L2 it would be $4 + 0.05 \times 200 = 14$ cycles.[^fig3-try]
+
+[^fig3-try]: **Try it:** drag the sliders. The two bars split the AMAT into time in the L1, in the L2 and in DRAM.
+
+```p5
+// The average memory access time of a two-level cache:
+// AMAT = t1 + m1 × (t2 + m2 × tDRAM), with t1 = 4 and t2 = 12 cycles (made up,
+// typical). Drag the sliders: the L1 miss rate m1, the L2's local miss rate m2
+// and the DRAM latency. Top: what happens to 1,000 loads. Bottom: the AMAT
+// split into time in the L1, the L2 and DRAM, with an L2 and without one.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200, T1 = 4, T2 = 12;
+const SL = [
+  { name: "L1 miss rate", min: 0, max: 0.2, v: 0.05, snap: 0.01, show: (v) => `${Math.round(v * 100)}%` },
+  { name: "L2 local miss rate", min: 0, max: 1, v: 0.2, snap: 0.01, show: (v) => `${Math.round(v * 100)}%` },
+  { name: "DRAM latency", min: 50, max: 400, v: 200, snap: 10, show: (v) => `${Math.round(v)} cycles` },
+];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, dragging = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The sliders, stacked at the top of the explanation column.
+const TX0 = W + 22, TX1 = W + SIDE - 12, trackY = (i) => 22 + i * 36;
+const knobX = (s) => TX0 + ((s.v - s.min) / (s.max - s.min)) * (TX1 - TX0);
+const sliderAt = (mx, my) => SL.findIndex((_, i) => Math.abs(my - trackY(i)) < 10 && mx > TX0 - 10 && mx < TX1 + 10);
+const setSlider = (i, mx) => {
+  const s = SL[i], t = Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0)));
+  s.v = Math.round((s.min + t * (s.max - s.min)) / s.snap) * s.snap;
+};
+const pct = (v) => `${Math.round(v * 100)}%`;
+const num = (v) => (Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  dragging = sliderAt(mx, my);
+  if (dragging >= 0) setSlider(dragging, mx);
+};
+p.mouseDragged = () => {
+  if (dragging >= 0) setSlider(dragging, mouse()[0]);
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+const box = (x, w, title, line1, line2, c) => {
+  p.stroke(...c);
+  p.strokeWeight(1.2);
+  p.fill(...c, 30);
+  p.rect(x, 8, w, 54, 4);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.TOP);
+  setFont(12 * k, true);
+  p.fill(...c);
+  p.text(title, x + w / 2, 13);
+  setFont(11 * k, false);
+  p.fill(...theme.ink);
+  p.text(line1, x + w / 2, 30);
+  p.text(line2, x + w / 2, 45);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), over = sliderAt(mx, my);
+  p.cursor(dragging >= 0 ? "grabbing" : over >= 0 ? "grab" : p.ARROW);
+  const [m1, m2, tm] = SL.map((s) => s.v);
+  const inL2 = m1 * T2, inDram = m1 * m2 * tm, amat = T1 + inL2 + inDram, noL2 = T1 + m1 * tm;
+  p.background(...theme.paper);
+
+  // What happens to 1,000 loads.
+  const toL2 = Math.round(1000 * m1), toDram = Math.round(1000 * m1 * m2);
+  const BW = (W - 80) / 3, gap = 40;
+  box(0, BW, "L1", `serves ${(1000 - toL2).toLocaleString("en")}`, `${T1} cycles each`, theme.accent);
+  box(BW + gap, BW, "L2", `serves ${toL2 - toDram}`, `+${T2} cycles each`, green());
+  box(2 * (BW + gap), BW, "DRAM", `serves ${toDram}`, `+${T2} + ${Math.round(tm)} cycles each`, amber());
+  p.stroke(...theme.ink, 160);
+  p.strokeWeight(1.2);
+  [BW, 2 * BW + gap].forEach((x) => {
+    p.line(x + 4, 35, x + gap - 4, 35);
+    p.line(x + gap - 4, 35, x + gap - 9, 31);
+    p.line(x + gap - 4, 35, x + gap - 9, 39);
+  });
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text(`${toL2} miss`, BW + gap / 2, 30);
+  p.text(`${toDram} miss`, 2 * BW + 1.5 * gap, 30);
+  setFont(11 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Of 1,000 loads:", 0, 66);
+
+  // The AMAT as two stacked bars.
+  const BX = 70 * k, BR = W - 70, scale = (BR - BX) / Math.max(amat, noL2, 8);
+  const bar = (y, label, parts, total) => {
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(label, 0, y + 10);
+    let x = BX;
+    parts.forEach(([v, c]) => {
+      p.fill(...c, 200);
+      p.rect(x, y, v * scale, 20);
+      x += v * scale;
+    });
+    p.fill(...theme.ink);
+    p.text(`${num(total)} cycles`, x + 6, y + 10);
+  };
+  bar(96, "With L2", [[T1, theme.accent], [inL2, green()], [inDram, amber()]], amat);
+  bar(128, "No L2", [[T1, theme.accent], [m1 * tm, amber()]], noL2);
+  [["time in L1", theme.accent], ["in L2", green()], ["in DRAM", amber()]].forEach(([name, c], i) => {
+    const x = BX + i * 100 * k;
+    p.fill(...c, 200);
+    p.rect(x, 166, 11, 11, 2);
+    p.fill(...theme.soft);
+    setFont(10.5 * k, false);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, x + 16, 171.5);
+  });
+
+  // The explanation column: the sliders, then the sum.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  SL.forEach((s, i) => {
+    const y = trackY(i);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * Math.max(k, 0.85), false);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(s.name, W + 16, y - 7);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.fill(...theme.accent);
+    p.textAlign(p.RIGHT, p.BOTTOM);
+    p.text(s.show(s.v), TX1, y - 7);
+    p.stroke(...theme.soft);
+    p.strokeWeight(2);
+    p.line(TX0, y, TX1, y);
+    p.stroke(...theme.accent);
+    p.line(TX0, y, knobX(s), y);
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.circle(knobX(s), y, i === dragging || i === over ? 14 : 12);
+  });
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(
+    `AMAT = ${T1} + ${pct(m1)} × (${T2} + ${pct(m2)} × ${Math.round(tm)}) = ${num(amat)} cycles. Without the L2: ${T1} + ${pct(m1)} × ${Math.round(tm)} = ${num(noL2)}.`,
+    W + 16,
+    122,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: Average memory access time of a two-level cache (made-up, typical latencies); drag the sliders to see where the time goes, with an L2 and without one.
+
+**In machine learning.** The same sum sets the speed of a GPU kernel. A kernel that keeps its working tile in shared memory and registers pays HBM's latency and bandwidth once per tile rather than once per use: in effect it lowers $m$ by design.
+
+## Writing Cache-Friendly Code
+
+```notes
+C stores a 2-D array **row-major**: a row is contiguous.
+- Loop order decides the stride: inner loop over j walks one line at a time; inner loop over i jumps a whole row each step.
+- Blocking or tiling: work on a tile that fits, so every line brought in is used fully before it's evicted.
+- On the figure, play Rows (16 misses), then Columns (64: every access), then Tiles (16 again, though it goes down columns inside each tile).
+```
+
+C stores a two-dimensional array **row-major**: `a[i][j]` and `a[i][j+1]` are neighbours in memory, while `a[i+1][j]` is a whole row further on. So the order of two nested loops decides the **stride** of the accesses, and with it the misses:
+
+```c
+double sum = 0;                      // a is N × N doubles, N = 4096
+for (int i = 0; i < N; i++)          // fast: stride 8 bytes,
+  for (int j = 0; j < N; j++)        // one miss per 64-byte line
+    sum += a[i][j];
+
+for (int j = 0; j < N; j++)          // slow: stride 32 KiB, a new line
+  for (int i = 0; i < N; i++)        // for every access, evicted before
+    sum += a[i][j];                  // its other 7 numbers are used
+```
+
+On a real machine the second loop is several times slower, though it does the same arithmetic. When an algorithm must walk both ways, as matrix multiplication and transposition do, **blocking** (or **tiling**) restructures it to work on small sub-blocks that fit in the cache, using each line fully before it is evicted.[^cite-lam][^fig4-try]
+
+[^cite-lam]: Lam et al., 1991 [@lam1991]. Further reading: Drepper, 2007 [@drepper2007].
+
+[^fig4-try]: **Try it:** play each order. A toy cache of 4 lines, each holding 4 numbers; amber cells missed, green ones hit.
+
+```p5
+// Walking an 8 × 8 array of doubles, stored row-major, through a toy cache of
+// 4 lines (LRU), each line holding 4 numbers (so 2 lines per row). Three
+// orders: row by row, column by column, and column order inside 4 × 4 tiles.
+// Back, Next and Play step one access at a time; a cell turns amber when its
+// access missed, green when it hit; outlined lines are in the cache now.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214, N = 8, LINE = 4, CAP = 4;
+const ORDERS = [
+  { name: "Rows", text: "Row by row, the order C stores it: a miss brings in a line of 4, and the next 3 accesses hit." },
+  { name: "Columns", text: "Column by column: every access is in a new line, and the 8 lines of a column don't fit in 4, so every access misses." },
+  { name: "Tiles", text: "Column order inside 4 × 4 tiles: a tile touches only 4 lines, which fit, so 3 of every 4 accesses hit again." },
+];
+const SEQ = ORDERS.map((_, o) => {
+  const seq = [];
+  if (o === 0) for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) seq.push([i, j]);
+  else if (o === 1) for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) seq.push([i, j]);
+  else
+    for (let ti = 0; ti < N; ti += 4)
+      for (let tj = 0; tj < N; tj += 4)
+        for (let j = tj; j < tj + 4; j++) for (let i = ti; i < ti + 4; i++) seq.push([i, j]);
+  return seq;
+});
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const C = 22, MX = 18, MY = 22; // the cells and the matrix's corner
+let canvas, order = 0, step = 0, playing = false, since = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const orderAt = (mx, my) => (my < 29 || my > 51 ? -1 : ORDERS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go <= N * N));
+const lineOf = ([i, j]) => i * (N / LINE) + Math.floor(j / LINE);
+
+// The first n accesses: which hit, and what the cache holds after them.
+const run = (n) => {
+  const cache = [], marks = {};
+  let misses = 0;
+  SEQ[order].slice(0, n).forEach((cell, t) => {
+    const line = lineOf(cell), at = cache.findIndex((l) => l.line === line);
+    if (at >= 0) cache[at].used = t;
+    else {
+      misses++;
+      if (cache.length === CAP) cache.splice(cache.reduce((a, l, i) => (l.used < cache[a].used ? i : a), 0), 1);
+      cache.push({ line, used: t });
+    }
+    marks[cell.join()] = at >= 0 ? "hit" : "miss";
+  });
+  return { cache, marks, misses };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), o = orderAt(mx, my);
+  if (o >= 0) {
+    order = o;
+    step = 0;
+    playing = true;
+    since = p.millis();
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      step += c.go;
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === N * N) step = 0;
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), overOrder = orderAt(mx, my);
+  p.cursor(usable(hit) || overOrder >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 110) {
+    if (step < N * N) step++;
+    if (step === N * N) playing = false;
+    since = p.millis();
+  }
+  const { cache, marks, misses } = run(step), cur = step > 0 ? SEQ[order][step - 1] : undefined;
+  p.background(...theme.paper);
+
+  setFont(11 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.noStroke();
+  p.text("a[i][j]: 8 × 8 doubles, row-major", MX, 2);
+  for (let i = 0; i < N; i++) {
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(i, MX - 5, MY + i * C + C / 2);
+    for (let j = 0; j < N; j++) {
+      const m = marks[`${i},${j}`], now = cur && cur[0] === i && cur[1] === j;
+      p.stroke(...theme.soft, 120);
+      p.strokeWeight(1);
+      p.fill(...(now ? theme.accent : m === "miss" ? [...amber(), 150] : m === "hit" ? [...green(), 110] : theme.paper));
+      p.rect(MX + j * C, MY + i * C, C, C);
+    }
+  }
+  // Line boundaries, and the lines in the cache now, outlined.
+  p.stroke(...theme.ink);
+  p.strokeWeight(2);
+  p.line(MX + 4 * C, MY, MX + 4 * C, MY + N * C);
+  p.noFill();
+  p.rect(MX, MY, N * C, N * C);
+  cache.forEach(({ line }) => {
+    const i = Math.floor(line / 2), j0 = (line % 2) * LINE;
+    p.stroke(...green());
+    p.strokeWeight(2.5);
+    p.rect(MX + j0 * C + 1.5, MY + i * C + 1.5, LINE * C - 3, C - 3, 2);
+  });
+
+  // The cache's four lines, and the count.
+  const CX = MX + N * C + 34;
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11.5 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Cache: 4 lines (LRU)", CX, 2);
+  for (let s = 0; s < CAP; s++) {
+    const l = cache[s], y = MY + s * 26;
+    p.stroke(...(l ? green() : theme.soft));
+    p.strokeWeight(1.2);
+    if (!l) p.drawingContext.setLineDash([3, 3]);
+    p.fill(...(l ? [...green(), 30] : theme.paper));
+    p.rect(CX, y, Math.min(150, W - CX - 4), 22, 3);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...(l ? theme.ink : theme.soft));
+    setFont(11 * k, false);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(l ? `a[${Math.floor(l.line / 2)}][${(l.line % 2) * 4}–${(l.line % 2) * 4 + 3}]` : "empty", CX + 8, y + 11);
+  }
+  setFont(12 * k, false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`accesses: ${step}`, CX, MY + 4 * 26 + 12);
+  p.fill(...amber());
+  p.text(`misses: ${misses}`, CX, MY + 4 * 26 + 30);
+  p.fill(...theme.ink);
+  p.text(`miss rate: ${step ? Math.round((100 * misses) / step) : 0}%`, CX, MY + 4 * 26 + 48);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(on ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  ORDERS.forEach((o, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === order ? 255 : i === overOrder ? 70 : 28);
+    p.rect(pillX(i), 29, PILL, 22, 4);
+    p.fill(...(i === order ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(o.name, pillX(i) + PILL / 2, 40);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(ORDERS[order].text, W + 16, 60, SIDE - 18);
+  if (step === N * N) {
+    setFont(12.5 * Math.max(k, 0.85), true);
+    p.fill(...theme.accent);
+    p.text(`Done: ${misses} misses in 64 accesses.`, W + 16, H - 20, SIDE - 18);
+  }
+};
+```
+
+Figure: An 8 × 8 array walked through a toy 4-line cache in three orders (sizes made up); pick an order to play it, or step with Back and Next.
+
+**In machine learning.** Tensors carry the same choice. A transpose in PyTorch is a view with swapped strides, so a kernel reading it walks memory column-wise until `.contiguous()` copies it, and layouts such as NCHW versus NHWC for images matter for the same reason. Matrix-multiplication libraries tile three times over: for registers, for on-chip SRAM and for the L2.
