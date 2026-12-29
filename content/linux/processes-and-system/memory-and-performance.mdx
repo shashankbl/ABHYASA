@@ -1,0 +1,682 @@
+---
+title: Memory, Storage and Performance
+description: Virtual memory and the page cache, disks and mounts, and how to find what is slowing a machine down
+date: 2026-12-29
+tags: [Linux]
+order: 2
+---
+
+```notes
+Section 2.2: the machine's resources.
+- Memory: virtual memory, the page cache, swap, and the OOM killer.
+- Storage: disks, filesystems and mounts.
+- Performance: which tool shows which resource, and how to find the bottleneck.
+```
+
+## Virtual Memory, the Page Cache and Swap
+
+```notes
+Each process sees its own **virtual** address space; the kernel maps its pages to physical frames, lazily.
+- Spare RAM isn't wasted: it holds the **page cache**, recently read file data.
+- Step through: lazy allocation, reading a file twice, pressure, dropping cache, swap, OOM kill.
+- Read `free`: look at **available**, not free.
+- ML: the second epoch is faster because of the page cache; "Killed" with exit 137 is the OOM killer.
+```
+
+Each process sees its own **virtual address space**, as if it had the machine's memory to itself. The kernel maps it, in **pages** of 4 KiB, onto **frames** of physical memory, and does so lazily: memory a program asks for gets a frame only when the program first touches it (a **page fault**). Memory that no process uses isn't left idle: it holds the **page cache**, copies of file data recently read or written, so reading the same data again costs no disk I/O.[^cite-vm]
+
+[^cite-vm]: Gorman, 2004 [@gorman2004], on how Linux manages virtual memory; Kerrisk, 2010 [@kerrisk2010], chapter 6, for a process's view.
+
+```p5
+// Twelve frames of physical memory shared by two processes and the page
+// cache. Step through lazy allocation, the page cache, memory pressure,
+// swapping, and finally the OOM killer.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236, k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const fr = (list) => list.split(" ").map((x) => (x === "-" ? null : x));
+const STEPS = [
+  { name: "Two processes", a: 2, frames: fr("A0 A1 B0 B1 - - - - - - - -"), text: "Python (A) and bash (B) each use two pages. Every page they use sits in a frame of RAM; eight frames are free." },
+  { name: "Lazy allocation", a: 6, frames: fr("A0 A1 B0 B1 - - - - - - - -"), text: "A allocates four more pages (dashed). They exist only on paper: no frame is used until A first touches them." },
+  { name: "Read a file", a: 6, read: true, frames: fr("A0 A1 B0 B1 C0 C1 C2 C3 C4 - - -"), text: "A reads train.csv. The kernel copies its blocks into free frames: the page cache (amber). Free memory drops; nothing is lost." },
+  { name: "Read it again", a: 6, hit: true, frames: fr("A0 A1 B0 B1 C0 C1 C2 C3 C4 - - -"), text: "The second read finds every block in the page cache: no disk I/O at all. This is why a second epoch often runs faster." },
+  { name: "Touch the pages", a: 6, frames: fr("A0 A1 B0 B1 A5 C1 C2 C3 C4 A2 A3 A4"), text: "A writes to its four new pages. Page faults give them frames: three were free, and for the fourth the kernel drops the oldest cache page. The file is still on disk." },
+  { name: "Drop the cache", a: 10, frames: fr("A0 A1 B0 B1 A5 A6 A7 A8 A9 A2 A3 A4"), text: "A grows by four more pages. The kernel drops the rest of the page cache to make room: cache is the first thing to go." },
+  { name: "Swap out", a: 12, swap: true, frames: fr("A0 A1 A10 A11 A5 A6 A7 A8 A9 A2 A3 A4"), text: "A wants two more. No cache is left, so the kernel writes B's idle pages to swap on disk and gives their frames to A. B will fault them back in when it runs." },
+  { name: "OOM kill", a: 13, swap: true, oom: true, frames: fr("- - - - - - - - - - - -"), text: "A wants a 13th page, and RAM and swap are full. The OOM killer picks the process using the most memory, A, and sends it SIGKILL. All its frames are freed." },
+];
+const FX = W * 0.27, FW = (W * 0.44 - 18) / 4, FH = 34, FY = 44, GAP = 6;
+const DX = W * 0.77;
+let canvas, step = 0;
+
+const setFont = (size, bold, mono) => {
+  p.textFont(mono ? "JetBrains Mono" : "Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const buttons = [
+  { name: "Back", x: W + 16, ok: () => step > 0, go: () => (step -= 1) },
+  { name: "Next", x: W + 78, ok: () => step < STEPS.length - 1, go: () => (step += 1) },
+  { name: "Reset", x: W + 140, ok: () => step > 0, go: () => (step = 0) },
+];
+const buttonAt = (mx, my) => (my < 1 || my > 23 ? undefined : buttons.find((b) => mx >= b.x && mx <= b.x + 56));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const colourOf = (id) => (id[0] === "A" ? theme.accent : id[0] === "B" ? green() : amber());
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = buttonAt(mx, my);
+  if (b && b.ok()) return b.go();
+  const s = stepHit(mx, my, STEPS.length, W, 32);
+  if (s >= 0) step = s;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = buttonAt(mx, my);
+  p.cursor((hit && hit.ok()) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const S = STEPS[step], k2 = Math.max(k, 0.85), prev = STEPS[Math.max(0, step - 1)];
+  const titles = (x, title, sub) => {
+    p.noStroke();
+    p.textAlign(p.LEFT, p.TOP);
+    setFont(12 * k, true);
+    p.fill(...theme.ink);
+    p.text(title, x, 4);
+    setFont(10.5 * k, false);
+    p.fill(...theme.soft);
+    p.text(sub, x, 20);
+  };
+
+  // Virtual pages of A (two columns) and of B.
+  titles(0, "python (A)", "virtual pages");
+  titles(W * 0.15, "bash (B)", "virtual");
+  const pw = Math.min(26, (W * 0.13 - 6) / 2), ph = 13;
+  for (let i = 0; i < S.a; i++) {
+    const x = (i % 2) * (pw + 4), y = FY + Math.floor(i / 2) * (ph + 3), id = `A${i}`;
+    const inRam = S.frames.includes(id), wanted = S.oom && i === S.a - 1;
+    p.strokeWeight(1);
+    p.stroke(...(S.oom ? theme.soft : theme.accent), S.oom ? 120 : 255);
+    p.fill(...theme.accent, inRam ? 200 : 0);
+    if (!inRam) p.drawingContext.setLineDash([3, 2]);
+    p.rect(x, y, pw, ph, 2);
+    p.drawingContext.setLineDash([]);
+    if (wanted) {
+      p.noStroke();
+      p.fill(...theme.accent);
+      setFont(10 * k2, true);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text("?", x + pw + 4, y + ph / 2);
+    }
+  }
+  if (S.oom) {
+    p.noStroke();
+    p.fill(...amber());
+    setFont(11 * k2, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("killed", 0, FY + 7 * (ph + 3) + 4);
+  }
+  for (let i = 0; i < 2; i++) {
+    const x = W * 0.15, y = FY + i * (ph + 3), id = `B${i}`, inRam = S.frames.includes(id);
+    p.strokeWeight(1);
+    p.stroke(...green());
+    p.fill(...green(), inRam ? 200 : 0);
+    if (!inRam) p.drawingContext.setLineDash([3, 2]);
+    p.rect(x, y, pw, ph, 2);
+    p.drawingContext.setLineDash([]);
+    if (!inRam) {
+      p.noStroke();
+      p.fill(...green());
+      setFont(9.5 * k2, false);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text("swap", x + pw + 3, y + ph / 2);
+    }
+  }
+
+  // Physical memory: 12 frames.
+  titles(FX, "Physical memory (RAM)", "12 frames");
+  S.frames.forEach((id, i) => {
+    const x = FX + (i % 4) * (FW + GAP), y = FY + Math.floor(i / 4) * (FH + GAP);
+    const changed = id !== prev.frames[i] && step > 0;
+    p.strokeWeight(changed ? 2 : 1);
+    if (id) {
+      const c = colourOf(id);
+      p.stroke(...(changed ? theme.ink : c));
+      p.fill(...c, id[0] === "C" ? 90 : 170);
+    } else {
+      p.stroke(...theme.soft, changed ? 255 : 110);
+      p.fill(...theme.paper);
+    }
+    p.rect(x, y, FW, FH, 3);
+    p.noStroke();
+    p.textAlign(p.CENTER, p.CENTER);
+    setFont(11 * k2, true, true);
+    p.fill(...(id ? theme.ink : theme.soft));
+    p.text(id ? (id[0] === "C" ? `file ${id.slice(1)}` : id) : "free", x + FW / 2, y + FH / 2 - (S.hit && id && id[0] === "C" ? 5 : 0));
+    if (S.hit && id && id[0] === "C") {
+      setFont(9.5 * k2, true);
+      p.fill(...theme.accent);
+      p.text("hit", x + FW / 2, y + FH / 2 + 9);
+    }
+  });
+
+  // What `free` would say about these 12 frames.
+  const used = S.frames.filter((x) => x && x[0] !== "C").length, cache = S.frames.filter((x) => x && x[0] === "C").length;
+  const free = 12 - used - cache;
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * k2, false, true);
+  p.fill(...theme.ink);
+  p.text(`used ${used}  cache ${cache}  free ${free}  available ${free + cache}`, FX, FY + 3 * (FH + GAP) + 4);
+
+  // The disk: the file's blocks and a small swap area.
+  titles(DX, "Disk", "");
+  p.noStroke();
+  setFont(10.5 * k2, false, true);
+  p.fill(...theme.soft);
+  p.text("train.csv", DX, FY - 4);
+  for (let i = 0; i < 5; i++) {
+    const x = DX + i * ((W - DX) / 5), w = (W - DX) / 5 - 4, y = FY + 12;
+    p.stroke(...amber(), S.read ? 255 : 150);
+    p.strokeWeight(S.read ? 1.6 : 1);
+    p.fill(...amber(), S.read ? 120 : 40);
+    p.rect(x, y, w, 16, 2);
+  }
+  if (S.read || S.hit) {
+    p.noStroke();
+    setFont(10.5 * k2, true);
+    p.fill(...(S.read ? amber() : theme.soft));
+    p.text(S.read ? "← read into the page cache" : "idle: served from RAM", DX, FY + 34);
+  }
+  p.noStroke();
+  setFont(10.5 * k2, false, true);
+  p.fill(...theme.soft);
+  p.text("swap", DX, FY + 64);
+  for (let i = 0; i < 2; i++) {
+    const x = DX + i * ((W - DX) / 2), w = (W - DX) / 2 - 4, y = FY + 80;
+    p.stroke(...green(), S.swap ? 255 : 110);
+    p.strokeWeight(1);
+    p.fill(...green(), S.swap ? 170 : 0);
+    p.rect(x, y, w, 20, 2);
+    if (S.swap) {
+      p.noStroke();
+      setFont(10.5 * k2, true, true);
+      p.fill(...theme.ink);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(`B${i}`, x + w / 2, y + 10);
+      p.textAlign(p.LEFT, p.TOP);
+    }
+  }
+  if (S.oom) {
+    p.noStroke();
+    setFont(10.5 * k2, false, true);
+    p.fill(...amber());
+    p.text("Out of memory: Killed\nprocess 4242 (python)", DX, FY + 112);
+  }
+
+  // A legend.
+  const legend = [["A: python", theme.accent, 170], ["B: bash", green(), 170], ["page cache", amber(), 90]];
+  let lx = 0;
+  setFont(10.5 * k2, false);
+  legend.forEach(([label, c, a]) => {
+    p.noStroke();
+    p.fill(...c, a);
+    p.rect(lx, H - 15, 12, 10, 2);
+    p.fill(...theme.soft);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(label, lx + 16, H - 10);
+    lx += p.textWidth(label) + 34;
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  for (const b of buttons) {
+    p.noStroke();
+    p.fill(...theme.accent, !b.ok() ? 28 : b === hit ? 200 : 255);
+    p.rect(b.x, 1, 56, 22, 4);
+    p.fill(...(b.ok() ? theme.paper : theme.soft));
+    setFont(12, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(b.name, b.x + 28, 12);
+  }
+  const stepNames = STEPS.map((x) => x.name), stepAt = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * k2, i === stepAt);
+    p.fill(...(i === stepAt ? theme.accent : i < stepAt ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * k2, false);
+  p.fill(...theme.ink);
+  p.text(S.text, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A toy machine with 12 frames of RAM, two processes, the page cache and a little swap (sizes made up); press Next, or click a step.
+
+Under pressure the kernel reclaims memory in a rough order: clean page cache first (the data is still on disk), then dirty cache after writing it back, then idle **anonymous** memory (a program's own data, with no file behind it), which goes to **swap** on disk. When nothing is left, the **OOM killer** (out of memory) kills a victim, chosen mostly by its size. So a small "free" in `free` is normal; what matters is **available**: free plus reclaimable.
+
+```text
+$ free -h
+               total        used        free      shared  buff/cache   available
+Mem:           251Gi        48Gi       3.1Gi       2.0Gi       200Gi       201Gi
+Swap:          8.0Gi          0B       8.0Gi
+```
+
+```bash
+grep -E 'MemTotal|MemAvailable|^Cached|Dirty|SwapFree' /proc/meminfo
+grep -E 'VmRSS|VmSwap' /proc/4242/status         # one process: its pages in RAM, in swap
+sudo dmesg -T | grep -i -E 'out of memory|killed process'   # the OOM killer's record
+sync; echo 3 | sudo tee /proc/sys/vm/drop_caches # empty the page cache (benchmarks only)
+```
+
+**In machine learning.** The page cache is why a second epoch over data that fits in RAM runs faster than the first: time data loading on a cold cache. A run that ends with just `Killed` (exit status 137, $128 + 9$) met the OOM killer, for host memory; GPU memory fails with a CUDA error instead. A common cause is DataLoader workers: forked copies in which Python, touching a big list of objects, turns shared copy-on-write pages into private ones. Keep big datasets in NumPy arrays or memory-mapped files.
+
+## Disks, Filesystems and Mounts
+
+```notes
+A disk is a **block device**; a **filesystem** organizes it into files; **mounting** grafts it into the one tree.
+- Step through: mount a data disk on /data (the root's own /data/README is hidden, not gone), tmpfs on /dev/shm, an NFS share, then umount.
+- Read `df -hT`: which filesystem, how full, where.
+- `du` for what uses the space; `df -i` for running out of inodes.
+- ML: caches filling the home disk, /dev/shm in containers, many small files on NFS.
+```
+
+A disk appears as a **block device** such as `/dev/nvme0n1`, usually split into **partitions** (`/dev/nvme0n1p2`). A **filesystem** (ext4, XFS) is the structure written onto a partition that turns its blocks into inodes, directories and files. **Mounting** attaches a filesystem at a directory, its **mount point**, so its files appear there in the one tree. Some filesystems have no disk at all: **tmpfs** lives in RAM, and **NFS** lives on another machine.[^cite-mount]
+
+[^cite-mount]: Kerrisk, 2010 [@kerrisk2010], chapter 14, covers file systems and mounting.
+
+```p5
+// Mounting: filesystems from different devices grafted into one tree. The
+// colour of a node is the device its files live on. Mounting over /data hides
+// the root disk's own /data/README until the disk is unmounted.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222, k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const DEV = {
+  root: { name: "/dev/nvme0n1p2", sub: "ext4, the root", x: 0, c: () => theme.soft },
+  sdb: { name: "/dev/sdb1", sub: "xfs, a data disk", x: 0.255, c: green },
+  nfs: { name: "nas:/datasets", sub: "nfs, over the network", x: 0.51, c: () => theme.accent },
+  ram: { name: "tmpfs", sub: "in RAM", x: 0.765, c: amber },
+};
+const STEPS = [
+  { name: "One root", cmd: "$ findmnt /", mounts: [], text: "At first one filesystem, on the partition /dev/nvme0n1p2, holds the whole tree. /data is an ordinary directory on it, with a README inside." },
+  { name: "Mount a disk", cmd: "$ sudo mount /dev/sdb1 /data", mounts: ["sdb"], text: "Now /data shows the root of the disk sdb1: imagenet and ckpt. The root disk's README is still there, only hidden under the mount." },
+  { name: "tmpfs", cmd: "$ sudo mount -t tmpfs tmpfs /dev/shm", mounts: ["sdb", "ram"], text: "A tmpfs keeps its files in memory: fast, and gone at reboot. /dev/shm is one, usually mounted at boot, and processes share memory through it." },
+  { name: "NFS", cmd: "$ sudo mount -t nfs nas:/datasets /mnt/datasets", mounts: ["sdb", "ram", "nfs"], text: "A directory exported by another machine, nas, appears under /mnt/datasets. Every read crosses the network." },
+  { name: "Unmount", cmd: "$ sudo umount /data", mounts: ["ram", "nfs"], text: "umount detaches the disk (it refuses while a process uses it). /data is the root disk's directory again, and its README is back." },
+];
+// The tree: [name, parent, x, y, device that holds it when shown, shown if].
+const N = [
+  { name: "/", x: 0.45, y: 0 },
+  { name: "home", parent: 0, x: 0.03, y: 1 },
+  { name: "etc", parent: 0, x: 0.16, y: 1 },
+  { name: "data", parent: 0, x: 0.34, y: 1, mountOf: "sdb" },
+  { name: "README", parent: 3, x: 0.34, y: 2, unless: "sdb" },
+  { name: "imagenet", parent: 3, x: 0.27, y: 2, dev: "sdb" },
+  { name: "ckpt", parent: 3, x: 0.41, y: 2, dev: "sdb" },
+  { name: "mnt", parent: 0, x: 0.6, y: 1 },
+  { name: "datasets", parent: 7, x: 0.6, y: 2, mountOf: "nfs" },
+  { name: "coco", parent: 8, x: 0.54, y: 3, dev: "nfs" },
+  { name: "laion", parent: 8, x: 0.66, y: 3, dev: "nfs" },
+  { name: "dev", parent: 0, x: 0.86, y: 1 },
+  { name: "shm", parent: 11, x: 0.86, y: 2, mountOf: "ram" },
+  { name: "buffers", parent: 12, x: 0.86, y: 3, dev: "ram" },
+];
+const ROW = 36, TOP = 30, BW = Math.min(70, W * 0.11), BH = 20, DY = H - 38;
+let canvas, step = 0;
+
+const setFont = (size, bold, mono) => {
+  p.textFont(mono ? "JetBrains Mono" : "Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const buttons = [
+  { name: "Back", x: W + 16, ok: () => step > 0, go: () => (step -= 1) },
+  { name: "Next", x: W + 78, ok: () => step < STEPS.length - 1, go: () => (step += 1) },
+  { name: "Reset", x: W + 140, ok: () => step > 0, go: () => (step = 0) },
+];
+const buttonAt = (mx, my) => (my < 1 || my > 23 ? undefined : buttons.find((b) => mx >= b.x && mx <= b.x + 56));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = buttonAt(mx, my);
+  if (b && b.ok()) return b.go();
+  const s = stepHit(mx, my, STEPS.length, W, 32);
+  if (s >= 0) step = s;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = buttonAt(mx, my);
+  p.cursor((hit && hit.ok()) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const S = STEPS[step], k2 = Math.max(k, 0.85), on = (d) => S.mounts.includes(d);
+  const shown = (n) => (n.dev ? on(n.dev) : n.unless ? !on(n.unless) : true);
+  const devOf = (n) => (n.dev ? n.dev : n.mountOf && on(n.mountOf) ? n.mountOf : "root");
+  const pos = (n) => [n.x * W + BW / 2, TOP + n.y * ROW];
+
+  // The command of this step.
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * k2, true, true);
+  p.fill(...theme.accent);
+  p.text(S.cmd, 0, 2);
+
+  // Edges, then nodes coloured by the device that holds them.
+  N.forEach((n) => {
+    if (n.parent === undefined || !shown(n)) return;
+    const [x, y] = pos(n), [px, py] = pos(N[n.parent]), mid = py + 18 + BH + (ROW - BH) / 2;
+    p.noFill();
+    p.stroke(...DEV[devOf(n)].c(), 160);
+    p.strokeWeight(1);
+    p.beginShape();
+    p.vertex(px, py + 18 + BH);
+    p.vertex(px, mid);
+    p.vertex(x, mid);
+    p.vertex(x, y + 18);
+    p.endShape();
+  });
+  N.forEach((n) => {
+    if (!shown(n)) return;
+    const [x, y] = pos(n), d = devOf(n), c = DEV[d].c(), mounted = n.mountOf && on(n.mountOf);
+    p.strokeWeight(mounted ? 2 : 1);
+    p.stroke(...c);
+    p.fill(...(d === "root" ? theme.paper : [...c, 45]));
+    p.rect(x - BW / 2, y + 18, BW, BH, 4);
+    p.noStroke();
+    p.textAlign(p.CENTER, p.CENTER);
+    setFont(10.5 * k2, mounted, true);
+    p.fill(...theme.ink);
+    p.text(n.name, x, y + 18 + BH / 2);
+  });
+
+  // The devices: dashed while not mounted.
+  Object.entries(DEV).forEach(([key, d]) => {
+    const used = key === "root" || on(key), x = d.x * W, w = W * 0.235, c = d.c();
+    p.strokeWeight(used ? 1.4 : 1);
+    p.stroke(...c, used ? 255 : 90);
+    p.fill(...(used && key !== "root" ? [...c, 45] : theme.paper));
+    if (!used) p.drawingContext.setLineDash([3, 3]);
+    p.rect(x, DY, w, 34, 4);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.textAlign(p.CENTER, p.CENTER);
+    setFont(10.5 * k2, true, true);
+    p.fill(...theme.ink, used ? 255 : 110);
+    p.text(d.name, x + w / 2, DY + 11);
+    setFont(10 * k2, false);
+    p.fill(...theme.soft, used ? 255 : 110);
+    p.text(d.sub, x + w / 2, DY + 25);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  for (const b of buttons) {
+    p.noStroke();
+    p.fill(...theme.accent, !b.ok() ? 28 : b === hit ? 200 : 255);
+    p.rect(b.x, 1, 56, 22, 4);
+    p.fill(...(b.ok() ? theme.paper : theme.soft));
+    setFont(12, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(b.name, b.x + 28, 12);
+  }
+  const stepNames = STEPS.map((x) => x.name), stepAt = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * k2, i === stepAt);
+    p.fill(...(i === stepAt ? theme.accent : i < stepAt ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * k2, false);
+  p.fill(...theme.ink);
+  p.text(S.text, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: One tree built from four filesystems: a root partition, a data disk, an NFS share and a tmpfs in RAM (names made up); press Next, or click a step.
+
+`df` reports space per mounted filesystem, `du` adds up what a directory tree uses, and `lsblk` lists block devices with their partitions and mount points. Mounts made at boot are listed in `/etc/fstab`. The made-up `df -hT` below is of a training server:
+
+```text
+$ df -hT
+Filesystem     Type   Size  Used Avail Use% Mounted on
+/dev/nvme0n1p2 ext4   1.8T  1.1T  620G  64% /
+/dev/sdb1      xfs     15T  9.2T  5.8T  62% /data
+tmpfs          tmpfs  126G  1.2G  125G   1% /dev/shm
+nas:/datasets  nfs4    80T   61T   19T  77% /mnt/datasets
+```
+
+```bash
+lsblk -f                                    # devices, filesystems, mount points
+findmnt /data                               # which filesystem holds this path
+du -sh ~/.cache/* | sort -h                 # what uses the space, smallest first
+du -xh -d 1 / 2> /dev/null | sort -h | tail # biggest top-level dirs on / only
+df -i /data                                 # inodes: a disk can run out of these first
+```
+
+**In machine learning.** Caches fill small home disks: `~/.cache/huggingface` and `~/.cache/pip` grow by tens of gigabytes, so point `HF_HOME` at a big disk. PyTorch's DataLoader workers pass batches to the main process through shared memory in `/dev/shm`; Docker gives a container only 64 MB of it by default, which crashes loaders with "bus error", so start containers with `--shm-size` or `--ipc=host`. And millions of small files are slow on NFS and can exhaust inodes: pack them into larger shards ([data pipelines](/large-language-models/data-engineering)).
+
+## Observing Performance
+
+```notes
+Find the bottleneck before you fix anything.
+- The USE method: for each resource, check **utilization**, **saturation**, **errors**.
+- Click through the four scenarios: CPU-bound, disk-bound, swapping, a starved GPU. Point at the highlighted meters, then the vmstat line.
+- The table maps each resource to its tool.
+- ML: low GPU utilization usually means the input pipeline, not the model.
+```
+
+A slow job is waiting for something: a CPU, memory, a disk, the network or a GPU. Before tuning anything, find which. A good routine is Gregg's **USE method**: for every resource, check its **utilization** (how busy it is), its **saturation** (how much work is queued for it) and its **errors**.[^cite-use] The figure shows four typical cases as the standard tools would see them.
+
+[^cite-use]: Gregg, 2020 [@gregg2020], chapter 2, describes the USE method, and the later chapters each resource's tools.
+
+```p5
+// Four machines in trouble, as the standard tools see them. Pick a case:
+// the meters that give it away are highlighted, with a line of `vmstat 1`.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const METERS = ["CPU busy (us + sy)", "CPU waiting for I/O (wa)", "Memory in use", "Swapping (si + so)", "Disk busy (%util)", "GPU busy (nvidia-smi)"];
+const CASES = [
+  {
+    name: "CPU-bound", values: [99, 0, 35, 0, 4, 0], show: ["99%", "0%", "35%", "none", "4%", "not used"], hot: [0],
+    vm: [66, 0, 98000, 0, 0, 12, 40, 97, 2, 1, 0],
+    title: "Every core is busy", text: "Tokenizing a corpus on 64 cores: CPU at 99% and 66 runnable processes (r) for 64 cores, so work queues. Only more cores or less work per item will help.",
+  },
+  {
+    name: "Disk-bound", values: [15, 45, 30, 0, 100, 20], show: ["15%", "45%", "30%", "none", "100%", "20%"], hot: [1, 4],
+    vm: [2, 30, 80000, 0, 0, 41000, 100, 10, 5, 40, 45],
+    title: "Waiting for storage", text: "Reading many small files: the disk is 100% busy, 30 processes are blocked on I/O (b), and the CPUs mostly wait (wa 45%). Faster or local storage, or fewer, larger files.",
+  },
+  {
+    name: "Swapping", values: [25, 60, 99, 90, 90, 5], show: ["25%", "60%", "99%", "4200 + 5100/s", "90%", "5%"], hot: [2, 3],
+    vm: [3, 12, 200, 4200, 5100, 17000, 20400, 5, 20, 15, 60],
+    title: "Out of memory, and swapping", text: "Memory is full, so pages go out to swap (so) and come back (si) all the time; the disk is busy with swap, not data. Use less memory, or add RAM. Next stop: the OOM killer.",
+  },
+  {
+    name: "Starved GPU", values: [14, 0, 30, 0, 10, 35], show: ["14%", "0%", "30%", "none", "10%", "35%"], hot: [0, 5],
+    vm: [3, 0, 150000, 0, 0, 800, 20, 12, 2, 86, 0],
+    title: "The GPU waits for data", text: "The GPU is busy only 35% of the time and the 16-core machine looks idle, but top shows two loader processes at 100% each. The input pipeline is the limit: use more DataLoader workers.",
+  },
+];
+const LAB = 170 * Math.max(k, 0.8), BAR = W - LAB - 150, RH = 21, TOP = 4;
+let canvas, pick = 0, changed = 0;
+
+const setFont = (size, bold, mono) => {
+  p.textFont(mono ? "JetBrains Mono" : "Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 24) / 2;
+const pills = CASES.map((c, i) => ({ i, name: c.name, x: W + 16 + (i % 2) * (PW + 6), y: 1 + Math.floor(i / 2) * 27 }));
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + PW && my >= b.y && my <= b.y + 22);
+const ease = (t) => 1 - (1 - Math.min(1, t)) ** 3;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (b && b.i !== pick) {
+    pick = b.i;
+    changed = p.millis();
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const C = CASES[pick], k2 = Math.max(k, 0.85), t = ease((p.millis() - changed) / 900);
+
+  // The meters, the telling ones in the accent.
+  METERS.forEach((name, i) => {
+    const y = TOP + i * RH, hot = C.hot.includes(i), v = C.values[i] * t;
+    p.noStroke();
+    p.textAlign(p.LEFT, p.CENTER);
+    setFont(11.5 * k2, hot);
+    p.fill(...(hot ? theme.accent : theme.ink));
+    p.text(name, 0, y + RH / 2);
+    p.fill(...theme.soft, 40);
+    p.rect(LAB, y + 5, BAR, RH - 10, 3);
+    p.fill(...(hot ? theme.accent : theme.soft), hot ? 255 : 130);
+    p.rect(LAB, y + 5, (BAR * v) / 100, RH - 10, 3);
+    setFont(11 * k2, hot, true);
+    p.fill(...(hot ? theme.accent : theme.soft));
+    p.text(C.show[i], LAB + BAR + 8, y + RH / 2);
+  });
+
+  // The same moment in `vmstat -S M 1` (some columns left out).
+  const vy = TOP + METERS.length * RH + 10;
+  p.noStroke();
+  p.fill(...theme.accent, 18);
+  p.rect(0, vy, W, 64, 4);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * k2, false, true);
+  p.fill(...theme.soft);
+  p.text("$ vmstat -S M 1      (some columns left out)", 8, vy + 5);
+  const cols = ["r", "b", "free", "si", "so", "bi", "bo", "us", "sy", "id", "wa"], wide = [3, 4, 8, 6, 6, 8, 8, 4, 3, 3, 3];
+  const row = (cells) => cells.map((c, i) => String(c).padStart(wide[i])).join("");
+  p.text(row(cols), 8, vy + 24);
+  setFont(11 * k2, true, true);
+  p.fill(...theme.ink);
+  p.text(row(C.vm), 8, vy + 42);
+
+  // The explanation column: the four cases, then the diagnosis.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  for (const b of pills) {
+    const on = b.i === pick;
+    p.strokeWeight(1);
+    if (on) {
+      p.noStroke();
+      p.fill(...theme.accent);
+    } else {
+      p.stroke(...theme.accent);
+      p.fill(...theme.accent, b === hit ? 40 : 0);
+    }
+    p.rect(b.x, b.y, PW, 22, 4);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(b.name, b.x + PW / 2, b.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 57, W + SIDE - 4, 57);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * k2, true);
+  p.fill(...theme.accent);
+  p.text(C.title, W + 16, 63, SIDE - 18);
+  setFont(12.5 * k2, false);
+  p.fill(...theme.ink);
+  p.text(C.text, W + 16, 83, SIDE - 18);
+};
+```
+
+Figure: Four struggling machines as the standard tools would show them (all numbers made up); click a case to see which meters give it away.
+
+Table: Which tool to reach for, by resource.
+
+| Resource | Utilization | Saturation | Tool |
+| --- | --- | --- | --- |
+| CPU | `us`, `sy` in `vmstat`; `%CPU` in `top` | run queue `r`; load average vs. cores | `top` (press `1` for each core), `vmstat 1` |
+| Memory | `used`, `available` in `free` | swapping `si`/`so`; OOM kills | `free -h`, `vmstat 1`, `dmesg` |
+| Disk | `%util` in `iostat -x` | `aqu-sz`, `await` in `iostat -x` | `iostat -xz 1`, `df`, `du` |
+| GPU | `utilization.gpu` | memory near full | `nvidia-smi`, `nvidia-smi -l 1` |
+| Files | open files per process | "Too many open files" errors | `lsof -p PID`, `ulimit -n` |
+
+```bash
+uptime                                 # load averages over 1, 5 and 15 minutes
+top -o %MEM                            # processes by memory; press 1 for every core
+vmstat 1 5                             # one line a second, five times
+iostat -xz 1                           # per-disk use and latency (package sysstat)
+lsof -p 4242 | wc -l                   # how many files a process has open
+sudo lsof -i :8000                     # which process listens on port 8000
+nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv -l 1
+```
+
+**In machine learning.** The usual question is why the GPU isn't busy. Watch `nvidia-smi -l 1` beside `top`: GPU utilization that dips while a few loader processes sit at 100% CPU means the input pipeline is the limit (more workers, `pin_memory`, a faster format); high `wa` and a disk near 100% `%util` mean storage. Only when the GPU stays busy is it time to look at the model itself, with a profiler and [faster kernels](/large-language-models/distributed-training#section-hardware-aware-kernels).
