@@ -38,6 +38,20 @@ export function mermaidConfig(theme: Theme) {
       clusterBorder: c.rule,
       noteBkgColor: c.inset,
       noteBorderColor: c.accent,
+      noteTextColor: c.ink,
+      // Sequence diagrams (protocol handshakes): actors, messages and their labels.
+      actorBkg: c.paper,
+      actorBorder: c.ink,
+      actorTextColor: c.ink,
+      actorLineColor: c.rule,
+      signalColor: c.ink,
+      signalTextColor: c.ink,
+      labelBoxBkgColor: c.inset,
+      labelBoxBorderColor: c.rule,
+      labelTextColor: c.ink,
+      loopTextColor: c.ink,
+      activationBkgColor: c.inset,
+      activationBorderColor: c.ink,
     },
   } as const;
 }
