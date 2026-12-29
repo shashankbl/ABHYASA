@@ -1,0 +1,580 @@
+---
+title: TCP and UDP
+description: How the transport layer turns host-to-host packets into conversations between programs, reliably with TCP or simply with UDP and QUIC
+date: 2026-12-29
+tags: [Networking]
+order: 1
+---
+
+```notes
+Section 2.1: IP gets a packet to a machine; the transport layer gets it to a program.
+- Two choices: **TCP**, a reliable ordered byte stream that also avoids overloading the network; **UDP**, bare datagrams.
+- QUIC is the modern middle path: TCP's reliability, rebuilt on top of UDP.
+```
+
+## Ports, Sockets and Connections
+
+```notes
+IP addresses a machine; a **port** addresses a program on it.
+- A **socket** is a program's handle on one end of a conversation.
+- A TCP connection is named by the **5-tuple**; that's how one web server holds thousands of connections on port 443.
+- Walk through the Python server: bind, listen, accept, recv, send.
+- `ss -tlnp` shows who listens on which port; ML ports: Jupyter 8888, TensorBoard 6006, an inference server on 8000.
+```
+
+An IP address names a machine; a **port**, a 16-bit number, names a program on it. Servers listen on agreed, **well-known** ports (443 for HTTPS); clients get a temporary **ephemeral** port from the operating system for each connection. A program holds one end of a conversation through a **socket**, which it reads and writes much like a file. A TCP connection is named by its **5-tuple**: protocol, source address and port, destination address and port. That is how one server on port 443 tells apart thousands of clients at once.
+
+```python
+import socket
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)  # a TCP socket
+srv.bind(("0.0.0.0", 9000))       # every local address, port 9000
+srv.listen()
+conn, addr = srv.accept()         # waits for a client; addr = (its IP, its port)
+data = conn.recv(1024)            # up to 1,024 bytes of what it sent
+conn.sendall(data.upper())        # answer, then hang up
+conn.close()
+```
+
+Run it, then connect from a second terminal with `nc localhost 9000` and type a line: it comes back in capitals. `ss` lists the sockets that are listening:
+
+```bash
+$ ss -tlnp                 # TCP, listening, numeric, with process (output made up)
+State   Recv-Q  Send-Q  Local Address:Port  Peer Address:Port  Process
+LISTEN  0       128     0.0.0.0:22          0.0.0.0:*          users:(("sshd",pid=812,fd=3))
+LISTEN  0       5       0.0.0.0:9000        0.0.0.0:*          users:(("python3",pid=4410,fd=3))
+```
+
+**In machine learning.** Jupyter listens on port 8888 and TensorBoard on 6006 by default, which is why `ssh -L 8888:localhost:8888 gpu-box` (forward a local port through SSH) is the usual way to reach a notebook on a remote GPU machine. In distributed PyTorch, every worker first connects to one rendezvous address and port (`MASTER_ADDR`, `MASTER_PORT`) to find the others; a firewall that blocks that port is a common reason a multi-node job hangs at start.
+
+## TCP Reliability: Handshake, Sequence Numbers and the Sliding Window
+
+```notes
+TCP promises a reliable, ordered byte stream over a network that loses, reorders and duplicates packets.
+- The **handshake**: SYN, SYN-ACK, ACK; each side picks a random starting sequence number. One RTT before any data.
+- **Sequence numbers** count bytes; an **ACK** says "next byte I expect": cumulative.
+- Then the figure: the **sliding window**, several segments in flight; a loss; duplicate ACKs; fast retransmit.
+- The window is also **flow control**: the receiver advertises how much room it has.
+```
+
+**TCP** gives programs a reliable, ordered stream of bytes over a network that loses, reorders and duplicates packets.[^read-tcp] A connection opens with a **three-way handshake**: each side picks a random starting **sequence number** and the other acknowledges it, which costs one round trip before any data flows.
+
+[^read-tcp]: TCP, RFC 9293: Eddy, 2022 [@rfc9293]. Further reading: Fall and Stevens, 2011 [@fall2011].
+
+```mermaid
+%%{init: {"sequence": {"useMaxWidth": false, "mirrorActors": false, "messageMargin": 12, "height": 30, "boxMargin": 4, "actorFontSize": 14, "messageFontSize": 14, "noteFontSize": 14}}}%%
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  C->>S: SYN, seq = 1000
+  S->>C: SYN-ACK, seq = 5000, ack = 1001
+  C->>S: ACK, ack = 5001
+```
+
+Figure: The three-way handshake (made-up sequence numbers). The client's first data byte will be number 1001.
+
+Sequence numbers count bytes, and each **acknowledgement** (ACK) names the next byte the receiver expects, so one ACK confirms everything before it (it is **cumulative**). Waiting for an ACK after every segment would waste the pipe, so TCP keeps a **sliding window** of segments in flight. A segment that is lost is sent again, after a timeout or, sooner, when three **duplicate ACKs** show that later segments got through (**fast retransmit**). The receiver advertises how much buffer it has left, the **receive window**, so a fast sender can't swamp a slow reader: **flow control**.[^win-try]
+
+[^win-try]: **Try it:** step through. Segments are numbered 1, 2, 3, … here rather than by byte, and the window is four segments; the numbers are made up.
+
+```p5
+// TCP's sliding window: a window of four segments, one lost. The sender's
+// row shows each segment's state (acknowledged, in flight, may be sent, not
+// yet), the window bracketed; the receiver's row what has arrived (in order
+// or held out of order). Segments travel down, ACKs travel up. Back, Next and
+// Play, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214, N = 12, WIN = 4;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const k2 = Math.max(k, 0.85);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+// Each step: segments acknowledged (1 … acked), in flight, the window's first
+// segment, what the receiver holds, what moves, and when (0 … 1 of the step)
+// the sender's row changes to this state.
+const STATES = [
+  { acked: 0, flight: [], win: 1, recv: [], moves: [], at: 0 },
+  { acked: 0, flight: [1, 2, 3, 4], win: 1, recv: [1, 2, 4], at: 0,
+    moves: [{ seg: 1, start: 0 }, { seg: 2, start: 0.1 }, { seg: 3, start: 0.2, lost: true }, { seg: 4, start: 0.3 }] },
+  { acked: 2, flight: [3, 4], win: 3, recv: [1, 2, 4], at: 0.85,
+    moves: [{ ack: 2, start: 0 }, { ack: 3, start: 0.15 }, { ack: 3, start: 0.3 }] },
+  { acked: 2, flight: [3, 4, 5, 6], win: 3, recv: [1, 2, 4, 5, 6], at: 0,
+    moves: [{ seg: 5, start: 0 }, { seg: 6, start: 0.1 }, { ack: 3, start: 0.5 }, { ack: 3, start: 0.6 }] },
+  { acked: 6, flight: [], win: 7, recv: [1, 2, 3, 4, 5, 6], at: 0.9,
+    moves: [{ seg: 3, start: 0, again: true }, { ack: 7, start: 0.5 }] },
+];
+const STEPS = ["A window of four", "Send 1–4; 3 is lost", "ACKs slide the window", "Duplicate ACKs", "Fast retransmit"];
+const LESSONS = [
+  "The handshake is done. The receiver has room for four segments, so the sender may have up to four in flight before it hears back.",
+  "The sender sends 1 to 4 at once, without waiting. Segment 3 is lost on the way; 4 arrives early, and the receiver holds it.",
+  "ACK 2 and ACK 3 mean “got everything before 2”, then “before 3”. The window slides to 3–6. 4 arrived too, but the ACK can only repeat 3.",
+  "The sender sends 5 and 6. Each arrival brings yet another ACK 3: three duplicates in all. Something after 2 is missing.",
+  "Three duplicate ACKs: the sender resends 3 at once, without waiting for a timeout. The gap fills, and one ACK 7 confirms 3 to 6.",
+];
+const MOVE_MS = 2600, LEG = 0.45;
+let canvas, step = 0, startAt = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (step + c.go >= 0 && step + c.go < STEPS.length));
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  startAt = p.millis();
+};
+
+const LABEL = 72 * k, CELL = (W - LABEL - 4) / N, BW = CELL - 6 * k, BH = 24;
+const segX = (i) => LABEL + (i - 1) * CELL + (CELL - BW) / 2;
+const SY = 30, RY = 142;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.go) {
+      playing = false;
+      goTo(step + c.go);
+    } else {
+      playing = !playing;
+      if (playing) goTo(step === STEPS.length - 1 ? 0 : step + 1);
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - startAt > MOVE_MS + 1800) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+  }
+  const t = Math.min(1, (p.millis() - startAt) / MOVE_MS), now = STATES[step];
+  const S = step > 0 && t < now.at ? STATES[step - 1] : now;
+  const legT = (m) => ease((t - m.start) / LEG);
+  p.background(...theme.paper);
+
+  // The two rows' names.
+  p.noStroke();
+  p.textAlign(p.LEFT, p.CENTER);
+  setFont(12 * k, true);
+  p.fill(...theme.ink);
+  p.text("Sender", 0, SY + BH / 2);
+  p.text("Receiver", 0, RY + BH / 2);
+
+  // The window, sliding from where it was.
+  const from = step > 0 ? STATES[step - 1].win : now.win;
+  const wx = p.lerp(segX(from), segX(now.win), ease(t / Math.max(now.at, 0.4))) - 3 * k;
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.6);
+  p.noFill();
+  p.rect(wx, SY - 5, WIN * CELL, BH + 10, 5);
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(10.5 * k, true);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("window", wx + (WIN * CELL) / 2, SY - 6);
+
+  // The sender's segments.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (let i = 1; i <= N; i++) {
+    const acked = i <= S.acked, flying = S.flight.includes(i), inWin = i >= S.win && i < S.win + WIN;
+    p.strokeWeight(1);
+    if (acked) p.stroke(...theme.accent), p.fill(...theme.accent, 210);
+    else if (flying) p.stroke(...theme.accent), p.fill(...theme.accent, 55);
+    else if (inWin) p.stroke(...theme.ink), p.fill(...theme.paper);
+    else p.stroke(...theme.soft, 90), p.fill(...theme.paper);
+    p.rect(segX(i), SY, BW, BH, 3);
+    p.noStroke();
+    p.fill(...(acked ? theme.paper : inWin || flying ? theme.ink : theme.soft));
+    setFont(11.5 * k, acked || flying);
+    p.text(i, segX(i) + BW / 2, SY + BH / 2);
+  }
+  // The receiver's: what has arrived so far, in order or held.
+  const prev = step > 0 ? STATES[step - 1].recv : [];
+  const arrived = new Set(prev);
+  for (const m of now.moves) if (m.seg && !m.lost && legT(m) >= 1) arrived.add(m.seg);
+  let inOrder = 0;
+  while (arrived.has(inOrder + 1)) inOrder++;
+  for (let i = 1; i <= N; i++) {
+    const got = arrived.has(i), held = got && i > inOrder;
+    p.strokeWeight(1);
+    if (got) p.stroke(...(held ? AMBER : GREEN)), p.fill(...(held ? AMBER : GREEN), 70);
+    else p.stroke(...theme.soft, 90), p.fill(...theme.paper);
+    p.rect(segX(i), RY, BW, BH, 3);
+    p.noStroke();
+    p.fill(...(got ? theme.ink : theme.soft));
+    setFont(11.5 * k, false);
+    p.text(i, segX(i) + BW / 2, RY + BH / 2);
+  }
+
+  // What is moving: segments down, ACKs up.
+  for (const m of now.moves) {
+    const f = legT(m);
+    if (f <= 0 || (f >= 1 && !m.lost)) continue;
+    if (m.seg) {
+      const x = segX(m.seg) + BW / 2, y0 = SY + BH + 4, y1 = RY - 4;
+      const g = m.lost ? Math.min(f, 0.5) : f, y = p.lerp(y0, y1, g);
+      p.noStroke();
+      p.fill(...theme.accent, m.lost && f > 0.5 ? 90 : 255);
+      p.rect(x - 11 * k, y - 8, 22 * k, 16, 3);
+      p.fill(...theme.paper);
+      setFont(10.5 * k, true);
+      p.text(m.seg, x, y);
+      if (m.lost && f > 0.5) {
+        p.stroke(...AMBER);
+        p.strokeWeight(2);
+        p.line(x - 9, y - 9, x + 9, y + 9);
+        p.line(x - 9, y + 9, x + 9, y - 9);
+        p.noStroke();
+        p.fill(...AMBER);
+        setFont(10.5 * k, true);
+        p.textAlign(p.LEFT, p.CENTER);
+        p.text("lost", x + 14, y);
+        p.textAlign(p.CENTER, p.CENTER);
+      }
+      if (m.again && f < 1) {
+        p.fill(...theme.accent);
+        setFont(10.5 * k, true);
+        p.textAlign(p.LEFT, p.CENTER);
+        p.text("sent again", x + 16 * k, y);
+        p.textAlign(p.CENTER, p.CENTER);
+      }
+    } else {
+      const x = segX(m.ack) + BW / 2, y = p.lerp(RY - 4, SY + BH + 4, f);
+      p.noStroke();
+      p.fill(...GREEN);
+      p.rect(x - 24 * k, y - 8, 48 * k, 16, 8);
+      p.fill(...theme.paper);
+      setFont(10.5 * k, true);
+      p.text(`ACK ${m.ack}`, x, y);
+    }
+  }
+
+  // The legend.
+  const legend = [
+    [theme.accent, 210, "acknowledged"], [theme.accent, 55, "in flight"], [theme.paper, 255, "may send"],
+    [GREEN, 70, "received in order"], [AMBER, 70, "held, out of order"],
+  ];
+  let lx = 0;
+  p.textAlign(p.LEFT, p.CENTER);
+  for (const [c, a, name] of legend) {
+    p.stroke(...(c === theme.paper ? theme.ink : c));
+    p.strokeWeight(1);
+    p.fill(...c, a);
+    p.rect(lx, H - 19, 12, 12, 2);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10.5 * k, false);
+    p.text(name, lx + 16, H - 13);
+    lx += 16 + p.textWidth(name) + 16 * k;
+  }
+
+  // The controls, the steps and the lesson.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.go === 0 && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * k2, true);
+    p.text(on ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * k2, i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * k2, false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: TCP's sliding window with one lost segment, recovered by fast retransmit (made-up numbers; segments counted one by one); press Next or Play, or click a step.
+
+**In machine learning.** TCP's in-order promise has a cost: one lost segment holds up everything behind it until it is resent. For bulk transfers (datasets, checkpoints) that hardly matters; for collective operations between GPUs, where every worker waits for the slowest, a single retransmission timeout can stall a whole training step. This is one reason large clusters prefer RDMA networks, built to lose almost nothing.
+
+## Congestion Control
+
+```notes
+Flow control protects the receiver; **congestion control** protects the network.
+- The sender keeps a **congestion window**, cwnd; it may have min(cwnd, receive window) in flight. Throughput ≈ cwnd / RTT.
+- Step through: **slow start** doubles per RTT; past the threshold add one per RTT; on loss halve: **AIMD**, the sawtooth.
+- A timeout is worse news: back to one segment.
+- Linux defaults to CUBIC today; BBR models the path instead of waiting for loss.
+- ML: incast, when many workers answer one at once.
+```
+
+If every sender sent as fast as its receiver allowed, router queues would overflow and the network would spend its capacity on retransmissions: **congestion collapse**, first seen on the Internet in 1986.[^cite-jacobson] So a TCP sender also keeps a **congestion window** (cwnd), its own guess of what the path can carry, and has at most $\min(\text{cwnd}, \text{receive window})$ unacknowledged. Its throughput is then about $\text{cwnd} / \text{RTT}$: 100 segments of 1,460 bytes per 40 ms round trip is 3.65 MB/s.
+
+[^cite-jacobson]: Jacobson, 1988 [@jacobson1988]; the rules as standardized today, RFC 5681: Allman et al., 2009 [@rfc5681].
+
+The window grows while all is well and shrinks at signs of congestion: lost segments. It starts in **slow start**, doubling every round trip, and past a **threshold** (ssthresh) grows by one segment per round trip. A loss seen through duplicate ACKs halves it; a timeout sends it back to one. Adding a little and cutting by half, **additive increase, multiplicative decrease** (AIMD), shares a link fairly among flows.[^cwnd-try]
+
+[^cwnd-try]: **Try it:** step through, or press Play. The losses and thresholds are made up; this is the classic Reno behaviour.
+
+```p5
+// The congestion window over time: slow start doubles it each round trip, past
+// the threshold it grows by one, a loss seen by duplicate ACKs halves it, a
+// timeout sends it back to one. The dashed line is the threshold. Back, Next
+// and Play, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const k2 = Math.max(k, 0.85);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const CWND = [1, 2, 4, 8, 16, 17, 18, 19, 20, 21, 22, 23, 24, 12, 13, 14, 15, 16, 17, 18, 19, 1, 2, 4, 8, 9, 10, 11, 12];
+const THRESH = [[0, 12, 16], [12, 20, 12], [20, 28, 9]]; // from round, to round, ssthresh
+const ENDS = [4, 12, 13, 20, 21, 28];
+const STEPS = ["Slow start", "Additive increase", "Loss: halve", "Increase again", "Timeout", "Slow start again"];
+const LESSONS = [
+  "A new connection doesn't know what the path can carry. It starts at one segment and doubles every round trip: 1, 2, 4, 8, 16. Slow only in name.",
+  "At the threshold, 16, growth turns careful: one more segment per round trip, probing for spare room, up to 24.",
+  "At 24 a router's queue overflows and a segment is lost. Duplicate ACKs show the rest got through, so the sender halves the window and the threshold: 12.",
+  "Then one more per round trip again. Adding one and halving, over and over, draws the sawtooth of AIMD.",
+  "At 19 the ACKs stop and the retransmission timer fires: a worse sign. The window falls to 1, the threshold to half of 19, about 9.",
+  "Slow start again, up to the new threshold, then one at a time. Throughput follows the window: about cwnd segments per round trip.",
+];
+const MOVE_MS = 1600;
+let canvas, step = 0, startAt = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (step + c.go >= 0 && step + c.go < STEPS.length));
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  startAt = p.millis();
+};
+
+// The plot: round trips across, the window up.
+const PX = 40 * k, PY = 14, PW = W - PX - 12, PH = H - PY - 40, TOP = 26;
+const xr = (r) => PX + (r / (CWND.length - 1)) * PW;
+const yc = (c) => PY + PH - (c / TOP) * PH;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.go) {
+      playing = false;
+      goTo(step + c.go);
+    } else {
+      playing = !playing;
+      if (playing) goTo(step === STEPS.length - 1 ? 0 : step + 1);
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - startAt > MOVE_MS + 2000) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+  }
+  const t = ease((p.millis() - startAt) / MOVE_MS);
+  const r0 = step > 0 ? ENDS[step - 1] : 0, reach = r0 + (ENDS[step] - r0) * t;
+  p.background(...theme.paper);
+
+  // Axes and grid.
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  p.textAlign(p.RIGHT, p.CENTER);
+  setFont(10.5 * k, false);
+  for (const c of [0, 8, 16, 24]) {
+    p.line(PX, yc(c), PX + PW, yc(c));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(c, PX - 6, yc(c));
+    p.stroke(...theme.soft, 70);
+  }
+  p.noStroke();
+  p.textAlign(p.CENTER, p.TOP);
+  for (let r = 0; r < CWND.length; r += 4) p.text(r, xr(r), PY + PH + 4);
+  setFont(11 * k, false);
+  p.text("round trips", PX + PW / 2, PY + PH + 18);
+  p.push();
+  p.translate(10, PY + PH / 2);
+  p.rotate(-Math.PI / 2);
+  p.text("cwnd (segments)", 0, -6);
+  p.pop();
+
+  // The threshold, dashed, up to where the curve has got.
+  p.stroke(...AMBER);
+  p.strokeWeight(1.2);
+  p.drawingContext.setLineDash([4, 4]);
+  const live = THRESH.filter(([a], i) => i === 0 || reach > a + 0.5);
+  for (const [a, b, v] of live) p.line(xr(a), yc(v), xr(Math.max(a, Math.min(b, reach))), yc(v));
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...AMBER);
+  setFont(10.5 * k, false);
+  const [a0, b0, v0] = live[live.length - 1];
+  // Under the line, clear of the curve: at its start for the first, at its end for the later ones.
+  p.textAlign(a0 === 0 ? p.LEFT : p.RIGHT, p.TOP);
+  p.text(`ssthresh ${v0}`, a0 === 0 ? xr(0) + 4 : xr(Math.max(a0 + 5, Math.min(b0, reach))) - 2, yc(v0) + 3);
+
+  // The window, drawn up to the round reached.
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.noFill();
+  p.beginShape();
+  for (let r = 0; r <= Math.floor(reach); r++) p.vertex(xr(r), yc(CWND[r]));
+  const f = reach - Math.floor(reach), last = Math.floor(reach);
+  if (f > 0 && last + 1 < CWND.length) p.vertex(xr(last + f), yc(p.lerp(CWND[last], CWND[last + 1], f)));
+  p.endShape();
+  p.noStroke();
+  p.fill(...theme.accent);
+  for (let r = 0; r <= last; r++) p.circle(xr(r), yc(CWND[r]), 4);
+  // The two losses.
+  p.textAlign(p.CENTER, p.BOTTOM);
+  setFont(10.5 * k, true);
+  if (reach >= 12.5) {
+    p.fill(...AMBER);
+    p.text("3 dup ACKs", xr(12), yc(24) - 6);
+  }
+  if (reach >= 20.5) {
+    p.fill(...AMBER);
+    p.text("timeout", xr(20), yc(19) - 6);
+  }
+
+  // The controls, the steps and the lesson.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.go === 0 && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * k2, true);
+    p.text(on ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * k2, i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * k2, false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The congestion window of one TCP connection over time, with a loss and a timeout (made-up numbers); press Next or Play, or click a step.
+
+Linux now uses **CUBIC** by default, which grows the window along a cubic curve so it refills a fast, long path sooner; Google's **BBR** instead estimates the path's bandwidth and round-trip time and paces its sending to match, rather than waiting for losses.
+
+**In machine learning.** A single TCP connection over a long path can take many round trips to open its window, and halves it at every loss: one reason dataset and checkpoint tools download in many parallel streams. Inside a cluster the danger is **incast**: when many workers answer one at the same moment (a parameter server, the all-to-all of [expert parallelism](/large-language-models/distributed-training#section-parallelism)), a switch's queue overflows, and everyone backs off at once. RDMA networks add their own congestion control and link-level flow control (pause frames on Ethernet, credits on InfiniBand) so that packets are almost never dropped.
+
+## UDP and QUIC
+
+```notes
+**UDP** is IP plus ports and a checksum: no connection, no retransmission, no order. Eight bytes of header.
+- Good when late is as bad as lost (voice, games), or the exchange is one packet (DNS).
+- **QUIC** rebuilds TCP's reliability and congestion control on top of UDP, in the application, with TLS built in.
+- Walk the table: handshakes (2 RTT vs 1, or 0 on resumption), independent streams, connection IDs.
+- ML: RoCE v2 is RDMA inside UDP; HTTP/3 to model APIs runs on QUIC.
+```
+
+**UDP** adds almost nothing to IP: two ports, a length and a checksum, eight bytes in all.[^cite-udp] There is no connection, no retransmission and no ordering; each **datagram** arrives once, or not at all. That suits exchanges of one packet each way (DNS), and live audio, video and games, where a late packet is as useless as a lost one.
+
+[^cite-udp]: UDP, RFC 768: Postel, 1980 [@rfc768]. QUIC, RFC 9000: Iyengar and Thomson, 2021 [@rfc9000].
+
+**QUIC** builds the rest on top of UDP, inside the application rather than the operating system: reliability, congestion control, and encryption with TLS 1.3 built in. It carries many independent **streams** in one connection, so a lost packet delays only its own stream, and names connections by an ID rather than by addresses, so a phone keeps its connection when it moves from Wi-Fi to mobile data.
+
+| | TCP | UDP | QUIC |
+| --- | --- | --- | --- |
+| Setup before data | 1 RTT (2 with TLS 1.3) | None | 1 RTT, TLS included (0 when resuming) |
+| Reliable, ordered | Yes, one byte stream | No | Yes, per stream |
+| Congestion control | Yes, in the kernel | No | Yes, in the application |
+| Encryption | Separate (TLS) | No | Always |
+| Used by | HTTP/1.1, HTTP/2, SSH | DNS, video calls, games | HTTP/3 |
+
+Table: The three transports side by side.
+
+**In machine learning.** RDMA over Converged Ethernet version 2 (**RoCEv2**), common in GPU clusters, wraps InfiniBand's transport in UDP packets (port 4791), so that ordinary IP routers can carry it; reliability comes from the network card, not from UDP. And a client calling a model's API over HTTP/3 is speaking QUIC.
