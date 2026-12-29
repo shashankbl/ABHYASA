@@ -1,0 +1,454 @@
+---
+title: Diagnosing Networks
+description: Finding out where a connection fails, from ping and traceroute to tcpdump and the firewall
+date: 2026-12-29
+tags: [Networking]
+order: 2
+---
+
+```notes
+Section 3.2: a toolkit for "it can't connect" and "it's slow".
+- Work up the layers: can I reach the host, which path, which sockets and handshakes, and did a firewall drop it?
+```
+
+## Reachability and Paths
+
+```notes
+First questions: is the host there, how far away, and which way do packets go?
+- ping: ICMP echo; the RTT and loss; the ttl in the reply hints how many routers it crossed.
+- traceroute: sends probes with TTL 1, 2, 3, …; each router that drops one reports back, so the path appears hop by hop.
+- Step through the figure: each TTL dies one router further; the last probe reaches the server.
+- mtr: traceroute repeated, with loss per hop; loss at one hop only is often just a router that doesn't bother to answer.
+```
+
+**ping** sends ICMP **echo requests** and times the **echo replies**: it answers whether a host is reachable, the **round-trip time** (RTT) and how many packets are lost.[^cite-icmp] Each reply also shows its remaining **TTL** (time to live), the hop counter of Chapter 2: every router decrements it, so a reply that left with 64 and arrives with 56 crossed 8 routers.
+
+[^cite-icmp]: ICMP, the messages routers and hosts use to report errors: Postel, 1981 [@rfc792].
+
+```bash
+$ ping -c 3 example.com
+PING example.com (203.0.113.10) 56(84) bytes of data.
+64 bytes from 203.0.113.10: icmp_seq=1 ttl=56 time=11.8 ms
+64 bytes from 203.0.113.10: icmp_seq=2 ttl=56 time=11.6 ms
+64 bytes from 203.0.113.10: icmp_seq=3 ttl=56 time=12.1 ms
+--- example.com ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2003ms
+rtt min/avg/max/mdev = 11.6/11.8/12.1/0.2 ms
+```
+
+**traceroute** turns the TTL into a map. It sends probes with TTL 1, then 2, then 3: the router where a probe's TTL reaches 0 drops it and sends back an ICMP **time exceeded**, revealing its address and the RTT to it. The last probe reaches the host itself, which answers (on Linux, the probes go to an unused UDP port, so the answer is **port unreachable**). **mtr** repeats this continuously and shows the loss and latency at every hop.[^try-ttl]
+
+[^try-ttl]: Try it: step through the four probes; the addresses and times are made up. A hop showing `*` didn't answer in time; many routers rate-limit ICMP, so loss at one hop alone is no proof of trouble.
+
+```p5
+// traceroute in four probes. A probe leaves the laptop with TTL 1, 2, 3 or 4;
+// every router takes 1 off, and the one that takes it to 0 drops the probe
+// and sends back an ICMP "time exceeded" (amber, dashed). The fourth probe
+// reaches the server, which answers "port unreachable". The table below
+// fills one hop per probe. Addresses and times are made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 204;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const STEPS = ["TTL = 1", "TTL = 2", "TTL = 3", "TTL = 4"];
+const nodes = [
+  { name: "laptop", ip: "192.168.1.20" },
+  { name: "home router", ip: "192.168.1.1", ms: "1.0 ms" },
+  { name: "ISP router", ip: "100.64.0.1", ms: "6.4 ms" },
+  { name: "backbone", ip: "198.51.100.9", ms: "9.6 ms" },
+  { name: "server", ip: "203.0.113.10", ms: "11.8 ms" },
+];
+const NX = (i) => 40 * k + (i * (W - 80 * k)) / 4, NY = 66;
+let canvas, step = 0, t0 = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const colW = (SIDE - 18) / 2, STEPY = 32;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < STEPY - 2 || my > STEPY + 28) return -1;
+  return Math.floor((mx - W - 16) / colW) * 2 + Math.floor((my - STEPY + 2) / 15);
+};
+const go = (s) => {
+  step = s;
+  t0 = p.millis();
+};
+const ease = (x) => (x < 0 ? 0 : x > 1 ? 1 : x * x * (3 - 2 * x));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my);
+  if (listed >= 0) go(listed);
+  else if (usable(c)) go(c.go === 0 ? 0 : step + c.go);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const ttl = step + 1, dies = ttl; // the probe ends at node `ttl`
+  const t = (p.millis() - t0) / 1800, fwd = ease(t / 0.55), back = ease((t - 0.6) / 0.4);
+
+  // The path: links, then the nodes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1.5);
+  p.line(NX(0), NY, NX(4), NY);
+  nodes.forEach((n, i) => {
+    const reached = i <= dies;
+    p.stroke(...(i === dies ? theme.accent : reached ? theme.ink : theme.soft));
+    p.strokeWeight(i === dies ? 1.8 : 1);
+    p.fill(...theme.paper);
+    if (i === 0 || i === 4) p.rect(NX(i) - 16, NY - 12, 32, 24, 3);
+    else p.circle(NX(i), NY, 24);
+    p.noStroke();
+    p.fill(...(reached ? theme.ink : theme.soft));
+    setFont(10.5 * k, i === dies);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(n.name, NX(i), NY + 24);
+    setFont(9.5 * k, false);
+    p.fill(...theme.soft);
+    p.text(n.ip, NX(i), NY + 37);
+  });
+
+  // The probe going out, its TTL counting down at each router.
+  const pos = fwd * dies, at = Math.floor(pos + 1e-6);
+  const left = ttl - Math.min(at, 3);
+  if (back <= 0) {
+    const x = NX(0) + (NX(dies) - NX(0)) * fwd;
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.rect(x - 22, NY - 36, 44, 18, 3);
+    p.fill(...theme.paper);
+    setFont(10 * k, true);
+    p.text(`TTL ${Math.max(left, dies === 4 ? 1 : 0)}`, x, NY - 27);
+  }
+  // Dropped where the TTL ran out; the ICMP answer comes back.
+  if (fwd >= 1) {
+    p.noStroke();
+    p.fill(...(dies === 4 ? theme.accent : AMBER));
+    setFont(11 * k, true);
+    p.text(dies === 4 ? "arrived" : "TTL 0: dropped ✕", NX(dies), NY - 50);
+    const x = NX(dies) + (NX(0) - NX(dies)) * back;
+    p.stroke(...AMBER);
+    p.strokeWeight(1.5);
+    p.drawingContext.setLineDash([4, 3]);
+    p.line(NX(dies), NY - 22, x, NY - 22);
+    p.drawingContext.setLineDash([]);
+    if (back > 0) {
+      p.noStroke();
+      p.fill(...AMBER);
+      setFont(10 * k, true);
+      p.text(dies === 4 ? "ICMP port unreachable" : "ICMP time exceeded", (x + NX(dies)) / 2, NY - 32);
+    }
+  }
+
+  // What traceroute prints, one line per probe answered.
+  const TY = 130;
+  p.noStroke();
+  p.textAlign(p.LEFT, p.CENTER);
+  setFont(10 * k, true);
+  p.fill(...theme.soft);
+  p.text("$ traceroute -n example.com", NX(0) - 16, TY - 6);
+  for (let h = 1; h <= 4; h++) {
+    const shown = h < ttl || (h === ttl && back >= 1);
+    if (!shown) continue;
+    p.fill(...(h === ttl ? theme.accent : theme.ink));
+    setFont(10.5 * k, h === ttl);
+    p.textFont("monospace");
+    p.text(` ${h}  ${nodes[h].ip.padEnd(14)} ${nodes[h].ms}`, NX(0) - 16, TY + 10 + (h - 1) * 16);
+  }
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / 2) * colW, STEPY + (i % 2) * 15);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, STEPY + 32, W + SIDE - 4, STEPY + 32);
+  p.noStroke();
+  const lessons = [
+    "The first router takes the TTL from 1 to 0, drops the probe and answers “time exceeded”: hop 1 is the home router, 1 ms away.",
+    "TTL 2 survives the home router and dies one hop later, at the ISP's router: hop 2, 6.4 ms.",
+    "TTL 3 reaches the backbone router. Each answer comes from one router further along, so the path is mapped hop by hop.",
+    "TTL 4 is enough to reach the server. It has no service on the probe's port and answers “port unreachable”: the trace is done.",
+  ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, STEPY + 38, SIDE - 18);
+};
+```
+
+Figure: traceroute mapping a path with four probes of growing TTL (made-up addresses and times); press Next to send the next probe, or click a step to replay it.
+
+**In machine learning.** When a download of a dataset or checkpoint crawls, ping and mtr tell a slow, lossy path apart from a slow server; between training nodes, an RTT far above the usual few microseconds to tens of microseconds, or any loss, points to a bad cable or switch port long before the job's throughput graph does.
+
+## Inspecting Connections and Traffic
+
+```notes
+Once the host is reachable: which programs listen, which connections exist, and what is on the wire.
+- ss: sockets on this machine (listening ports, established connections, the process).
+- dig: what DNS answers; curl -v: every stage of an HTTP request, DNS to headers.
+- tcpdump: the packets themselves. Read the handshake: S, S., then a plain ack; then data with P.
+- Use the table as a map from symptom to tool.
+```
+
+On the machine itself, **ss** lists sockets: `-t` TCP, `-l` listening, `-n` numbers instead of names, `-p` the owning process. **dig** asks DNS directly, and **curl -v** shows every stage of an HTTP request: the address it tried, the connection, the TLS version and the headers both ways. Below, the output is made up.
+
+```bash
+$ ss -tlnp
+State   Recv-Q  Send-Q  Local Address:Port  Peer Address:Port  Process
+LISTEN  0       4096    0.0.0.0:8000        0.0.0.0:*          users:(("python",pid=4121,fd=7))
+$ dig +short example.com
+203.0.113.10
+$ curl -v https://example.com/ 2>&1 | grep -E '^(\*|>|<)' | head -5
+*   Trying 203.0.113.10:443...
+* Connected to example.com (203.0.113.10) port 443
+> GET / HTTP/2
+< HTTP/2 200
+```
+
+**tcpdump** captures the packets themselves (Wireshark shows the same captures in a window).[^cite-tcpip] A filter such as `tcp port 443` keeps only the traffic of interest. The first three lines below are the handshake of Chapter 2: a **SYN** (`[S]`), the **SYN-ACK** (`[S.]`, the dot meaning ACK) and the final **ACK**; the fourth carries data (`[P.]`, push), here the start of TLS.
+
+[^cite-tcpip]: Reading packet traces is the method of Stevens, 1994 [@stevens1994].
+
+```bash
+$ sudo tcpdump -i eth0 -n -t -S 'tcp port 443'
+IP 10.0.0.5.51000 > 203.0.113.10.443: Flags [S], seq 1000, length 0
+IP 203.0.113.10.443 > 10.0.0.5.51000: Flags [S.], seq 7000, ack 1001, length 0
+IP 10.0.0.5.51000 > 203.0.113.10.443: Flags [.], ack 7001, length 0
+IP 10.0.0.5.51000 > 203.0.113.10.443: Flags [P.], seq 1001:1518, ack 7001, length 517
+```
+
+| Symptom | First tool | What to look for |
+| --- | --- | --- |
+| "Connection refused" | `ss -tlnp` on the server | Nothing listening, or listening on 127.0.0.1 only |
+| Connection hangs, then times out | `tcpdump` on both ends | SYNs leave but no SYN-ACK returns: a firewall |
+| "Could not resolve host" | `dig` | No answer, or the wrong address |
+| Slow requests | `curl -v`, `mtr` | Which stage is slow: DNS, connect, TLS or the server |
+| Unexpected errors | `curl -v` | The status code and headers actually returned |
+
+Table: From symptom to tool. "Refused" means a host answered with a reset; "timed out" usually means something dropped the packets silently.
+
+**In machine learning.** A model server bound to `127.0.0.1` answers on the GPU box but refuses everyone else: `ss -tlnp` shows it at once, and the fix is to bind to `0.0.0.0`. With a streaming API, `curl -N -v` shows whether tokens trickle in or arrive all at once, which means a proxy on the way is buffering the stream.
+
+## Firewalls and Security Groups
+
+```notes
+A firewall decides, packet by packet, what gets through: rules checked in order, first match wins, then a default.
+- Stateful: replies to connections we opened are let back in (conntrack), so rules only describe new connections.
+- Default deny plus an allow-list: open only the ports and sources you need.
+- Step through the figure: four packets against five rules.
+- Cloud security groups: the same idea, allow rules only, attached to an instance. SSH tunnels: reaching a port the firewall keeps closed.
+```
+
+A **firewall** decides, packet by packet, what is let through. On Linux it is part of the kernel (netfilter), configured with `nftables` or the older `iptables`: **rules** are checked in order, the **first match** decides (accept or drop), and a **policy** applies when none matches. Firewalls are **stateful**: connection tracking remembers the connections already open, so replies are let back in and the rules only describe new connections.[^cite-kr]
+
+[^cite-kr]: Firewalls and packet filtering in context: Kurose and Ross, 2021 [@kurose2021].
+
+```bash
+table inet filter {
+  chain input {
+    type filter hook input priority 0; policy drop;    # default deny
+    ct state established,related accept                # replies to our connections
+    iif "lo" accept                                     # the machine talking to itself
+    tcp dport 22 ip saddr 203.0.113.0/24 accept         # SSH, from the office only
+    tcp dport 443 accept                                # HTTPS, from anyone
+  }
+}
+```
+
+The safe pattern is **default deny** with an **allow-list**: drop everything, then open only the ports and sources a service needs. A cloud **security group** is the same idea as a service: stateful allow rules (protocol, port, source range) attached to an instance, with everything else denied.[^try-fw]
+
+[^try-fw]: Try it: step through four packets arriving at a server; the addresses are made up.
+
+```p5
+// A stateful firewall checking four arriving packets against five rules, in
+// order: the first rule that matches decides, and the policy (drop) applies
+// when none does. Rules already checked are marked ✗, the deciding one is in
+// the accent. Addresses are made up (documentation ranges).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 176;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const inOffice = (ip) => ip.startsWith("203.0.113."), inVpc = (ip) => ip.startsWith("10.0.");
+const rules = [
+  { text: "ct state established,related", why: "replies to our own connections", match: (q) => q.reply },
+  { text: "tcp dport 22, saddr 203.0.113.0/24", why: "SSH from the office", match: (q) => q.port === 22 && inOffice(q.src) },
+  { text: "tcp dport 443", why: "HTTPS from anyone", match: (q) => q.port === 443 && !q.reply },
+  { text: "tcp dport 8000, saddr 10.0.0.0/16", why: "model server, inside the VPC", match: (q) => q.port === 8000 && inVpc(q.src) },
+  { text: "policy drop", why: "everything else", match: () => true, policy: true },
+];
+const packets = [
+  { src: "198.51.100.7", port: 443, label: "new: 198.51.100.7 → port 443" },
+  { src: "198.51.100.7", port: 22, label: "new: 198.51.100.7 → port 22" },
+  { src: "10.0.3.4", port: 8000, label: "new: 10.0.3.4 → port 8000" },
+  { src: "192.0.2.80", port: 51000, reply: true, label: "reply: 192.0.2.80:443 → port 51000" },
+];
+const STEPS = ["HTTPS", "SSH, wrong source", "Model server", "A reply"];
+const RX = 4, RY = 62, RH = 22;
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const colW = (SIDE - 18) / 2, STEPY = 32;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < STEPY - 2 || my > STEPY + 28) return -1;
+  return Math.floor((mx - W - 16) / colW) * 2 + Math.floor((my - STEPY + 2) / 15);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const q = packets[step], decides = rules.findIndex((r) => r.match(q)), accept = !rules[decides].policy;
+
+  // The packet arriving.
+  p.noStroke();
+  p.fill(...theme.accent, 40);
+  p.rect(RX, 6, W * 0.62, 26, 4);
+  p.fill(...theme.ink);
+  setFont(11.5 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`packet ${step + 1}  ${q.label}`, RX + 8, 19);
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.5);
+  p.line(RX + 14, 32, RX + 14, RY - 4);
+  p.line(RX + 10, RY - 9, RX + 14, RY - 4);
+  p.line(RX + 18, RY - 9, RX + 14, RY - 4);
+
+  // The rules, checked top to bottom.
+  const RW = W * 0.62;
+  rules.forEach((r, i) => {
+    const y = RY + i * RH, checked = i < decides, now = i === decides;
+    p.noStroke();
+    p.fill(...(now ? theme.accent : theme.soft), now ? 40 : 14);
+    p.rect(RX, y, RW, RH - 3, 3);
+    p.fill(...(now ? theme.accent : checked ? theme.soft : theme.ink));
+    setFont(10.5 * k, now);
+    p.text(`${i + 1}`, RX + 8, y + 10);
+    p.textFont("monospace");
+    p.textSize(10.5 * k);
+    p.text(r.text, RX + 24, y + 10);
+    setFont(10 * k, false);
+    p.fill(...theme.soft);
+    p.text(r.why, RX + RW + 10, y + 10);
+    if (checked || now) {
+      p.fill(...(now ? theme.accent : theme.soft));
+      setFont(11 * k, true);
+      p.textAlign(p.RIGHT, p.CENTER);
+      p.text(now ? "match" : "✗", RX + RW - 8, y + 10);
+      p.textAlign(p.LEFT, p.CENTER);
+    }
+  });
+  // The verdict.
+  p.fill(...(accept ? GREEN : AMBER));
+  setFont(14 * k, true);
+  p.text(accept ? "ACCEPT" : "DROP", RX + RW + 10, 19);
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / 2) * colW, STEPY + (i % 2) * 15);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, STEPY + 32, W + SIDE - 4, STEPY + 32);
+  p.noStroke();
+  const lessons = [
+    "A new connection to port 443. It is no reply, and not SSH; rule 3 lets HTTPS in from anyone.",
+    "SSH, but from an address outside the office range. No rule matches, so the policy drops it, silently: the client just times out.",
+    "Port 8000 from inside the private network (10.0.0.0/16): rule 4 lets the model server's callers in.",
+    "A reply to a download this server started. Connection tracking knows the connection, so rule 1 lets it in on its first check.",
+  ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, STEPY + 38, SIDE - 18);
+};
+```
+
+Figure: A stateful firewall checking four arriving packets against its rules, first match wins (made-up addresses); press Next or click a packet.
+
+When a firewall leaves only SSH open, an **SSH tunnel** carries other traffic inside the SSH connection:[^cite-ssh] `-L` forwards a local port to an address seen from the remote side, `-J` hops through a **bastion** (jump host), `-N` opens no shell.
+
+[^cite-ssh]: Port forwarding is part of the SSH connection protocol: Ylonen and Lonvick, 2006 [@rfc4254].
+
+```bash
+$ ssh -N -L 8888:localhost:8888 me@gpu-box               # Jupyter, at localhost:8888
+$ ssh -N -J me@bastion -L 8000:10.0.3.4:8000 me@gpu-box  # a model server, via the bastion
+```
+
+**In machine learning.** GPU boxes usually sit behind a bastion, their notebooks and model servers reached through such tunnels. Multi-node training needs many open ports between nodes (NCCL, `torchrun`): a job that hangs at start-up often meets a firewall.
