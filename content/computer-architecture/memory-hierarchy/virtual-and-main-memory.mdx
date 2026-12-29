@@ -1,0 +1,572 @@
+---
+title: Virtual Memory and Main Memory
+description: How addresses are translated, how the translations are cached, and how DRAM and HBM deliver the bytes
+date: 2026-12-29
+tags: [Architecture, Memory]
+order: 2
+---
+
+```notes
+Section 3.2: below the caches.
+- First the addresses: virtual memory and page tables, then the TLB that makes translation cheap.
+- Then the bytes: DRAM's rows and banks, and HBM, the memory of ML accelerators.
+```
+
+## Virtual Memory, Pages and Page Tables
+
+```notes
+Every process sees its own address space; the hardware translates each address on every access.
+- Why: isolation, programs linked as if alone, sharing, memory allocated lazily, more than physical memory.
+- Pages of 4 KiB: the page number is translated, the offset passes through.
+- A flat table would be 1 GiB per process; a three-level tree costs only what's used.
+- Step through the figure: three memory reads before the load itself. That's the motivation for the TLB on the next slide.
+```
+
+Each process runs in its own **virtual address space**, as if it had the machine's memory to itself. The hardware translates every **virtual address** the program uses into a **physical address** in DRAM, using tables kept by the operating system. This gives isolation (a process can't reach another's memory), lets the OS place a program anywhere, share pages such as libraries between processes, allocate memory only when it is first touched, and keep rarely used pages on disk.
+
+Memory is mapped in **pages**, usually 4 KiB. The **virtual page number** (VPN) is translated to a **physical page number** (PPN, a *frame*), and the 12-bit offset within the page passes through unchanged. The mapping lives in a **page table** of **page-table entries** (PTEs), each with the frame and permission bits (valid, read, write, execute, user, accessed, dirty). A flat table for 39-bit addresses would need $2^{27}$ entries of 8 bytes, 1 GiB per process, so the table is a tree: RISC-V's Sv39 scheme has three levels of 512 entries, each table exactly one page.[^cite-sv39] An entry that isn't valid raises a **page fault**, and the OS takes over: it loads or allocates the page, or stops the program. [Linux](/linux) covers what the kernel does then.[^fig5-try]
+
+[^cite-sv39]: Waterman et al., 2021 [@riscvpriv2021]. x86-64 uses four levels (five on recent chips) for 48-bit (57-bit) addresses.
+
+[^fig5-try]: **Try it:** step through one translation. The addresses and frame numbers are made up.
+
+```p5
+// One address translation through RISC-V's Sv39 page table (made-up numbers).
+// A 39-bit virtual address splits into three 9-bit virtual page numbers, one
+// per level, and a 12-bit offset. The satp register points to the root table;
+// each level's entry points to the next table, and the last (a leaf) holds the
+// physical frame. Back, Next, Play, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222;
+const STEPS = ["Split the address", "Root table (level 2)", "Level-1 table", "Level-0 table", "Physical address"];
+const FIELDS = [
+  { name: "VPN[2]", bits: 9, value: "1" },
+  { name: "VPN[1]", bits: 9, value: "2" },
+  { name: "VPN[0]", bits: 9, value: "7" },
+  { name: "offset", bits: 12, value: "0xA7C" },
+];
+const TABLES = [
+  { base: "0x8002_0000", pick: 1, rows: [0, 1, 2, 3], entry: "→ table 0x80041" },
+  { base: "0x8004_1000", pick: 2, rows: [0, 1, 2, 3], entry: "→ table 0x80057" },
+  { base: "0x8005_7000", pick: 7, rows: [5, 6, 7, 8], entry: "frame 0x80123, R W" },
+];
+const SAY = [
+  "Sv39 splits a 39-bit virtual address into three 9-bit page numbers, one per level of the tree, and a 12-bit offset into the 4 KiB page.",
+  "The satp register holds the root table's frame. Its entry VPN[2] = 1 is read at 0x8002_0000 + 1 × 8: memory read 1. It points to a level-1 table.",
+  "Entry VPN[1] = 2 of that table, at 0x8004_1000 + 2 × 8: memory read 2. It points to a level-0 table.",
+  "Entry VPN[0] = 7, at 0x8005_7000 + 7 × 8: memory read 3. It is a leaf: frame 0x80123, readable and writable.",
+  "The frame and the unchanged offset make the physical address 0x8012_3A7C. Three memory reads before the load itself: the TLB exists to skip them.",
+];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const VY = 18, TY = 68, RH = 19, PY = H - 26; // the address, the tables, the physical address
+let canvas, step = 0, playing = false, since = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+
+// The address bar: fields as wide as their bits.
+const AX = 112 * k, AW = W - AX - 4;
+const fieldX = (i) => AX + (FIELDS.slice(0, i).reduce((s, f) => s + f.bits, 0) / 39) * AW;
+const fieldW = (i) => (FIELDS[i].bits / 39) * AW;
+// The three tables side by side.
+const TW = (W - 24) / 3 - 22, tableX = (t) => 4 + t * (TW + 30);
+
+const arrow = (x1, y1, x2, y2) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  p.line(x2, y2, x2 - 6 * Math.cos(a - 0.45), y2 - 6 * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - 6 * Math.cos(a + 0.45), y2 - 6 * Math.sin(a + 0.45));
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    step = listed;
+    playing = false;
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      step += c.go;
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) step = 0;
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 1800) {
+    if (step < STEPS.length - 1) step++;
+    if (step === STEPS.length - 1) playing = false;
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+
+  // The virtual address.
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("virtual address", 4, VY + 2);
+  setFont(11 * k, false);
+  p.text("0x4040_7A7C", 4, VY + 17);
+  FIELDS.forEach((f, i) => {
+    const on = step === i + 1 || (i === 3 && step === 4), done = i < 3 && step > i + 1;
+    const c = i === 3 ? theme.soft : on ? theme.accent : done ? theme.ink : theme.soft;
+    p.stroke(...c);
+    p.strokeWeight(on ? 1.8 : 1);
+    p.fill(...(on ? [...theme.accent, 40] : theme.paper));
+    p.rect(fieldX(i) + 1, VY - 8, fieldW(i) - 2, 22, 3);
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(11.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${f.name} = ${f.value}`, fieldX(i) + fieldW(i) / 2, VY + 3);
+    setFont(10 * k, false);
+    p.fill(...theme.soft);
+    p.text(`${f.bits} bits`, fieldX(i) + fieldW(i) / 2, VY + 24);
+  });
+
+  // The three tables, each one 4 KiB page of 512 entries.
+  TABLES.forEach((t, n) => {
+    const x = tableX(n), reached = step >= n + 1, now = step === n + 1;
+    p.noStroke();
+    p.fill(...(reached ? theme.ink : theme.soft));
+    setFont(10.5 * k, true);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(`level ${2 - n}, at ${t.base}`, x, TY - 3);
+    t.rows.concat(["…"]).forEach((r, i) => {
+      const y = TY + i * RH, chosen = r === t.pick && reached;
+      p.stroke(...(chosen ? theme.accent : theme.soft), reached ? 255 : 110);
+      p.strokeWeight(chosen && now ? 1.8 : 1);
+      p.fill(...(chosen ? [...theme.accent, now ? 70 : 30] : theme.paper));
+      p.rect(x, y, TW, RH);
+      p.noStroke();
+      setFont(10.5 * k, chosen);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.fill(...(reached ? theme.soft : theme.soft), reached ? 255 : 110);
+      if (r === "…") {
+        p.text("… 512 entries in all", x + 6, y + RH / 2);
+        return;
+      }
+      p.text(r, x + 6, y + RH / 2);
+      p.fill(...(chosen ? (n === 2 ? green() : theme.accent) : theme.soft), reached ? 255 : 110);
+      p.text(r === t.pick ? t.entry : "…", x + 26 * k, y + RH / 2);
+    });
+    // From the address field down to the entry it selects.
+    if (now) {
+      p.stroke(...theme.accent, 160);
+      p.strokeWeight(1.2);
+      p.drawingContext.setLineDash([3, 3]);
+      const row = t.rows.indexOf(t.pick);
+      const fx = fieldX(n) + fieldW(n) / 2;
+      arrow(fx, VY + 30, Math.min(Math.max(fx, x + 30), x + TW - 20), TY + row * RH + 3);
+      p.drawingContext.setLineDash([]);
+    }
+    // From the chosen entry to the next table (or to the physical address).
+    if (step >= n + 2) {
+      const row = t.rows.indexOf(t.pick), y = TY + row * RH + RH / 2;
+      p.stroke(...(n === 2 ? green() : theme.accent));
+      p.strokeWeight(1.6);
+      if (n < 2) arrow(x + TW, y, tableX(n + 1) - 2, TY + 2);
+      else arrow(x + TW / 3, TY + 5 * RH, x + TW / 3, PY - 9);
+    }
+  });
+
+  // The physical address.
+  p.noStroke();
+  p.fill(...(step === 4 ? theme.ink : theme.soft));
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("physical address", 4, PY + 2);
+  const px0 = tableX(2) - 40 * k, pw = W - 4 - px0;
+  if (step === 4) {
+    p.stroke(...green());
+    p.strokeWeight(1.6);
+    p.fill(...green(), 40);
+    p.rect(px0, PY - 8, pw * 0.55, 22, 3);
+    p.stroke(...theme.soft);
+    p.fill(...theme.paper);
+    p.rect(px0 + pw * 0.55 + 2, PY - 8, pw * 0.45 - 2, 22, 3);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text("frame 0x80123", px0 + pw * 0.275, PY + 3);
+    p.text("offset 0xA7C", px0 + pw * 0.775, PY + 3);
+    p.fill(...green());
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text("= 0x8012_3A7C", px0 - 8, PY + 3);
+  } else {
+    p.stroke(...theme.soft);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.noFill();
+    p.rect(px0, PY - 8, pw, 22, 3);
+    p.drawingContext.setLineDash([]);
+  }
+  // satp, the register that holds the root table.
+  if (step >= 1) {
+    p.noStroke();
+    p.fill(...theme.accent);
+    setFont(10.5 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("satp → root", tableX(0), TY + 5 * RH + 6);
+  }
+
+  // The explanation column: buttons, steps, what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(on ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  const perCol = STEPS.length > 4 ? Math.ceil(STEPS.length / 2) : STEPS.length;
+  const colW = (SIDE - 18) / (STEPS.length > 4 ? 2 : 1);
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15, colW - 4);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(SAY[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: One Sv39 address translation through a three-level page table (addresses made up); step through, or click a step.
+
+**In machine learning.** Loading a checkpoint with `mmap` maps the file into the address space; each page is read from disk on its first touch, through a page fault, so a model can start before it is all read. **Pinned** (page-locked) host memory is memory the OS promises not to move or swap out, which lets a DMA engine copy it to the GPU directly.
+
+## The TLB and Huge Pages
+
+```notes
+Three memory reads per load is unaffordable, so translations are cached in the **TLB**.
+- Looked up in parallel with the L1; a hit costs nothing extra.
+- **TLB reach** = entries × page size. With 4 KiB pages, a few MiB; with 2 MiB pages, gigabytes.
+- Huge pages are leaves higher up the tree: fewer levels to walk on a miss too.
+- Walk the flowchart: hit, miss and walk, page fault.
+```
+
+Three memory reads before every load would be ruinous, so translations are cached in a **translation lookaside buffer** (TLB): a small, highly associative cache from VPN to PTE, looked up in parallel with the L1 cache.[^vipt] A core typically has an L1 TLB of about 64 entries and a second-level TLB of one or two thousand. A hit adds no time; a miss costs a **page walk**, done in hardware on RISC-V, Arm and x86, and helped by caching the upper levels of the tree. Entries are tagged with an **address-space identifier** (ASID), so a switch between processes needn't flush the TLB.
+
+[^vipt]: The L1 can start before translation finishes because its index bits lie inside the page offset: 64 sets of 64 B is exactly 4 KiB. This is one reason L1s are 32–48 KiB with 8–12 ways.
+
+What matters is the **TLB reach**, the memory the TLB can map at once: entries × page size. **Huge pages** extend it: a leaf one level up the tree maps 2 MiB (512 × 4 KiB), and two levels up 1 GiB, and a miss also walks fewer levels.
+
+Table: TLB reach of a second-level TLB with 1,536 entries (a round, typical number).
+
+| Page size | Leaf at level | Reach of 1,536 entries | Pages to map 64 GiB |
+| --- | --- | --- | --- |
+| 4 KiB | 0 | 6 MiB | 16.8 million |
+| 2 MiB | 1 | 3 GiB | 32,768 |
+| 1 GiB | 2 | 1.5 TiB | 64 |
+
+```mermaid
+flowchart LR
+  VA["Virtual address"] --> TLB{"TLB hit?"}
+  TLB -- "yes: no extra time" --> PA["Physical address"]
+  TLB -- "no" --> WALK["Page walk: up to 3–4 memory reads"]
+  WALK --> OK{"Valid entry?"}
+  OK -- "yes" --> FILL["Fill the TLB"] --> PA
+  OK -- "no" --> FAULT["Page fault: the OS maps the page"] -- "retry" --> TLB
+  PA --> L1["L1 cache"]
+```
+
+Figure: The path of an address: a TLB hit goes straight on; a miss walks the page table; an invalid entry traps to the OS, which maps the page and retries.
+
+**In machine learning.** A 64 GiB set of tensors spans almost 17 million 4 KiB pages, so a kernel that gathers rows from a large embedding table misses the TLB on most accesses. Huge pages (Linux's transparent huge pages, or explicit ones) cut the misses by orders of magnitude, which is why ML runtimes and their memory allocators favour large mappings.
+
+## DRAM and High-Bandwidth Memory
+
+```notes
+A DRAM bit is a capacitor and a transistor: dense and cheap, but it leaks (refresh) and reads are destructive.
+- Organization: channel, rank, bank, rows and columns. Reading = activate a row into the row buffer, read columns, precharge.
+- Step through the figure twice: Same row (hits, 15 ns each) vs Scattered (conflicts, 45 ns each): the access pattern decides the bandwidth.
+- HBM: stacked dies on an interposer next to the processor, 1,024 wires per stack. Read the table: a GPU gets about 100× one DDR5 channel.
+```
+
+Main memory is **DRAM**. Each bit is a tiny capacitor behind one transistor: dense and cheap, but it leaks, so every row is refreshed every 64 ms, and reading drains it, so data is copied out first. A DRAM chip is divided into **banks** (16–32 in DDR5), each a grid of **rows** of a few KiB. To read, the controller **activates** a row, copying it into the bank's **row buffer**; then it **reads** columns from that buffer; before another row it must **precharge** (close) the bank. Each step takes about 15 ns. A **row hit** needs only the read; a **row conflict** needs all three. Controllers therefore reorder requests to batch row hits and spread work across banks.[^cite-jacob][^fig7-try]
+
+[^cite-jacob]: Jacob et al., 2008 [@jacob2008].
+
+[^fig7-try]: **Try it:** play Same row, then Scattered. Timings are made up and simplified: real chips overlap commands across banks.
+
+```p5
+// One DRAM bank of 8 rows × 8 columns (64 B each), with its row buffer. Eight
+// reads stream in, either along one row or scattered over rows. Each read
+// needs: RD alone if its row is open (a row hit), ACT + RD if no row is open,
+// PRE + ACT + RD if another row is open (a row conflict). Every command takes
+// 15 ns here, made up and simplified: real chips overlap commands across banks.
+// Back, Next, Play; the pills pick the access pattern.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226, ROWS = 8, COLS = 8, T = 15;
+const PATTERNS = [
+  { name: "Same row", acc: [[3, 0], [3, 1], [3, 2], [3, 3], [3, 4], [3, 5], [3, 6], [3, 7]] },
+  { name: "Scattered", acc: [[3, 0], [6, 2], [1, 5], [3, 1], [5, 7], [2, 3], [6, 4], [0, 6]] },
+];
+const NAMES = { PRE: "precharge: close the open row", ACT: "activate: copy the row into the buffer", RD: "read: send 64 B from the buffer" };
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const GX = 46, GY = 20, CW = 22 * Math.max(k, 0.8), CH = 15; // the bank's grid
+let canvas, pat = 0, step = 0, playing = false, since = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PILL + 6);
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const patAt = (mx, my) => (my < 29 || my > 51 ? -1 : PATTERNS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go <= 8));
+
+// The first n reads: their commands and kinds, the open row, and the time.
+const run = (n) => {
+  let open = -1, time = 0;
+  const out = PATTERNS[pat].acc.slice(0, n).map(([r, c]) => {
+    const cmds = open === r ? ["RD"] : open < 0 ? ["ACT", "RD"] : ["PRE", "ACT", "RD"];
+    const kind = open === r ? "hit" : open < 0 ? "idle" : "conflict";
+    time += cmds.length * T;
+    open = r;
+    return { r, c, cmds, kind, ns: cmds.length * T };
+  });
+  return { open, out, time };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), o = patAt(mx, my);
+  if (o >= 0) {
+    pat = o;
+    step = 0;
+    playing = false;
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      step += c.go;
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === 8) step = 0;
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), overPat = patAt(mx, my);
+  p.cursor(usable(hit) || overPat >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 1000) {
+    if (step < 8) step++;
+    if (step === 8) playing = false;
+    since = p.millis();
+  }
+  const { open, out, time } = run(step), cur = step > 0 ? out[step - 1] : undefined;
+  const kindColour = (kind) => (kind === "hit" ? green() : kind === "conflict" ? amber() : theme.ink);
+  p.background(...theme.paper);
+
+  // The bank: rows of cells; the open row tinted.
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("one bank: 8 rows × 8 columns", GX, 2);
+  for (let r = 0; r < ROWS; r++) {
+    p.noStroke();
+    p.fill(...(r === open ? theme.accent : theme.soft));
+    setFont(10 * k, r === open);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`row ${r}`, GX - 5, GY + r * CH + CH / 2);
+    for (let c = 0; c < COLS; c++) {
+      const now = cur && cur.r === r && cur.c === c;
+      p.stroke(...theme.soft, 120);
+      p.strokeWeight(1);
+      p.fill(...(now ? theme.accent : r === open ? [...theme.accent, 30] : theme.paper));
+      p.rect(GX + c * CW, GY + r * CH, CW, CH);
+    }
+  }
+  // The row buffer under the bank.
+  const BY = GY + ROWS * CH + 16;
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("buffer", GX - 5, BY + 9);
+  for (let c = 0; c < COLS; c++) {
+    const now = cur && cur.c === c;
+    p.stroke(...(open >= 0 ? theme.accent : theme.soft));
+    p.strokeWeight(1);
+    p.fill(...(now ? theme.accent : open >= 0 ? [...theme.accent, 30] : theme.paper));
+    p.rect(GX + c * CW, BY, CW, 18);
+  }
+  p.noStroke();
+  p.fill(...(open >= 0 ? theme.accent : theme.soft));
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(open >= 0 ? `row buffer: row ${open} open` : "row buffer: empty (precharged)", GX + COLS * CW + 10, BY + 9);
+  p.textAlign(p.LEFT, p.TOP);
+
+  // The commands of the current read.
+  const QX = GX + COLS * CW + 30;
+  if (cur) {
+    p.fill(...kindColour(cur.kind));
+    setFont(12.5 * k, true);
+    p.text(
+      `Read ${step}: row ${cur.r}, column ${cur.c}: ${cur.kind === "hit" ? "row hit" : cur.kind === "conflict" ? "row conflict" : "bank idle"}`,
+      QX,
+      GY - 2,
+    );
+    cur.cmds.forEach((cmd, i) => {
+      const y = GY + 22 + i * 28;
+      p.fill(...kindColour(cur.kind), 40);
+      p.stroke(...kindColour(cur.kind));
+      p.rect(QX, y, 46, 22, 4);
+      p.noStroke();
+      p.fill(...theme.ink);
+      setFont(11.5 * k, true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(cmd, QX + 23, y + 11);
+      setFont(11 * k, false);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(`${T} ns  ${NAMES[cmd]}`, QX + 54, y + 11);
+    });
+  }
+
+  // The timeline: one segment per read, as long as it took.
+  const LY = H - 26, scale = (W - 8) / 360;
+  let x = 4;
+  out.forEach((o) => {
+    p.stroke(...theme.paper);
+    p.strokeWeight(1);
+    p.fill(...kindColour(o.kind), o === cur ? 255 : 150);
+    p.rect(x, LY, o.ns * scale, 14);
+    x += o.ns * scale;
+  });
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(`time: ${time} ns for ${step} × 64 B`, 4, LY - 3);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text("green: row hit   amber: row conflict", W - 4, LY - 3);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(on ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  PATTERNS.forEach((g, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === pat ? 255 : i === overPat ? 70 : 28);
+    p.rect(pillX(i), 29, PILL, 22, 4);
+    p.fill(...(i === pat ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(g.name, pillX(i) + PILL / 2, 40);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const say = !cur
+    ? "The bank starts idle, every row closed. Pick a pattern and press Next."
+    : cur.kind === "hit"
+      ? `Row ${cur.r} is already in the buffer: one read, ${T} ns.`
+      : cur.kind === "idle"
+        ? `Nothing is open: activate row ${cur.r}, then read: ${2 * T} ns.`
+        : `Another row is open: close it, activate row ${cur.r}, read: ${3 * T} ns.`;
+  p.text(say, W + 16, 60, SIDE - 18);
+  if (step > 0) {
+    setFont(12.5 * Math.max(k, 0.85), true);
+    p.fill(...theme.accent);
+    p.text(`Bandwidth so far: ${((64 * step) / time).toFixed(1)} GB/s`, W + 16, H - 40, SIDE - 18);
+  }
+};
+```
+
+Figure: One DRAM bank serving eight 64-byte reads (timings made up and simplified); play Same row, then Scattered, and compare the time and bandwidth.
+
+A DDR5 channel moves 64 bits per transfer; at DDR5-4800's 4.8 billion transfers per second that is some 38 GB/s, and a server CPU has 8–12 channels. **High-bandwidth memory** (HBM) takes the other road: 8–12 DRAM dies stacked and joined by **through-silicon vias**, placed on a silicon **interposer** beside the processor, with a 1,024-bit interface per stack. The wires are short and many, so a stack delivers close to a terabyte per second at less energy per bit, but its capacity is smaller and its cost far higher.
+
+Table: Main memory compared (rounded; HBM3 at 6.4 Gb/s per pin).
+
+| Memory | Interface | Bandwidth | Capacity |
+| --- | --- | --- | --- |
+| One DDR5-4800 channel | 64 bits | about 38 GB/s | up to hundreds of GB per channel |
+| One HBM3 stack | 1,024 bits | about 0.8 TB/s | 16–24 GB |
+| A data-centre GPU with 5 HBM3 stacks | 5,120 bits | about 3.3 TB/s | 80 GB |
+
+**In machine learning.** HBM's bandwidth sets the speed of LLM decoding. Each generated token reads every weight once: a 70B-parameter model in BF16 is 140 GB, and at 3.35 TB/s that takes at least 42 ms, so one sequence gets at most about 24 tokens per second, whatever the arithmetic peak. Batching many sequences over each read is the way out ([The Two Phases of Inference](/large-language-models/inference-optimization#section-inference-phases)).
