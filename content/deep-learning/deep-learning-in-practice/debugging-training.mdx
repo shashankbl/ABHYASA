@@ -1,0 +1,690 @@
+---
+title: Debugging and Tuning Training
+description: Reading loss curves, finding a learning rate and its schedule, and the silent bugs that cost the most time
+date: 2026-12-29
+tags: [Deep Learning, PyTorch]
+order: 2
+---
+
+```notes
+Section 6.2: what to do when training doesn't work, which is most of the time at first.
+- Read the curves, tune the one hyperparameter that matters most, and know the bugs that raise no error.
+```
+
+## Reading Loss Curves
+
+```notes
+Loss curves are the run's vital signs.
+- Two checks before any long run: the initial loss should be about ln C; and the model must overfit one small batch.
+- On the figure, go through the six cases: healthy, underfitting, overfitting (early stopping at the validation minimum), learning rate too high, one batch, leakage.
+- Point at the plot to read the values at an epoch.
+```
+
+A neural network fails quietly: a wrong learning rate or a data bug raises no error, it only bends the loss curve. Learning to read training and validation curves is the main diagnostic skill.[^read-recipe]
+
+[^read-recipe]: Further reading: practical recommendations for gradient-based training [@bengio2012], and a recipe for training neural networks [@karpathy2019].
+
+> **Definition** (Generalization gap). The **training loss** is measured on the batches the model learns from; the **validation loss** on held-out data, once per epoch. Their difference, validation minus training, is the **generalization gap**.
+
+Two checks come before any long run. First, the **initial loss**: a $C$-class classifier that starts out uniform has cross-entropy $\ln C$, so a much larger starting loss points to a bad initialization or a mismatched loss. Second, **overfit one small batch**: on, say, 8 examples, the loss must reach almost zero within a few hundred steps. Networks can even memorize random labels, so failing here is a bug, not a lack of capacity.[^cite-zhang]
+
+[^cite-zhang]: Zhang et al., 2017 [@zhang2017].
+
+> **Example** (Initial loss). With 10 classes the first loss should be near $\ln 10 \approx 2.30$; with 1,000 classes, $\ln 1000 \approx 6.91$. A first loss of 40 means the logits are far too large.
+
+> **Remark**. Validation loss slightly *below* training loss is not always a bug: dropout and augmentation make the training batches harder, and the training loss is averaged over an epoch in which the model kept improving. Far below, and near zero, it is suspicious.
+
+The figure shows the patterns to recognize.[^fig2-read][^fig2-try]
+
+[^fig2-read]: **Reading it.** Training loss in blue (logged twice per epoch, so noisier), validation loss in amber. All curves are made up; 10 classes, so both start near 2.3.
+
+[^fig2-try]: **Try it:** pick a case, and point at the plot to read both losses at an epoch.
+
+```p5
+// Six loss curves to recognize: training loss (blue, noisier) and validation
+// loss (amber) against epochs, for a healthy run, underfitting, overfitting
+// (with the early-stopping point at the validation minimum), a learning rate
+// too high (spikes, then NaN), overfitting a single batch (the sanity check:
+// training loss only, to 0), and leakage (validation far below training).
+// The curves are made up, with seeded noise. Pick a case; point to read values.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226, PL = 44, PT = 8, PB = H - 30, PR = W - 10, EPOCHS = 30, YMAX = 2.6;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const AMBER = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+// Seeded noise, the same every time.
+const noise = (() => {
+  let s = 7;
+  const out = [];
+  for (let i = 0; i < 400; i++) {
+    s = (s * 16807) % 2147483647;
+    out.push(s / 2147483647 - 0.5);
+  }
+  return (i) => out[i % out.length];
+})();
+const ex = Math.exp;
+const CASES = [
+  { name: "Healthy", train: (e) => 0.25 + 2.05 * ex(-e / 6), val: (e) => 0.42 + 1.9 * ex(-e / 6.5),
+    text: "Both fall and flatten; validation stays a little above training. The gap is the generalization gap. Still falling at the end: train longer." },
+  { name: "Underfitting", train: (e) => 1.35 + 0.95 * ex(-e / 3), val: (e) => 1.42 + 0.9 * ex(-e / 3),
+    text: "Both plateau high, close together: the model can't fit even the training data. Use a bigger model, train longer, or lower the regularization." },
+  { name: "Overfitting", train: (e) => 0.03 + 2.27 * ex(-e / 4.5), val: (e) => 0.55 + 1.75 * ex(-e / 4) + 0.0018 * Math.max(0, e - 8) ** 2,
+    text: "Training keeps falling, validation turns up: the model memorizes. Keep the checkpoint at the validation minimum (early stopping), or regularize." },
+  { name: "LR too high", train: (e) => (e > 19 ? 2.3 + (e - 19) * 1.5 : 1.75 + 0.55 * ex(-e / 2) + ([7, 12, 16].some((s) => Math.abs(e - s) < 0.3) ? 0.7 : 0)),
+    val: (e) => (e > 19 ? 99 : 1.85 + 0.5 * ex(-e / 2)), noisy: 6,
+    text: "Noisy, with spikes, then the loss explodes to NaN. Lower the learning rate, add warmup, or clip gradients." },
+  { name: "One batch", train: (e) => 2.3 * ex(-e / 2.4), val: null, x: "steps (× 10)",
+    text: "The sanity check: 8 examples, no regularization. The loss must go to almost 0. If it can't, there is a bug in the model, loss or data." },
+  { name: "Leakage", train: (e) => 0.25 + 2.05 * ex(-e / 6), val: (e) => 0.04 + 2.2 * ex(-e / 3.5),
+    text: "Validation far below training and near 0: too good to be true. Look for duplicates across the split or a label hidden in the inputs." },
+];
+let canvas, chosen = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The six cases as pills, two per row, at the top of the explanation column.
+const PILL = (SIDE - 24) / 2;
+const pillBox = (i) => ({ x: W + 16 + (i % 2) * (PILL + 6), y: 1 + Math.floor(i / 2) * 26 });
+const pillAt = (mx, my) => CASES.findIndex((_, i) => {
+  const b = pillBox(i);
+  return mx >= b.x && mx <= b.x + PILL && my >= b.y && my <= b.y + 22;
+});
+const toX = (e) => PL + (e / EPOCHS) * (PR - PL);
+const toY = (v) => PB - (Math.min(v, YMAX) / YMAX) * (PB - PT);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) chosen = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const over = pillAt(mx, my), c = CASES[chosen], amber = AMBER();
+  p.cursor(over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes, gridlines at 0.5, labels.
+  p.textAlign(p.RIGHT, p.CENTER);
+  setFont(10.5 * k, false);
+  for (let v = 0; v <= 2.5; v += 0.5) {
+    p.stroke(...theme.soft, v === 0 ? 200 : 50);
+    p.strokeWeight(1);
+    p.line(PL, toY(v), PR, toY(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(v.toFixed(1), PL - 6, toY(v));
+  }
+  p.textAlign(p.CENTER, p.TOP);
+  for (let e = 0; e <= EPOCHS; e += 5) p.text(e, toX(e), PB + 4);
+  p.text(c.x ?? "epoch", (PL + PR) / 2, PB + 16);
+  p.push();
+  p.translate(12, (PT + PB) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("loss", 0, 0);
+  p.pop();
+
+  // Training loss, twice per epoch, with noise; validation once per epoch.
+  const trainAt = (i) => {
+    const e = i / 2;
+    return Math.max(0.003, c.train(e) + noise(i + chosen * 61) * 0.06 * (c.noisy ?? 1) * Math.min(1, c.train(e)));
+  };
+  const valAt = (e) => (c.val ? c.val(e) + noise(e + 200 + chosen * 37) * 0.03 : null);
+  p.noFill();
+  p.strokeWeight(1.8);
+  p.stroke(...theme.accent);
+  p.beginShape();
+  for (let i = 0; i <= EPOCHS * 2; i++) {
+    const v = trainAt(i);
+    p.vertex(toX(i / 2), toY(v));
+    if (v > YMAX) break;
+  }
+  p.endShape();
+  let best = -1;
+  if (c.val) {
+    p.stroke(...amber);
+    p.beginShape();
+    for (let e = 0; e <= EPOCHS; e++) {
+      const v = valAt(e);
+      p.vertex(toX(e), toY(v));
+      if (v > YMAX) break;
+      if (best < 0 || v < valAt(best)) best = e;
+    }
+    p.endShape();
+    p.noStroke();
+    p.fill(...amber);
+    for (let e = 0; e <= EPOCHS && valAt(e) <= YMAX; e++) p.circle(toX(e), toY(valAt(e)), 4);
+  }
+  // Labels on the curves, and the special marks of a case.
+  p.noStroke();
+  setFont(11.5 * k, true);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.fill(...theme.accent);
+  if (c.name === "LR too high") {
+    p.text("training: NaN", toX(20.5) + 70 * k, PT + 14);
+  } else if (c.val && c.name !== "Leakage" && trainAt(EPOCHS * 2) > 0.2) {
+    // Below its curve, so it never meets the validation label above.
+    p.textAlign(p.RIGHT, p.TOP);
+    p.text("training", PR, toY(trainAt(EPOCHS * 2)) + 4);
+  } else p.text("training", PR, toY(trainAt(EPOCHS * 2)) - 4);
+  if (c.val && c.name !== "LR too high") {
+    p.fill(...amber);
+    if (c.name === "Leakage") {
+      p.textAlign(p.LEFT, p.TOP);
+      p.text("validation", toX(6) + 4, toY(valAt(6)) + 4);
+    } else {
+      p.textAlign(p.RIGHT, p.BOTTOM);
+      p.text("validation", PR, toY(valAt(EPOCHS)) - 4);
+    }
+  }
+  if (c.name === "Overfitting" && best >= 0) {
+    p.stroke(...theme.ink, 150);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(toX(best), PT + 18, toX(best), PB);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11 * k, false);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(`stop here (epoch ${best})`, toX(best), PT + 16);
+  }
+
+  // Pointing: a vertical line and the values at that epoch.
+  if (mx > PL && mx < PR && my > PT && my < PB) {
+    const e = Math.round(((mx - PL) / (PR - PL)) * EPOCHS);
+    const tv = trainAt(e * 2), vv = valAt(e);
+    p.stroke(...theme.soft, 160);
+    p.strokeWeight(1);
+    p.line(toX(e), PT, toX(e), PB);
+    p.noStroke();
+    setFont(11 * k, true);
+    const right = toX(e) < (PL + PR) / 2;
+    p.textAlign(right ? p.LEFT : p.RIGHT, p.TOP);
+    const tx = toX(e) + (right ? 6 : -6);
+    p.fill(...theme.ink);
+    p.text(`${c.x ? "step " + e * 10 : "epoch " + e}`, tx, PT + 30);
+    p.fill(...theme.accent);
+    p.text(`train ${tv > YMAX ? "NaN" : tv.toFixed(2)}`, tx, PT + 45);
+    if (vv !== null) {
+      p.fill(...amber);
+      p.text(`val ${vv > YMAX ? "NaN" : vv.toFixed(2)}`, tx, PT + 60);
+    }
+  }
+
+  // The explanation column: the six cases, then what this one means.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  CASES.forEach((cs, i) => {
+    const b = pillBox(i);
+    p.noStroke();
+    p.fill(...theme.accent, i === chosen ? 255 : i === over ? 70 : 28);
+    p.rect(b.x, b.y, PILL, 22, 4);
+    p.fill(...(i === chosen ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(cs.name, b.x + PILL / 2, b.y + 11);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.ink);
+  setFont(13 * Math.max(k, 0.85), false);
+  p.text(c.text, W + 16, 86, SIDE - 18);
+};
+```
+
+Figure: Six loss curves to recognize (made up): pick a case, and point at the plot to read the training and validation loss at an epoch.
+
+**In practice.** Keeping the checkpoint with the lowest validation loss is **early stopping**, one of the regularizers of [Chapter 2](/deep-learning/regularization-and-stability). Large language models are trained for about one epoch, so they rarely overfit in this sense; there the curves to watch are the training loss and the gradient norm, for spikes.
+
+## Learning-Rate Finding and Schedules
+
+```notes
+The learning rate is the hyperparameter to tune first.
+- **Range test**: raise it exponentially over a few hundred steps, plot loss against it, pick about a tenth of the minimum.
+- **Schedules**: big steps early, small steps late. Step decay, cosine, warmup then cosine, one-cycle.
+- Worked example: warmup to 3e-3 at step 100, then cosine; at step 550 the rate is half the peak.
+- On the figure, start with the range test, then switch through the schedules and point at them.
+```
+
+Of all the hyperparameters, the learning rate $\eta$ matters most: too small and training crawls, too large and it oscillates or diverges.[^cite-bengio-lr] The optimizers themselves (momentum, Adam, AdamW) are covered in the notes on [optimizers](/large-language-models/optimization-and-scaling#section-optimizers); here the question is which $\eta$, and how it should change over a run.
+
+[^cite-bengio-lr]: Bengio, 2012 [@bengio2012].
+
+The **learning-rate range test** finds a good value in one short run: start tiny, multiply $\eta$ by a constant factor every step until the loss explodes, and plot loss against $\log \eta$. The useful range is where the loss falls fastest; a common choice is about a tenth of the rate at the minimum.[^cite-smith]
+
+[^cite-smith]: Smith, 2017 [@smith2017].
+
+> **Definition** (Learning-rate schedule). A **schedule** gives the rate at step $t$ of $T$. **Step decay** multiplies it by 0.1 at fixed steps. **Cosine decay** follows $\eta_t = \eta_{\min} + \tfrac12 (\eta_{\max} - \eta_{\min}) (1 + \cos(\pi t / T))$.[^cite-sgdr] **Linear warmup** first raises it from 0 to $\eta_{\max}$ over $T_w$ steps.[^cite-goyal] **One-cycle** rises to $\eta_{\max}$ over the first part of training and then anneals to nearly 0.
+
+[^cite-sgdr]: Loshchilov and Hutter, 2017 [@loshchilov2017].
+
+[^cite-goyal]: Goyal et al., 2017 [@goyal2017], who also scale $\eta$ with the batch size.
+
+Warmup protects the first steps, when the weights are random and adaptive optimizers' statistics are still poor; decay lets the run settle into a minimum once the large steps have found its basin.
+
+> **Example** (Warmup and cosine). With $\eta_{\max} = 3 \times 10^{-3}$, $T = 1000$ and $T_w = 100$: at $t = 50$, $\eta = 1.5 \times 10^{-3}$, halfway up. The cosine then runs over the remaining 900 steps; at $t = 550$, halfway, $\eta = \tfrac12 \cdot 3 \times 10^{-3} (1 + \cos \tfrac{\pi}{2}) = 1.5 \times 10^{-3}$.
+
+The figure shows a range test and the common schedules.[^fig3-try]
+
+[^fig3-try]: **Try it:** pick the range test or a schedule, and point at the curve to read its values. The range test's loss is made up; the schedules use the example's numbers.
+
+```p5
+// The learning-rate range test (loss against log10 of the rate, made up, with
+// the steepest descent, the minimum and the usual pick at a tenth of it), and
+// five schedules over 1,000 steps with a peak of 3e-3: constant, step decay
+// (× 0.1 at 500 and 750), cosine, linear warmup (100 steps) then cosine, and
+// one-cycle (up over 30%, then down). Pick one; point to read its values.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214, PL = 52, PT = 10, PB = H - 30, PR = W - 10;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const T = 1000, MAXLR = 3e-3;
+const sig = (z) => 1 / (1 + Math.exp(-z));
+const rangeLoss = (l) => 2.3 - 1.45 * sig(2.2 * (l + 3.4)) + 0.25 * Math.exp(3.2 * (l + 1.2)) + 0.025 * Math.sin(l * 23) * Math.cos(l * 9);
+const cosine = (t, t0, t1, hi, lo) => lo + 0.5 * (hi - lo) * (1 + Math.cos((Math.PI * (t - t0)) / (t1 - t0)));
+const CASES = [
+  { name: "Range test", text: "Loss against the rate, raised ×1.05 per step. Flat while η is too small, falling fastest near 4×10⁻⁴, lowest near 10⁻², then exploding. Pick about a tenth of the minimum: 10⁻³." },
+  { name: "Constant", lr: () => MAXLR, text: "The same rate throughout. Simple, but the late steps are too large to settle into the minimum, so the loss stays noisy." },
+  { name: "Step decay", lr: (t) => MAXLR * (t < 500 ? 1 : t < 750 ? 0.1 : 0.01), text: "× 0.1 at steps 500 and 750, the classic ResNet schedule. Each drop gives a sudden fall in the loss." },
+  { name: "Cosine", lr: (t) => cosine(t, 0, T, MAXLR, 0), text: "Half a cosine from the peak to 0: large steps early, a smooth, slow approach at the end. One setting: the length T." },
+  { name: "Warmup + cosine", lr: (t) => (t < 100 ? (MAXLR * t) / 100 : cosine(t, 100, T, MAXLR, 0)), text: "Linear warmup over 100 steps, then cosine: the default for transformers. At step 50 η is 1.5×10⁻³, and again at step 550." },
+  { name: "One-cycle", lr: (t) => (t < 300 ? MAXLR / 25 + ((MAXLR - MAXLR / 25) * t) / 300 : cosine(t, 300, T, MAXLR, MAXLR / 25e4)), text: "Up from η/25 over the first 30%, then down to almost 0. Large rates in the middle act as a regularizer; fast to train." },
+];
+let canvas, chosen = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 24) / 2;
+const pillBox = (i) => ({ x: W + 16 + (i % 2) * (PILL + 6), y: 1 + Math.floor(i / 2) * 26 });
+const pillAt = (mx, my) => CASES.findIndex((_, i) => {
+  const b = pillBox(i);
+  return mx >= b.x && mx <= b.x + PILL && my >= b.y && my <= b.y + 22;
+});
+// Powers of ten with superscripts: 10⁻³.
+const sup = (n) => String(n).replace(/-/g, "⁻").replace(/\d/g, (d) => "⁰¹²³⁴⁵⁶⁷⁸⁹"[d]);
+const sci = (v) => {
+  if (v <= 0) return "0";
+  const e = Math.floor(Math.log10(v)), m = v / 10 ** e;
+  return `${m.toFixed(1)}×10${sup(e)}`;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) chosen = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const over = pillAt(mx, my), c = CASES[chosen], range = chosen === 0;
+  p.cursor(over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  // Axes: log10 η from −6 to 0 against loss 0–3, or steps against η.
+  const X0 = range ? -6 : 0, X1 = range ? 0 : T, Y1 = range ? 3 : MAXLR * 1.1;
+  const toX = (v) => PL + ((v - X0) / (X1 - X0)) * (PR - PL);
+  const toY = (v) => PB - (Math.min(v, Y1) / Y1) * (PB - PT);
+  setFont(10.5 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  const yTicks = range ? [0, 1, 2, 3] : [0, 1e-3, 2e-3, 3e-3];
+  for (const v of yTicks) {
+    p.stroke(...theme.soft, v === 0 ? 200 : 50);
+    p.strokeWeight(1);
+    p.line(PL, toY(v), PR, toY(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(range ? v : Math.round(v * 1e3), PL - 6, toY(v));
+  }
+  p.textAlign(p.CENTER, p.TOP);
+  const xTicks = range ? [-6, -5, -4, -3, -2, -1, 0] : [0, 250, 500, 750, 1000];
+  for (const v of xTicks) p.text(range ? `10${sup(v)}` : v, toX(v), PB + 4);
+  p.text(range ? "learning rate (log scale)" : "step", (PL + PR) / 2, PB + 16);
+  p.push();
+  p.translate(12, (PT + PB) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(range ? "loss" : "η (×10⁻³)", 0, 0);
+  p.pop();
+
+  // The curve.
+  const f = range ? rangeLoss : c.lr;
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.beginShape();
+  for (let i = 0; i <= 300; i++) {
+    const v = X0 + ((X1 - X0) * i) / 300, y = f(v);
+    p.vertex(toX(v), toY(y));
+    if (y > Y1) break;
+  }
+  p.endShape();
+
+  // The range test's three marks.
+  if (range) {
+    const marks = [
+      { l: -3.4, name: "steepest" },
+      { l: -1.85, name: "minimum" },
+      { l: -2.85, name: "pick: min ÷ 10", strong: true },
+    ];
+    for (const m of marks) {
+      p.stroke(...(m.strong ? theme.ink : theme.soft), m.strong ? 200 : 150);
+      p.strokeWeight(1);
+      p.drawingContext.setLineDash([3, 3]);
+      p.line(toX(m.l), toY(rangeLoss(m.l)), toX(m.l), PB);
+      p.drawingContext.setLineDash([]);
+      p.noStroke();
+      p.fill(...(m.strong ? theme.ink : theme.soft));
+      p.circle(toX(m.l), toY(rangeLoss(m.l)), 6);
+      setFont(11 * k, m.strong);
+      // "steepest" below-left of its point, clear of the curve; the others above.
+      const below = m.name === "steepest";
+      p.textAlign(below ? p.RIGHT : p.CENTER, below ? p.TOP : p.BOTTOM);
+      p.text(m.name, toX(m.l) - (below ? 6 : 0), toY(rangeLoss(m.l)) + (below ? 6 : m.strong ? -22 : -8));
+    }
+  }
+
+  // Pointing: the value at that point of the curve.
+  if (mx > PL && mx < PR && my > PT && my < PB) {
+    const v = X0 + ((mx - PL) / (PR - PL)) * (X1 - X0), y = f(v);
+    if (y <= Y1) {
+      p.stroke(...theme.soft, 160);
+      p.strokeWeight(1);
+      p.line(toX(v), PT, toX(v), PB);
+      p.noStroke();
+      p.fill(...theme.accent);
+      p.circle(toX(v), toY(y), 7);
+      setFont(11.5 * k, true);
+      const right = toX(v) < (PL + PR) / 2;
+      p.textAlign(right ? p.LEFT : p.RIGHT, p.TOP);
+      p.fill(...theme.ink);
+      p.text(range ? `η = ${sci(10 ** v)}, loss ${y.toFixed(2)}` : `step ${Math.round(v)}: η = ${sci(y)}`, toX(v) + (right ? 8 : -8), PT + 2);
+    }
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  CASES.forEach((cs, i) => {
+    const b = pillBox(i);
+    p.noStroke();
+    p.fill(...theme.accent, i === chosen ? 255 : i === over ? 70 : 28);
+    p.rect(b.x, b.y, PILL, 22, 4);
+    p.fill(...(i === chosen ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(cs.name, b.x + PILL / 2, b.y + 11);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.ink);
+  setFont(13 * Math.max(k, 0.85), false);
+  p.text(c.text, W + 16, 86, SIDE - 18);
+};
+```
+
+Figure: A learning-rate range test (made up) and five schedules over 1,000 steps: pick one, and point at the curve to read its values.
+
+**In practice.** Warmup followed by cosine or linear decay is the default for transformers, and most libraries ship a range-test utility. Because the best rate changes with batch size and model width, large runs tune it on small models and transfer it, as in the notes on [scaling laws](/large-language-models/optimization-and-scaling#section-scaling-laws).
+
+## Common Bugs
+
+```notes
+The bugs that raise no error, and the check for each. Go down the table.
+- Shapes: broadcasting. Leakage: preprocessing fitted on everything, duplicates, the future. Modes: eval() and train(). NaNs.
+- The figure: a (4, 1) prediction minus a (4,) target is a (4, 4) matrix. Step through it.
+- The punchline: the buggy loss pulls every prediction to the mean of the targets, so the model predicts a constant.
+```
+
+The worst bugs in deep learning raise no exception: the code runs, the loss falls a little, and the model is quietly worse than it should be.
+
+Table: Silent bugs, their symptoms, and the check that catches each.
+
+| Bug | Symptom | Check |
+| --- | --- | --- |
+| **Shapes**: `(N, 1)` minus `(N,)` broadcasts to `(N, N)` | Predicts nearly a constant | Assert shapes |
+| **Loss inputs**: softmax before `CrossEntropyLoss` | Slow learning, plateau | Pass logits |
+| **Leakage**: preprocessing fitted on all data, duplicates across splits, the future in a time series | Validation too good; production worse | Fit on the training split; deduplicate; split by time |
+| **Modes**: `eval()` or `train()` not set | Noisy evaluation | Set the mode in each loop |
+| **Gradients**: no `zero_grad()`, a stray `.detach()`, a parameter left out of the optimizer | Erratic loss, or a frozen layer | Log per-layer gradient norms |
+| **NaNs**: rate too high, $\log 0$, fp16 overflow | Loss becomes `nan` | Lower $\eta$, clip, use bf16 |
+
+**Data leakage** is information in the training data that will not be available when the model is used, such as a test image's near-duplicate in the training set.[^cite-kaufman] Dropout and batch normalization behave differently in training and evaluation, which is why the mode matters.[^read-modes] For NaNs, `torch.autograd.set_detect_anomaly(True)` names the operation that produced the first one, and `clip_grad_norm_` caps the gradient's norm.[^cite-pascanu]
+
+[^cite-kaufman]: Kaufman et al., 2012 [@kaufman2012].
+
+[^read-modes]: Further reading: dropout [@srivastava2014], and batch normalization [@ioffe2015].
+
+[^cite-pascanu]: Pascanu et al., 2013 [@pascanu2013]. More on loss spikes and divergence in [training stability](/large-language-models/optimization-and-scaling#section-training-stability).
+
+> **Example** (A broadcasting bug). A regression model outputs `pred` of shape `(4, 1)`, and the targets `y` have shape `(4,)`. Then `pred - y` is `(4, 4)`: every prediction minus *every* target. With `pred` $= (1, 2, 3, 4)$ and $y = (1.5, 2, 2.5, 4.5)$ (made up), the intended loss is $0.19$ but the computed one is $2.56$.
+
+Its gradient pulls each prediction toward the *mean* of all targets: the model learns a constant.[^fig4-try]
+
+[^fig4-try]: **Try it:** step through, or click a step. Blue: positive, amber: negative; the diagonal holds the four differences meant.
+
+```p5
+// The broadcasting bug: pred, shape (4, 1), minus y, shape (4,), gives a
+// (4, 4) matrix, every prediction minus every target. Its mean square (2.56)
+// is not the intended loss (0.19, the diagonal), and its gradient pulls each
+// prediction toward the mean of y. Tensors are drawn as squares, blue for
+// positive and amber for negative. Steps: pred, y, the broadcast difference,
+// the loss. Back, Next, Play, or click a step. The numbers are made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const PRED = [1, 2, 3, 4], Y = [1.5, 2, 2.5, 4.5];
+const N = 4, CW = 46 * Math.max(k, 0.8), CH = 22;
+const STEPS = ["pred: shape (4, 1)", "y: shape (4,)", "pred − y: shape (4, 4)", "The loss"];
+const DIFF = PRED.map((pv) => Y.map((yv) => pv - yv));
+const BIG = Math.max(...DIFF.flat().map(Math.abs));
+const buggy = DIFF.flat().reduce((a, d) => a + d * d, 0) / (N * N);
+const meant = PRED.reduce((a, pv, i) => a + (pv - Y[i]) ** 2, 0) / N;
+const meanY = Y.reduce((a, b) => a + b, 0) / N;
+// Where the blocks go: pred's column on the left, y's row above the grid.
+const GX = 0.3 * W, GY = 62, PX = GX - CW - 34 * k, RX = GX + N * CW + 30 * k;
+let canvas, step = 0, since = 0, startedAt = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const fmt = (v) => {
+  const r = Math.round(v * 10) / 10;
+  return (Object.is(r, -0) ? 0 : r).toFixed(1);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  startedAt = p.millis();
+};
+const AMBER = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+
+// One number in its square: from the paper toward blue (positive) or amber
+// (negative), deeper as |v| nears the largest; empty soft outline if unknown.
+const cell = (x, y, v, scale, edge) => {
+  if (v === null) {
+    p.stroke(...theme.soft, 140);
+    p.strokeWeight(1);
+    p.noFill();
+    p.rect(x, y, CW - 3, CH - 3, 2);
+    return;
+  }
+  const t = Math.min(1, Math.abs(v) / scale), hue = v >= 0 ? theme.accent : AMBER();
+  const mix = theme.paper.map((c, i) => c + (hue[i] - c) * t * 0.85);
+  p.stroke(...(edge ? theme.ink : theme.soft), edge ? 255 : 90);
+  p.strokeWeight(edge ? 1.6 : 1);
+  p.fill(...mix);
+  p.rect(x, y, CW - 3, CH - 3, 2);
+  p.noStroke();
+  p.fill(...(t > 0.55 ? theme.paper : theme.ink));
+  setFont(11 * Math.max(k, 0.85), false);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(fmt(v), x + (CW - 3) / 2, y + (CH - 3) / 2);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      playing = false;
+      goTo(step + c.go);
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 2000) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  const label = (s, x, y, bold, align) => {
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * Math.max(k, 0.85), bold);
+    p.textAlign(align ?? p.CENTER, p.CENTER);
+    p.text(s, x, y);
+  };
+
+  // pred: a column of 4, one per row of the grid.
+  label("pred (4, 1)", PX + CW / 2, GY - 34, true);
+  PRED.forEach((v, i) => cell(PX, GY + i * CH, v, 4.5, step === 0));
+  // y: a row of 4, one per column of the grid.
+  if (step >= 1) {
+    label("y (4,)", GX + (N * CW) / 2, 8, true);
+    Y.forEach((v, j) => cell(GX + j * CW, GY - CH - 18, v, 4.5, step === 1));
+    // Broadcasting: y's row is copied down, pred's column across.
+    p.stroke(...theme.soft, 150);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(PX + CW, GY + 2, GX - 4, GY + 2);
+    p.line(GX - 6, GY - 20, GX - 6, GY + N * CH);
+    p.drawingContext.setLineDash([]);
+    label("−", (PX + CW + GX) / 2 - 2, GY - 30, true);
+  }
+  // The (4, 4) difference: every prediction minus every target.
+  const fill = step === 2 ? Math.min(N * N, Math.floor(((p.millis() - startedAt) / 1200) * N * N) + 1) : step > 2 ? N * N : 0;
+  for (let i = 0; i < N; i++) {
+    for (let j = 0; j < N; j++) {
+      const n = i * N + j;
+      cell(GX + j * CW, GY + i * CH, n < fill ? DIFF[i][j] : null, BIG, step === 3 && i === j);
+    }
+  }
+  label("pred − y (4, 4)", GX + (N * CW) / 2, GY + N * CH + 12, true);
+
+  // The loss: all 16 squares, against the 4 that were meant.
+  if (step === 3) {
+    label(`mean of 16 squares = ${buggy.toFixed(2)}`, RX, GY + 8, true, p.LEFT);
+    p.fill(...theme.soft);
+    setFont(11 * Math.max(k, 0.85), false);
+    p.text(`meant: the 4 on the diagonal = ${meant.toFixed(2)}`, RX, GY + 28);
+    p.fill(...theme.accent);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(`each pred is pulled to ${meanY.toFixed(3)}`, RX, GY + 58);
+    p.fill(...theme.soft);
+    setFont(11 * Math.max(k, 0.85), false);
+    p.text("the mean of y", RX, GY + 76);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const say = [
+    "The model's output keeps a trailing dimension of 1: one row per example, one column.",
+    "The targets are a flat vector of 4. Broadcasting treats it as a row (1, 4).",
+    "To subtract, PyTorch stretches the column across and the row down: 16 differences, every prediction minus every target. No error is raised.",
+    `The loss averages all 16 squares: ${buggy.toFixed(2)}, not ${meant.toFixed(2)}. Its gradient moves every prediction toward the mean of y, so the model learns a constant.`,
+  ][step];
+  p.text(say, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A broadcasting bug (made-up numbers): a (4, 1) prediction minus a (4,) target becomes a (4, 4) matrix. Step through, or click a step.
+
+**In practice.** Experienced practitioners add assertions on shapes, log gradient norms per layer, and evaluate a trivial baseline (predict the mean, the majority class) before trusting any number. Libraries help too: `torch.nn.MSELoss` warns when the input and target sizes differ, which catches exactly this bug.

@@ -1,0 +1,744 @@
+---
+title: Attribution and Visualization
+description: Which inputs drove a prediction, what a unit responds to, and what a layer's activations encode
+date: 2026-12-29
+tags: [Deep Learning, Interpretability]
+order: 1
+---
+
+```notes
+Section 7.1: three questions asked from outside the network.
+- Which parts of this input mattered? (attribution) What does this unit look for? (feature visualization) What does this layer know? (probing)
+```
+
+## Saliency Maps and Integrated Gradients
+
+```notes
+Attribution: give each input feature a share of the prediction.
+- Saliency: the gradient of the class score. Cheap, but it fails where the network saturates.
+- Integrated gradients: average the gradient along a path from a baseline; the attributions add up to f(x) minus f(baseline).
+- On the figure, step through: the input, the saliency (tiny), the path (gradients large in the middle), IG. Click the plane to move the input.
+```
+
+An **attribution** method assigns each input feature, such as each pixel or each word, a score for how much it contributed to one output: the logit of the predicted class, say. The simplest uses the gradient: a feature matters if nudging it would change the output.
+
+> **Definition** (Saliency map). For a class score $f_c$ and input $\mathbf{x}$, the **saliency** of feature $i$ is $S_i = \lvert \partial f_c(\mathbf{x}) / \partial x_i \rvert$. Over an image's pixels it forms a heat map.[^cite-simonyan]
+
+[^cite-simonyan]: Simonyan et al., 2014 [@simonyan2014].
+
+The gradient is *local*: it says what a tiny change would do, not what the feature already did. Where a network **saturates**, the output has already flattened out, so its gradient is near zero even for the feature that pushed it there.
+
+> **Definition** (Integrated gradients). Given a **baseline** $\mathbf{x}'$ (a black image, an all-padding text), the **integrated gradient** of feature $i$ averages the gradient along the straight path from $\mathbf{x}'$ to $\mathbf{x}$:
+> $$\mathrm{IG}_i(\mathbf{x}) = (x_i - x_i') \int_0^1 \frac{\partial f\big(\mathbf{x}' + \alpha (\mathbf{x} - \mathbf{x}')\big)}{\partial x_i} \, d\alpha.$$
+> In practice the integral is a sum over $m$ points, $m$ from 20 to 300.[^cite-ig]
+
+[^cite-ig]: Sundararajan et al., 2017 [@sundararajan2017].
+
+> **Proposition** (Completeness). The integrated gradients add up to the change in output: $\sum_i \mathrm{IG}_i(\mathbf{x}) = f(\mathbf{x}) - f(\mathbf{x}')$.
+
+> **Proof**. Let $\gamma(\alpha) = \mathbf{x}' + \alpha(\mathbf{x} - \mathbf{x}')$. By the chain rule, $\frac{d}{d\alpha} f(\gamma(\alpha)) = \sum_i \frac{\partial f}{\partial x_i}(\gamma(\alpha)) \, (x_i - x_i')$. Integrating from 0 to 1, the left side gives $f(\mathbf{x}) - f(\mathbf{x}')$ and the right side $\sum_i \mathrm{IG}_i$.
+
+> **Example** (Saturation). Let $f(\mathbf{x}) = \min(1, x_1 + x_2)$ with $\mathbf{x} = (1, 1)$ and baseline $\mathbf{0}$. At $\mathbf{x}$ the sum is 2, past the cap, so both gradients are 0: saliency says nothing matters. Along the path $f = \min(1, 2\alpha)$ has slope 1 in each feature for $\alpha \lt \tfrac12$, so $\mathrm{IG}_1 = \mathrm{IG}_2 = 0.5$, which add up to $f(\mathbf{x}) - f(\mathbf{0}) = 1$.
+
+The figure repeats this with a smooth model.[^fig5-model][^fig5-try]
+
+[^fig5-model]: **The model.** $f(\mathbf{x}) = \sigma(4x_1 + 2x_2 - 3)$, shaded from light (0) to blue (1); dashed: $f = 0.5$. Bars: gradient × input (grey), the simplest saliency attribution, and IG (blue).
+
+[^fig5-try]: **Try it:** step through, or click a step; click the plane to move the input.
+
+```p5
+// Saliency against integrated gradients for f(x) = σ(4·x1 + 2·x2 − 3) on the
+// square [0, 2]², shaded by f. At the input the model is saturated, so the
+// gradient (the saliency arrow) is tiny; along the straight path from the
+// baseline (the origin) the gradients are large where f changes. IG averages
+// them: IG_i = x_i × mean gradient_i, and IG1 + IG2 = f(x) − f(0). The bars
+// compare gradient × input with IG. Steps: input, saliency, path, IG; Back,
+// Next, Play, or click a step. Click the plane to move the input.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214, M = 16;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const PX = 30, PY = 6, PS = H - 36; // the plane: [0, 2]² in a PS square
+const BX = PX + PS + 40 * k, BW = W - BX - 50 * k; // the bars
+const STEPS = ["The input", "Saliency", "The path", "Integrated gradients"];
+const sig = (z) => 1 / (1 + Math.exp(-z));
+const f = (a, b) => sig(4 * a + 2 * b - 3);
+const grad = (a, b) => {
+  const s = f(a, b), d = s * (1 - s);
+  return [4 * d, 2 * d];
+};
+let canvas, step = 0, since = 0, startedAt = 0, playing = false, X = [1, 1.6], shade, shadeDark;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  startedAt = p.millis();
+};
+const toX = (a) => PX + (a / 2) * PS;
+const toY = (b) => PY + PS - (b / 2) * PS;
+const onPlane = (mx, my) => mx >= PX && mx <= PX + PS && my >= PY && my <= PY + PS;
+
+// The shading of f, drawn once per theme.
+const drawShade = () => {
+  shade = p.createGraphics(PS, PS);
+  shade.noStroke();
+  for (let i = 0; i < PS; i += 3) {
+    for (let j = 0; j < PS; j += 3) {
+      const v = f((i / PS) * 2, 2 - (j / PS) * 2);
+      shade.fill(...theme.paper.map((c, n) => c + (theme.accent[n] - c) * v * 0.45));
+      shade.rect(i, j, 3, 3);
+    }
+  }
+  shadeDark = theme.dark;
+};
+
+// Integrated gradients by a sum over M points, and the path's points.
+const attribute = () => {
+  const pts = [], sum = [0, 0];
+  for (let n = 0; n < M; n++) {
+    const a = (n + 0.5) / M, q = [a * X[0], a * X[1]], g = grad(...q);
+    pts.push({ q, g });
+    sum[0] += g[0] / M;
+    sum[1] += g[1] / M;
+  }
+  const g = grad(...X);
+  return { pts, ig: [X[0] * sum[0], X[1] * sum[1]], gi: [X[0] * g[0], X[1] * g[1]], g };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+  drawShade();
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      playing = false;
+      goTo(step + c.go);
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  } else if (onPlane(mx, my)) {
+    X = [Math.max(0.05, Math.min(2, ((mx - PX) / PS) * 2)), Math.max(0.05, Math.min(2, ((PY + PS - my) / PS) * 2))];
+    startedAt = p.millis();
+  }
+};
+
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 3) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+
+p.draw = () => {
+  if (shadeDark !== theme.dark) drawShade();
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 || onPlane(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 2200) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  const { pts, ig, gi, g } = attribute();
+  const fx = f(...X), f0 = f(0, 0);
+  p.background(...theme.paper);
+
+  // The plane, its f = 0.5 line, axes.
+  p.image(shade, PX, PY);
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.noFill();
+  p.rect(PX, PY, PS, PS);
+  p.stroke(...theme.ink, 120);
+  p.drawingContext.setLineDash([4, 4]);
+  p.line(toX(0.75), toY(0), toX(0.25), toY(1)); // 4a + 2b = 3, from b = 0 to a = 0.25
+  p.line(toX(0.25), toY(1), toX(0), toY(1.5));
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("x₁", PX + PS / 2, PY + PS + 4);
+  p.text("0", PX, PY + PS + 4);
+  p.text("2", PX + PS, PY + PS + 4);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("x₂", PX - 6, PY + PS / 2);
+  p.text("2", PX - 6, PY + 6);
+
+  // The path and its gradients (step 3 on), drawn in as time passes.
+  const ARROW = 46; // px for a gradient of length 1
+  if (step >= 2) {
+    const shown = step === 2 ? Math.min(M, Math.floor(((p.millis() - startedAt) / 1200) * M) + 1) : M;
+    p.stroke(...theme.ink, 140);
+    p.strokeWeight(1);
+    p.line(toX(0), toY(0), toX(X[0]), toY(X[1]));
+    for (let n = 0; n < shown; n++) {
+      const { q, g: gq } = pts[n], x0 = toX(q[0]), y0 = toY(q[1]);
+      p.stroke(...theme.accent);
+      p.strokeWeight(1.5);
+      arrow(x0, y0, x0 + gq[0] * ARROW, y0 - gq[1] * ARROW, 4);
+      p.noStroke();
+      p.fill(...theme.ink);
+      p.circle(x0, y0, 3);
+    }
+  }
+  // The baseline and the input.
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.circle(toX(0), toY(0), 8);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("baseline x′", toX(0) + 12, toY(0) - 6);
+  p.fill(...theme.accent);
+  p.stroke(...theme.paper);
+  p.strokeWeight(2);
+  p.circle(toX(X[0]), toY(X[1]), 11);
+  p.noStroke();
+  p.fill(...theme.ink);
+  const labelLeft = X[0] > 1.4;
+  p.textAlign(labelLeft ? p.RIGHT : p.LEFT, p.CENTER);
+  p.text("input x", toX(X[0]) + (labelLeft ? -9 : 9), toY(X[1]) - (X[1] > 1.85 ? -12 : 12));
+  if (step === 1) {
+    p.stroke(...theme.accent);
+    p.strokeWeight(2);
+    arrow(toX(X[0]), toY(X[1]), toX(X[0]) + g[0] * ARROW, toY(X[1]) - g[1] * ARROW, 5);
+  }
+
+  // The bars: gradient × input (step 2 on) and IG (step 4), per feature.
+  p.noStroke();
+  setFont(11.5 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.ink);
+  p.text(`f(x) = ${fx.toFixed(2)},  f(x′) = ${f0.toFixed(2)}`, BX, PY + 4);
+  const scale = BW; // a bar of 1.0 is BW wide
+  [0, 1].forEach((i) => {
+    const y = PY + 46 + i * 62;
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(12 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(i === 0 ? "x₁" : "x₂", BX, y + 13);
+    p.stroke(...theme.soft, 120);
+    p.strokeWeight(1);
+    p.line(BX + 22, y - 2, BX + 22, y + 30);
+    p.noStroke();
+    if (step >= 1) {
+      p.fill(...theme.soft);
+      p.rect(BX + 22, y, Math.max(1, gi[i] * scale), 11, 2);
+      setFont(10.5 * k, false);
+      p.text(`grad × input ${gi[i].toFixed(3)}`, BX + 26 + Math.max(1, gi[i] * scale), y + 6);
+    }
+    if (step >= 3) {
+      p.fill(...theme.accent);
+      p.rect(BX + 22, y + 15, ig[i] * scale, 11, 2);
+      setFont(10.5 * k, true);
+      const inside = ig[i] * scale > 90 * k;
+      p.fill(...(inside ? theme.paper : theme.accent));
+      p.textAlign(inside ? p.RIGHT : p.LEFT, p.CENTER);
+      p.text(`IG ${ig[i].toFixed(2)}`, BX + 22 + ig[i] * scale + (inside ? -4 : 4), y + 21);
+    }
+  });
+  if (step >= 3) {
+    p.fill(...theme.ink);
+    setFont(11.5 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`IG₁ + IG₂ = ${(ig[0] + ig[1]).toFixed(2)} = f(x) − f(x′)`, BX, PY + 176);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const saturated = Math.hypot(...g) < 0.1;
+  const say = [
+    `The model gives f(x) = ${fx.toFixed(2)} at the input and ${f0.toFixed(2)} at the baseline. How much of the difference is due to each feature?`,
+    saturated
+      ? `At x the model is saturated: the gradient is (${g[0].toFixed(3)}, ${g[1].toFixed(3)}), almost 0. Saliency says neither feature matters.`
+      : `Here f is not saturated: the gradient (${g[0].toFixed(2)}, ${g[1].toFixed(2)}) is large, and saliency is informative. Try a point far from the dashed line.`,
+    `Walk from the baseline to x in ${M} steps and take the gradient at each. It is large where the path crosses f = 0.5, where f actually changes.`,
+    `IG multiplies each feature's change by its average gradient on the path: ${ig[0].toFixed(2)} and ${ig[1].toFixed(2)}. They add up to f(x) − f(x′).`,
+  ][step];
+  p.text(say, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Saliency and integrated gradients on a two-feature model (made up): at a saturated input the gradient is nearly zero, along the path it is not.
+
+**In practice.** Integrated gradients and gradient × input are built into libraries such as Captum for PyTorch, to check what an image classifier looks at or which words a text classifier relies on. The baseline changes the attributions, so report it. Saliency maps are noisy, and some look plausible even for a network with random weights: a **sanity check** randomizes the model and confirms that the map changes.[^read-saliency]
+
+[^read-saliency]: Further reading: SmoothGrad, which averages the gradients of noisy copies of the input [@smilkov2017], and sanity checks for saliency maps [@adebayo2018].
+
+## Feature Visualization
+
+```notes
+The opposite question: not "which pixels mattered here", but "what input does this unit want".
+- Activation maximization: gradient ascent on the input, weights frozen.
+- For a linear unit the answer is its own weight vector, which is why first-layer filters can just be plotted.
+- On the figure, play plain ascent, then L2 + blur: the first finds the checkerboard the unit also responds to; the second shows the stripes. Readable versus faithful.
+```
+
+Attribution explains one prediction. **Feature visualization** asks a general question about one unit (a neuron, a channel, a logit): what kind of input makes it fire? Two answers complement each other: the **dataset examples** that activate it most, and an input *synthesized* to activate it.[^cite-zeiler]
+
+[^cite-zeiler]: Zeiler and Fergus, 2014 [@zeiler2014], who also map activations back to pixels.
+
+> **Definition** (Activation maximization). For a unit with activation $a(\mathbf{x})$, find $\mathbf{x}^\star = \arg\max_{\mathbf{x}} \; a(\mathbf{x}) - \lambda R(\mathbf{x})$ by gradient ascent on the *input*, the weights frozen. $R$ is a **regularizer** that keeps $\mathbf{x}$ image-like: a norm penalty, blurring, random jitter between steps.[^cite-erhan]
+
+[^cite-erhan]: Erhan et al., 2009 [@erhan2009].
+
+> **Proposition** (A linear unit). For $a(\mathbf{x}) = \mathbf{w}^\top \mathbf{x}$ and inputs with $\lVert \mathbf{x} \rVert \le 1$, the maximizing input is $\mathbf{x}^\star = \mathbf{w} / \lVert \mathbf{w} \rVert$.
+
+> **Proof**. By Cauchy–Schwarz, $\mathbf{w}^\top \mathbf{x} \le \lVert \mathbf{w} \rVert \lVert \mathbf{x} \rVert \le \lVert \mathbf{w} \rVert$, with equality when $\mathbf{x}$ points along $\mathbf{w}$ with norm 1.
+
+That is why the first-layer filters of a convolutional network can simply be plotted: they *are* the patterns they detect. Deeper units are nonlinear, and only optimization can find their preferred input. Unregularized, it finds high-frequency patterns that excite the unit strongly but look like noise; regularization makes the result readable, at some cost in faithfulness.[^cite-olah-fv][^fig6-try]
+
+[^cite-olah-fv]: Olah et al., 2017 [@olah2017].
+
+[^fig6-try]: **The unit.** $a = \mathbf{w}^\top \mathbf{x}$ on a 12 × 12 image, pixels in $[-1, 1]$; $\mathbf{w}$ is vertical stripes plus a weak checkerboard (made up). **Try it:** play, reset, switch the regularizer.
+
+```p5
+// Activation maximization on a 12×12 image for one made-up unit, a = w·x,
+// where w is vertical stripes under a soft spot plus a weak checkerboard.
+// From the same noise, plain gradient ascent (pixels clipped to [−1, 1])
+// saturates to the sign of w, checkerboard and all; ascent with an L2 penalty
+// and a blur after each step keeps only the smooth stripes. Panels: the start,
+// the current image, and the unit's weights. Play, Reset; pick the regularizer.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200, G = 12, STEPS = 40, ETA = 0.12, LAMBDA = 0.6;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const PS = Math.min((W - 60) / 3, H - 44), GAP = (W - 3 * PS) / 4;
+// The unit's weights: stripes in a Gaussian spot, plus a checkerboard.
+const w = [];
+for (let i = 0; i < G; i++) {
+  for (let j = 0; j < G; j++) {
+    const dx = (j - 5.5) / 3.2, dy = (i - 5.5) / 3.8;
+    w.push(Math.cos((j - 5.5) * 1.15) * Math.exp(-(dx * dx + dy * dy) / 2) + 0.32 * ((i + j) % 2 ? 1 : -1));
+  }
+}
+const wmax = Math.max(...w.map(Math.abs));
+// Seeded noise for the start.
+const start = (() => {
+  let s = 3;
+  return w.map(() => {
+    s = (s * 16807) % 2147483647;
+    return (s / 2147483647 - 0.5) * 0.8;
+  });
+})();
+const MODES = ["Plain ascent", "L2 + blur"];
+let canvas, mode = 0, t = 0, x = start.slice(), playing = false, last = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const clip = (v) => Math.max(-1, Math.min(1, v));
+const act = (img) => img.reduce((a, v, i) => a + v * w[i], 0);
+// One step of ascent: the gradient of w·x is w; with L2 + blur, also −2λx, then a 3×3 blur.
+const stepOnce = () => {
+  let next = x.map((v, i) => clip(v + ETA * (w[i] - (mode ? 2 * LAMBDA * v : 0))));
+  if (mode) {
+    next = next.map((v, n) => {
+      const i = Math.floor(n / G), j = n % G;
+      let sum = 0, cnt = 0;
+      for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) {
+        const a = i + di, b = j + dj;
+        if (a >= 0 && a < G && b >= 0 && b < G) { sum += next[a * G + b]; cnt++; }
+      }
+      return 0.5 * v + 0.5 * (sum / cnt);
+    });
+  }
+  x = next;
+  t++;
+};
+const reset = () => {
+  x = start.slice();
+  t = 0;
+};
+const buttons = [
+  { id: "play", x: W + 16, w: 70, label: "Play" },
+  { id: "reset", x: W + 92, w: 62, label: "Reset" },
+];
+const PILL = (SIDE - 24) / 2, modeX = (i) => W + 16 + i * (PILL + 6);
+const buttonAt = (mx, my) => (my < 1 || my > 23 ? undefined : buttons.find((b) => mx >= b.x && mx <= b.x + b.w));
+const modeAt = (mx, my) => (my < 29 || my > 51 ? -1 : MODES.findIndex((_, i) => mx >= modeX(i) && mx <= modeX(i) + PILL));
+const usable = (b) => b && (b.id !== "reset" || t > 0);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = buttonAt(mx, my), m = modeAt(mx, my);
+  if (usable(b)) {
+    if (b.id === "reset") {
+      playing = false;
+      reset();
+    } else {
+      if (!playing && t >= STEPS) reset();
+      playing = !playing;
+    }
+  } else if (m >= 0 && m !== mode) {
+    mode = m;
+    reset();
+    playing = true;
+  }
+};
+
+const panel = (img, x0, title, scale) => {
+  const c = PS / G, y0 = 20;
+  p.noStroke();
+  for (let n = 0; n < G * G; n++) {
+    const v = Math.max(-1, Math.min(1, img[n] / scale)), u = (v + 1) / 2;
+    p.fill(...theme.paper.map((pc, i) => pc + (theme.ink[i] - pc) * u));
+    p.rect(x0 + (n % G) * c, y0 + Math.floor(n / G) * c, c + 0.5, c + 0.5);
+  }
+  p.noFill();
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.rect(x0, y0, PS, PS);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12 * k, true);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text(title, x0 + PS / 2, y0 - 4);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const b = buttonAt(mx, my), m = modeAt(mx, my);
+  p.cursor(usable(b) || m >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - last > 70) {
+    stepOnce();
+    last = p.millis();
+    if (t >= STEPS) playing = false;
+  }
+  p.background(...theme.paper);
+  const x1 = GAP, x2 = 2 * GAP + PS, x3 = 3 * GAP + 2 * PS;
+  panel(start, x1, "start: noise", Math.max(...start.map(Math.abs)));
+  // Shown at full contrast, as feature visualizations are.
+  panel(x, x2, `after ${t} step${t === 1 ? "" : "s"}`, Math.max(1e-6, ...x.map(Math.abs)));
+  panel(w, x3, "the unit's weights w", wmax);
+  // Activations under the panels.
+  p.noStroke();
+  setFont(11.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.fill(...theme.soft);
+  p.text(`a = ${act(start).toFixed(1)}`, x1 + PS / 2, 20 + PS + 6);
+  p.fill(...theme.accent);
+  setFont(11.5 * k, true);
+  p.text(`a = ${act(x).toFixed(1)}`, x2 + PS / 2, 20 + PS + 6);
+  p.fill(...theme.soft);
+  setFont(11.5 * k, false);
+  p.text("dark: +1, light: −1", x3 + PS / 2, 20 + PS + 6);
+  p.fill(...theme.ink);
+  setFont(16 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("→", (x1 + PS + x2) / 2, 20 + PS / 2);
+
+  // The explanation column: Play and Reset, the two regularizers, the story.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const bt of buttons) {
+    const on = bt.id === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(bt) ? 28 : on || bt === b ? 255 : 200);
+    p.rect(bt.x, 1, bt.w, 22, 4);
+    p.fill(...(usable(bt) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(bt.id === "play" && playing ? "Pause" : bt.label, bt.x + bt.w / 2, 12);
+  }
+  MODES.forEach((name, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === mode ? 255 : i === m ? 70 : 28);
+    p.rect(modeX(i), 29, PILL, 22, 4);
+    p.fill(...(i === mode ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(name, modeX(i) + PILL / 2, 40);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const say =
+    t === 0
+      ? "Start from noise and climb the gradient of the unit's activation, the weights frozen. Press Play."
+      : mode === 0
+        ? "Plain ascent: each pixel moves toward the sign of its weight and saturates. The unit fires hard, but the image is busy: it finds the checkerboard too."
+        : "With an L2 penalty and a blur, the checkerboard and the noise are smoothed away: the stripes appear. Readable, though the unit's taste for the checkerboard is hidden.";
+  p.text(say, W + 16, 62, SIDE - 18);
+};
+```
+
+Figure: Activation maximization for a made-up unit, plain and regularized: plain ascent finds every pattern the unit responds to, the regularized one only the smooth ones. Play, reset, and switch the regularizer.
+
+**In practice.** Feature visualization revealed curve detectors, texture units and object-part units in image classifiers, and is read alongside dataset examples, since a synthesized image can mislead on its own. Section 7.2 shows why many units resist a single description.
+
+## Probing Representations
+
+```notes
+A probe asks what a layer knows: train a small classifier on frozen activations.
+- Linear probes are the default: if a line separates the classes, the information is easy to read.
+- On the figure, go through layers 1 to 4: the classes untangle, and the probe's accuracy rises.
+- The two caveats: decodable is not used, and a strong probe can learn the task itself, hence control tasks and selectivity.
+```
+
+A **probe** asks what information a layer's activations contain. Freeze the network, collect the activations $\mathbf{h}_\ell(\mathbf{x})$ of layer $\ell$ on labelled data, and train a small classifier to predict a property from them: an object's class, a word's part of speech, whether a sentence is negated.[^cite-alain]
+
+[^cite-alain]: Alain and Bengio, 2016 [@alain2016].
+
+> **Definition** (Linear probe). A **linear probe** for layer $\ell$ is a classifier $\hat{y} = \operatorname{softmax}(\mathbf{A} \mathbf{h}_\ell(\mathbf{x}) + \mathbf{b})$, trained with the network frozen. Its held-out accuracy measures how **linearly decodable** the property is at that layer.
+
+Linear probes are the default because a simple probe can only *read* information, not compute it. Compare layers, and the probe's accuracy shows where in the network a property becomes easy to read.
+
+> **Remark** (Decodable is not used). High probe accuracy shows that the information is *present*, not that the network *uses* it. A powerful probe may even learn the task itself. A **control task** assigns random labels to the same inputs; **selectivity**, task accuracy minus control accuracy, is high only when the representation, not the probe, does the work.[^cite-hewitt] Whether the network relies on the information needs an intervention: remove or change it, and see if the output changes.
+
+[^cite-hewitt]: Hewitt and Liang, 2019 [@hewitt2019]. Further reading: a survey of probing classifiers [@belinkov2022].
+
+> **Example** (Selectivity). Probing for part of speech (made up): layer 2 reaches 94% and its control task 80%, selectivity 14 points; layer 6 reaches 92% with a control of 60%, selectivity 32 points. The second encodes the property far more directly, despite the lower accuracy.
+
+The figure probes four layers of a toy network.[^fig7-try]
+
+[^fig7-try]: **The data.** Two classes (amber and green) in a made-up two-dimensional view of each layer's activations; the line is the trained linear probe. **Try it:** pick a layer.
+
+```p5
+// A linear probe at four layers of a toy network. In layer 1 the two classes
+// (amber, green) sit in opposite quadrants, an XOR pattern no line separates;
+// layer by layer the network untangles them until a line does. The probe is
+// logistic regression, trained on each layer's points; its line and accuracy
+// are shown. Pick a layer; the points glide to their new places. Made-up data.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 210, MOVE_MS = 800;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const PS = H - 20, PX = 30, PY = 10, R = 2.2; // the plot: [−R, R]², a PS square
+const BX = PX + PS + 36 * k, BW = W - BX - 10; // the accuracy bars
+const TS = [0, 0.35, 0.6, 1];
+const AMBER = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const GREEN = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Seeded points: XOR quadrants in layer 1; separated along x in layer 4.
+const pts = (() => {
+  let s = 11;
+  const r = () => ((s = (s * 16807) % 2147483647), s / 2147483647);
+  const g = () => Math.sqrt(-2 * Math.log(r() || 1e-9)) * Math.cos(2 * Math.PI * r());
+  const out = [];
+  for (let i = 0; i < 120; i++) {
+    const qa = r() < 0.5 ? 1 : -1, qb = r() < 0.5 ? 1 : -1;
+    const u = qa * (0.35 + r() * 1.2), v = qb * (0.35 + r() * 1.2), c = u * v > 0 ? 1 : 0;
+    out.push({ a: [u, v], b: [(c ? 1 : -1) * 1.0 + g() * 0.45, (u + v) * 0.45], c });
+  }
+  return out;
+})();
+const at = (q, t) => [q.a[0] + (q.b[0] - q.a[0]) * t, q.a[1] + (q.b[1] - q.a[1]) * t];
+// Logistic regression on each layer's points, by gradient descent.
+const probes = TS.map((t) => {
+  const X = pts.map((q) => at(q, t));
+  let w = [0, 0], b = 0;
+  for (let it = 0; it < 2000; it++) {
+    const gw = [0, 0];
+    let gb = 0;
+    X.forEach((x, i) => {
+      const e = 1 / (1 + Math.exp(-(w[0] * x[0] + w[1] * x[1] + b))) - pts[i].c;
+      gw[0] += e * x[0];
+      gw[1] += e * x[1];
+      gb += e;
+    });
+    w = [w[0] - (0.5 * gw[0]) / X.length, w[1] - (0.5 * gw[1]) / X.length];
+    b -= (0.5 * gb) / X.length;
+  }
+  const acc = X.filter((x, i) => w[0] * x[0] + w[1] * x[1] + b > 0 === (pts[i].c === 1)).length / X.length;
+  return { w, b, acc };
+});
+const SAY = [
+  "Layer 1: each class sits in two opposite corners. No line separates them, so the probe does little better than chance.",
+  "Layer 2: the network has begun to fold the space. A line now gets most points right.",
+  "Layer 3: almost untangled; the probe is nearly perfect.",
+  "Layer 4: the classes are linearly separable. The property is easy to read here, which is what the next layer, or a classifier head, needs.",
+];
+let canvas, layer = 0, from = 0, movedAt = -1e9;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 18 - 18) / 4, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : TS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const toX = (v) => PX + ((v + R) / (2 * R)) * PS;
+const toY = (v) => PY + PS - ((v + R) / (2 * R)) * PS;
+const ease = (u) => (u <= 0 ? 0 : u >= 1 ? 1 : u * u * (3 - 2 * u));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0 && i !== layer) {
+    from = layer;
+    layer = i;
+    movedAt = p.millis();
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const over = pillAt(mx, my);
+  p.cursor(over >= 0 ? p.HAND : p.ARROW);
+  const u = ease((p.millis() - movedAt) / MOVE_MS), t = TS[from] + (TS[layer] - TS[from]) * u;
+  p.background(...theme.paper);
+
+  // The plot's frame.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.noFill();
+  p.rect(PX, PY, PS, PS);
+  // The probe's line, w·z + b = 0, once the points have arrived.
+  const { w, b, acc } = probes[layer];
+  if (u >= 1) {
+    const ends = [];
+    for (const xv of [-R, R]) if (Math.abs(w[1]) > 1e-6) ends.push([xv, -(w[0] * xv + b) / w[1]]);
+    for (const yv of [-R, R]) if (Math.abs(w[0]) > 1e-6) ends.push([-(w[1] * yv + b) / w[0], yv]);
+    const inside = ends.filter(([a, c]) => Math.abs(a) <= R + 1e-9 && Math.abs(c) <= R + 1e-9);
+    if (inside.length >= 2) {
+      p.stroke(...theme.accent);
+      p.strokeWeight(2);
+      p.line(toX(inside[0][0]), toY(inside[0][1]), toX(inside[1][0]), toY(inside[1][1]));
+    }
+  }
+  // The points.
+  p.noStroke();
+  const amber = AMBER(), green = GREEN();
+  for (const q of pts) {
+    const [a, c] = at(q, t).map((v) => Math.max(-R + 0.04, Math.min(R - 0.04, v))); // inside the frame
+    p.fill(...(q.c ? green : amber), 210);
+    p.circle(toX(a), toY(c), 6);
+  }
+  setFont(11 * k, false);
+  const tag = `layer ${layer + 1} activations (2-D view)`;
+  p.fill(...theme.paper, 230);
+  p.rect(PX + 1, PY + 1, p.textWidth(tag) + 7, 15);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(tag, PX + 4, PY + 3);
+
+  // The accuracy of the probe at each layer, as bars.
+  setFont(12 * k, true);
+  p.fill(...theme.ink);
+  p.text("probe accuracy", BX, PY + 2);
+  probes.forEach((pr, i) => {
+    const y = PY + 28 + i * 36, len = (BW - 44) * pr.acc;
+    p.fill(...(i === layer ? theme.accent : theme.soft), i <= layer ? 255 : 110);
+    p.rect(BX + 22, y, len, 16, 2);
+    setFont(11.5 * k, i === layer);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`L${i + 1}`, BX, y + 8);
+    p.fill(...(i === layer ? theme.accent : theme.soft));
+    p.text(`${Math.round(pr.acc * 100)}%`, BX + 26 + len, y + 8);
+  });
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([3, 3]);
+  const chance = BX + 22 + (BW - 44) * 0.5;
+  p.line(chance, PY + 22, chance, PY + 28 + 4 * 36 - 16);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("chance", chance, PY + 28 + 4 * 36 - 14);
+
+  // The explanation column: the four layers, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  TS.forEach((_, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === layer ? 255 : i === over ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === layer ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(`Layer ${i + 1}`, pillX(i) + PILL / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(`${SAY[layer]} Accuracy ${Math.round(acc * 100)}%.`, W + 16, 34, SIDE - 18);
+};
+```
+
+Figure: A linear probe at four layers of a toy network (made-up data): the classes untangle with depth and the probe's accuracy rises. Pick a layer.
+
+**In practice.** Probes are the standard first look inside language models: part of speech, syntax and entity types are linearly decodable from middle layers, and the same tool checks what a vision backbone's features contain before it is reused. Linear decodability also underlies the next section's view of features as *directions*.
