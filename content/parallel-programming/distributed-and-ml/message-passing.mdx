@@ -1,0 +1,593 @@
+---
+title: Message Passing
+description: Programming machines that share no memory, with MPI's point-to-point and collective operations and bulk-synchronous rounds
+date: 2026-12-29
+tags: [Parallel Programming, MPI, Distributed Systems]
+order: 1
+---
+
+```notes
+Section 4.1: message passing.
+- No shared memory any more: each process owns its data and sends messages.
+- Three parts: SPMD and MPI basics with a cost model, collectives, and the bulk-synchronous rhythm with its stragglers.
+```
+
+## The SPMD Model and MPI Basics
+
+```notes
+- SPMD: one program, many processes, each with a rank; the rank decides what each does.
+- MPI: the standard library for it. Send and Recv name the peer, a tag, a buffer.
+- Ping-pong: the classic measurement of a network.
+- Cost model T(n) = alpha + n / beta: latency for small messages, bandwidth for large. Point at the figure: the knee at n-half = alpha * beta.
+```
+
+On a cluster, each machine has its own memory, and a process cannot read another's variables. Processes cooperate by sending **messages**. The usual way to write such programs is **SPMD** (single program, multiple data): one program is started as $p$ processes, each given a **rank** $0, 1, \dots, p - 1$, and each uses its rank to decide which part of the data it owns and whom it talks to. **MPI** (the Message Passing Interface) is the standard library for this.[^cite-mpi] The **ping-pong** below bounces a message between ranks 0 and 1 and times the round trip, the classic test of a network:
+
+[^cite-mpi]: Message Passing Interface Forum, 2021 [@mpi40]; a tutorial in Gropp et al., 2014 [@gropp2014].
+
+```c
+int rank;                                    // inside main(argc, argv)
+MPI_Init(&argc, &argv);
+MPI_Comm_rank(MPI_COMM_WORLD, &rank);        // who am I?
+double buf[1024], t0 = MPI_Wtime();
+if (rank == 0) {
+  MPI_Send(buf, 1024, MPI_DOUBLE, 1, 0, MPI_COMM_WORLD);                     // ping
+  MPI_Recv(buf, 1024, MPI_DOUBLE, 1, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);  // pong
+  printf("round trip: %g s\n", MPI_Wtime() - t0);
+} else if (rank == 1) {
+  MPI_Recv(buf, 1024, MPI_DOUBLE, 0, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+  MPI_Send(buf, 1024, MPI_DOUBLE, 0, 0, MPI_COMM_WORLD);
+}
+MPI_Finalize();
+```
+
+```bash
+mpicc -O2 -o pingpong pingpong.c && mpirun -np 2 ./pingpong
+```
+
+Each `Recv` must match a `Send`, or the program waits forever (Chapter 2's deadlock); `MPI_Isend` and `MPI_Irecv` return at once, so a program can compute while its messages travel.
+
+A message of $n$ bytes takes about $T(n) = \alpha + n / \beta$: a fixed **latency** $\alpha$ (software, the network's hops) plus the size over the **bandwidth** $\beta$.[^fig-alpha-beta] Small messages pay mostly $\alpha$, large ones mostly $n / \beta$; the crossover is at $n_{1/2} = \alpha\beta$, where half the bandwidth is reached. Hence the first rule of message passing: send fewer, larger messages.
+
+[^fig-alpha-beta]: **Try it:** point at a message size to read both networks' time and effective bandwidth. Both networks are made up.
+
+```p5
+// The latency-bandwidth cost of a message, T(n) = alpha + n / beta, for two
+// made-up networks, on log-log axes from 1 byte to 1 GB. Flat on the left
+// (latency), rising with slope 1 on the right (bandwidth); the dot marks
+// n_half = alpha * beta, where the effective bandwidth n / T is half of beta.
+// Point at a message size to read the time and effective bandwidth.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680);
+const H = 172;
+const PL = 58 * k, PR = W - 12, PT = 8, PB = H - 28;
+const NETS = [
+  { name: "A", alpha: 20e-6, beta: 1.25e9, note: "α 20 µs, β 1.25 GB/s" },
+  { name: "B", alpha: 2e-6, beta: 25e9, note: "α 2 µs, β 25 GB/s" },
+];
+let canvas;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const hue = (i) => (i === 0 ? (theme.dark ? [240, 175, 85] : [196, 112, 12]) : theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const toX = (lg) => PL + ((PR - PL) * lg) / 9; // log10 of bytes, 0..9
+const toY = (lg) => PB - ((PB - PT) * (lg + 6)) / 6; // log10 of seconds, -6..0
+const cost = (net, n) => net.alpha + n / net.beta;
+const size = (n) => (n >= 1e9 ? `${+(n / 1e9).toPrecision(3)} GB` : n >= 1e6 ? `${+(n / 1e6).toPrecision(3)} MB` : n >= 1e3 ? `${+(n / 1e3).toPrecision(3)} KB` : `${Math.round(n)} B`);
+const time = (t) => (t >= 1 ? `${+t.toPrecision(3)} s` : t >= 1e-3 ? `${+(t * 1e3).toPrecision(3)} ms` : `${+(t * 1e6).toPrecision(3)} µs`);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const over = mx >= PL && mx <= PR && my >= 0 && my <= H;
+  p.background(...theme.paper);
+
+  // Axes, with a tick per decade of time and every thousand of bytes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(PL, PT, PL, PB);
+  p.line(PL, PB, PR, PB);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  ["1 µs", "10 µs", "100 µs", "1 ms", "10 ms", "100 ms", "1 s"].forEach((label, i) => {
+    p.text(label, PL - 5, toY(i - 6));
+    p.stroke(...theme.soft, 50);
+    p.line(PL, toY(i - 6), PR, toY(i - 6));
+    p.noStroke();
+  });
+  p.textAlign(p.CENTER, p.TOP);
+  ["1 B", "1 KB", "1 MB", "1 GB"].forEach((label, i) => p.text(label, toX(3 * i), PB + 4));
+  p.text("message size n", (PL + PR) / 2, PB + 15);
+
+  // The two curves, with n_half marked.
+  NETS.forEach((net, i) => {
+    p.noFill();
+    p.stroke(...hue(i));
+    p.strokeWeight(2);
+    p.beginShape();
+    for (let s = 0; s <= 180; s++) {
+      const lg = (9 * s) / 180;
+      p.vertex(toX(lg), toY(Math.log10(cost(net, 10 ** lg))));
+    }
+    p.endShape();
+    const half = net.alpha * net.beta;
+    p.noStroke();
+    p.fill(...hue(i));
+    p.circle(toX(Math.log10(half)), toY(Math.log10(cost(net, half))), 7);
+    setFont(10.5 * k, true);
+    const label = `n½ = ${size(half)}`, lx = toX(Math.log10(half)) + 6, ly = toY(Math.log10(cost(net, half))) + 4;
+    p.fill(...theme.paper);
+    p.rect(lx - 2, ly, p.textWidth(label) + 4, 13);
+    p.fill(...hue(i));
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(label, lx, ly + 1);
+    setFont(11.5 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`Network ${net.name}: ${net.note}`, PL + 10, PT + 4 + i * 16);
+  });
+
+  // The pointer: the size under the mouse, and each network's time there.
+  const lgN = ((mx - PL) / (PR - PL)) * 9, n = 10 ** lgN;
+  if (over) {
+    p.stroke(...theme.accent, 140);
+    p.strokeWeight(1);
+    p.line(mx, PT, mx, PB);
+    NETS.forEach((net, i) => {
+      p.noStroke();
+      p.fill(...hue(i));
+      p.circle(mx, toY(Math.log10(cost(net, n))), 8);
+    });
+  }
+
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const x0 = W + 16, tw = SIDE - 18;
+  if (!over) {
+    setFont(12.5, false);
+    p.fill(...theme.soft);
+    p.text("Point at a message size. Small messages cost the latency α; large ones n / β. The dot is n½ = αβ, where half the bandwidth is reached.", x0, 2, tw);
+    return;
+  }
+  setFont(13, true);
+  p.fill(...theme.accent);
+  p.text(`n = ${size(n)}`, x0, 2, tw);
+  NETS.forEach((net, i) => {
+    const t = cost(net, n), share = Math.round((100 * net.alpha) / t);
+    setFont(12.5, true);
+    p.fill(...hue(i));
+    p.text(`Network ${net.name}`, x0, 26 + i * 58, tw);
+    setFont(12.5, false);
+    p.fill(...theme.ink);
+    p.text(`${time(t)}, ${size(n / t)}/s effective; latency is ${share}% of the time.`, x0, 42 + i * 58, tw);
+  });
+};
+```
+
+Figure: Message cost T(n) = α + n / β for two made-up networks, on log-log axes: point at a message size to compare times and effective bandwidths.
+
+**In machine learning.** PyTorch's distributed data parallel sends gradients in buckets of tens of megabytes, well past $n_{1/2}$, rather than one message per tensor.[^cite-ddp] The networks themselves are in [Networking](/networking).
+
+[^cite-ddp]: Li et al., 2020 [@li2020].
+
+## Collective Operations
+
+```notes
+- Collectives: operations in which every rank of a group takes part. Faster and simpler than hand-written sends.
+- The table: broadcast, reduce, all-reduce, scatter, gather, all-gather, reduce-scatter.
+- Ring all-reduce: reduce-scatter then all-gather; each rank sends about 2n, whatever p.
+- Step through the figure: three steps of each half for four ranks.
+```
+
+Many exchanges involve every process at once. MPI provides them as **collective operations**, called by all ranks of a group together; libraries implement each with algorithms tuned to the message size and the network.[^cite-collectives]
+
+[^cite-collectives]: Thakur et al., 2005 [@thakur2005]; Message Passing Interface Forum, 2021 [@mpi40].
+
+Table: The common collectives, for $p$ ranks and a vector of $n$ values on each.
+
+| Collective | Before | After |
+| --- | --- | --- |
+| Broadcast | the root has $v$ | every rank has $v$ |
+| Reduce | rank $i$ has $v_i$ | the root has $\sum_i v_i$ |
+| All-reduce | rank $i$ has $v_i$ | every rank has $\sum_i v_i$ |
+| Scatter / gather | the root has $p$ pieces / rank $i$ has piece $i$ | rank $i$ has piece $i$ / the root has all |
+| All-gather | rank $i$ has piece $i$ | every rank has all $p$ pieces |
+| Reduce-scatter | rank $i$ has $v_i$ | rank $i$ has piece $i$ of $\sum_j v_j$ |
+
+```c
+MPI_Allreduce(local, global, n, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+```
+
+Gathering everything on one rank makes it a bottleneck (it receives $(p - 1)n$ values); a tree takes $\log_2 p$ rounds, good for small $n$. For large $n$ the **ring all-reduce** is bandwidth-optimal: the ranks form a ring, each vector is cut into $p$ chunks, and $p - 1$ steps of **reduce-scatter** (pass a chunk right, add it in) are followed by $p - 1$ steps of **all-gather** (pass the finished chunks on).[^cite-ring] Each rank sends $2(p - 1)/p \cdot n$ values in all, under $2n$ however many ranks there are, so the time is about $2(p - 1)\alpha + 2n/\beta$.[^fig-ring]
+
+[^cite-ring]: Patarasuk and Yuan, 2009 [@patarasuk2009]; popularized for deep learning by Horovod, Sergeev and Del Balso, 2018 [@sergeev2018].
+
+[^fig-ring]: **Try it:** step through. A chunk's shade deepens with the ranks it includes; solid means the full sum. Values made up.
+
+```p5
+// Ring all-reduce on 4 ranks, each holding a vector of 4 chunks (values made
+// up). Reduce-scatter: in step s each rank r sends chunk (r - s + 1) mod 4 to
+// rank r + 1, which adds it to its own; after 3 steps rank r holds the full
+// sum of chunk (r + 1) mod 4. All-gather: 3 more steps pass the finished
+// chunks around the ring. Shade = how many ranks a chunk includes (solid: all).
+// Steps: Back, Next, Play, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680);
+const H = 170, P = 4;
+const START = [[1, 2, 3, 4], [5, 1, 0, 2], [2, 3, 1, 1], [0, 4, 2, 3]];
+const STEPS = ["Start", "Scatter 1", "Scatter 2", "Scatter 3", "Gather 1", "Gather 2", "Gather 3"];
+const G = 30 * k, BW = (W - 8 - 3 * G) / P, BY = 22, BH = 58;
+let canvas, step = 0, since = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => (step = Math.max(0, Math.min(STEPS.length - 1, s)));
+const mod = (a) => ((a % P) + P) % P;
+// The chunk rank r sends in step s (1..6).
+const sent = (r, s) => (s <= 3 ? mod(r - s + 1) : mod(r + 2 - (s - 3)));
+// The state after each step: per rank, per chunk, its value and how many ranks it includes.
+const states = (() => {
+  let st = START.map((row) => row.map((v) => ({ v, n: 1 })));
+  const out = [st];
+  for (let s = 1; s <= 6; s++) {
+    const next = st.map((row) => row.map((c) => ({ ...c })));
+    for (let r = 0; r < P; r++) {
+      const c = sent(r, s), to = mod(r + 1), got = st[r][c];
+      next[to][c] = s <= 3 ? { v: st[to][c].v + got.v, n: st[to][c].n + got.n } : { ...got };
+    }
+    out.push(next);
+    st = next;
+  }
+  return out;
+})();
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+const arrow = (x1, y1, x2, y2) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  p.line(x2, y2, x2 - 7 * Math.cos(a - 0.45), y2 - 7 * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - 7 * Math.cos(a + 0.45), y2 - 7 * Math.sin(a + 0.45));
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 1400) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  const st = states[step];
+  p.background(...theme.paper);
+
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+
+  // The ranks and their chunks.
+  const cw = (BW - 16) / P;
+  for (let r = 0; r < P; r++) {
+    const x = 4 + r * (BW + G);
+    p.stroke(...theme.soft);
+    p.strokeWeight(1);
+    p.fill(...theme.paper);
+    p.rect(x, BY, BW, BH, 6);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(12 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`rank ${r}`, x + 8, BY + 11);
+    for (let c = 0; c < P; c++) {
+      const cx = x + 8 + c * cw, { v, n } = st[r][c], full = n === P;
+      const sending = step > 0 && sent(r, step) === c, receiving = step > 0 && sent(mod(r - 1), step) === c;
+      p.stroke(...(sending ? theme.ink : theme.soft));
+      p.strokeWeight(sending ? 2.2 : 1);
+      p.fill(...theme.accent, full ? 255 : 25 + 45 * n);
+      p.rect(cx + 1, BY + 24, cw - 2, 26, 3);
+      p.noStroke();
+      p.fill(...(full ? theme.paper : theme.ink));
+      setFont(12 * k, receiving);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(v, cx + cw / 2, BY + 37);
+      p.fill(...theme.soft);
+      setFont(10 * k, false);
+      p.text(`c${c}`, cx + cw / 2, BY + BH + 8);
+    }
+  }
+  // The ring: an arrow to each right-hand neighbour, and one back round from the last.
+  p.stroke(...theme.accent, step > 0 ? 230 : 90);
+  p.strokeWeight(step > 0 ? 1.8 : 1);
+  p.noFill();
+  for (let r = 0; r < P - 1; r++) {
+    const x = 4 + r * (BW + G) + BW;
+    arrow(x + 3, BY + BH / 2, x + G - 3, BY + BH / 2);
+  }
+  const yb = BY + BH + 22, xl = 4 + BW / 2, xr = 4 + 3 * (BW + G) + BW / 2;
+  p.line(xr, BY + BH + 2, xr, yb);
+  p.line(xr, yb, xl, yb);
+  arrow(xl, yb, xl, BY + BH + 2);
+  if (step > 0) {
+    p.noStroke();
+    p.fill(...theme.accent);
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    for (let r = 0; r < P - 1; r++) p.text(`c${sent(r, step)}`, 4 + r * (BW + G) + BW + G / 2, BY + BH / 2 - 4);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`c${sent(P - 1, step)}`, (xl + xr) / 2, yb + 3);
+  }
+  // What each rank has sent so far.
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`Sent by each rank so far: ${step} chunk${step === 1 ? "" : "s"} = ${step}/4 of its vector.`, 4, yb + 24);
+  setFont(12 * k, false);
+  p.text("In all, 2(p − 1)/p = 1.5 vectors per rank for p = 4, and under 2 for any p.", 4, yb + 42);
+
+  // The explanation: the steps, then what the current one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = 4, colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5, false);
+  p.fill(...theme.ink);
+  const say =
+    step === 0
+      ? "Each rank has its own vector of four chunks. All of them need the sum: 8, 10, 6, 10."
+      : step < 3
+        ? `Each rank sends one chunk to its right-hand neighbour, which adds it in. The received chunks now include ${step + 1} ranks.`
+        : step === 3
+          ? "Reduce-scatter is done: rank r holds the full sum of chunk r + 1 (solid)."
+          : step < 6
+            ? "All-gather: each rank passes a finished chunk on; the receiver overwrites its own copy."
+            : "Every rank holds the full sum, 8, 10, 6, 10, after 2(p − 1) = 6 steps.";
+  p.text(say, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Ring all-reduce on four ranks (values made up): three reduce-scatter steps, then three all-gather steps; step through and watch each chunk fill up.
+
+**In machine learning.** Data-parallel training ends every step with an all-reduce of the gradients, and NCCL, the GPU collectives library used by PyTorch, implements it with rings and trees over NVLink and the network. Sharded training (ZeRO, FSDP) splits the all-reduce into its two halves: a reduce-scatter of gradients, then an all-gather of parameters.[^cite-zero]
+
+[^cite-zero]: Rajbhandari et al., 2020 [@rajbhandari2020].
+
+## Bulk-Synchronous Parallelism and Load Balancing
+
+```notes
+- BSP: supersteps of compute, communicate, barrier. Simple to reason about; cost = max work + communication + barrier.
+- The slowest worker sets the pace: stragglers. Idle time at the barrier is wasted.
+- The figure: balanced, uneven, and dynamic (small chunks from a shared queue).
+- Remedies: balance statically when work is predictable; split finely and schedule dynamically when it is not.
+```
+
+Many message-passing programs run in **supersteps**, the **bulk-synchronous parallel** (BSP) model: every process computes on its own data, then the processes exchange messages, then all wait at a **barrier** before the next superstep.[^cite-bsp] The cost of a superstep is roughly
+
+$$
+T_\text{step} = \max_i w_i + g\,h + \ell,
+$$
+
+the slowest process's work $w_i$, plus the communication ($h$ values sent or received at most, at $g$ time per value), plus the barrier's latency $\ell$. The *max* is the catch: every process waits for the slowest one, the **straggler**, and the waiting is wasted. At scale, rare slowdowns (a busy node, a slow disk, a garbage-collection pause) become common: with a thousand processes, something is almost always slow.[^cite-tail]
+
+[^cite-bsp]: Valiant, 1990 [@valiant1990].
+
+[^cite-tail]: Dean and Barroso, 2013 [@dean2013].
+
+**Load balancing** fights the max. When the work is predictable, split it evenly in advance (**static** balancing). When it is not, cut it into many more small pieces than processes and hand them out as processes become free (**dynamic** balancing, a shared queue or Chapter 2's work stealing), at the cost of a little scheduling overhead.[^fig-bsp]
+
+[^fig-bsp]: **Try it:** switch between the three cases and compare the waiting. Dynamic uses the uneven case's work in chunks of one unit. Times made up.
+
+```p5
+// Bulk-synchronous supersteps on 4 workers: compute (bars), wait at the
+// barrier (dashed), exchange (grey band). Balanced: equal work, little
+// waiting. Uneven: the same rounds with unequal work; the slowest worker sets
+// the pace. Dynamic: the uneven work cut into one-unit chunks taken from a
+// shared queue, so every worker finishes nearly together. Times made up.
+// The pills choose the case.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680);
+const H = 176, EX = 2, MAXT = 52;
+const CASES = [
+  { label: "Balanced", work: [[10, 9, 10, 10], [9, 10, 10, 9], [10, 10, 9, 10]] },
+  { label: "Uneven", work: [[6, 9, 15, 7], [7, 14, 8, 6], [15, 6, 7, 9]] },
+  { label: "Dynamic", work: [[10, 9, 9, 9], [9, 9, 9, 8], [10, 9, 9, 9]], chunks: true },
+];
+const LABEL = 66 * k, SX = (W - LABEL - 8) / MAXT, RY = 28, RH = 30;
+let canvas, chosen = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : CASES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const tx = (t) => LABEL + t * SX;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const hit = pillAt(mx, my);
+  if (hit >= 0) chosen = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my), { work, chunks } = CASES[chosen];
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  p.textAlign(p.CENTER, p.CENTER);
+  CASES.forEach(({ label }, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === chosen ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === chosen ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.text(label, pillX(i) + PILL / 2, 12);
+  });
+
+  for (let w = 0; w < 4; w++) {
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, false);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`worker ${w}`, 2, RY + w * RH + 10);
+  }
+  let t0 = 0, waited = 0, busy = 0;
+  work.forEach((row, s) => {
+    const top = Math.max(...row);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(11 * k, false);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`superstep ${s + 1}`, tx(t0 + top / 2), 10);
+    row.forEach((t, w) => {
+      const y = RY + w * RH;
+      busy += t;
+      waited += top - t;
+      p.stroke(...theme.accent);
+      p.strokeWeight(1);
+      p.fill(...theme.accent, 170);
+      p.rect(tx(t0), y, t * SX, 20, 3);
+      if (chunks) {
+        p.stroke(...theme.paper, 200);
+        for (let c = 1; c < t; c++) p.line(tx(t0 + c), y + 2, tx(t0 + c), y + 18);
+      }
+      if (top > t) {
+        p.stroke(...theme.soft, 150);
+        p.drawingContext.setLineDash([3, 3]);
+        p.noFill();
+        p.rect(tx(t0 + t), y + 2, (top - t) * SX, 16, 3);
+        p.drawingContext.setLineDash([]);
+      }
+    });
+    // The barrier, then the exchange.
+    p.stroke(...theme.ink, 200);
+    p.strokeWeight(1.4);
+    p.drawingContext.setLineDash([4, 3]);
+    p.line(tx(t0 + top), RY - 4, tx(t0 + top), RY + 4 * RH - 6);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.soft, 70);
+    p.rect(tx(t0 + top) + 1, RY, EX * SX - 1, 4 * RH - 10);
+    t0 += top + EX;
+  });
+  const total = t0, share = Math.round((100 * waited) / (busy + waited));
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`Total ${total} time units; workers wait at barriers ${share}% of their compute time.`, 2, H - 12);
+
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5, false);
+  p.fill(...theme.ink);
+  const say = [
+    "Equal work: the barriers cost little. Bars are compute, dashed boxes waiting, grey bands the exchange.",
+    "Unequal work: in each superstep three workers wait for the slowest. The same work takes 50 units instead of about 36.",
+    "The uneven work, cut into one-unit chunks handed out from a queue: everyone finishes within a unit of each other.",
+  ];
+  p.text(say[chosen], W + 16, 32, SIDE - 18);
+};
+```
+
+Figure: Three bulk-synchronous supersteps on four workers (times made up): switch between balanced, uneven and dynamically scheduled work, and compare the waiting at the barriers.
+
+**In machine learning.** Synchronous data-parallel training is BSP: each step computes gradients, all-reduces them, and waits. A slow GPU, a slow data loader or uneven sequence lengths make every other GPU wait, which is why training pipelines bucket or pack sequences by length and why mixture-of-experts models add losses that balance tokens across experts.
