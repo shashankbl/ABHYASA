@@ -1,0 +1,500 @@
+---
+title: Video Understanding
+description: Following objects through time, recognizing what happens, and reading hours of footage
+date: 2026-12-29
+tags: [Computer Vision, Video, Deep Learning]
+order: 2
+---
+
+```notes
+Section 7.2: from pixels that move to events that happen.
+- Tracking: who is where, frame after frame, with a detector and a Kalman filter.
+- Action recognition: what is happening in a clip.
+- Video foundation models: one model for many video tasks, and the problem of hours of footage.
+```
+
+## Object Tracking
+
+```notes
+Tracking by detection: detect in every frame, then join the detections into tracks.
+- The motion model is a Kalman filter: a Gaussian belief, predicted forward, corrected by each detection. Ship analogy: dead reckoning, corrected by sightings of the coast.
+- Work the 1-D example: gain 0.8, estimate 11.6, variance 0.8.
+- SORT: predict boxes, cost = 1 − IoU, Hungarian assignment, update; births and deaths.
+- On the figure: Play; watch the circle grow on predict and shrink on update, and keep growing behind the occluder.
+```
+
+**Tracking** follows objects from frame to frame. Single-object tracking follows one target marked in the first frame; **multi-object tracking** (MOT) follows every object of some classes and keeps each one's identity. Most MOT systems track **by detection**: a detector runs on every frame ([Chapter 5](/computer-vision/detection)), and each detection is *associated* with an existing track or starts a new one. A motion model predicts where each track should be, which makes association easy and bridges frames the detector misses.
+
+> **Definition** (Kalman filter). In the linear-Gaussian model $\mathbf{x}_t = \mathbf{F}\mathbf{x}_{t-1} + \mathbf{w}_t$, $\mathbf{z}_t = \mathbf{H}\mathbf{x}_t + \mathbf{v}_t$, with noises $\mathbf{w} \sim \mathcal{N}(\mathbf{0}, \mathbf{Q})$ and $\mathbf{v} \sim \mathcal{N}(\mathbf{0}, \mathbf{R})$, the belief about the state is a Gaussian $\mathcal{N}(\hat{\mathbf{x}}, \mathbf{P})$, kept up to date in two steps:[^cite-kalman]
+> $$\text{predict:}\quad \hat{\mathbf{x}}^- = \mathbf{F}\hat{\mathbf{x}}, \qquad \mathbf{P}^- = \mathbf{F}\mathbf{P}\mathbf{F}^\top + \mathbf{Q},$$
+> $$\text{update:}\quad \mathbf{K} = \mathbf{P}^-\mathbf{H}^\top \big(\mathbf{H}\mathbf{P}^-\mathbf{H}^\top + \mathbf{R}\big)^{-1}, \qquad \hat{\mathbf{x}} = \hat{\mathbf{x}}^- + \mathbf{K}\big(\mathbf{z} - \mathbf{H}\hat{\mathbf{x}}^-\big), \qquad \mathbf{P} = (\mathbf{I} - \mathbf{K}\mathbf{H})\,\mathbf{P}^-.$$
+
+[^cite-kalman]: Kalman, 1960 [@kalman1960].
+
+The update is the conditioning of a [Gaussian](/statistics-and-probability/multivariate#section-gaussian) on a noisy observation: the **gain** $\mathbf{K}$ weighs the detection by how much it is trusted relative to the prediction. A ship's navigator works the same way, advancing the position by speed and heading, then correcting it by a sighting of the coast.
+
+> **Example** (One dimension, made up). Predicted position 10 with variance 4; a detection at 12 with variance 1. The gain is $K = 4 / (4 + 1) = 0.8$, the estimate $10 + 0.8 \times 2 = 11.6$, and its variance $(1 - 0.8) \times 4 = 0.8$, smaller than either source's.
+
+**SORT** builds a tracker from these parts.[^cite-sort] Each track is a box with a constant-velocity Kalman filter. Every frame, tracks are predicted, pairing a track with a detection costs $1 - \text{IoU}$, and the **Hungarian algorithm** finds the cheapest assignment.[^cite-hungarian] Matched tracks are updated, new detections start tracks, stale ones end. DeepSORT adds appearance to the cost;[^cite-deepsort] ByteTrack also uses low-confidence detections, often occluded objects.[^cite-bytetrack]
+
+[^cite-sort]: Bewley et al., 2016 [@bewley2016].
+[^cite-hungarian]: Kuhn, 1955 [@kuhn1955].
+[^cite-deepsort]: Wojke et al., 2017 [@wojke2017].
+[^cite-bytetrack]: Zhang et al., 2022 [@zhang2022].
+
+**In practice.** SORT-style trackers count traffic and follow players in sports analytics; self-driving cars run the same filter on 3D boxes. For masks, segmentation models with a memory of past frames track objects through video ([Chapter 6](/computer-vision/segmentation)).[^fig10-try]
+
+[^fig10-try]: **Try it:** press Play, or Next for one half-step. The path, the detection noise and the occluder are made up; the filter is real (constant velocity, each axis on its own).
+
+```p5
+// A constant-velocity Kalman filter tracking one target (made-up path and
+// noise). Each frame has two half-steps: predict (the estimate moves by its
+// velocity, and the uncertainty circle, 2σ, grows) and update (blend with the
+// detection, amber, and the circle shrinks). Behind the occluder there are no
+// detections: the track coasts. Back, Next, Play.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 194;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const FR = 36, MISS = [19, 20, 21, 22, 23], SM = 9, SA = 2.5; // frames, gaps, detection and acceleration noise (px)
+const seeded = (seed) => () => {
+  seed |= 0;
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const rand = seeded(9);
+const gauss = () => Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand());
+const PX0 = 48, PX1 = W - 22;
+const TRUTH = [...Array(FR)].map((_, f) => [PX0 + (f / (FR - 1)) * (PX1 - PX0), H / 2 + 8 + 45 * Math.sin(f / 5.2)]);
+const MEAS = TRUTH.map(([x, y], f) => (MISS.includes(f) ? null : [x + SM * gauss(), y + SM * gauss()]));
+// The filter, per axis: state (position, velocity); both axes share P.
+const PRI = [], POST = [], GAIN = [];
+{
+  let x = [[MEAS[0][0], 0], [MEAS[0][1], 0]], P = [[SM * SM, 0], [0, 400]];
+  POST[0] = { pos: [x[0][0], x[1][0]], P00: P[0][0] };
+  const q = SA * SA, R = SM * SM;
+  for (let f = 1; f < FR; f++) {
+    x = x.map(([p0, v]) => [p0 + v, v]);
+    P = [
+      [P[0][0] + 2 * P[0][1] + P[1][1] + q / 4, P[0][1] + P[1][1] + q / 2],
+      [P[0][1] + P[1][1] + q / 2, P[1][1] + q],
+    ];
+    PRI[f] = { pos: [x[0][0], x[1][0]], P00: P[0][0] };
+    if (MEAS[f]) {
+      const S = P[0][0] + R, K0 = P[0][0] / S, K1 = P[1][0] / S;
+      x = x.map(([p0, v], a) => [p0 + K0 * (MEAS[f][a] - p0), v + K1 * (MEAS[f][a] - p0)]);
+      P = [
+        [(1 - K0) * P[0][0], (1 - K0) * P[0][1]],
+        [P[1][0] - K1 * P[0][0], P[1][1] - K1 * P[0][1]],
+      ];
+      GAIN[f] = K0;
+    }
+    POST[f] = { pos: [x[0][0], x[1][0]], P00: P[0][0] };
+  }
+}
+const LAST = 2 * (FR - 1) - 1;
+let canvas, s = 0, playing = false, last = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 60, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? true : s + c.go >= 0 && s + c.go <= LAST);
+const STEPY = 32, PHASES = ["Predict", "Update"];
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = controlAt(mx, my);
+  if (!usable(c)) return;
+  if (c.go === 0) {
+    playing = !playing;
+    if (playing && s === LAST) s = 0;
+    last = p.millis();
+  } else {
+    playing = false;
+    s += c.go;
+  }
+};
+
+const cross = (x, y, r) => {
+  p.line(x - r, y - r, x + r, y + r);
+  p.line(x - r, y + r, x + r, y - r);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  if (playing && p.millis() - last > 380) {
+    last = p.millis();
+    if (s < LAST) s++;
+    else playing = false;
+  }
+  p.cursor(usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const f = 1 + Math.floor(s / 2), phase = s % 2, seen = phase === 1 ? f : f - 1;
+
+  // The occluder: no detections behind it.
+  const ox0 = TRUTH[MISS[0]][0] - 10, ox1 = TRUTH[MISS[MISS.length - 1]][0] + 10;
+  p.noStroke();
+  p.fill(...theme.soft, 45);
+  p.rect(ox0, 14, ox1 - ox0, H - 28, 4);
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("occluder", (ox0 + ox1) / 2, 17);
+  // The true path so far, faint.
+  p.noFill();
+  p.stroke(...theme.soft, 170);
+  p.strokeWeight(1);
+  p.beginShape();
+  TRUTH.slice(0, f + 1).forEach(([x, y]) => p.vertex(x, y));
+  p.endShape();
+  // The detections so far.
+  MEAS.forEach((m, i) => {
+    if (!m || i > seen) return;
+    p.stroke(...amber(), i === f && phase === 1 ? 255 : 170);
+    p.strokeWeight(i === f && phase === 1 ? 2.4 : 1.4);
+    cross(m[0], m[1], i === f && phase === 1 ? 5 : 3.5);
+  });
+  // The track: updated estimates so far.
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.beginShape();
+  POST.slice(0, seen + 1).forEach(({ pos }) => p.vertex(...pos));
+  p.endShape();
+  // This half-step.
+  const pr = PRI[f], po = POST[f];
+  if (phase === 0) {
+    const prev = POST[f - 1].pos;
+    p.stroke(...theme.accent, 150);
+    p.strokeWeight(1);
+    p.line(prev[0], prev[1], pr.pos[0], pr.pos[1]);
+    p.noFill();
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.5);
+    p.drawingContext.setLineDash([4, 3]);
+    p.circle(pr.pos[0], pr.pos[1], 4 * Math.sqrt(pr.P00));
+    p.drawingContext.setLineDash([]);
+    p.strokeWeight(2);
+    p.circle(pr.pos[0], pr.pos[1], 9);
+  } else {
+    if (MEAS[f]) {
+      p.stroke(...amber(), 160);
+      p.strokeWeight(1);
+      p.line(pr.pos[0], pr.pos[1], MEAS[f][0], MEAS[f][1]);
+      p.noFill();
+      p.stroke(...theme.accent, 110);
+      p.circle(pr.pos[0], pr.pos[1], 9);
+    }
+    p.noFill();
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.5);
+    if (!MEAS[f]) p.drawingContext.setLineDash([4, 3]);
+    p.circle(po.pos[0], po.pos[1], 4 * Math.sqrt(po.P00));
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.circle(po.pos[0], po.pos[1], 9);
+  }
+  // The legend.
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.fill(...theme.soft);
+  p.text("thin: the true path", 4, H - 2);
+  p.fill(...amber());
+  p.text("× detections", 110 * k, H - 2);
+  p.fill(...theme.accent);
+  p.text("● the track (circle: 2σ)", 200 * k, H - 2);
+
+  // The explanation column: the buttons, the two half-steps, and what this one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const label = c.go === 0 ? (playing ? "Pause" : "Play") : c.label;
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit || (c.go === 0 && playing) ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  PHASES.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === phase);
+    p.fill(...(i === phase ? theme.accent : i < phase ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, STEPY + i * 15);
+  });
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text(`frame ${f} of ${FR - 1}`, W + SIDE - 6, STEPY);
+  p.textAlign(p.LEFT, p.TOP);
+  const ly = STEPY + 2 * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lesson =
+    phase === 0
+      ? `Predict: move the estimate by its velocity. The circle (2σ = ${(2 * Math.sqrt(pr.P00)).toFixed(0)} px) grows: Q adds the chance that the target turned.`
+      : MEAS[f]
+        ? `Update: the gain is K = ${GAIN[f].toFixed(2)}, so the estimate moves ${Math.round(GAIN[f] * 100)}% of the way to the detection, and the circle shrinks to 2σ = ${(2 * Math.sqrt(po.P00)).toFixed(0)} px.`
+        : "No detection: the target is behind the occluder. The track coasts on its prediction and the circle keeps growing; SORT deletes a track that coasts too long.";
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A Kalman filter tracking one target (made-up path, noise and occluder): predict, then update with each detection, and coast where there is none; press Play, or Next for one half-step.
+
+## Action Recognition
+
+```notes
+Action recognition: label a clip with what happens in it.
+- Walk the table top to bottom as a history: frames, two-stream, 3D convolution, SlowFast, transformers.
+- The 3D convolution formula: the 2D one, also sliding over time, so a filter can see motion.
+- The sizes example: why video transformers factorize attention.
+- On the figure: click a token; switch between joint, divided, 3D convolution and per-frame.
+```
+
+**Action recognition** labels a short clip with what happens in it: *pouring*, *dribbling*, *falling*. Appearance alone often gives the answer (a pool suggests swimming), so good benchmarks include actions that differ only in their motion, such as pushing something left or right. The main designs, in the order they appeared:
+
+Table: Designs for action recognition.
+
+| Design | Idea | Limitation |
+| --- | --- | --- |
+| Frames, pooled | An image network on a few frames; average the scores | Blind to order and motion |
+| Two-stream[^t-2s] | One network on RGB frames, one on stacked optical flow; fuse scores | Flow is costly |
+| 3D convolution[^t-c3d] | Kernels span time too; I3D inflates 2D filters,[^t-i3d] (2+1)D splits them[^t-r21d] | Costly; short reach |
+| SlowFast[^t-sf] | A slow pathway for appearance, a fast thin one for motion | Two paths to tune |
+| Transformer[^t-tsf] | Space-time patches as tokens; factorized attention[^t-vivit] | Tokens squared |
+
+[^t-2s]: Simonyan and Zisserman, 2014 [@simonyan2014].
+[^t-c3d]: C3D: Tran et al., 2015 [@tran2015].
+[^t-i3d]: I3D: Carreira and Zisserman, 2017 [@carreira2017].
+[^t-r21d]: Tran et al., 2018 [@tran2018].
+[^t-sf]: Feichtenhofer et al., 2019 [@feichtenhofer2019].
+[^t-tsf]: TimeSformer: Bertasius et al., 2021 [@bertasius2021].
+[^t-vivit]: ViViT: Arnab et al., 2021 [@arnab2021].
+
+> **Definition** (3D convolution). For a clip $x(t, i, j)$ and a kernel $w(\tau, a, b)$, $\; y(t, i, j) = \sum_{\tau, a, b} w(\tau, a, b)\; x(t + \tau,\ i + a,\ j + b)$: the 2D convolution of [Chapter 4](/computer-vision/image-classification), also sliding over time, so that a filter can respond to a pattern that *moves* between frames.
+
+Video transformers take **tubelets** (a few frames × a few pixels) as tokens, and factorize attention: across time, then across space (*divided*).
+
+> **Example** (Sizes, made up). 8 frames of 196 patches (a 224-pixel image in 16-pixel patches) make 1,568 tokens. Joint attention compares $1{,}568^2 \approx 2.46$ million pairs per head and layer; divided attention, $1{,}568 \times (8 + 196) \approx 0.32$ million, 7.7 times fewer.
+
+**In practice.** Recognizers trained on Kinetics (hundreds of action classes in YouTube clips)[^cite-kinetics] moderate uploads, find sports highlights and read gestures; their backbones encode video in the next sub-section.[^fig11-try]
+
+[^cite-kinetics]: Kay et al., 2017 [@kay2017].
+[^fig11-try]: **Try it:** click a token to make it ask; choose a pattern. A toy clip of 4 frames of 4 × 4 patches; the large-clip numbers use 8 frames of 196 patches.
+
+```p5
+// Which tokens a video model lets one token see, on a toy clip of 4 frames of
+// 4 × 4 patches: joint space-time attention (all), divided attention (the same
+// place in other frames, amber, then its own frame, green), a 3 × 3 × 3
+// convolution (its neighbours in space and time), or an image model (its own
+// frame only). Click a token to make it the query; choose a pattern on the right.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const T = 4, G = 4, N = G * G, GAPF = 26 * k;
+const CS = Math.min(26, (W - 10 - (T - 1) * GAPF) / (T * G)), FW = G * CS;
+const LEFT = (W - (T * FW + (T - 1) * GAPF)) / 2, TOPY = 24;
+const MODES = [
+  { label: "Joint space-time", seen: (q, c) => true, pairs: (t, n) => (t * n) ** 2 },
+  { label: "Divided: time, then space", seen: (q, c) => c.t === q.t || (c.i === q.i && c.j === q.j), pairs: (t, n) => t * n * (t + n) },
+  { label: "3D convolution, 3 × 3 × 3", seen: (q, c) => Math.abs(c.t - q.t) <= 1 && Math.abs(c.i - q.i) <= 1 && Math.abs(c.j - q.j) <= 1, pairs: (t, n) => t * n * 27 },
+  { label: "Image model, per frame", seen: (q, c) => c.t === q.t, pairs: (t, n) => t * n * n },
+];
+const LESSONS = [
+  "Every token attends to every token of every frame: the most expressive pattern, and the cost grows with (T × N)².",
+  "Divided attention: first the same place in the other frames (amber), then the rest of its own frame (green). Two cheap steps, which together reach every token, indirectly.",
+  "A convolution sees only its neighbours in space and time. Stacking layers widens the view, slowly (C3D, I3D).",
+  "An image model sees only its own frame: no motion at all, unless frames are combined later (pooling, a flow stream).",
+];
+let canvas, mode = 1, query = { t: 2, i: 1, j: 2 };
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const pills = MODES.map((m, i) => ({ i, label: m.label, x: W + 16, y: 1 + i * 26, w: SIDE - 22 }));
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const frameX = (t) => LEFT + t * (FW + GAPF);
+const tokenAt = (mx, my) => {
+  for (let t = 0; t < T; t++) {
+    const x0 = frameX(t);
+    if (mx >= x0 && mx < x0 + FW && my >= TOPY && my < TOPY + FW) return { t, i: Math.floor((my - TOPY) / CS), j: Math.floor((mx - x0) / CS) };
+  }
+  return null;
+};
+const big = (v) => (v >= 1e6 ? `${(v / 1e6).toFixed(2)} M` : v >= 1e5 ? `${(v / 1e3).toFixed(0)} k` : v.toLocaleString("en-US"));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = pillAt(mx, my), tok = tokenAt(mx, my);
+  if (c) mode = c.i;
+  else if (tok) query = tok;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), over = tokenAt(mx, my);
+  p.cursor(hit || over ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const m = MODES[mode];
+  let count = 0;
+
+  for (let t = 0; t < T; t++) {
+    const x0 = frameX(t);
+    p.noStroke();
+    setFont(11 * k, t === query.t);
+    p.fill(...(t === query.t ? theme.ink : theme.soft));
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(`frame ${t + 1}`, x0 + FW / 2, TOPY - 5);
+    for (let i = 0; i < G; i++)
+      for (let j = 0; j < G; j++) {
+        const c = { t, i, j }, isQ = t === query.t && i === query.i && j === query.j, seen = m.seen(query, c);
+        if (seen) count++;
+        let fill = null;
+        if (isQ) fill = [...theme.accent, 255];
+        else if (seen && mode === 1) fill = t === query.t ? [...green(), 200] : [...amber(), 220];
+        else if (seen) fill = [...theme.accent, 110];
+        p.stroke(...(isQ ? theme.ink : theme.soft), isQ ? 255 : 120);
+        p.strokeWeight(isQ ? 1.8 : 0.8);
+        if (fill) p.fill(...fill);
+        else p.noFill();
+        p.rect(x0 + j * CS + 1, TOPY + i * CS + 1, CS - 2, CS - 2, 2);
+      }
+  }
+  // Time runs left to right.
+  const ay = TOPY + FW + 14;
+  p.stroke(...theme.soft, 170);
+  p.strokeWeight(1);
+  p.line(LEFT, ay, frameX(T - 1) + FW, ay);
+  p.line(frameX(T - 1) + FW - 5, ay - 3, frameX(T - 1) + FW, ay);
+  p.line(frameX(T - 1) + FW - 5, ay + 3, frameX(T - 1) + FW, ay);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("time", (LEFT + frameX(T - 1) + FW) / 2, ay + 3);
+  // What this pattern costs, here and on a real clip.
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * k, true);
+  p.fill(...theme.accent);
+  p.text(`The query sees ${count} of ${T * N} tokens${mode === 1 ? " (in two steps)" : ""}.`, LEFT, ay + 22);
+  setFont(11.5 * k, false);
+  p.fill(...theme.ink);
+  p.text(`A layer compares ${big(m.pairs(T, N))} pairs here; with 8 frames of 196 patches, ${big(m.pairs(8, 196))}.`, LEFT, ay + 40);
+
+  // The explanation column: the patterns, then what this one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  pills.forEach((c) => {
+    const on = c.i === mode;
+    p.fill(...theme.accent, on ? 255 : c === hit ? 90 : 35);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(c.label, c.x + 10, c.y + 11);
+  });
+  const ly = 1 + MODES.length * 26 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(LESSONS[mode], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Which tokens one token can see in a toy clip (4 frames of 4 × 4 patches), under four designs, and what each costs; click a token, and choose a pattern.
+
+## Video Foundation Models and Long Video
+
+```notes
+One model pre-trained on lots of video, adapted to many tasks. Three families; be careful to describe them, not oversell them.
+- Self-supervised encoders: hide most of the clip and predict it (pixels or features).
+- Video-language models: align clips and text; video LLMs read sampled frames as tokens.
+- Generative models: next chapters.
+- The long-video problem in numbers: an hour is almost a million tokens. Four ways out: sample, compress, remember, long context.
+- End with evaluation: check that the question really needs the video, and its order.
+```
+
+A **video foundation model** is pre-trained on large amounts of video, usually with text, and adapted to many tasks: classification, retrieval, captioning, question answering. Three families stand out.
+a. *Self-supervised encoders.* Masked video modelling hides most space-time patches and reconstructs their pixels; VideoMAE hides about 90%, since neighbouring frames repeat each other.[^cite-videomae] V-JEPA predicts the *features* of the hidden parts instead of their pixels.[^cite-vjepa]
+b. *Video–language models.* Contrastive training aligns clips with their captions, the recipe of CLIP ([Chapter 8](/computer-vision/vision-foundation-models)).[^cite-clip] Video LLMs encode sampled frames, project the features into a language model's token space, and answer in text ([native multimodality](/large-language-models/frontier-architectures#section-native-multimodality)).
+c. *Generative video models.* Diffusion transformers over space-time patches of a compressed video ([Chapter 9](/computer-vision/generative-vision)).
+
+[^cite-videomae]: Tong et al., 2022 [@tong2022].
+[^cite-vjepa]: Bardes et al., 2024 [@bardes2024].
+[^cite-clip]: Radford et al., 2021 [@radford2021].
+
+> **Remark** (Why long video is hard). Tokens: an hour at one frame per second and 256 tokens per frame is $3{,}600 \times 256 = 921{,}600$ tokens, before any text. Sparsity: the answer may hang on two seconds out of the hour. Supervision: long videos with dense, reliable labels are rare.
+
+Four strategies, usually combined:
+a. *Sample* fewer frames: uniformly, at shot changes, or chosen by relevance to the question.
+b. *Compress* each frame's tokens: pool or merge them; $2 \times 2$ pooling turns 256 tokens into 64.
+c. *Remember*: process the video in chunks, keep a memory of features or text summaries,[^cite-lfb] and retrieve the chunks that bear on each question.
+d. *Long context*: models with windows of millions of tokens take hours of video at a low frame rate.[^cite-gemini]
+
+[^cite-lfb]: Long-term feature banks: Wu et al., 2019 [@wu2019].
+[^cite-gemini]: Gemini Team, 2024 [@geminiteam2024].
+
+```mermaid
+flowchart LR
+  V["Long video"] --> S["Sample frames or shots"]
+  S --> E["Visual encoder"]
+  E --> C["Compress tokens"]
+  C --> M["Memory: features, summaries, index"]
+  Q["Question"] --> R["Retrieve relevant chunks"]
+  M --> R
+  R --> L["Multimodal LLM"]
+  Q --> L
+  L --> A["Answer, with timestamps"]
+```
+
+Figure: A typical long-video question-answering pipeline: sample and compress once, keep a memory, and retrieve what each question needs.
+
+> **Example** (A token budget, made up). One hour at one frame per second, pooled to 64 tokens per frame: 230,400 tokens. At one frame every 5 seconds: 46,080, which fits comfortably in a long-context model, at the risk of missing a 2-second event.
+
+> **Remark** (Evaluate with care). Some benchmark questions can be answered from a single frame, or from the question alone. A fair test checks that the answer needs the video, and its order: shuffled-frame and text-only baselines, and evidence planted at known times in long videos.
+
+**In practice.** These models search and summarize meetings, lectures and recorded calls, review sports and security footage, describe video for blind and low-vision viewers, and let robots learn from videos of people. The pipeline above is the common pattern, with its sampling, compression and retrieval tuned to the task.
