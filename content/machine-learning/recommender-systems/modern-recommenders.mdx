@@ -1,0 +1,471 @@
+---
+title: Modern Recommenders
+description: Two-tower retrieval and ranking; ranking metrics and A/B tests; feedback loops and exploration
+date: 2026-12-29
+tags: [ML, Recommender Systems]
+order: 2
+---
+
+```notes
+Section 10.2: recommenders as they are built today.
+- A funnel of models, from millions of items to ten.
+- How to measure a ranking, offline and online.
+- And the twist: the system learns from data it caused itself.
+```
+
+## Two-Tower Retrieval and Ranking
+
+```notes
+No single model can score millions of items per request in milliseconds: so a **funnel**.
+- Retrieval: a **two-tower** model, user tower and item tower, score = dot product; item vectors precomputed, nearest-neighbour search.
+- Matrix factorization is the special case where the towers are lookup tables.
+- Training: softmax over the batch, the other users' items as negatives; correct for popular items being over-sampled.
+- Ranking: a heavier model on a few hundred candidates; re-ranking for diversity and rules.
+- Point at the figure's loop: what is shown becomes the next training data (last part).
+```
+
+A catalogue of millions cannot be scored item by item by a large model in the few milliseconds a page allows. So recommenders work as a **funnel**: a cheap model retrieves about a thousand candidates, a heavier one ranks them, and a last pass arranges the top few.[^cite-covington]
+
+[^cite-covington]: The two-stage design at YouTube: Covington et al., 2016 [@covington2016].
+
+> **Definition** (Two-tower model). A **user tower** $f$ maps the user's features and history to a vector $\mathbf{u} = f(x_u) \in \mathbb{R}^d$, and an **item tower** $g$ maps the item's features to $\mathbf{v} = g(x_i)$; the score is $s(u, i) = \mathbf{u}^\top \mathbf{v}$. For a batch $B$ of (user, clicked item) pairs it is trained with a softmax over the batch's items, the other users' items serving as negatives:
+> $$
+> \mathcal{L} = -\sum_{(u, i) \in B} \log \frac{\exp\big(s(u, i)/\tau\big)}{\sum_{(u', j) \in B} \exp\big(s(u, j)/\tau\big)}.
+> $$
+
+Matrix factorization is the special case where both towers are lookup tables indexed by ID. Because the score is a dot product, the item vectors are computed in advance and indexed, and retrieval is an approximate nearest-neighbour search.[^cite-faiss] Popular items appear in many batches and so are over-used as negatives; subtracting the log of each item's sampling probability from its score corrects for it.[^cite-yi] The **ranking** model then sees only the candidates, so it can afford rich features and crossed ones (this user's history with this item's creator), and predicts clicks, watch time or purchases.[^cite-cheng]
+
+[^cite-faiss]: Johnson et al., 2017 [@johnson2017].
+[^cite-yi]: Yi et al., 2019 [@yi2019].
+[^cite-cheng]: Wide & Deep: Cheng et al., 2016 [@cheng2016].
+
+```mermaid
+flowchart LR
+  A["Catalogue<br/>millions of items"] --> B["Retrieval<br/>two towers + ANN<br/>about 1,000"]
+  B --> C["Ranking<br/>deep model, rich features<br/>about 100"]
+  C --> D["Re-ranking<br/>diversity, freshness, rules<br/>about 10"]
+  D --> E["Shown to the user"]
+  E -->|"clicks, plays, skips"| F["Logged feedback"]
+  F -.->|"retrain"| B
+  F -.->|"retrain"| C
+```
+
+Figure: The recommendation funnel: each stage keeps fewer items and can afford a heavier model; what is shown becomes the next training data.
+
+```python
+u = user_tower(user_features)                 # (B, d)
+v = item_tower(item_features)                 # (B, d): the item each user clicked
+logits = u @ v.T / tau                        # (B, B): every user against every item
+loss = F.cross_entropy(logits, torch.arange(len(u)))   # the diagonal holds the positives
+```
+
+**In practice.** Retrieval with two towers and a nearest-neighbour index is the same machinery as dense retrieval for search and RAG: text [embeddings](/large-language-models/introduction#section-language-representation) compared by a dot product. The loss is a [cross-entropy](/information-theory/divergences#section-cross-entropy-and-kl) over the batch; the towers are networks of [deep learning](/deep-learning).
+
+## Evaluation: Ranking Metrics and A/B Tests
+
+```notes
+A recommender produces a ranked list; a person looks at the top few. So metrics of the top k.
+- Precision@k, recall@k: hits in the top k.
+- NDCG: graded relevance, discounted by log of the position, normalized by the ideal order.
+- Worked example with the numbers on the slide.
+- Figure: click rows to change grades; move a 2 to the top and watch NDCG rise while precision stays.
+- Offline is a proxy; the decision is an **A/B test**: randomize users, compare, guard the other metrics.
+```
+
+A recommender outputs a ranked list, and people look at the top few items. So it is judged on the top $k$, against the items each test user went on to interact with, in data held out **by time**: train on the past, test on what came after.
+
+> **Definition** (Ranking metrics). For one user, let $\text{rel}_j \in \{0, 1, 2, \dots\}$ be the relevance of the item at position $j$, and $R$ the number of relevant items. Then **precision**@$k$ is the share of the top $k$ that is relevant, **recall**@$k$ the share of the $R$ relevant items found in the top $k$, and
+> $$
+> \text{DCG@}k = \sum_{j=1}^{k} \frac{2^{\text{rel}_j} - 1}{\log_2(j + 1)}, \qquad \text{NDCG@}k = \frac{\text{DCG@}k}{\text{IDCG@}k},
+> $$
+> where IDCG@$k$ is the DCG of the ideal order. Each is averaged over users.[^cite-jarvelin]
+
+[^cite-jarvelin]: Järvelin and Kekäläinen, 2002 [@jarvelin2002].
+
+> **Example** (Made-up grades). A list graded $(2, 0, 1)$ has DCG@3 $= 3/1 + 0 + 1/2 = 3.5$. The ideal order $(2, 1, 0)$ has $3 + 1/\log_2 3 \approx 3.63$, so NDCG@3 $\approx 0.96$; precision@3 $= 2/3$.
+
+Offline metrics are a proxy. The decision to launch is taken by an **A/B test**: users are randomly split, one group sees the new model, and the difference in an online metric (clicks, watch time, retention) is tested for significance, with guardrail metrics (latency, complaints) that must not get worse.[^cite-kohavi]
+
+[^cite-kohavi]: Kohavi et al., 2020 [@kohavi2020].
+
+```p5
+// Ranking metrics on a made-up list of eight recommendations, each graded
+// 0 (not relevant), 1 (relevant) or 2 (very relevant); one more relevant item
+// (grade 1) was missed. Each row: its grade, its gain 2^rel − 1, its discount
+// 1/log2(j + 1), and what it adds to DCG. Click a row to change its grade;
+// choose k; point at a row.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const grades = [2, 0, 1, 0, 2, 0, 0, 1], MISSED = [1];
+const NAMES = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel"];
+const KS = [3, 5, 8];
+const R0 = 26, RH = 23, CX = [4, 30 * k, 100 * k, 160 * k, 214 * k, 268 * k], BARW = 92 * k;
+const MX = CX[5] + BARW + 36 * k, MW = W - MX - 60 * k;
+let canvas, kChoice = 1, hover = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The choices of k as a row of pills at the top of the explanation column.
+const PW = (SIDE - 18 - 2 * 4) / 3;
+const pills = KS.map((v, i) => ({ i, x: W + 16 + i * (PW + 4), w: PW, label: `k = ${v}` }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const rowAt = (mx, my) => (mx < 0 || mx > MX - 20 * k || my < R0 || my >= R0 + grades.length * RH ? -1 : Math.floor((my - R0) / RH));
+const gain = (g) => 2 ** g - 1, disc = (j) => 1 / Math.log2(j + 2);
+const dcg = (gs, kk) => gs.slice(0, kk).reduce((s, g, j) => s + gain(g) * disc(j), 0);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = pillAt(mx, my), r = rowAt(mx, my);
+  if (c) kChoice = c.i;
+  else if (r >= 0) grades[r] = (grades[r] + 1) % 3;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  hover = rowAt(mx, my);
+  p.cursor(hit || hover >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const kk = KS[kChoice];
+
+  // Column heads.
+  p.noStroke();
+  setFont(10 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.CENTER);
+  ["rank", "item", "grade", "gain", "discount", "adds to DCG"].forEach((h, c) => p.text(h, CX[c], R0 - 12));
+
+  // One row per position; below k, faded.
+  grades.forEach((g, j) => {
+    const y = R0 + j * RH, inTop = j < kk, on = j === hover, a = inTop ? 255 : 90;
+    if (on) {
+      p.fill(...theme.accent, 25);
+      p.rect(0, y, MX - 24 * k, RH - 2, 3);
+    }
+    setFont(11 * k, on);
+    p.fill(...theme.ink, a);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(j + 1, CX[0] + 4, y + RH / 2);
+    p.text(NAMES[j], CX[1], y + RH / 2);
+    for (let s = 0; s < 2; s++) {
+      p.stroke(...theme.accent, a);
+      p.strokeWeight(1);
+      p.fill(...(s < g ? theme.accent : theme.paper), s < g ? a : 255);
+      p.rect(CX[2] + s * 15, y + 6, 11, 11, 2);
+    }
+    p.noStroke();
+    p.fill(...theme.ink, a);
+    p.text(gain(g), CX[3] + 6, y + RH / 2);
+    p.text(disc(j).toFixed(2), CX[4] + 6, y + RH / 2);
+    const v = gain(g) * disc(j);
+    p.fill(...theme.accent, inTop ? 210 : 60);
+    p.rect(CX[5], y + 5, (v / 3) * BARW, RH - 12, 2);
+    p.fill(...theme.ink, a);
+    if (v > 0) p.text(v.toFixed(2), CX[5] + (v / 3) * BARW + 5, y + RH / 2);
+  });
+  // The cut-off at k.
+  const cy = R0 + kk * RH - 1;
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.5);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(0, cy, MX - 24 * k, cy);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(10 * k, true);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  if (kk < grades.length) p.text(`top ${kk}`, MX - 26 * k, cy - 2);
+
+  // The metrics, as bars from 0 to 1.
+  const relevant = grades.filter((g) => g > 0).length + MISSED.length;
+  const hits = grades.slice(0, kk).filter((g) => g > 0).length;
+  const ideal = [...grades, ...MISSED].sort((a, b) => b - a);
+  const d = dcg(grades, kk), id = dcg(ideal, kk), nd = id > 0 ? d / id : 0;
+  const metrics = [
+    [`precision@${kk}`, hits / kk, `${hits}/${kk}`],
+    [`recall@${kk}`, relevant ? hits / relevant : 0, `${hits}/${relevant}`],
+    [`NDCG@${kk}`, nd, `${d.toFixed(2)}/${id.toFixed(2)}`],
+  ];
+  metrics.forEach(([name, v, frac], m) => {
+    const y = R0 + 6 + m * 54;
+    p.noStroke();
+    setFont(11 * k, true);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(name, MX, y + 4);
+    setFont(10 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.BOTTOM);
+    p.text(frac, MX + MW, y + 4);
+    p.fill(...theme.accent, 30);
+    p.rect(MX, y + 8, MW, 14, 2);
+    p.fill(...theme.accent);
+    p.rect(MX, y + 8, MW * v, 14, 2);
+    setFont(11 * k, true);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(v.toFixed(2), MX + MW + 6, y + 15);
+  });
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`${relevant} relevant in all,`, MX, R0 + 160);
+  p.text("one of them missed", MX, R0 + 174);
+
+  // The explanation column: the choices, and what is under the pointer.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.i === kChoice;
+    p.fill(...theme.accent, on ? 255 : c === hit ? 90 : 35);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  let title = "Click a row to grade it", text =
+    "0 not relevant, 1 relevant, 2 very. Precision and recall count the hits in the top k; NDCG also rewards putting the best ones first. Try moving a 2 up.";
+  if (hover >= 0) {
+    const g = grades[hover], v = gain(g) * disc(hover);
+    title = `Rank ${hover + 1}: ${NAMES[hover]}, grade ${g}`;
+    text = hover >= kk
+      ? `Below the cut-off k = ${kk}: not counted by any metric at k.`
+      : `Gain 2^${g} − 1 = ${gain(g)}, discount 1/log₂(${hover + 2}) = ${disc(hover).toFixed(2)}: it adds ${v.toFixed(2)} to DCG. Click to change its grade.`;
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(title, W + 16, 32, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(text, W + 16, 52, SIDE - 18);
+};
+```
+
+Figure: Precision, recall and NDCG at $k$ on a made-up list of eight recommendations; click a row to change its grade, choose $k$, and point at a row to see its gain and discount.
+
+**In practice.** Teams track recall@k for the retrieval stage (did the good items survive?) and NDCG or a similar position-weighted metric for ranking, then trust only the A/B test. The general rules of held-out evaluation and significance are in [Chapter 6](/machine-learning/evaluation-and-practice); here the split must follow time, as in the [backtests](/machine-learning/time-series#section-forecasting-with-ml) of Chapter 9.
+
+## Feedback Loops, Popularity Bias and Exploration
+
+```notes
+The recommender learns from clicks it caused: what it never shows can never be clicked, so it never learns it was wrong.
+- Popularity bias, position bias: the data reflect exposure, not only taste.
+- Exploration: ε-greedy, and the bandit methods (UCB, Thompson sampling).
+- Off-policy evaluation with **inverse propensity scores**, which needs exploration too.
+- Figure: Play with ε = 0 (locks onto item 2), then ε = 0.05 (finds item 4), then 0.2 (finds it, but pays).
+```
+
+A recommender learns from the clicks it caused. Items it never shows are never clicked, so it never learns that it was wrong about them, and items it shows a lot gather clicks and are shown even more. The data reflect **exposure** as much as taste: popular items are over-represented (**popularity bias**), and items at the top of a list are clicked for their position (**position bias**).[^read-loops]
+
+[^read-loops]: Further reading: how feedback loops make recommendations more alike [@chaney2018], and correcting for position bias in rankings [@joachims2017].
+
+> **Definition** (ε-greedy exploration). With probability $1 - \varepsilon$, show the item with the best estimated click rate; with probability $\varepsilon$, show an item chosen at random. Bandit methods explore more cleverly: upper confidence bounds (UCB) favour items whose estimates are still uncertain, and Thompson sampling shows each item with the probability that it is the best.[^cite-li]
+
+[^cite-li]: A contextual bandit for news recommendation: Li et al., 2010 [@li2010].
+
+> **Definition** (Inverse propensity scoring). Suppose a logging policy $\pi_0$ showed item $a_t$ in context $x_t$ with probability $\pi_0(a_t \mid x_t)$ and observed reward $r_t$. The value of a new policy $\pi$ is estimated without deploying it by $\hat V(\pi) = \frac{1}{n} \sum_{t=1}^{n} \frac{\pi(a_t \mid x_t)}{\pi_0(a_t \mid x_t)}\, r_t$, which is unbiased if $\pi_0 \gt 0$ wherever $\pi \gt 0$.[^cite-horvitz]
+
+[^cite-horvitz]: Horvitz and Thompson, 1952 [@horvitz1952].
+
+So exploration pays twice: it finds good items the model is wrong about, and it gives every item a non-zero chance of being shown, which off-policy evaluation needs.
+
+```p5
+// A feedback loop, simulated: 8 items with made-up true click rates (item 4
+// is the best), one item shown per round, a click drawn at its true rate
+// (seeded). Each item starts with one showing; only item 2 got a click.
+// Greedy shows the best estimate so far (clicks / showings); with probability
+// ε it shows a random item instead. Top: the share of showings; bottom: the
+// true rate (outline) and the estimate (amber). Play, Reset, and choose ε.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let AMBER; // category hues, set in draw so they follow the theme
+const CTR = [0.04, 0.1, 0.05, 0.16, 0.06, 0.08, 0.03, 0.12], ROUNDS = 3000, PER_FRAME = 20;
+const EPS = [0, 0.05, 0.2], BEST = CTR.indexOf(Math.max(...CTR));
+let canvas, eps = 0, playing = false, round, shows, clicks, total, seed;
+const rand = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+const reset = () => {
+  seed = 1234;
+  shows = CTR.map(() => 1);
+  clicks = CTR.map((_, i) => (i === 1 ? 1 : 0));
+  round = 0;
+  total = 0;
+};
+const greedy = () => {
+  let best = 0;
+  for (let i = 1; i < CTR.length; i++) if (clicks[i] / shows[i] > clicks[best] / shows[best]) best = i;
+  return best;
+};
+const play = () => {
+  const a = rand() < EPS[eps] ? Math.floor(rand() * CTR.length) : greedy();
+  shows[a]++;
+  if (rand() < CTR[a]) {
+    clicks[a]++;
+    total++;
+  }
+  round++;
+};
+reset();
+const X0 = 30 * k + 4, X1 = W - 8, BW = (X1 - X0) / CTR.length;
+const T0 = 18, T1 = 92, B0 = 120, B1 = H - 22, RMAX = 0.25;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Play and Reset in a row, the choices of ε under them.
+const EW = (SIDE - 18 - 2 * 4) / 3;
+const pills = [
+  { kind: "play", x: W + 16, y: 1, w: 56 },
+  { kind: "reset", x: W + 78, y: 1, w: 56, label: "Reset" },
+  ...EPS.map((v, i) => ({ kind: "eps", i, x: W + 16 + i * (EW + 4), y: 27, w: EW, label: `ε = ${v}` })),
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const usable = (c) => c && (c.kind !== "reset" || round > 0);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = pillAt(mx, my);
+  if (!usable(c)) return;
+  if (c.kind === "play") {
+    if (round >= ROUNDS) reset();
+    playing = !playing;
+  } else if (c.kind === "reset") {
+    playing = false;
+    reset();
+  } else if (c.i !== eps) {
+    eps = c.i;
+    playing = false;
+    reset();
+  }
+};
+
+p.draw = () => {
+  AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(usable(hit) ? p.HAND : p.ARROW);
+  if (playing) for (let n = 0; n < PER_FRAME && round < ROUNDS; n++) play();
+  if (round >= ROUNDS) playing = false;
+  p.background(...theme.paper);
+  const shown = shows.reduce((a, b) => a + b, 0), top = greedy();
+
+  // Top: the share of all showings each item has had.
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.fill(...theme.accent);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("share of showings", X0, 7);
+  p.stroke(...theme.soft, 110);
+  p.strokeWeight(1);
+  p.line(X0, T1, X1, T1);
+  CTR.forEach((_, i) => {
+    const share = shows[i] / shown, x = X0 + i * BW;
+    p.noStroke();
+    p.fill(...theme.accent, i === top ? 255 : 150);
+    p.rect(x + BW * 0.2, T1 - share * (T1 - T0), BW * 0.6, share * (T1 - T0), 2);
+    setFont(10 * k, false);
+    p.fill(...theme.ink);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(`${Math.round(share * 100)}%`, x + BW / 2, T1 - share * (T1 - T0) - 2);
+  });
+
+  // Bottom: the true click rate and the estimate, per item.
+  const ry = (v) => B1 - (Math.min(v, RMAX) * (B1 - B0)) / RMAX;
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.fill(...theme.accent);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("click rate: true (outline) and estimated (amber)", X0, B0 - 12);
+  setFont(9.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 0.1, 0.2].forEach((v) => p.text(v.toFixed(1), X0 - 5, ry(v)));
+  p.stroke(...theme.soft, 110);
+  p.strokeWeight(1);
+  p.line(X0, B1, X1, B1);
+  CTR.forEach((c, i) => {
+    const x = X0 + i * BW, est = clicks[i] / shows[i];
+    p.noFill();
+    p.stroke(...theme.ink, 200);
+    p.strokeWeight(1.2);
+    p.rect(x + BW * 0.25, ry(c), BW * 0.5, B1 - ry(c), 2);
+    p.noStroke();
+    p.fill(...AMBER);
+    p.circle(x + BW / 2, ry(est), 8);
+    if (est > RMAX) {
+      setFont(10 * k, true);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(`↑ ${est.toFixed(2)}`, x + BW / 2 + 7, ry(est));
+    }
+    setFont(10 * k, i === BEST);
+    p.fill(...(i === BEST ? theme.ink : theme.soft));
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`item ${i + 1}`, x + BW / 2, B1 + 4);
+  });
+
+  // The explanation column: the buttons, the score, and what is happening.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const label = c.kind === "play" ? (playing ? "Pause" : "Play") : c.label;
+    const on = c.kind === "eps" ? c.i === eps : usable(c);
+    if (c.kind === "eps") p.fill(...theme.accent, on ? 255 : c === hit ? 90 : 35);
+    else p.fill(...theme.accent, !on ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(label, c.x + c.w / 2, c.y + 11);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Round ${round}: ${total} clicks`, W + 16, 58);
+  const lessons = [
+    "Pure exploitation. After one lucky click, item 2 looks best, and nothing else is shown again, so nothing can prove it wrong. Item 4, the best, is never found.",
+    "One round in twenty shows a random item. The others get a few chances, item 4's estimate climbs past item 2's, and the system moves to it.",
+    "Exploring one round in five also finds item 4, but spends many rounds on items already known to be poor: exploration has a price.",
+  ];
+  const text = round === 0
+    ? "Each item has been shown once; only item 2 was clicked. Press Play: each round shows one item to one user."
+    : `${lessons[eps]} Always showing item 4 would expect about ${Math.round(CTR[BEST] * round)} clicks.`;
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(text, W + 16, 78, SIDE - 18);
+};
+```
+
+Figure: A simulated feedback loop with made-up click rates: a greedy recommender locks onto the first item that got lucky, and a little exploration finds the best one; press Play, then try each ε.
+
+**In practice.** Large platforms reserve a little traffic for exploration, log the probability with which each item was shown, and use it to correct training and offline evaluation. Diversity and freshness rules in re-ranking are also, in part, a defence against the loop. The full theory of learning while acting belongs to reinforcement learning, of which bandits are the one-step case.
