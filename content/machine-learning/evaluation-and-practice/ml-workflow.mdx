@@ -1,0 +1,885 @@
+---
+title: The Machine Learning Workflow
+description: "The craft around the model: framing a problem and beating a baseline, leakage-free preprocessing pipelines, hyperparameter search, and keeping a model honest under imbalance, shift and time"
+date: 2026-12-29
+tags: [ML, MLOps]
+order: 2
+---
+
+```notes
+Section 6.2: the steps around the model, where most real projects succeed or fail.
+- Frame the problem and set a baseline before any modelling.
+- Build features in a pipeline that cannot leak the test set.
+- Search hyperparameters sensibly; then handle imbalance, shift, and monitoring after launch.
+```
+
+## Framing the Problem and Baselines
+
+```notes
+Before any model: what **decision** will the prediction change, and what is known at the moment it is made?
+- Turn that into inputs, a target, a metric that matches the cost, and a bar to clear.
+- The workflow is a loop, not a line: monitoring feeds back into data and framing.
+- Baselines: trivial, simple, strong default. The table gives one ladder per kind of data.
+- Made-up churn example: 95% accuracy for "nobody churns" is worthless; AP 0.05 is the real floor.
+```
+
+A model exists to change a decision: which transactions to block, which customers to call, which emails to hide. **Framing** writes that decision down as a learning problem: the *inputs*, which must be known at the moment of prediction; the *target*, which must be recorded the same way in training and in use; a *metric* that matches the cost of each error (Section 6.1); and the level that would make the model worth deploying.
+
+```mermaid
+flowchart LR
+  F["Frame: decision, target, metric"] --> D["Collect and split data"]
+  D --> B["Baseline"]
+  B --> M["Features and model"]
+  M --> E["Evaluate on validation"]
+  E -->|"not good enough"| M
+  E -->|"good enough"| T["Test once, then deploy"]
+  T --> O["Monitor in production"]
+  O -->|"drift, new failures"| D
+```
+
+Figure: The machine learning workflow as a loop: evaluation sends work back to the model, and monitoring sends it back to the data.
+
+> **Definition** (Baseline). A **baseline** is the simplest reasonable predictor for a task, scored with the same data and metric as the model: a *trivial* one (the majority class, the mean, yesterday's value), a *simple* one (a rule, a linear model), and a *strong default* for the kind of data.
+
+| Data | Trivial | Simple | Strong default |
+| --- | --- | --- | --- |
+| Tabular | Majority class, mean | [Linear or logistic regression](/machine-learning/linear-models) | [Gradient-boosted trees](/machine-learning/kernels-and-trees) |
+| Text | Majority class | TF-IDF + logistic regression | A fine-tuned pretrained Transformer, or a prompted LLM |
+| Images | Majority class | A small network from scratch | A fine-tuned pretrained network ([Deep Learning](/deep-learning)) |
+| Time series | Last value | Seasonal naive (same day last week) | Gradient-boosted trees on lagged values |
+
+Table: A ladder of baselines by kind of data; each rung must be beaten for the next to earn its cost.
+
+> **Example** (made up). In a churn problem 5% of customers leave. "Nobody churns" is 95% accurate, and its average precision is the base rate, 0.05. Logistic regression reaches AP 0.31, boosted trees 0.36: both are real gains, and the second must justify its extra complexity.
+
+A baseline also catches bugs: a deep model that cannot beat logistic regression usually has a data or training error, not a hard problem.
+
+**In practice.** Teams that ship models keep the baseline running beside them, as a fallback and a yardstick. For language tasks today the strong default is often a prompted [LLM](/large-language-models/introduction#section-language-ai), and the question becomes whether a small fine-tuned model can match it more cheaply.
+
+## Features, Data Leakage and Preprocessing Pipelines
+
+```notes
+Features: turn raw columns into numbers a model can use; scaling, encoding, imputing.
+- The trap: **leakage**, information in training or evaluation that won't exist at prediction time.
+- Three kinds: preprocessing fitted on all data, a feature that encodes the target, a random split of time-ordered data.
+- The figure: pure noise, yet "select then cross-validate" reports ~93%. Selecting inside each fold gives ~49%, the truth.
+- The fix in code: put every fitted step in a Pipeline.
+```
+
+Models see numbers, so raw data is turned into **features**: numeric columns *standardized* (for linear models, k-NN and SVMs; trees don't need it), categories *one-hot encoded*, missing values *imputed* (with an indicator that one was missing), skewed amounts log-transformed, dates turned into day of week or time since an event. Each of these steps that *learns* something (a mean, a vocabulary, a list of categories) is part of the model.
+
+> **Definition** (Data leakage). **Leakage** is information available during training or evaluation that will not be available when the model predicts in use.[^leak-cite] Three common forms:
+> a. Contamination: a step fitted on all the data, test rows included (a scaler's mean, a feature selection), or duplicates on both sides of the split
+> b. Target leakage: a feature that is recorded after, or because of, the target ("account closed date" to predict churn)
+> c. Temporal leakage: a random split of time-ordered data, so the model trains on the future of its test days
+
+Leakage inflates the validation score and fails silently in use. The figure shows how far: with pure noise, choosing features on all the rows before cross-validating reports far better than chance.[^leak-esl][^leak-try]
+
+[^leak-cite]: Kaufman et al., 2012 [@kaufman2012].
+
+[^leak-esl]: The "wrong and right way to do cross-validation": Hastie et al., 2009, Section 7.10.2 [@hastie2009].
+
+[^leak-try]: **Try it:** step through. The figure computes 20 repeats of both procedures on fresh noise; dots are their cross-validated accuracies.
+
+```p5
+// Leakage, made visible. 50 rows of 1,000 features of pure noise, with
+// coin-flip labels (right edge: amber and green), so no model can beat 50% on
+// new data. Choose the 20 features whose class means differ most, then score a
+// nearest-centroid classifier by 5-fold cross-validation. Choosing on all rows
+// lets the test fold (outlined) help pick the features; choosing inside each
+// fold does not. The strip below: 20 repeats of each, computed here.
+// Back, Next, Reset, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+// A seeded generator, so the noise is the same on every visit.
+const seeded = (seed) => () => {
+  seed |= 0;
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gaussOf = (rand) => () => Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand());
+const N = 50, P = 1000, KEEP = 20, FOLDS = 5, REPEATS = 20;
+const fold = (i) => Math.floor(i / (N / FOLDS)); // contiguous folds of 10 rows
+// One data set, and both procedures on it.
+const experiment = (seed) => {
+  const rand = seeded(seed), gauss = gaussOf(rand);
+  const X = Array.from({ length: N }, () => Float64Array.from({ length: P }, gauss));
+  const y = Array.from({ length: N }, (_, i) => i % 2);
+  for (let i = N - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [y[i], y[j]] = [y[j], y[i]];
+  }
+  // The KEEP features whose class means differ most, on the given rows.
+  const select = (rows) => {
+    const gaps = [];
+    for (let f = 0; f < P; f++) {
+      let s1 = 0, s0 = 0, n1 = 0, n0 = 0;
+      for (const i of rows) if (y[i]) (s1 += X[i][f]), n1++;
+      else (s0 += X[i][f]), n0++;
+      gaps.push([Math.abs(s1 / n1 - s0 / n0), f]);
+    }
+    return gaps.sort((a, b) => b[0] - a[0]).slice(0, KEEP).map((g) => g[1]);
+  };
+  const rows = [...Array(N).keys()];
+  const cv = (inside) => {
+    const global = inside ? null : select(rows);
+    let right = 0;
+    for (let q = 0; q < FOLDS; q++) {
+      const train = rows.filter((i) => fold(i) !== q), test = rows.filter((i) => fold(i) === q);
+      const feats = inside ? select(train) : global;
+      const centre = [0, 1].map((c) => {
+        const own = train.filter((i) => y[i] === c);
+        return feats.map((f) => own.reduce((s, i) => s + X[i][f], 0) / own.length);
+      });
+      for (const i of test) {
+        const d = centre.map((m) => feats.reduce((s, f, j) => s + (X[i][f] - m[j]) ** 2, 0));
+        if ((d[1] < d[0] ? 1 : 0) === y[i]) right++;
+      }
+    }
+    return right / N;
+  };
+  return { X, y, all: select(rows), inside: select(rows.filter((i) => fold(i) !== 0)), wrong: cv(false), right: cv(true) };
+};
+const FIRST = experiment(100);
+const RUNS = [FIRST, ...Array.from({ length: REPEATS - 1 }, (_, r) => experiment(101 + r))];
+const mean = (key) => RUNS.reduce((s, r) => s + r[key], 0) / REPEATS;
+const STEPS = ["Pure noise", "Select on all rows", "Cross-validate", "Select inside folds"];
+const LESSONS = [
+  "50 samples × 1,000 features of pure noise, and coin-flip labels (right edge). No model can beat 50% on new data.",
+  "Pick the 20 features (accent lines) whose class means differ most, using all 50 rows. On noise, some always look useful by luck.",
+  `Then 5-fold cross-validation. The test fold (outlined) helped choose the features, so it looks easy: ${Math.round(mean("wrong") * 100)}% on average.`,
+  `Done right, each fold picks its own features from its training rows only (test fold faded). The estimate falls to ${Math.round(mean("right") * 100)}%: the truth.`,
+];
+const MW = Math.round(W * 0.6), MH = 100, MY = 18; // the data matrix
+const AX0 = 132 * k, AX1 = W - 12, SY = 150; // the accuracy strip
+const ax = (v) => AX0 + ((v - 0.2) / 0.8) * (AX1 - AX0);
+let canvas, step = 0, since = 0, image, imageDark;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const go = (s) => {
+  step = s;
+  since = p.millis();
+};
+// The noise as an image, one pixel per number, redrawn when the theme changes.
+const paint = () => {
+  image = p.createGraphics(P, N);
+  image.pixelDensity(1);
+  image.loadPixels();
+  for (let i = 0; i < N; i++)
+    for (let f = 0; f < P; f++) {
+      const t = Math.min(1, Math.max(0, 0.45 + 0.16 * FIRST.X[i][f])), o = 4 * (i * P + f);
+      for (let c = 0; c < 3; c++) image.pixels[o + c] = theme.paper[c] + (theme.soft[c] - theme.paper[c]) * t;
+      image.pixels[o + 3] = 255;
+    }
+  image.updatePixels();
+  imageDark = theme.dark;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+  paint();
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, 32), c = controlAt(mx, my);
+  if (listed >= 0) go(listed);
+  else if (usable(c)) go(c.go === 0 ? 0 : step + c.go);
+};
+
+p.draw = () => {
+  if (imageDark !== theme.dark) paint();
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const grow = Math.min(1, (p.millis() - since) / 1200);
+
+  // The data: rows are samples, columns features, the labels at the right.
+  setFont(11 * k, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("50 samples × 1,000 noise features", 0, 7);
+  p.image(image, 0, MY, MW, MH);
+  FIRST.y.forEach((label, i) => {
+    p.fill(...(label ? AMBER : GREEN));
+    p.rect(MW + 4, MY + (i * MH) / N, 8, MH / N);
+  });
+  const rowH = MH / (N / FOLDS);
+  if (step === 3) {
+    p.fill(...theme.paper, 190);
+    p.rect(0, MY, MW, rowH);
+  }
+  if (step >= 1) {
+    const feats = step === 3 ? FIRST.inside : FIRST.all;
+    p.stroke(...theme.accent, 230);
+    p.strokeWeight(1.5);
+    feats.forEach((f) => p.line((f + 0.5) * (MW / P), MY, (f + 0.5) * (MW / P), MY + MH));
+    p.noStroke();
+  }
+  if (step >= 2) {
+    p.noFill();
+    p.stroke(...AMBER);
+    p.strokeWeight(1.8);
+    p.rect(-1, MY - 1, MW + 15, rowH + 2, 2);
+    p.noStroke();
+    p.fill(...AMBER);
+    setFont(10 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text("test fold", MW + 18, MY + rowH / 2);
+  }
+
+  // The order of operations, as the current step does it.
+  const BX = MW + 76 * k, order =
+    step === 3
+      ? ["1  split into 5 folds", "2  per fold: select 20", "    features on train rows", "3  fit, score the test fold"]
+      : ["1  select 20 features", "    on all 50 rows", "2  split into 5 folds", "3  fit, score the test fold"];
+  if (step >= 1) {
+    setFont(10.5 * k, true);
+    p.fill(...(step === 3 ? theme.accent : AMBER));
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(step === 3 ? "Right: a Pipeline" : "Wrong: leaks", BX, MY + 2);
+    setFont(10 * k, false);
+    p.fill(...theme.ink);
+    order.forEach((line, i) => p.text(line, BX, MY + 22 + i * 15));
+  }
+
+  // The strip: cross-validated accuracy of 20 repeats of each procedure.
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("Cross-validated accuracy, 20 repeats", 0, SY - 14);
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(AX0, SY + 46, AX1, SY + 46);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(ax(0.5), SY - 6, ax(0.5), SY + 46);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  setFont(9.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  [0.2, 0.5, 0.8, 1].forEach((v) => p.text(`${Math.round(v * 100)}%`, ax(v), SY + 49));
+  p.text("chance", ax(0.5), SY + 62);
+  [["select, then CV", "wrong", 2, AMBER, 9], ["select inside CV", "right", 3, theme.accent, 33]].forEach(([label, key, from, hue, dy]) => {
+    const y = SY + dy;
+    setFont(10.5 * k, step === from);
+    p.fill(...(step >= from ? hue : theme.soft));
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(label, AX0 - 8, y);
+    if (step < from) return;
+    const seen = {};
+    RUNS.forEach((r, i) => {
+      if (i / REPEATS > (step === from ? grow : 1)) return;
+      const v = r[key], n = (seen[v] = (seen[v] || 0) + 1);
+      p.fill(...hue, 170);
+      p.circle(ax(v), y + (n % 2 ? -1 : 1) * Math.floor(n / 2) * 3, 7);
+    });
+    p.fill(...hue);
+    p.rect(ax(mean(key)) - 1, y - 9, 2, 18);
+  });
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Feature selection on pure noise (made-up data, computed in the page): selecting on all rows before cross-validating reports far above chance; selecting inside each fold does not. Step through.
+
+The cure is mechanical: put every fitted step in one **pipeline**, and hand the whole pipeline to cross-validation, so each fold refits it on its own training rows.[^leak-skl] Split time-ordered data by time, and grouped data (several rows per patient or per user) by group.
+
+[^leak-skl]: Pedregosa et al., 2011 [@pedregosa2011].
+
+```python
+from sklearn.pipeline import make_pipeline
+from sklearn.compose import make_column_transformer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import cross_val_score
+
+prep = make_column_transformer(
+    (make_pipeline(SimpleImputer(strategy="median"), StandardScaler()), numeric_cols),
+    (OneHotEncoder(handle_unknown="ignore"), categorical_cols))
+model = make_pipeline(prep, LogisticRegression(max_iter=1000))
+cross_val_score(model, X_train, y_train, cv=5, scoring="average_precision")  # refit per fold
+```
+
+**In practice.** Leakage is behind many results that collapse in deployment, and behind famous competition "wins". Its large-scale form is **benchmark contamination**: test questions that slipped into a language model's training text, which is why LLM [data pipelines](/large-language-models/data-engineering#section-data-pipeline) deduplicate against evaluation sets.
+
+## Hyperparameter Search
+
+```notes
+Hyperparameters are set before training; they are chosen on **validation** data, never on test.
+- Grid search wastes trials when only some hyperparameters matter; random search tries more distinct values of each.
+- Bayesian optimization fits a model of score vs settings and picks the next trial by expected improvement.
+- Figure: same budget of 9 trials. Grid tries 3 learning rates; random 9; Bayesian homes in on the peak.
+- The best validation score is optimistic: report a separate test score, or use nested CV.
+```
+
+> **Definition** (Hyperparameters). **Hyperparameters** are the settings fixed before training: the learning rate, the regularization strength $\lambda$, a tree's depth, the $k$ of k-NN. Training fits the parameters on the *training* set; the hyperparameters are chosen by the score on a *validation* set (or by cross-validation); the *test* set is used once, at the end ([foundations](/machine-learning/foundations)).
+
+**Grid search** tries every combination of a few values per hyperparameter. **Random search** draws each trial at random. Usually only a few hyperparameters matter much, so with the same budget random search tries many more distinct values of the ones that do.[^hp-random] **Bayesian optimization** treats the validation score as an unknown function $f$ of the settings $\mathbf{h}$: it fits a probabilistic model of $f$ to the trials so far (a Gaussian process, or a tree-based density estimator) and runs next the $\mathbf{h}$ with the largest **expected improvement**, $\text{EI}(\mathbf{h}) = \mathbb{E}\big[\max(f(\mathbf{h}) - f^\ast, 0)\big]$ over the best score $f^\ast$ so far. EI is large where the model predicts a high score (exploitation) or is unsure (exploration).[^hp-bo][^hp-try]
+
+[^hp-random]: Bergstra and Bengio, 2012 [@bergstra2012].
+
+[^hp-bo]: Expected improvement: Jones et al., 1998 [@jones1998]; for machine learning, Snoek et al., 2012 [@snoek2012].
+
+[^hp-try]: **Try it:** choose a method; nine trials appear in order. Above the plot, the score against the learning rate alone (made-up score surface).
+
+```p5
+// Nine trials of three search methods on a made-up validation-score surface:
+// the score depends on the learning rate (log scale) and hardly at all on
+// dropout. Top strip: the score against the learning rate, with each trial's
+// learning rate marked. Right: the best score so far after each trial, all
+// three methods. Bayesian optimization here is a Gaussian process with
+// expected improvement, after three random trials, computed in the page.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+// A seeded generator, so the random trials are the same on every visit.
+const seeded = (seed) => () => {
+  seed |= 0;
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+// The score: x is log10(learning rate) from −5 to −1 scaled to [0, 1]; y is dropout 0 to 0.5 scaled to [0, 1].
+const f = (x, y) => 0.62 + 0.27 * Math.exp(-(((x - 0.63) / 0.13) ** 2)) - 0.04 * (y - 0.35) ** 2;
+const TRIALS = 9;
+const rand = seeded(8);
+const RANDOM = Array.from({ length: TRIALS }, () => [rand(), rand()]);
+const GRID = [1 / 6, 1 / 2, 5 / 6].flatMap((y) => [1 / 6, 1 / 2, 5 / 6].map((x) => [x, y]));
+// A Gaussian process (squared-exponential kernel) and expected improvement.
+const erf = (x) => {
+  const s = Math.sign(x), a = Math.abs(x), t = 1 / (1 + 0.3275911 * a);
+  return s * (1 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-a * a));
+};
+const Phi = (z) => 0.5 * (1 + erf(z / Math.SQRT2)), phi = (z) => Math.exp((-z * z) / 2) / Math.sqrt(2 * Math.PI);
+const kern = (a, b) => 0.01 * Math.exp(-((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) / (2 * 0.15 ** 2));
+const cholesky = (A) => {
+  const n = A.length, L = A.map(() => Array(n).fill(0));
+  for (let i = 0; i < n; i++)
+    for (let j = 0; j <= i; j++) {
+      let s = A[i][j];
+      for (let q = 0; q < j; q++) s -= L[i][q] * L[j][q];
+      L[i][j] = i === j ? Math.sqrt(Math.max(s, 1e-12)) : s / L[j][j];
+    }
+  return L;
+};
+const forward = (L, b) => b.reduce((x, _, i) => [...x, (b[i] - x.reduce((s, v, q) => s + L[i][q] * v, 0)) / L[i][i]], []);
+const backward = (L, b) => {
+  const n = b.length, x = Array(n).fill(0);
+  for (let i = n - 1; i >= 0; i--) {
+    let s = b[i];
+    for (let q = i + 1; q < n; q++) s -= L[q][i] * x[q];
+    x[i] = s / L[i][i];
+  }
+  return x;
+};
+const BAYES = RANDOM.slice(0, 3);
+while (BAYES.length < TRIALS) {
+  const ys = BAYES.map(([x, y]) => f(x, y)), m = ys.reduce((a, b) => a + b) / ys.length;
+  const K = BAYES.map((a, i) => BAYES.map((b, j) => kern(a, b) + (i === j ? 1e-6 : 0)));
+  const L = cholesky(K), alpha = backward(L, forward(L, ys.map((v) => v - m))), best = Math.max(...ys);
+  let next = null, top = -1;
+  for (let i = 0; i <= 30; i++)
+    for (let j = 0; j <= 30; j++) {
+      const c = [i / 30, j / 30], ks = BAYES.map((a) => kern(a, c));
+      const mu = m + ks.reduce((s, v, q) => s + v * alpha[q], 0);
+      const v = forward(L, ks), sd = Math.sqrt(Math.max(0.01 - v.reduce((s, x) => s + x * x, 0), 1e-12));
+      const z = (mu - best - 0.001) / sd, ei = (mu - best - 0.001) * Phi(z) + sd * phi(z);
+      if (ei > top) (top = ei), (next = c);
+    }
+  BAYES.push(next);
+}
+const METHODS = [
+  { label: "Grid", pts: GRID },
+  { label: "Random", pts: RANDOM },
+  { label: "Bayesian", pts: BAYES },
+].map((m) => ({ ...m, best: m.pts.map((_, i) => Math.max(...m.pts.slice(0, i + 1).map(([x, y]) => f(x, y)))) }));
+const LESSONS = [
+  (b) => `A 3 × 3 grid tries only three learning rates, so the one setting that matters is sampled coarsely. Best ${b}.`,
+  (b) => `Nine random trials try nine different learning rates; one lands nearer the peak. Best ${b}.`,
+  (b) => `Three random trials, then each goes where a Gaussian process expects the most improvement: it homes in on the peak. Best ${b}.`,
+];
+const TOPY = 16, MH = 36, PY = TOPY + MH + 10, PH = H - PY - 30; // the strip and the plot
+const PW = Math.round(W * 0.56), PX = 30 * k;
+const BX = PX + PW + 48 * k, BW = W - BX - 54 * k; // best-so-far, its labels on the right
+const X = (x) => PX + x * PW, Y = (y) => PY + PH - y * PH;
+let canvas, method = 1, since = 0, surface, surfaceDark;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pillW = (SIDE - 18 - 2 * 5) / 3;
+const pills = METHODS.map((m, i) => ({ x: W + 16 + i * (pillW + 5), w: pillW, label: m.label, i }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+// The score surface, drawn once and again when the theme changes.
+const paint = () => {
+  surface = p.createGraphics(Math.ceil(PW), Math.ceil(PH));
+  surface.noStroke();
+  for (let i = 0; i < PW; i += 3)
+    for (let j = 0; j < PH; j += 3) {
+      const t = (f(i / PW, 1 - j / PH) - 0.6) / 0.3;
+      surface.fill(...theme.paper.map((c, q) => c + (theme.accent[q] - c) * 0.55 * t));
+      surface.rect(i, j, 3, 3);
+    }
+  surfaceDark = theme.dark;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+  paint();
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const pill = pillAt(mx, my);
+  if (pill) {
+    method = pill.i;
+    since = p.millis();
+  }
+};
+
+p.draw = () => {
+  if (surfaceDark !== theme.dark) paint();
+  const [mx, my] = mouse(), pill = pillAt(mx, my), m = METHODS[method];
+  const shown = Math.min(TRIALS, 1 + Math.floor((p.millis() - since) / 280));
+  const pts = m.pts.slice(0, shown), bestIdx = pts.reduce((b, q, i) => (f(...q) > f(...pts[b]) ? i : b), 0);
+  p.cursor(pill ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The strip: the score against the learning rate, each trial's rate marked.
+  setFont(11 * k, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("Validation score vs learning rate", PX, 6);
+  const sy = (v) => TOPY + MH - ((v - 0.6) / 0.3) * MH;
+  p.noFill();
+  p.stroke(...theme.soft, 200);
+  p.strokeWeight(1.4);
+  p.beginShape();
+  for (let i = 0; i <= 60; i++) p.vertex(X(i / 60), sy(f(i / 60, 0.35)));
+  p.endShape();
+  pts.forEach(([x, y], i) => {
+    p.stroke(...(i === bestIdx ? theme.accent : theme.ink), 150);
+    p.strokeWeight(1);
+    p.line(X(x), sy(f(x, y)), X(x), PY);
+    p.noStroke();
+    p.fill(...(i === bestIdx ? theme.accent : theme.ink));
+    p.circle(X(x), sy(f(x, y)), 6);
+  });
+
+  // The plot: the surface, and the trials in order.
+  p.image(surface, PX, PY, PW, PH);
+  p.noFill();
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.rect(PX, PY, PW, PH);
+  pts.forEach(([x, y], i) => {
+    const on = i === bestIdx;
+    p.stroke(...(on ? theme.accent : theme.ink));
+    p.strokeWeight(on ? 2 : 1);
+    p.fill(...theme.paper);
+    p.circle(X(x), Y(y), 15);
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(9 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(i + 1, X(x), Y(y) + 0.5);
+  });
+  setFont(9.5 * k, false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  ["1e−5", "1e−4", "1e−3", "1e−2", "1e−1"].forEach((s, i) => p.text(s, X(i / 4), PY + PH + 2));
+  p.text("learning rate (log scale)", PX + PW / 2, PY + PH + 15);
+  p.push();
+  p.translate(PX - 12, PY + PH / 2);
+  p.rotate(-p.HALF_PI);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("dropout 0 – 0.5", 0, 0);
+  p.pop();
+
+  // Best score so far after each trial, for all three methods.
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("Best score so far", BX, 6);
+  const bx = (i) => BX + (i / (TRIALS - 1)) * BW, by = (v) => PY + PH - ((v - 0.6) / 0.3) * (PH + MH);
+  p.noFill();
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.line(BX, PY + PH, BX + BW, PY + PH);
+  p.line(BX, by(0.9), BX, PY + PH);
+  // Where each method's label goes: beside its last value, kept apart.
+  const labelY = METHODS.map((mm, j) => [by(mm.best[j === method ? shown - 1 : TRIALS - 1]), j]).sort((a, b) => a[0] - b[0]);
+  for (let i = 1; i < labelY.length; i++) labelY[i][0] = Math.max(labelY[i][0], labelY[i - 1][0] + 11);
+  METHODS.forEach((mm, j) => {
+    const on = j === method, n = on ? shown : TRIALS;
+    p.noFill();
+    p.stroke(...(on ? theme.accent : theme.soft), on ? 255 : 150);
+    p.strokeWeight(on ? 2 : 1.2);
+    p.beginShape();
+    for (let i = 0; i < n; i++) {
+      p.vertex(bx(i), by(mm.best[i]));
+      if (i + 1 < n) p.vertex(bx(i + 1), by(mm.best[i]));
+    }
+    p.endShape();
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.soft));
+    setFont(9.5 * k, on);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(mm.label, BX + BW + 4, labelY.find((l) => l[1] === j)[0]);
+  });
+  setFont(9.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("1", BX, PY + PH + 2);
+  p.text("trial", BX + BW / 2, PY + PH + 2);
+  p.text("9", BX + BW, PY + PH + 2);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("0.9", BX - 3, by(0.9));
+  p.text("0.6", BX - 3, by(0.6) - 4);
+
+  // The explanation column: the methods, then what this one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.i === method;
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...theme.accent, on ? 255 : c === pill ? 60 : 0);
+    p.rect(c.x, 1, c.w, 22, 11);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${m.label} search, ${shown} of 9 trials`, W + 16, 34);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[method](m.best[shown - 1].toFixed(3)), W + 16, 54, SIDE - 18);
+};
+```
+
+Figure: Grid, random and Bayesian search with the same budget of nine trials on a made-up score surface where only the learning rate matters; choose a method and watch the trials arrive.
+
+> **Remark** (The winner is optimistic). The best of many validation scores is biased upward: some of its lead is luck. Report a test score the search never saw, or use **nested cross-validation** (an inner loop chooses, an outer loop scores).[^hp-cawley] Search learning rates and $\lambda$ on a log scale, and stop hopeless trials early (*successive halving*, *Hyperband*).[^hp-hyperband]
+
+[^hp-cawley]: Cawley and Talbot, 2010 [@cawley2010].
+
+[^hp-hyperband]: Li et al., 2018 [@li2018].
+
+```python
+from scipy.stats import loguniform, uniform
+from sklearn.model_selection import RandomizedSearchCV
+space = {"logisticregression__C": loguniform(1e-3, 1e3)}          # inverse of λ, on a log scale
+search = RandomizedSearchCV(model, space, n_iter=30, cv=5, scoring="average_precision", random_state=0)
+search.fit(X_train, y_train); search.best_params_, search.best_score_   # then score once on the test set
+```
+
+**In practice.** For [deep networks](/deep-learning) the learning rate matters most, and its schedule next; large labs tune on small models and carry the settings up with [scaling laws](/large-language-models/optimization-and-scaling#section-scaling-laws), because one full-size trial can cost weeks. Tools such as Optuna make Bayesian optimization with early stopping a few lines of code.
+
+## Class Imbalance, Distribution Shift and Monitoring in Production
+
+```notes
+Three ways the world differs from the clean test set.
+- **Imbalance**: rare positives. Use PR metrics; reweight, resample, or move the threshold. The cost rule: predict positive when p ≥ c_FP / (c_FP + c_FN).
+- **Shift**: covariate, label, concept. The table says what changes and what to do.
+- **Monitoring**: inputs, outputs, and outcomes once labels arrive. PSI compares this week's inputs with training's deciles.
+- Figure: weeks 1–6 stable, then drift. Play it: PSI crosses 0.1, then 0.25.
+```
+
+**Imbalance.** When positives are rare (fraud, faults, disease), evaluate with precision–recall (Section 6.1), then use one of three remedies: *weight* the rare class more in the loss, *resample* (drop majority examples or replicate, or synthesize, minority ones), or keep the model and *move the threshold*.[^imb-cite]
+
+> **Proposition** (Cost-sensitive threshold). If a false negative costs $c_{FN}$ and a false positive $c_{FP}$, and $\hat p$ is calibrated, the expected cost is smallest when we predict positive exactly when $\hat p \ge c_{FP} / (c_{FP} + c_{FN})$.
+
+> **Proof.** Predicting positive costs $(1 - \hat p)\, c_{FP}$ on average, negative $\hat p \, c_{FN}$. The first is smaller when $\hat p\,(c_{FP} + c_{FN}) \ge c_{FP}$. With a missed fraud 50 times as costly as a false alarm, flag at $\hat p \ge 1/51 \approx 0.02$.
+
+Reweighting and resampling change the base rate the model sees, so its probabilities no longer match the world: recalibrate, or shift the threshold back.
+
+> **Definition** (Dataset shift). **Dataset shift** is a difference between the training distribution $p_{\text{train}}(\mathbf{x}, y)$ and the one met in use. Writing $p(\mathbf{x}, y) = p(\mathbf{x})\, p(y \mid \mathbf{x}) = p(y)\, p(\mathbf{x} \mid y)$ names its kinds:[^shift-cite]
+
+| Kind | What changes | What stays | Example | Response |
+| --- | --- | --- | --- | --- |
+| Covariate shift | $p(\mathbf{x})$ | $p(y \mid \mathbf{x})$ | A new camera, a new customer segment | Reweight training data by $p_{\text{new}}(\mathbf{x}) / p_{\text{train}}(\mathbf{x})$[^shift-weight] |
+| Label shift | $p(y)$ | $p(\mathbf{x} \mid y)$ | Flu season: more positives, same symptoms | Re-estimate $p(y)$, adjust the probabilities[^shift-label] |
+| Concept drift | $p(y \mid \mathbf{x})$ | Nothing guaranteed | Fraudsters change tactics | Retrain on recent labelled data |
+
+Table: Three kinds of dataset shift, by which factor of the joint distribution changes.
+
+[^imb-cite]: Cost-sensitive decisions: Elkan, 2001 [@elkan2001]; synthetic minority oversampling (SMOTE): Chawla et al., 2002 [@chawla2002].
+
+[^shift-cite]: Further reading: Quiñonero-Candela et al., 2009 [@quinonero2009].
+
+[^shift-weight]: Shimodaira, 2000 [@shimodaira2000].
+
+[^shift-label]: Lipton et al., 2018 [@lipton2018].
+
+**Monitoring.** Once deployed, a model is watched at three levels: its *inputs* (missing values, out-of-range values, distributions), its *outputs* (the share of positives, the average score), and its *outcomes*, once the true labels arrive, often weeks later. A common drift statistic compares the live share $a_b$ of inputs in each bin $b$ of the training data with the training share $e_b$: the **population stability index** $\text{PSI} = \sum_b (a_b - e_b) \ln(a_b / e_b)$, a symmetrized KL divergence ([divergences](/information-theory/divergences#section-cross-entropy-and-kl)).[^mon-cite][^mon-try]
+
+[^mon-cite]: Rabanser et al., 2019 [@rabanser2019]; on the hidden costs of ML systems in production, Sculley et al., 2015 [@sculley2015]. A common rule of thumb: PSI below 0.1 is stable, above 0.25 a significant shift.
+
+[^mon-try]: **Try it:** press Play, or click a week. Made-up order values, 500 per week, binned by the training data's deciles.
+
+```p5
+// Monitoring one input, "order value", week by week (made up: 500 orders a
+// week; from week 7 on, orders grow). Left: the week's share of orders in
+// each decile of the training data (the outlines, 10% each). Right: the
+// population stability index (PSI) per week, with the usual 0.1 and 0.25
+// lines. Back, Next and Play, or click a week.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+// A seeded generator, so the weeks are the same on every visit.
+const seeded = (seed) => () => {
+  seed |= 0;
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gaussOf = (rand) => () => Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand());
+const rand = seeded(21), gauss = gaussOf(rand);
+const WEEKS = 12, PER_WEEK = 500;
+// Log order values: N(3.5, 0.6) in training; the mean drifts up from week 7.
+const TRAIN = Array.from({ length: 5000 }, () => 3.5 + 0.6 * gauss()).sort((a, b) => a - b);
+const CUTS = Array.from({ length: 9 }, (_, i) => TRAIN[Math.round(((i + 1) * TRAIN.length) / 10)]);
+const drift = (w) => (w <= 6 ? 0 : 0.07 * (w - 6));
+const DATA = Array.from({ length: WEEKS }, (_, w) => {
+  const share = Array(10).fill(0);
+  for (let i = 0; i < PER_WEEK; i++) {
+    const v = 3.5 + drift(w + 1) + 0.6 * gauss();
+    share[CUTS.filter((c) => v >= c).length] += 1 / PER_WEEK;
+  }
+  const psi = share.reduce((s, a) => s + (Math.max(a, 0.001) - 0.1) * Math.log(Math.max(a, 0.001) / 0.1), 0);
+  return { share, psi };
+});
+const HW = Math.round(W * 0.44), TOP = 18, HH = H - TOP - 40; // the histogram
+const CX = HW + 52 * k, CW = W - CX - 34 * k, PMAX = Math.max(0.3, ...DATA.map((d) => d.psi)) * 1.08; // the PSI chart
+const wx = (w) => CX + (w / (WEEKS - 1)) * CW, py = (v) => TOP + HH - (v / PMAX) * HH;
+let canvas, week = 0, playing = false, last = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.kind === "play" || (week + c.go >= 0 && week + c.go < WEEKS));
+const weekAt = (mx, my) => (mx < CX - 8 || mx > CX + CW + 8 || my < TOP - 4 || my > TOP + HH + 4 ? -1 : Math.round(((mx - CX) / CW) * (WEEKS - 1)));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), w = weekAt(mx, my);
+  if (c && c.kind === "play") {
+    playing = !playing;
+    if (playing && week === WEEKS - 1) week = 0;
+    last = p.millis();
+  } else if (usable(c)) {
+    week += c.go;
+    playing = false;
+  } else if (w >= 0) {
+    week = w;
+    playing = false;
+  }
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const [mx, my] = mouse(), hit = controlAt(mx, my), hoverWeek = weekAt(mx, my);
+  if (playing && p.millis() - last > 700) {
+    last = p.millis();
+    if (week < WEEKS - 1) week++;
+    else playing = false;
+  }
+  p.cursor(usable(hit) || hoverWeek >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const d = DATA[week], hue = d.psi > 0.25 ? AMBER : theme.accent;
+
+  // The week's share of orders per training decile, against 10% each.
+  setFont(11 * k, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`Order value, week ${week + 1} vs training`, 0, 7);
+  const bw = HW / 10, hy = (v) => TOP + HH - (v / 0.32) * HH;
+  d.share.forEach((a, b) => {
+    p.noStroke();
+    p.fill(...hue, 170);
+    p.rect(b * bw + 2, hy(a), bw - 4, TOP + HH - hy(a));
+    p.noFill();
+    p.stroke(...theme.ink, 200);
+    p.strokeWeight(1.2);
+    p.rect(b * bw + 2, hy(0.1), bw - 4, TOP + HH - hy(0.1));
+  });
+  p.stroke(...theme.soft, 160);
+  p.strokeWeight(1);
+  p.line(0, TOP + HH, HW, TOP + HH);
+  p.noStroke();
+  setFont(9 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  CUTS.forEach((c, i) => p.text(`$${Math.round(Math.exp(c))}`, (i + 1) * bw, TOP + HH + 3));
+  p.text("training deciles: 10% each (outlines)", HW / 2, TOP + HH + 17);
+
+  // PSI per week, with the watch and act lines.
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("PSI by week", CX, 7);
+  [[0.1, theme.soft, "0.1 watch"], [0.25, AMBER, "0.25 act"]].forEach(([v, c, label]) => {
+    p.stroke(...c, 200);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(CX, py(v), CX + CW, py(v));
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    setFont(9 * k, false);
+    p.fill(...c);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(label, CX + CW + 4, py(v));
+  });
+  p.stroke(...theme.soft, 160);
+  p.line(CX, TOP + HH, CX + CW, TOP + HH);
+  p.line(CX, TOP, CX, TOP + HH);
+  p.stroke(...theme.accent, 200);
+  p.strokeWeight(1.4);
+  p.noFill();
+  p.beginShape();
+  DATA.forEach((w, i) => p.vertex(wx(i), py(w.psi)));
+  p.endShape();
+  DATA.forEach((w, i) => {
+    const on = i === week;
+    p.noStroke();
+    p.fill(...(w.psi > 0.25 ? AMBER : theme.accent), on || i === hoverWeek ? 255 : 150);
+    p.circle(wx(i), py(w.psi), on ? 11 : 6);
+  });
+  setFont(9 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  [1, 4, 7, 10, 12].forEach((w) => p.text(w, wx(w - 1), TOP + HH + 3));
+  p.text("week", CX + CW / 2, TOP + HH + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("0", CX - 4, TOP + HH);
+
+  // The explanation column: the buttons, then this week's verdict.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...hue);
+  p.text(`Week ${week + 1}: PSI ${d.psi.toFixed(2)}`, W + 16, 34);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const verdict =
+    d.psi < 0.1
+      ? "Stable: the bars match the outlines up to sampling noise."
+      : d.psi < 0.25
+        ? "Watch: orders are moving into the upper deciles. Check the model's outputs, and whether labels show a drop."
+        : "Act: the inputs no longer look like the training data. Investigate, and retrain on recent data.";
+  p.text(`${verdict} PSI adds up (a − e) ln(a / e) over the ten bins.`, W + 16, 54, SIDE - 18);
+};
+```
+
+Figure: Monitoring one made-up input week by week: the share of orders per training decile, and the population stability index rising once the inputs drift; press Play, or click a week.
+
+**In practice.** Payment and ad systems retrain on a schedule (daily or weekly) because their world drifts, and alert on input and output statistics long before labels arrive. Serving stacks for LLMs add the same dashboards around [deployment](/large-language-models/production-serving#section-deployment-patterns), and this closes the loop of the workflow: what monitoring finds becomes the next round of data.
