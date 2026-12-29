@@ -1,0 +1,559 @@
+---
+title: Collective Communication
+description: The collective operations distributed training is built on, what they cost, and how they hide behind computation
+date: 2026-12-29
+tags: [Networking, ML]
+order: 2
+---
+
+```notes
+Section 4.2: the traffic of distributed training.
+- Not one sender and one receiver, but all GPUs at once: collectives.
+- What each collective does, what an all-reduce costs, and how NCCL and PyTorch hide that cost.
+```
+
+## Collectives
+
+```notes
+A collective is a communication step every GPU of a group takes part in at once.
+- Six to know: broadcast, reduce, all-reduce, all-gather, reduce-scatter, all-to-all.
+- Click through them on the figure; Σ0 is the sum of chunk 0 over all GPUs.
+- Tie each to training: all-reduce for gradients, all-gather and reduce-scatter for sharded models, all-to-all for experts.
+- Note that all-reduce = reduce-scatter + all-gather: next slide.
+```
+
+Ordinary networking is point to point: one sender, one receiver. Distributed training communicates in **collectives**: steps in which every process of a group (a **rank**, usually one per GPU) takes part at once, each contributing data and receiving a result.[^cite-mpi] The vocabulary comes from MPI, the message-passing standard of supercomputing, and six operations cover nearly all of training:
+
+[^cite-mpi]: How MPI implements the collectives: Thakur et al., 2005 [@thakur2005].
+
+- **Broadcast**: one rank's data is copied to all. **Reduce**: the ranks' data is combined (summed, say) onto one rank.
+- **All-reduce**: the combined result ends on every rank. **All-gather**: each rank contributes a piece, and every rank receives all the pieces.
+- **Reduce-scatter**: the combined result is split, each rank keeping one piece of it. **All-to-all**: every rank sends a different piece to every other, a transpose.[^try-coll]
+
+[^try-coll]: Try it: choose a collective. Four GPUs each hold four chunks; *a2* is GPU 0's chunk 2, and Σ2 is the sum of chunk 2 over all four GPUs.
+
+```p5
+// Six collectives on 4 GPUs, each holding 4 chunks of data, before and after.
+// a, b, c, d name the GPU a chunk comes from (a2: GPU 0's chunk 2); Σj is the
+// sum of chunk j over all four GPUs, in the accent. An empty outline is a
+// slot with nothing in it; faded chunks are left over but not the result.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 160;
+const k = Math.min(1, W / 680);
+const N = 4, L = "abcd";
+const NAMES = ["Broadcast", "Reduce", "All-Reduce", "All-Gather", "Reduce-Scatter", "All-to-All"];
+const own = (r, j) => ({ text: `${L[r]}${j}`, kind: "own" });
+const sum = (j) => ({ text: `Σ${j}`, kind: "sum" });
+const none = { text: "", kind: "" };
+const grid = (f) => [0, 1, 2, 3].map((r) => [0, 1, 2, 3].map((j) => f(r, j)));
+const ops = [
+  { before: grid((r, j) => (r === 0 ? own(0, j) : none)), after: grid((r, j) => own(0, j)) },
+  { before: grid(own), after: grid((r, j) => (r === 0 ? sum(j) : { ...own(r, j), faded: true })) },
+  { before: grid(own), after: grid((r, j) => sum(j)) },
+  { before: grid((r, j) => (j === r ? own(r, j) : none)), after: grid((r, j) => own(j, j)) },
+  { before: grid(own), after: grid((r, j) => (j === r ? sum(j) : none)) },
+  { before: grid(own), after: grid((r, j) => own(j, r)) },
+];
+const lessons = [
+  "GPU 0's data is copied to every GPU. Training starts this way, so that every GPU begins from the same weights.",
+  "The chunks are summed across the GPUs (Σ0 = a0 + b0 + c0 + d0), and only GPU 0 receives the sums.",
+  "Every GPU ends with all the sums. Data parallelism sums (averages) gradients this way after each backward pass.",
+  "Each GPU contributes one piece, and every GPU ends with all four. Sharded training (FSDP) gathers a layer's weights this way before using them.",
+  "The sums, but each GPU keeps only its own piece: GPU r gets Σr. Sharded training reduces gradients this way. A reduce-scatter then an all-gather is an all-reduce.",
+  "GPU r sends its chunk j to GPU j: the data is transposed. Expert parallelism sends each token to the GPU of its expert this way, and back.",
+];
+const GAP = 64 * k, BW = (W - 8 - GAP) / 2, CWID = (BW - 3 * 6) / N, CH = 20, Y0 = 36;
+const BX = [4, 4 + BW + GAP];
+let canvas, op = 2;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Two rows of three pills, one per collective.
+const PW = (SIDE - 18 - 12) / 3;
+const pills = NAMES.map((label, i) => ({ i, label, x: W + 16 + (i % 3) * (PW + 6), y: 1 + Math.floor(i / 3) * 26, w: PW }));
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = pillAt(mx, my);
+  if (c) op = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  ["before", "after"].forEach((when, b) => {
+    const g = ops[op][when];
+    p.noStroke();
+    p.fill(...(b ? theme.accent : theme.ink));
+    setFont(11.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(b ? `after ${NAMES[op]}` : "before", BX[b] + BW / 2, 8);
+    for (let r = 0; r < N; r++) {
+      const x = BX[b] + r * (CWID + 6);
+      p.fill(...theme.soft);
+      setFont(10 * k, false);
+      p.text(`GPU ${r}`, x + CWID / 2, 24);
+      for (let j = 0; j < N; j++) {
+        const c = g[r][j], y = Y0 + j * (CH + 4);
+        if (!c.kind) {
+          p.noFill();
+          p.stroke(...theme.soft, 110);
+          p.strokeWeight(1);
+          p.drawingContext.setLineDash([3, 3]);
+          p.rect(x, y, CWID, CH, 2);
+          p.drawingContext.setLineDash([]);
+          continue;
+        }
+        p.noStroke();
+        if (c.kind === "sum") p.fill(...theme.accent, 220);
+        else p.fill(...theme.soft, c.faded ? 25 : 55);
+        p.rect(x, y, CWID, CH, 2);
+        p.fill(...(c.kind === "sum" ? theme.paper : c.faded ? theme.soft : theme.ink));
+        setFont(10.5 * k, c.kind === "sum");
+        p.text(c.text, x + CWID / 2, y + CH / 2 + 0.5);
+      }
+    }
+  });
+  // The arrow between before and after.
+  const ay = Y0 + 2 * (CH + 4) - 2, ax0 = BX[0] + BW + 12 * k, ax1 = BX[1] - 12 * k;
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.line(ax0, ay, ax1, ay);
+  p.line(ax1, ay, ax1 - 7, ay - 5);
+  p.line(ax1, ay, ax1 - 7, ay + 5);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("chunk 0 … 3, top to bottom", W / 2, H - 10);
+
+  // The explanation column: the collectives, and what this one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  for (const c of pills) {
+    const on = c.i === op;
+    p.fill(...theme.accent, on ? 255 : c === hit ? 80 : 28);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[op], W + 16, 60, SIDE - 18);
+};
+```
+
+Figure: Six collectives on four GPUs, before and after (a2 is GPU 0's chunk 2; Σ2 is the sum of chunk 2 over all GPUs); choose a collective.
+
+**In machine learning.** Each kind of parallelism has its collective: data parallelism all-reduces gradients, sharded data parallelism (FSDP, ZeRO) all-gathers weights and reduce-scatters gradients, tensor parallelism all-reduces activations, and expert parallelism exchanges tokens with all-to-all (see [parallelism](/large-language-models/distributed-training#section-parallelism)).
+
+## Ring and Tree All-Reduce
+
+```notes
+How to all-reduce without a bottleneck: the ring.
+- Naive: everyone sends everything to one GPU, which becomes the bottleneck. The ring uses every link at once.
+- Step through: three reduce steps (a reduce-scatter), then three gather steps (an all-gather).
+- Cost: each GPU sends 2(N−1)/N of the data, almost independent of N; but 2(N−1) steps, each paying the latency alpha.
+- Trees: about 2 log N steps; better for small messages and very many GPUs. NCCL chooses.
+```
+
+A naive all-reduce sends everything to one rank, which sums and sends the result back: that rank's link carries $N$ times the data and becomes the bottleneck. The **ring all-reduce** uses every link at once.[^cite-ring] The $N$ ranks form a ring, and each rank cuts its data of size $S$ into $N$ chunks. In $N-1$ steps of **reduce-scatter**, each rank passes a chunk to its neighbour, which adds its own share and passes it on, until every rank holds one chunk fully summed; in $N-1$ steps of **all-gather**, the finished chunks travel once round the ring.[^try-ring]
+
+[^cite-ring]: The ring is bandwidth-optimal: Patarasuk and Yuan, 2009 [@patarasuk2009]. It was brought to deep learning by Horovod: Sergeev and Del Balso, 2018 [@sergeev2018].
+
+[^try-ring]: Try it: step through the six steps; each cell lists the GPUs whose data it sums (Σ: all four).
+
+```p5
+// Ring all-reduce on 4 GPUs, each with its data cut into 4 chunks. In each of
+// 3 reduce-scatter steps, every GPU sends one chunk to the next GPU in the
+// ring (GPU 3 back to GPU 0), which adds its own; then in 3 all-gather steps
+// the finished chunks go round once more. A cell lists the GPUs summed in it
+// (Σ when all four), shaded by how many; the chunks sent in this step have a
+// dark edge and an arrow.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const N = 4, L = "abcd";
+const STEPS = ["Start", "Reduce 1", "Reduce 2", "Reduce 3", "Gather 1", "Gather 2", "Gather 3"];
+// states[s][r][c]: a bitmask of the GPUs summed into GPU r's chunk c after step s.
+const states = [[0, 1, 2, 3].map((r) => [0, 1, 2, 3].map(() => 1 << r))], sends = [null];
+for (let s = 0; s < 2 * (N - 1); s++) {
+  const prev = states[states.length - 1], next = prev.map((row) => row.slice());
+  const gather = s >= N - 1, t = gather ? s - (N - 1) : s;
+  const send = [0, 1, 2, 3].map((r) => (((gather ? r + 1 - t : r - t) % N) + N) % N);
+  for (let r = 0; r < N; r++) {
+    const c = send[r], to = (r + 1) % N;
+    next[to][c] = gather ? prev[r][c] : prev[to][c] | prev[r][c];
+  }
+  states.push(next);
+  sends.push(send);
+}
+const count = (m) => [0, 1, 2, 3].filter((r) => m & (1 << r)).length;
+const label = (m) => (count(m) === N ? "Σ" : [0, 1, 2, 3].filter((r) => m & (1 << r)).map((r) => L[r]).join(""));
+const LEFT = 56 * k, PITCH = (W - LEFT - 30 * k) / N, CW = PITCH * 0.56, CH = 22, Y0 = 30;
+const colX = (r) => LEFT + r * PITCH, rowY = (c) => Y0 + c * (CH + 5);
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2, STEPY = 32;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < STEPY - 2 || my > STEPY + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * perCol + Math.floor((my - STEPY + 2) / 15);
+  return i < STEPS.length ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const st = states[step], send = sends[step], sentFrom = (r, c) => send && send[r] === c;
+
+  // Chunk labels, GPU headers and the cells.
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.CENTER);
+  for (let c = 0; c < N; c++) p.text(`chunk ${c}`, 4, rowY(c) + CH / 2);
+  for (let r = 0; r < N; r++) {
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`GPU ${r}`, colX(r) + CW / 2, 12);
+    for (let c = 0; c < N; c++) {
+      const m = st[r][c], n = count(m), x = colX(r), y = rowY(c);
+      const received = send && send[(r + N - 1) % N] === c;
+      p.stroke(...theme.ink);
+      p.strokeWeight(received ? 1.6 : 0);
+      if (!received) p.noStroke();
+      p.fill(...theme.accent.map((v, i) => theme.paper[i] + (v - theme.paper[i]) * (0.08 + (0.92 * (n - 1)) / (N - 1))));
+      p.rect(x, y, CW, CH, 2);
+      p.noStroke();
+      p.fill(...(n >= 3 ? theme.paper : theme.ink));
+      setFont(10.5 * k, n === N);
+      p.text(label(m), x + CW / 2, y + CH / 2 + 0.5);
+    }
+  }
+  // The transfers of this step: GPU r to GPU r + 1, and GPU 3 round to GPU 0.
+  if (send) {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.6);
+    for (let r = 0; r < N; r++) {
+      const c = send[r], y = rowY(c) + CH / 2, x0 = colX(r) + CW + 3;
+      if (r < N - 1) {
+        const x1 = colX(r + 1) - 3;
+        p.line(x0, y, x1, y);
+        p.line(x1, y, x1 - 6, y - 4);
+        p.line(x1, y, x1 - 6, y + 4);
+      } else {
+        const below = rowY(N) + 4, xr = x0 + 12 * k, xl = colX(0) - 10 * k;
+        p.noFill();
+        p.line(x0, y, xr, y);
+        p.line(xr, y, xr, below);
+        p.line(xr, below, xl, below);
+        p.line(xl, below, xl, y);
+        p.line(xl, y, colX(0) - 3, y);
+        p.line(colX(0) - 3, y, colX(0) - 9, y - 4);
+        p.line(colX(0) - 3, y, colX(0) - 9, y + 4);
+      }
+    }
+  }
+  // What each GPU has sent so far.
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`Sent by each GPU so far: ${step} chunk${step === 1 ? "" : "s"} of a quarter = ${(step / N).toFixed(2)} × its data (in all: 2(N − 1)/N = 1.5×)`, LEFT, H - 12);
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, STEPY + (i % perCol) * 15);
+  });
+  const ly = STEPY + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    "Each GPU holds its own gradients, cut into four chunks (a: GPU 0's data, and so on). The goal: every GPU holds every chunk summed over all four.",
+    "Each GPU sends one chunk to the next, which adds its own share. All four links are busy at once, each carrying a quarter of the data.",
+    "Each GPU passes on the chunk it has just summed, adding its share: the partial sums now cover three GPUs.",
+    "Each GPU now holds one chunk summed over all four (Σ): a reduce-scatter. Half the work is done.",
+    "All-gather: each GPU sends its finished chunk to the next, which keeps it.",
+    "The finished chunks travel on round the ring.",
+    "Every GPU holds every summed chunk. Each sent 6 chunks of a quarter, 1.5 × its data, whatever the number of GPUs.",
+  ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Ring all-reduce on four GPUs: three reduce-scatter steps, then three all-gather steps; press Next or click a step.
+
+Each rank sends $2(N-1)$ chunks of size $S/N$. With link bandwidth $B$ and a fixed cost $\alpha$ per step (the **latency**: start-up, a hop through the switch), the time is
+
+$$
+T_{\text{ring}} \approx 2(N-1)\,\alpha + \frac{2(N-1)}{N} \cdot \frac{S}{B}.
+$$
+
+The bandwidth term hardly grows with $N$: with made-up numbers, all-reducing $S = 1$ GB at $B = 50$ GB/s takes 35 ms on 8 GPUs and 40 ms on 1,024. The latency term does grow: at $\alpha = 5\ \mu\text{s}$, it is 70 µs on 8 GPUs but 10 ms on 1,024, and it dominates small messages. A **tree** all-reduce reduces up a tree and broadcasts back down in about $2\log_2 N$ steps, so its latency term grows with $\log N$; pipelined in chunks, its bandwidth term stays close to the ring's. Libraries choose between rings and trees by message size and scale.
+
+**In machine learning.** The ring's cost explains a rule of thumb for data parallelism: the time to all-reduce the gradients barely depends on the number of GPUs, only on the model's size and each GPU's bandwidth, which is why data parallelism scales to thousands of GPUs once the latency term is kept small.
+
+## NCCL and Overlapping Communication
+
+```notes
+How it's done in practice: NCCL implements the collectives; PyTorch calls it.
+- NCCL picks the paths (NVLink inside a node, RDMA between nodes), builds rings and trees, runs as CUDA kernels.
+- The code: torchrun starts one process per GPU; all_reduce sums a tensor across them.
+- Overlap: DDP groups gradients into buckets and all-reduces each as soon as it is ready, while backward goes on.
+- On the figure: one bucket waits, four overlap, sixteen pay too much latency.
+- The table maps each kind of parallelism to its collective.
+```
+
+**NCCL** (the NVIDIA Collective Communications Library) implements the collectives for GPUs. It discovers the topology (NVLink and NVSwitch inside a node, PCIe, the RDMA NICs between nodes), builds rings and trees over it, and runs each collective as a GPU kernel, so it is ordered with the computation on the GPU's streams. PyTorch reaches it through `torch.distributed`; `torchrun` starts one process per GPU and sets each one's rank.
+
+```python
+# allreduce.py, run with: torchrun --nproc_per_node=4 allreduce.py
+import os, torch, torch.distributed as dist
+
+dist.init_process_group("nccl")                  # one process per GPU
+torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+x = torch.full((3,), float(dist.get_rank()), device="cuda")
+dist.all_reduce(x, op=dist.ReduceOp.SUM)         # 0 + 1 + 2 + 3 on every rank
+print(dist.get_rank(), x)                        # tensor([6., 6., 6.], ...)
+dist.destroy_process_group()
+```
+
+Communication costs nothing if it runs while the GPU computes something else. In data parallelism, the backward pass produces gradients from the last layer to the first, so the last layers' gradients are ready long before the backward pass ends. PyTorch's DistributedDataParallel groups gradients into **buckets** (25 MB by default) and starts all-reducing a bucket as soon as all its gradients are ready, while the backward pass carries on.[^cite-ddp] Buckets trade the two terms of the cost: too few, and the network waits for the GPU; too many small ones, and each pays the latency $\alpha$.[^try-overlap]
+
+[^cite-ddp]: Gradient bucketing in PyTorch: Li et al., 2020 [@li2020].
+
+[^try-overlap]: Try it: choose a bucket count. The times are made-up units: 4 layers of 2 each, 5.6 of transfer in all, 0.3 of latency per bucket.
+
+```p5
+// The backward pass of 4 layers (2 units each, last layer first) and the
+// all-reduce of their gradients, in 1, 4 or 16 buckets. A bucket is sent as
+// soon as its gradients are ready and the network is free; each costs a fixed
+// latency (faded) plus its share of 5.6 units of transfer. The optimizer step
+// (0.5) runs once every bucket is done. Made-up units.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 134;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const OPTS = [1, 4, 16], NL = 4, LAYER = 2, XFER = 5.6, ALPHA = 0.3, OPT = 0.5, T = 15;
+const plan = (n) => {
+  const per = (NL * LAYER) / n, out = [];
+  let free = 0;
+  for (let i = 0; i < n; i++) {
+    const start = Math.max(per * (i + 1), free);
+    free = start + XFER / n + ALPHA;
+    out.push({ start, end: free });
+  }
+  return out;
+};
+const LEFT = 92 * k, X0 = LEFT + 6, X1 = W - 12 * k;
+const tx = (t) => X0 + ((X1 - X0) * t) / T;
+const CY = 30, NY = 66, LH = 22;
+let canvas, choice = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 12) / 3;
+const pills = OPTS.map((n, i) => ({ i, label: `${n} bucket${n > 1 ? "s" : ""}`, x: W + 16 + i * (PW + 6), w: PW }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = pillAt(mx, my);
+  if (c) choice = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const buckets = plan(OPTS[choice]), done = buckets[buckets.length - 1].end, total = done + OPT;
+
+  // Lane labels.
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("GPU compute", 4, CY + LH / 2);
+  p.text("network", 4, NY + LH / 2);
+  // The backward pass, last layer first, then the optimizer step.
+  for (let i = 0; i < NL; i++) {
+    const a = tx(i * LAYER), b = tx((i + 1) * LAYER);
+    p.noStroke();
+    p.fill(...theme.accent, 210);
+    p.rect(a, CY, b - a - 1, LH, 2);
+    p.fill(...theme.paper);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`layer ${NL - i}`, (a + b) / 2, CY + LH / 2);
+  }
+  p.fill(...theme.ink, 200);
+  p.rect(tx(done), CY, tx(total) - tx(done), LH, 2);
+  p.fill(...theme.ink);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("optimizer", (tx(done) + tx(total)) / 2, CY - 3);
+  // Idle compute, waiting for the network.
+  if (done > NL * LAYER) {
+    p.stroke(...theme.soft);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.noFill();
+    p.rect(tx(NL * LAYER), CY, tx(done) - tx(NL * LAYER), LH, 2);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.textAlign(p.CENTER, p.CENTER);
+    if (tx(done) - tx(NL * LAYER) > 50 * k) p.text("waiting", (tx(NL * LAYER) + tx(done)) / 2, CY + LH / 2);
+  }
+  // The buckets: a faded latency, then the transfer.
+  buckets.forEach((b) => {
+    const a = tx(b.start), m = tx(b.start + ALPHA), e = tx(b.end);
+    p.noStroke();
+    p.fill(...AMBER, 70);
+    p.rect(a, NY, m - a, LH, 2);
+    p.fill(...AMBER, 210);
+    p.rect(m, NY, e - m - 1, LH, 2);
+  });
+  // The time axis and the step's end.
+  const ay = NY + LH + 14;
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(X0, ay - 4, X1, ay - 4);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= T; t += 3) p.text(`${t}`, tx(t), ay);
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.5);
+  p.line(tx(total), CY + LH + 3, tx(total), ay - 4);
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(11.5 * k, true);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text(`step done at ${total.toFixed(1)}`, tx(total) - 4, ay + 14);
+
+  // The explanation column: the choices, and what this one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.i === choice;
+    p.fill(...theme.accent, on ? 255 : c === hit ? 80 : 28);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  const lessons = [
+    "All gradients are sent in one all-reduce after the backward pass: first the network waits for the GPU, then the GPU waits for the network.",
+    "One bucket per layer, sent as soon as it is ready: most of the communication hides behind the backward pass of earlier layers.",
+    "Sixteen small buckets each pay the latency (faded), so the network falls behind and the step ends later again.",
+  ];
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[choice], W + 16, 34, SIDE - 18);
+};
+```
+
+Figure: Overlapping the gradient all-reduce with the backward pass, with 1, 4 or 16 buckets (made-up times); choose a bucket count.
+
+| Parallelism | What is split | Collective | When |
+| --- | --- | --- | --- |
+| Data (DDP) | The batch | All-reduce of gradients | Once per step, overlapped with backward |
+| Sharded data (FSDP, ZeRO) | The batch, and the weights' storage | All-gather of weights, reduce-scatter of gradients | Before and after each layer |
+| Tensor | Each layer's matrices | All-reduce of activations | Twice per layer, forward and backward |
+| Pipeline | The layers, into stages | Send and receive of activations | Between stages |
+| Expert | The experts of a MoE layer | All-to-all of tokens | Before and after each expert layer |
+
+Table: Each kind of parallelism and the communication it needs (more in [parallelism](/large-language-models/distributed-training#section-parallelism)).[^cite-par]
+
+[^cite-par]: Shoeybi et al., 2019 [@shoeybi2019]; Rajbhandari et al., 2020 [@rajbhandari2020]; Lepikhin et al., 2021 [@lepikhin2021].

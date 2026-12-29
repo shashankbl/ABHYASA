@@ -1,0 +1,482 @@
+---
+title: Sockets and APIs
+description: How programs talk over the network, from the socket API to web APIs and the load balancers in front of them
+date: 2026-12-29
+tags: [Networking]
+order: 1
+---
+
+```notes
+Section 3.1: from protocols to programs.
+- Three layers of the same story: the socket API every program uses, the web APIs built on it, and the load balancers that spread requests over servers.
+```
+
+## The Socket API
+
+```notes
+A socket is the program's end of a connection: the kernel runs TCP, the program reads and writes bytes.
+- Walk through the server: socket, bind, listen, accept, then recv and send in a loop; the client only connects.
+- Stress that TCP is a byte stream: recv may return part of a message, so protocols frame their messages.
+- Lead into the figure: one slow client and a blocking server.
+```
+
+A **socket** is a program's end of a network conversation: a handle, like a file, that it reads and writes while the kernel runs TCP or UDP.[^cite-stevens] A TCP server calls `socket`, `bind` (claim a port), `listen` (let the kernel accept handshakes) and `accept` (take one connected client); a client just connects, which performs the handshake of Chapter 2.
+
+[^cite-stevens]: The classic reference for the socket API: Stevens et al., 2004 [@stevens2004].
+
+```python
+import socket
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)  # IPv4, TCP
+srv.bind(("0.0.0.0", 9000))      # port 9000 on every interface
+srv.listen()                     # the kernel now completes handshakes
+while True:
+    conn, addr = srv.accept()    # blocks until a client connects
+    with conn:
+        while data := conn.recv(4096):   # b"" once the client closes
+            conn.sendall(data)
+
+with socket.create_connection(("127.0.0.1", 9000)) as s:
+    s.sendall(b"hello"); print(s.recv(4096))   # the client: b'hello'
+```
+
+TCP delivers a **byte stream**, not messages: one `recv` may return half a message, or two, so every protocol on TCP **frames** its messages with a length prefix or a delimiter. And this server is **blocking**: while `accept` or `recv` waits, the thread can do nothing else.
+
+A **non-blocking** socket returns at once, with whatever data there is or none. An **event loop** asks the kernel which of its sockets are ready (`epoll` on Linux) and serves only those, so one thread juggles thousands of connections. Python's `asyncio` (`asyncio.start_server` with an `async def` handler), Node.js and nginx all work this way.[^try-loop]
+
+[^try-loop]: Try it: switch between the three designs and watch when B and C, two fast clients stuck behind a slow one, finish.
+
+```p5
+// One server and three clients over 10 ms of made-up time. A connects first
+// over a slow link, so its request has fully arrived only at 6 ms; B's and
+// C's arrive at 2 and 3 ms; serving a request takes 1 ms. Three designs,
+// chosen with the pills: a blocking server (one connection at a time),
+// a thread per connection, and an event loop (one thread, non-blocking).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const MODES = ["Blocking", "Threads", "Event loop"];
+const clients = [
+  { name: "A (slow)", at: 0, ready: 6 },
+  { name: "B", at: 1, ready: 2 },
+  { name: "C", at: 2, ready: 3 },
+];
+const T = 10;
+// When each request is served, in each design.
+const schedule = (mode) => {
+  if (mode === 1) return clients.map((c) => ({ start: c.ready, end: c.ready + 1 }));
+  const order = mode === 0 ? [0, 1, 2] : [0, 1, 2].sort((a, b) => clients[a].ready - clients[b].ready);
+  const out = [];
+  let free = 0;
+  for (const i of order) {
+    const start = Math.max(free, clients[i].ready);
+    free = start + 1;
+    out[i] = { start, end: free };
+  }
+  return out;
+};
+const LEFT = 78 * k, X0 = LEFT + 6, X1 = W - 40 * k;
+const tx = (t) => X0 + ((X1 - X0) * t) / T;
+const LANE = 21, CY = 22, SY = 108;
+let canvas, mode = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 12) / 3;
+const pills = MODES.map((label, i) => ({ i, label, x: W + 16 + i * (PW + 6), w: PW }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = pillAt(mx, my);
+  if (c) mode = c.i;
+};
+
+const bar = (x0, x1, y, h, fill, alpha, dashed) => {
+  if (dashed) {
+    p.noFill();
+    p.stroke(...theme.soft);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.rect(x0, y, x1 - x0, h, 2);
+    p.drawingContext.setLineDash([]);
+  } else {
+    p.noStroke();
+    p.fill(...fill, alpha);
+    p.rect(x0, y, x1 - x0, h, 2);
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const s = schedule(mode);
+
+  // The clients: sending their request, waiting for the server, being served.
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("clients", 4, CY - 12);
+  clients.forEach((c, i) => {
+    const y = CY + i * LANE;
+    p.noStroke();
+    setFont(11 * k, false);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(c.name, 4, y + 7);
+    bar(tx(c.at), tx(c.ready), y, 14, null, 0, true);
+    if (s[i].start > c.ready) bar(tx(c.ready), tx(s[i].start), y, 14, AMBER, 150);
+    bar(tx(s[i].start), tx(s[i].end), y, 14, theme.accent, 230);
+    p.noStroke();
+    setFont(10.5 * k, true);
+    p.fill(...theme.accent);
+    p.text(`done ${s[i].end} ms`, tx(s[i].end) + 5, y + 7);
+  });
+
+  // The server's threads: blocked (dashed) or serving a request.
+  setFont(10.5 * k, true);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(mode === 1 ? "server: 3 threads" : "server: 1 thread", 4, SY - 12);
+  const lanes = mode === 1 ? [0, 1, 2].map((i) => [i]) : [[0, 1, 2]];
+  lanes.forEach((members, l) => {
+    const y = SY + l * LANE;
+    p.noStroke();
+    setFont(11 * k, false);
+    p.fill(...theme.ink);
+    p.text(mode === 1 ? `thread ${clients[l].name[0]}` : mode === 0 ? "recv() waits" : "epoll loop", 4, y + 7);
+    const first = Math.min(...members.map((i) => clients[i].at));
+    const last = Math.max(...members.map((i) => s[i].end));
+    bar(tx(first), tx(last), y, 14, null, 0, true);
+    for (const i of members) {
+      bar(tx(s[i].start), tx(s[i].end), y, 14, theme.accent, 230);
+      p.noStroke();
+      p.fill(...theme.paper);
+      setFont(10.5 * k, true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(clients[i].name[0], (tx(s[i].start) + tx(s[i].end)) / 2, y + 7.5);
+      p.textAlign(p.LEFT, p.CENTER);
+    }
+  });
+
+  // The time axis.
+  const ay = H - 14;
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(X0, ay - 6, X1, ay - 6);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (let t = 0; t <= T; t += 2) p.text(`${t} ms`, tx(t), ay + 4);
+  // Legend.
+  p.textAlign(p.LEFT, p.CENTER);
+  const lx = X0 + 210 * k;
+  bar(lx, lx + 16, 3, 9, null, 0, true);
+  bar(lx + 96 * k, lx + 96 * k + 16, 3, 9, AMBER, 150);
+  bar(lx + 196 * k, lx + 196 * k + 16, 3, 9, theme.accent, 230);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.text("sending / idle", lx + 20, 8);
+  p.text("ready, queued", lx + 96 * k + 20, 8);
+  p.text("served", lx + 196 * k + 20, 8);
+
+  // The explanation column: the designs, and what this one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.i === mode;
+    p.fill(...theme.accent, on ? 255 : c === hit ? 80 : 28);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  const lessons = [
+    "One thread, one connection at a time. While recv() waits for A's slow upload, B and C are ready but stuck in the queue: they finish at 8 and 9 ms. One slow client holds up everyone.",
+    "A thread per connection: each blocks in its own recv(), so B and C are served the moment their requests arrive. Simple, but each thread costs memory, and 10,000 idle clients need 10,000 threads.",
+    "One thread with non-blocking sockets: the loop asks the kernel which sockets are ready and serves those. B and C finish at 3 and 4 ms, as with threads, but with a single thread.",
+  ];
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[mode], W + 16, 34, SIDE - 18);
+};
+```
+
+Figure: A blocking server, a thread per connection and an event loop, serving one slow and two fast clients (made-up times); choose a design with the pills.
+
+**In machine learning.** Inference servers are event loops: vLLM's and SGLang's API servers run on `asyncio`, holding thousands of open requests while the GPU works, and a training job's data loader streams shards over sockets. When a client "hangs", it is usually blocked in a `recv` that no data will ever satisfy, which is why every network call deserves a timeout.
+
+## Web APIs: REST, gRPC and Streaming
+
+```notes
+Most programs don't use sockets directly: they call APIs built on HTTP.
+- REST: resources at URLs, HTTP methods, JSON bodies; easy to read and to curl.
+- gRPC: a schema in protobuf, compact binary messages over HTTP/2, streams in both directions; for service-to-service calls.
+- Streaming tokens: server-sent events (one long HTTP response of data: lines) or WebSockets (two-way).
+- Point at the SSE stream: each data line is a token as soon as it exists; this is what makes a chat feel fast (TTFT).
+```
+
+Most programs never touch a socket: they call **APIs** built on HTTP (Chapter 2). A **REST** API names **resources** with URLs and acts on them with HTTP's methods, `GET` to read, `POST` to create, `PUT` and `DELETE` to replace and remove, with JSON bodies and the status code saying how it went.[^cite-http] It is easy to read, to cache and to try with `curl`.
+
+[^cite-http]: The methods and status codes are defined by HTTP's semantics: Fielding et al., 2022 [@rfc9110].
+
+**gRPC** calls a remote function as if it were local. The interface is written once in **Protocol Buffers** (protobuf), compiled into client and server code, and the messages travel as compact binary over HTTP/2, which multiplexes many calls on one connection and lets either side **stream** messages.[^cite-http2] Services inside a datacenter often talk gRPC; public APIs are usually REST.
+
+[^cite-http2]: HTTP/2 framing and multiplexing: Thomson and Benfield, 2022 [@rfc9113].
+
+```text
+service Generator {
+  rpc Generate (Prompt) returns (stream Token);   // one request, a stream back
+}
+message Prompt { string text = 1; int32 max_tokens = 2; }
+message Token  { string text = 1; }
+```
+
+A language model writes its answer one token at a time, so APIs **stream** it rather than make the reader wait for the end. **Server-sent events** (SSE) keep one HTTP response open and send each event as a `data:` line followed by a blank line;[^cite-sse] a **WebSocket** upgrades an HTTP connection into a two-way channel of messages, useful when the client also talks mid-stream (voice, interruptions).[^cite-ws]
+
+[^cite-sse]: Server-sent events are part of the HTML standard [@whatwg-sse].
+
+[^cite-ws]: The WebSocket protocol: Fette and Melnikov, 2011 [@rfc6455].
+
+```bash
+$ curl -N https://api.example.com/v1/generate -d '{"prompt": "Hi", "stream": true}'
+data: {"token": "Hello"}
+
+data: {"token": " there"}
+
+data: [DONE]
+```
+
+| Style | Messages | Transport | Streaming | Typical use |
+| --- | --- | --- | --- | --- |
+| REST | JSON, text | HTTP/1.1 or 2 | No (one response) | Public APIs, browsers |
+| gRPC | Protobuf, binary | HTTP/2 | Both directions | Calls between services |
+| Server-sent events | Text `data:` lines | One long HTTP response | Server to client | Streaming tokens |
+| WebSocket | Text or binary frames | Upgraded HTTP connection | Both directions | Chat, voice, live updates |
+
+Table: Four ways to build an API on HTTP (the output above is made up; `-N` turns off curl's buffering).
+
+**In machine learning.** Model APIs follow the OpenAI-style REST interface, and set `"stream": true` to receive tokens as SSE, so the first word appears after the **time to first token** rather than after the whole answer (see [inference phases](/large-language-models/inference-optimization#section-inference-phases)). Serving systems use gRPC inside the cluster, for instance between a router and its model servers.
+
+## Load Balancers and Reverse Proxies
+
+```notes
+One server is not enough: a load balancer sits in front and spreads requests.
+- L4 balancers route connections by address and port; L7 balancers read HTTP and route each request.
+- Health checks take dead servers out; sticky sessions send a user back to the same server.
+- Step through the figure: round robin piles both long requests on one server; least-loaded spreads them; a failed health check removes a server; stickiness trades balance for cache hits.
+```
+
+A **reverse proxy** stands in front of servers and answers clients on their behalf; a **load balancer** is a reverse proxy that spreads the requests over many servers. A **layer-4** (L4) balancer works on TCP or UDP: it picks a server per connection from addresses and ports, without reading the data, and is very fast.[^cite-maglev] A **layer-7** (L7) balancer, such as nginx or Envoy, terminates TLS and reads each HTTP request, so it can route by path or header and balance request by request.
+
+[^cite-maglev]: An L4 balancer at scale: Eisenbud et al., 2016 [@eisenbud2016].
+
+It picks a server with a policy: **round robin** takes them in turn, **least connections** (or least load) picks the one with the least work queued, and picking the less loaded of two random servers works nearly as well at a fraction of the bookkeeping.[^cite-two] **Health checks** probe each server (an HTTP `GET /health` every few seconds) and take the failing ones out. **Sticky sessions** send the same user to the same server, by a cookie or a hash of their address, to keep what that server has cached.[^try-lb]
+
+[^cite-two]: The "power of two choices": Mitzenmacher, 2001 [@mitzenmacher2001].
+
+[^try-lb]: Try it: step through the four policies; the bars are each server's queued work, in made-up thousands of tokens.
+
+```p5
+// A load balancer spreading six requests over three inference servers. The
+// requests differ in length (made-up thousands of tokens, 8 or 1) and come
+// from three users (A, B, C). Steps: round robin, least loaded, a failed
+// health check (server 2 out), and sticky sessions by user. Each server's
+// bar stacks the requests it got.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const STEPS = ["Round robin", "Least loaded", "Health check", "Sticky sessions"];
+const reqs = [
+  { id: 1, len: 8, user: "A" },
+  { id: 2, len: 1, user: "B" },
+  { id: 3, len: 1, user: "C" },
+  { id: 4, len: 8, user: "A" },
+  { id: 5, len: 1, user: "B" },
+  { id: 6, len: 1, user: "C" },
+];
+const USER = { A: theme.accent, B: AMBER, C: GREEN };
+// Which server each request goes to, under each policy.
+const assign = (policy) => {
+  const up = policy === 2 ? [0, 2] : [0, 1, 2];
+  const load = [0, 0, 0];
+  return reqs.map((r, n) => {
+    let s;
+    if (policy === 0) s = n % 3;
+    else if (policy === 3) s = { A: 0, B: 1, C: 2 }[r.user];
+    else s = up.reduce((best, x) => (load[x] < load[best] ? x : best), up[0]);
+    load[s] += r.len;
+    return s;
+  });
+};
+const RX = 4, RW = 74 * k, LBX = RX + RW + 50 * k, LBW = 70 * k, SX = LBX + LBW + 50 * k, BX = SX + 74 * k;
+const UNIT = (W - BX - 60 * k) / 16;
+const RY = (n) => 28 + n * 26, SY = (s) => 40 + s * 52;
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const STEPY = 32;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE || my < STEPY - 2 || my > STEPY + STEPS.length * 15 - 2) return -1;
+  return Math.floor((my - STEPY + 2) / 15);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const to = assign(step), down = step === 2 ? 1 : -1;
+
+  // The requests, coloured by user, with their lengths.
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("requests", RX, 10);
+  p.text("servers", SX, 10);
+  reqs.forEach((r, n) => {
+    p.noStroke();
+    p.fill(...USER[r.user], 40);
+    p.rect(RX, RY(n), RW, 20, 3);
+    p.fill(...theme.ink);
+    setFont(10.5 * k, false);
+    p.text(`#${r.id} ${r.user}, ${r.len}k`, RX + 5, RY(n) + 10);
+    // A line from each request through the balancer to its server.
+    p.stroke(...USER[r.user], 120);
+    p.strokeWeight(1);
+    p.line(RX + RW, RY(n) + 10, LBX, H / 2 - 30 + n * 12);
+    p.line(LBX + LBW, H / 2 - 30 + n * 12, SX, SY(to[n]) + 14);
+  });
+  // The balancer.
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.6);
+  p.fill(...theme.paper);
+  p.rect(LBX, H / 2 - 40, LBW, 80, 4);
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("load", LBX + LBW / 2, H / 2 - 8);
+  p.text("balancer", LBX + LBW / 2, H / 2 + 8);
+
+  // The servers: a box each, and a bar of the requests it got.
+  [0, 1, 2].forEach((s) => {
+    const y = SY(s), isDown = s === down;
+    p.stroke(...(isDown ? theme.soft : theme.ink));
+    p.strokeWeight(1);
+    if (isDown) p.drawingContext.setLineDash([3, 3]);
+    p.fill(...theme.paper);
+    p.rect(SX, y, 64 * k, 28, 3);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...(isDown ? theme.soft : theme.ink));
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(isDown ? "server 2 ✕" : `server ${s + 1}`, SX + 32 * k, y + 14);
+    let x = BX, total = 0;
+    reqs.forEach((r, n) => {
+      if (to[n] !== s) return;
+      p.fill(...USER[r.user], 200);
+      p.rect(x, y + 4, r.len * UNIT - 1, 20, 2);
+      p.fill(...theme.paper);
+      setFont(9.5 * k, true);
+      if (r.len * UNIT > 14) p.text(`#${r.id}`, x + (r.len * UNIT) / 2, y + 14);
+      x += r.len * UNIT;
+      total += r.len;
+    });
+    p.fill(...(isDown ? theme.soft : theme.ink));
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(isDown ? "failed /health" : `${total}k`, x + 6, y + 14);
+  });
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, STEPY + i * 15);
+  });
+  const ly = STEPY + STEPS.length * 15 + 6;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 4, W + SIDE - 4, ly - 4);
+  p.noStroke();
+  const lessons = [
+    "In turn: 1, 2, 3, 1, 2, 3. Both long requests land on server 1 (16k tokens) while the others idle with 2k each.",
+    "Each request goes to the server with the least queued work: the long ones are split, and the worst queue drops to 9k.",
+    "Server 2 fails its health check and is taken out; its share goes to the other two, 10k each.",
+    "Each user always goes to the same server, which keeps their cached context warm, but A's long requests pile up again.",
+  ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly + 2, SIDE - 18);
+};
+```
+
+Figure: Six requests of made-up lengths spread over three servers by four policies, with a failed health check in step 3; press Next or click a step.
+
+**In machine learning.** Requests to an LLM differ in length by orders of magnitude, so round robin balances poorly; inference routers pick the server with the shortest queue or the most free KV-cache, and route requests that share a prompt prefix to the same server so its prefix cache is reused (see [deployment patterns](/large-language-models/production-serving#section-deployment-patterns)). Streams are long-lived, so the balancer's idle timeouts must outlast the slowest answer.
