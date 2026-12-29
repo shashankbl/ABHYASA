@@ -1,0 +1,530 @@
+---
+title: Writing Fast Kernels
+description: Tiling, reductions and fusion, the three techniques behind fast matrix multiplication, softmax and elementwise kernels
+date: 2026-12-29
+tags: [Parallel Programming, GPU, CUDA]
+order: 2
+---
+
+```notes
+Section 3.2: writing fast kernels.
+- One idea runs through all three sub-sections: global memory is slow, so read each value as few times as possible.
+- Tiling for matrix multiplication, trees for reductions, fusion for chains of elementwise ops.
+```
+
+## Tiled Matrix Multiplication with Shared Memory
+
+```notes
+- Naive kernel: each thread reads a whole row of A and column of B from global memory. Each value is read N times.
+- Arithmetic intensity: FLOPs per byte moved. Naive: 2 FLOPs per 8 bytes.
+- Tiling: the block loads a tile of A and a tile of B into shared memory once, and every thread reuses them T times.
+- The figure: Naive, then phase by phase; compare tile 2 and tile 4. Reads fall by a factor of T.
+```
+
+Multiplying two $N \times N$ matrices, $C = AB$, takes $2N^3$ floating-point operations. The naive kernel gives each thread one element of $C$, and has it read a row of $A$ and a column of $B$ from global memory: two 4-byte loads for each multiply-add, an **arithmetic intensity** of $2 / 8 = 0.25$ FLOP per byte. A GPU that computes, say, 50 TFLOP/s from 2 TB/s of memory needs 25 FLOPs per byte to stay busy (made-up round numbers), so the naive kernel is memory-bound a hundred times over: the roofline model of Chapter 1.[^cite-roofline] Yet every element of $A$ is read by $N$ different threads. **Tiling** has a block of $T \times T$ threads load a $T \times T$ tile of $A$ and one of $B$ into shared memory once, then use each loaded value $T$ times:[^cite-tiling]
+
+[^cite-roofline]: Williams et al., 2009 [@williams2009].
+
+[^cite-tiling]: Hwu et al., 2022 [@hwu2022]. Real libraries add tiles in registers, wider loads and tensor cores on top.
+
+```cpp
+#define T 16  // tile width; assume N is a multiple of T
+__global__ void matmul(const float* A, const float* B, float* C, int N) {
+  __shared__ float As[T][T], Bs[T][T];
+  int ty = threadIdx.y, tx = threadIdx.x;
+  int row = blockIdx.y * T + ty, col = blockIdx.x * T + tx;
+  float sum = 0.0f;
+  for (int ph = 0; ph < N / T; ++ph) {          // one phase per pair of tiles
+    As[ty][tx] = A[row * N + ph * T + tx];      // each thread loads one value
+    Bs[ty][tx] = B[(ph * T + ty) * N + col];
+    __syncthreads();                            // the tiles are complete
+    for (int k = 0; k < T; ++k) sum += As[ty][k] * Bs[k][tx];
+    __syncthreads();                            // everyone is done with them
+  }
+  C[row * N + col] = sum;
+}
+```
+
+Each block now reads $2TN$ values instead of $2T^2N$: global traffic falls by a factor of $T$, and the arithmetic intensity rises by $T$, to 4 FLOPs per byte for $T = 16$.[^fig-tiling]
+
+[^fig-tiling]: **Try it:** step from the naive kernel through the phases, for tiles of 2 and of 4. The highlighted block of $C$ is computed by one thread block.
+
+```p5
+// Tiled matrix multiplication, N = 8. One thread block computes the outlined
+// T x T tile of C. Naive: each of its threads reads a whole row of A and a
+// column of B from global memory. Tiled: in each phase the block copies one
+// T x T tile of A and one of B into shared memory, and every thread uses
+// them T times. Global reads for the block: 2 T^2 N naive, 2 T N tiled.
+// Steps: Back, Next, Play, or click a step. The pills choose T (2 or 4).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680);
+const H = 212, N = 8;
+const S = Math.min(12, Math.floor((H - 34) / (2 * N))); // a matrix cell
+const BX = 26 + N * S + 18, BY = 16, AX = 22, AY = BY + N * S + 14, CX = BX, CY = AY;
+const SX = BX + N * S + 30; // the shared-memory box
+const TILES = [2, 4];
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+let canvas, step = 0, since = 0, playing = false, tileAt = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const steps = () => ["Naive", ...Array.from({ length: N / TILES[tileAt] }, (_, i) => `Phase ${i + 1}`)];
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PILL + 6);
+const choiceAt = (mx, my) => (my < 29 || my > 51 ? -1 : TILES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < steps().length));
+const goTo = (s) => (step = Math.max(0, Math.min(steps().length - 1, s)));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), choice = choiceAt(mx, my), listed = stepHit(mx, my, steps().length, W, 60);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (choice >= 0) {
+    tileAt = choice;
+    goTo(step);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === steps().length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+// A matrix of N x N cells; mark(r, c) gives [colour, alpha] or undefined.
+const matrix = (x0, y0, name, mark) => {
+  for (let r = 0; r < N; r++)
+    for (let c = 0; c < N; c++) {
+      const m = mark(r, c);
+      p.stroke(...theme.soft, 110);
+      p.strokeWeight(0.8);
+      p.fill(...(m ? m[0] : theme.paper), m ? m[1] : 255);
+      p.rect(x0 + c * S, y0 + r * S, S, S);
+    }
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12 * k, true);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text(name, x0 + (N * S) / 2, y0 - 2);
+};
+const outline = (x, y, w, h, colour) => {
+  p.noFill();
+  p.stroke(...colour);
+  p.strokeWeight(2);
+  p.rect(x, y, w, h);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const names = steps(), T = TILES[tileAt], phases = N / T;
+  const hit = controlAt(mx, my), choice = choiceAt(mx, my);
+  p.cursor(usable(hit) || choice >= 0 || stepHit(mx, my, names.length, W, 60) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 1400) {
+    if (step === names.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  const r0 = T, c0 = 0; // the C tile this block computes
+  const inTileRows = (r) => r >= r0 && r < r0 + T, inTileCols = (c) => c >= c0 && c < c0 + T;
+  const ph = step; // 0 naive, 1..phases
+  p.background(...theme.paper);
+
+  // The buttons and the tile size.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  TILES.forEach((t, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === tileAt ? 255 : i === choice ? 70 : 28);
+    p.rect(pillX(i), 29, PILL, 22, 4);
+    p.fill(...(i === tileAt ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.text(`tile ${t} × ${t}`, pillX(i) + PILL / 2, 40);
+  });
+
+  // A, B and C. Naive: one thread's row and column. Tiled: this phase's tiles,
+  // the earlier ones faded.
+  const kIn = (j) => Math.floor(j / T) + 1; // the phase that uses column j of A / row j of B
+  matrix(AX, AY, "A", (r, c) => {
+    if (ph === 0) return r === r0 ? [amber(), 200] : undefined;
+    if (!inTileRows(r)) return undefined;
+    return kIn(c) === ph ? [theme.accent, 220] : kIn(c) < ph ? [theme.accent, 55] : undefined;
+  });
+  matrix(BX, BY, "B", (r, c) => {
+    if (ph === 0) return c === c0 ? [amber(), 200] : undefined;
+    if (!inTileCols(c)) return undefined;
+    return kIn(r) === ph ? [theme.accent, 220] : kIn(r) < ph ? [theme.accent, 55] : undefined;
+  });
+  matrix(CX, CY, "C = A · B", (r, c) => {
+    if (ph === 0) return r === r0 && c === c0 ? [amber(), 230] : undefined;
+    return inTileRows(r) && inTileCols(c) ? [theme.accent, 40 + (180 * ph) / phases] : undefined;
+  });
+  outline(CX + c0 * S, CY + r0 * S, T * S, T * S, theme.ink);
+
+  // Shared memory: the two tiles this phase works from.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([4, 3]);
+  p.noFill();
+  const shW = 2 * 4 * S + 3 * 14, shY = AY;
+  p.rect(SX, shY, shW, 4 * S + 34, 6);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("shared memory", SX, shY - 3);
+  if (ph > 0) {
+    ["As", "Bs"].forEach((name, i) => {
+      const x = SX + 14 + i * (4 * S + 14);
+      for (let r = 0; r < T; r++)
+        for (let c = 0; c < T; c++) {
+          p.stroke(...theme.soft, 110);
+          p.fill(...theme.accent, 220);
+          p.rect(x + c * S, shY + 22 + r * S, S, S);
+        }
+      p.noStroke();
+      p.fill(...theme.ink);
+      setFont(11 * k, true);
+      p.textAlign(p.LEFT, p.BOTTOM);
+      p.text(name, x, shY + 19);
+    });
+  }
+
+  // The count of global reads for this block.
+  const naive = 2 * T * T * N, tiled = 2 * T * N, sofar = 2 * T * T * ph;
+  const tx = SX, ty = BY + 6;
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * k, true);
+  p.fill(...theme.ink);
+  p.text("Global reads by this block", tx, ty);
+  setFont(12 * k, false);
+  p.fill(...amber());
+  p.text(`naive: ${T}² threads × 2 × ${N} = ${naive}`, tx, ty + 18);
+  p.fill(...theme.accent);
+  p.text(`tiled: ${ph === 0 ? 0 : sofar} so far, ${tiled} in all`, tx, ty + 36);
+  p.fill(...theme.ink);
+  p.text(`${T}× fewer reads, ${T}× the reuse`, tx, ty + 54);
+
+  // The explanation: the steps, then what the current one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = names.length > 4 ? Math.ceil(names.length / 2) : names.length;
+  const colW = (SIDE - 18) / (names.length > 4 ? 2 : 1);
+  names.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 60 + (i % perCol) * 15);
+  });
+  const ly = 60 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5, false);
+  p.fill(...theme.ink);
+  const say =
+    ph === 0
+      ? `Naive: the amber thread reads all ${N} values of its row of A and its column of B from global memory. Its ${T * T - 1} neighbours read the same rows and columns again.`
+      : ph < phases
+        ? `Phase ${ph}: the block copies a ${T} × ${T} tile of A and of B into shared memory, one value per thread, then each thread does ${T} multiply-adds from them.`
+        : `Last phase: the ${T} × ${T} tile of C is complete after ${phases} phases and ${tiled} global reads, against ${naive} naive.`;
+  p.text(say, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Tiled matrix multiplication for N = 8 (sizes tiny and made up): step through the phases, switch the tile size, and compare the global reads with the naive kernel's.
+
+**In machine learning.** Linear layers, attention and convolutions are matrix multiplies, almost all of a network's FLOPs, run by tiled kernels like this one (cuBLAS, CUTLASS). FlashAttention tiles attention itself, so the score matrix never reaches global memory ([hardware-aware kernels](/large-language-models/distributed-training#section-hardware-aware-kernels)).[^cite-flash]
+
+[^cite-flash]: Dao et al., 2022 [@dao2022].
+
+## Parallel Reductions on the GPU
+
+```notes
+- A reduction (sum, max) combines n values into one: Chapter 2's tree pattern, now inside a thread block.
+- Shared memory, a halving stride, a barrier between levels: log2(256) = 8 levels.
+- Sequential addressing keeps the active threads contiguous: whole warps retire, no divergence, no bank conflicts.
+- Step through the figure for sum and max. Then: softmax needs a max and a sum; LayerNorm a mean and a variance.
+```
+
+A **reduction** combines $n$ values into one with an associative operator: a sum, a maximum. Chapter 2 builds it as a tree of depth $\log_2 n$; on a GPU the tree is built inside each thread block, in shared memory.[^cite-harris] Each thread loads one value; then, at every level, the first half of the active threads add in the value one stride away, and the stride halves:
+
+[^cite-harris]: Harris, 2007 [@harris2007]; Hwu et al., 2022 [@hwu2022].
+
+```cpp
+__global__ void block_sum(const float* x, float* out, int n) {
+  __shared__ float s[256];                      // launched with 256 threads
+  int t = threadIdx.x, i = blockIdx.x * blockDim.x + t;
+  s[t] = (i < n) ? x[i] : 0.0f;                 // 0 is the sum's identity
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+    if (t < stride) s[t] += s[t + stride];      // half the threads add
+    __syncthreads();                            // wait for the level
+  }
+  if (t == 0) out[blockIdx.x] = s[0];           // one partial sum per block
+}
+```
+
+Each block leaves one partial sum; a second, small launch (or an `atomicAdd` per block) combines them. The active threads are always the first `stride` of the block, so whole warps finish together instead of diverging, and the last 32 values are often summed with warp shuffles (`__shfl_down_sync`), registers passed between lanes with no shared memory and no barrier.[^fig-reduce]
+
+[^fig-reduce]: **Try it:** step through the levels for a sum, then switch to max: the same tree, a different operator. Sixteen values are drawn; a block usually has 256 or more.
+
+```p5
+// A block-level reduction in shared memory, 16 values. Each level, thread t
+// for t < stride combines s[t] with s[t + stride]; the stride halves from 8 to
+// 1, so log2(16) = 4 levels leave the result in s[0]. Each row shows the
+// cells still in play after its level. The pills choose the operator: sum or max.
+// Steps: Back, Next, Play, or click a step. Values are made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680);
+const H = 214;
+const VALUES = [3, 1, 7, 0, 4, 1, 6, 3, 2, 5, 1, 8, 0, 2, 4, 6];
+const OPS = [{ label: "sum", f: (a, b) => a + b }, { label: "max", f: (a, b) => Math.max(a, b) }];
+const STEPS = ["Load", "Stride 8", "Stride 4", "Stride 2", "Stride 1"];
+const CW = (W - 8) / 16, ROWH = 41, TOP = 10;
+let canvas, step = 0, since = 0, playing = false, opAt = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PILL + 6);
+const choiceAt = (mx, my) => (my < 29 || my > 51 ? -1 : OPS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => (step = Math.max(0, Math.min(STEPS.length - 1, s)));
+
+// The shared array after each level.
+const levels = (f) => {
+  const out = [VALUES.slice()];
+  for (let stride = 8; stride >= 1; stride /= 2) {
+    const s = out[out.length - 1].slice();
+    for (let t = 0; t < stride; t++) s[t] = f(s[t], s[t + stride]);
+    out.push(s);
+  }
+  return out;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), choice = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 60);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (choice >= 0) {
+    opAt = choice;
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), choice = choiceAt(mx, my);
+  p.cursor(usable(hit) || choice >= 0 || stepHit(mx, my, STEPS.length, W, 60) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 1400) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  const rows = levels(OPS[opAt].f);
+  p.background(...theme.paper);
+
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  OPS.forEach(({ label }, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === opAt ? 255 : i === choice ? 70 : 28);
+    p.rect(pillX(i), 29, PILL, 22, 4);
+    p.fill(...(i === opAt ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.text(label, pillX(i) + PILL / 2, 40);
+  });
+
+  // One row of shared memory per level, up to the current step.
+  for (let l = 0; l <= step; l++) {
+    const y = TOP + l * ROWH, live = 16 >> l;
+    if (l > 0) {
+      // Arrows from the cells combined into each active cell.
+      const sIn = 16 >> l;
+      for (let t = 0; t < sIn; t++) {
+        const from = [t, t + sIn];
+        from.forEach((j) => {
+          p.stroke(...theme.accent, l === step ? 200 : 70);
+          p.strokeWeight(l === step ? 1.4 : 1);
+          p.line(4 + j * CW + CW / 2, y - ROWH + 20, 4 + t * CW + CW / 2, y - 1);
+        });
+      }
+    }
+    for (let t = 0; t < live; t++) {
+      const x = 4 + t * CW + 2, current = l === step;
+      p.stroke(...theme.accent);
+      p.strokeWeight(1);
+      p.fill(...theme.accent, current ? 210 : 60);
+      p.rect(x, y, CW - 4, 20, 3);
+      p.noStroke();
+      p.fill(...(current ? theme.paper : theme.ink));
+      setFont(11 * k, current && l === 4);
+      p.text(rows[l][t], x + (CW - 4) / 2, y + 10);
+    }
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(11 * k, false);
+    p.textAlign(p.LEFT, p.CENTER);
+    if (l > 0) p.text(`${live} thread${live > 1 ? "s" : ""} worked`, 4 + live * CW + 8, y + 10);
+    p.textAlign(p.CENTER, p.CENTER);
+  }
+
+  // The explanation: the steps, then what the current one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 60 + (i % perCol) * 15);
+  });
+  const ly = 60 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5, false);
+  p.fill(...theme.ink);
+  const op = OPS[opAt].label, active = 16 >> step;
+  const say =
+    step === 0
+      ? "Each of the 16 threads copies one value from global memory into shared memory, then all wait at the barrier."
+      : step < 4
+        ? `Threads 0 ${active === 2 ? "and" : "to"} ${active - 1} each take the ${op} of their cell and the one ${active} further on. The other ${16 - active} threads idle; a barrier ends the level.`
+        : `Thread 0 combines the last two: the ${op} is ${rows[4][0]}, after 4 levels instead of 15 steps in a row.`;
+  p.text(say, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A tree reduction in shared memory over 16 values (made up): step through the levels for sum and for max.
+
+**In machine learning.** Softmax needs two reductions over each row, a maximum (subtracted for numerical safety) and a sum of exponentials; LayerNorm needs a mean and a variance, RMSNorm a sum of squares. Each is a row-wise reduction of exactly this kind, often one warp or one block per row. The online-softmax trick folds the maximum and the sum into a single pass, which is what lets FlashAttention compute softmax tile by tile.[^cite-online]
+
+[^cite-online]: Milakov and Gimelshein, 2018 [@milakov2018].
+
+## Kernel Fusion and Higher-Level Tools
+
+```notes
+- Elementwise ops do one or two FLOPs per element: they are pure memory traffic.
+- Unfused: each op is a kernel that reads and writes the whole tensor. Fused: one kernel, intermediates stay in registers.
+- The table: three times less traffic, one launch instead of three.
+- Writing fused kernels by hand is laborious: Triton (blocks, not threads) and torch.compile (generates fused kernels for you).
+```
+
+An elementwise operation does one or two FLOPs per element: it is pure memory traffic. A chain of them, run as separate kernels, writes each intermediate result to global memory only to read it back in the next kernel. **Kernel fusion** runs the whole chain in one kernel, each thread keeping its element in registers from the first operation to the last. Take $y = \mathrm{GELU}(x \cdot a + b)$ on a tensor of $10^8$ floats:
+
+Table: Unfused and fused $y = \mathrm{GELU}(x \cdot a + b)$ on $10^8$ floats (400 MB). Times assume 2 TB/s of memory bandwidth, a made-up round number, and ignore the arithmetic.
+
+| | Kernels | Read from global | Written to global | Time at 2 TB/s |
+| --- | --- | --- | --- | --- |
+| Unfused: multiply, add, GELU | 3 | 1.2 GB | 1.2 GB | about 1.2 ms |
+| Fused: one kernel | 1 | 0.4 GB | 0.4 GB | about 0.4 ms |
+
+Fusion saves the round trips and the launches, but writing a fused kernel for every chain by hand is laborious. Two tools do much of it. **Triton** is a language embedded in Python in which a program works on *blocks* of data rather than single threads; its compiler takes care of coalescing, shared memory and the layout within a block.[^cite-triton] **torch.compile** captures a PyTorch function as a graph and generates fused kernels for it (for GPUs, in Triton), with no change to the model's code:[^cite-compile]
+
+[^cite-triton]: Tillet et al., 2019 [@tillet2019].
+
+[^cite-compile]: Ansel et al., 2024 [@ansel2024].
+
+```python
+import torch
+
+def gelu_bias(x, a, b):
+    return torch.nn.functional.gelu(x * a + b)   # three elementwise ops
+
+fast = torch.compile(gelu_bias)  # captured and fused into generated kernels
+y = fast(x, a, b)                # the first call compiles; later calls reuse it
+```
+
+**In machine learning.** Fusion is behind most of the speed-ups of compiled PyTorch: bias, activation, dropout and residual adds fused into one pass, LayerNorm fused with what follows. Larger fusions, such as FlashAttention's softmax inside the attention kernel, are written by hand or in Triton; see [hardware-aware kernels](/large-language-models/distributed-training#section-hardware-aware-kernels).

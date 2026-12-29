@@ -1,0 +1,532 @@
+---
+title: Parallelism in Deep Learning
+description: Vectorized tensors, data loading that overlaps compute, and the data, tensor, pipeline and expert parallelism of large-scale training
+date: 2026-12-29
+tags: [Parallel Programming, Deep Learning, PyTorch]
+order: 2
+---
+
+```notes
+Section 4.2: the whole subject at work in deep learning.
+- One device: vectorization turns loops into tensor operations.
+- One machine: overlap the data pipeline with the GPU.
+- Many machines: data, tensor, pipeline and expert parallelism, each a pattern from earlier chapters.
+```
+
+## Vectorization: Batches and Tensors
+
+```notes
+- A Python loop runs one interpreted iteration per element; a vectorized call runs a compiled loop, with SIMD, or a GPU kernel.
+- Batching: a layer applied to 64 inputs is one matrix multiply, not 64 matrix-vector products.
+- Broadcasting: shapes stretched without copying. Step through the figure.
+- The habit: write the whole-array expression, let the library parallelize it.
+```
+
+The first parallelism in deep learning is on a single device, and it comes from writing whole-array operations instead of loops. A Python loop pays the interpreter for every element; a **vectorized** call, `2.0 * x + 1.0` on a NumPy array or a PyTorch tensor, runs one compiled loop that uses SIMD on a CPU (Chapter 1), or a GPU kernel of the kind in Chapter 3. On large arrays it is typically tens to hundreds of times faster.[^cite-numpy]
+
+[^cite-numpy]: Harris et al., 2020 [@harris2020]; Paszke et al., 2019 [@paszke2019].
+
+```python
+import numpy as np, torch
+x = np.random.rand(1_000_000).astype(np.float32)
+y = np.empty_like(x)
+for i in range(len(x)):          # one interpreted iteration per element
+    y[i] = 2.0 * x[i] + 1.0
+y = 2.0 * x + 1.0                # vectorized: one compiled, SIMD loop
+
+X = torch.randn(64, 512)         # a batch of 64 inputs
+W, b = torch.randn(512, 256), torch.randn(256)
+Y = X @ W + b                    # one matrix multiply; b is broadcast to (64, 256)
+```
+
+**Batching** does the same across examples: a linear layer applied to 64 inputs one at a time is 64 matrix-vector products, each reading the whole weight matrix; applied to the batch, it is one matrix multiply that reads $W$ once and uses each weight 64 times, the arithmetic intensity of Chapter 3 again. **Broadcasting** fills the gaps between shapes: an operand of size 1 along an axis is treated as repeated along it, without copying.[^fig-broadcast]
+
+[^fig-broadcast]: **Try it:** step through: a column of shape (3, 1) plus a row of shape (1, 4). Dashed cells are never stored.
+
+```p5
+// Broadcasting: a of shape (3, 1) plus b of shape (1, 4) gives shape (3, 4).
+// Each operand is stretched along its axis of size 1, virtually (dashed: no
+// copy is made), then the two are added elementwise: Y[i, j] = a[i] + b[j].
+// Steps: Back, Next, Play, or click a step. Values made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680);
+const H = 166;
+const A = [1, 2, 3], B = [10, 20, 30, 40];
+const STEPS = ["Two shapes", "Stretch a", "Stretch b", "Add"];
+const CW = 40 * k, CH = 22, TOP = 26, PW = 4 * CW, P1 = 4, P2 = P1 + PW + 30 * k, P3 = P2 + PW + 30 * k;
+let canvas, step = 0, since = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => (step = Math.max(0, Math.min(STEPS.length - 1, s)));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+// One cell: stored (solid), virtual (dashed, faded) or empty (soft outline).
+const cell = (x, y, value, kind, colour) => {
+  p.stroke(...(kind === "empty" ? theme.soft : colour), kind === "virtual" ? 130 : kind === "empty" ? 90 : 255);
+  p.strokeWeight(1);
+  if (kind !== "stored") p.drawingContext.setLineDash([3, 3]);
+  p.fill(...colour, kind === "stored" ? 60 : kind === "virtual" ? 18 : 0);
+  p.rect(x + 1, y + 1, CW - 2, CH - 2, 3);
+  p.drawingContext.setLineDash([]);
+  if (value === undefined) return;
+  p.noStroke();
+  p.fill(...theme.ink, kind === "virtual" ? 140 : 255);
+  setFont(11.5 * k, kind === "stored");
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(value, x + CW / 2, y + CH / 2);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 1400) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12], green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  p.background(...theme.paper);
+
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+
+  for (let i = 0; i < 3; i++)
+    for (let j = 0; j < 4; j++) {
+      const y = TOP + i * CH;
+      // a: stored in column 0, stretched across in step 2.
+      if (j === 0) cell(P1, y, A[i], "stored", amber);
+      else if (step >= 1) cell(P1 + j * CW, y, A[i], "virtual", amber);
+      // b: stored in row 0, stretched down in step 3.
+      if (i === 0) cell(P2 + j * CW, y, B[j], "stored", green);
+      else if (step >= 2) cell(P2 + j * CW, y, B[j], "virtual", green);
+      // The result.
+      cell(P3 + j * CW, y, step >= 3 ? A[i] + B[j] : undefined, step >= 3 ? "stored" : "empty", theme.accent);
+    }
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(18 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("+", P2 - 15 * k, TOP + 1.5 * CH);
+  p.text("=", P3 - 15 * k, TOP + 1.5 * CH);
+  setFont(11.5 * k, true);
+  const sy = TOP + 3 * CH + 14;
+  p.fill(...amber);
+  p.text(step >= 1 ? "a: (3, 1) seen as (3, 4)" : "a: (3, 1)", P1 + PW / 2, sy);
+  p.fill(...green);
+  p.text(step >= 2 ? "b: (1, 4) seen as (3, 4)" : "b: (1, 4)", P2 + PW / 2, sy);
+  p.fill(...theme.accent);
+  p.text("Y: (3, 4)", P3 + PW / 2, sy);
+  p.fill(...theme.ink);
+  setFont(12 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("Y[i, j] = a[i] + b[j]: 12 sums from 7 stored numbers, every one independent.", P1, H - 14);
+
+  // The explanation: the steps, then what the current one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + 4 * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5, false);
+  p.fill(...theme.ink);
+  const say = [
+    "A column of 3 and a row of 4. Shapes are compared from the right; a 1 matches anything.",
+    "a has size 1 along the columns, so it is read as repeated 4 times. Nothing is copied.",
+    "b has size 1 along the rows, so it is read as repeated 3 times.",
+    "Now both are (3, 4), and one elementwise kernel adds them in parallel.",
+  ];
+  p.text(say[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Broadcasting a (3, 1) column against a (1, 4) row (values made up): step through the stretching and the addition.
+
+**In machine learning.** A model's forward pass is written entirely in such operations: a batch of sequences is a tensor of shape (batch, tokens, features), attention for all heads and all tokens is a few batched matrix multiplies, and a bias or a mask is broadcast across the batch. The token-level parallelism this gives is what made the Transformer fast to train compared with recurrent networks (see [self-attention](/large-language-models/transformer-mechanics#section-self-attention-evolution)).
+
+## Overlapping Data Loading with Compute
+
+```notes
+- A training step needs a batch: read, decode, augment (CPU), copy to the GPU, then compute.
+- Done in sequence, the GPU idles while the CPU works. Overlap them: a pipeline (Chapter 2).
+- Worker processes (not threads, because of the GIL) prepare batches ahead; pinned memory and non_blocking copies let the copy run beside compute.
+- The figure: serial 32 units, prefetch 23, plus async copy 20. GPU busy from 50% to 80%.
+```
+
+Each training step needs a batch: read from disk, decode, augment (on the CPU), copy to the GPU, then compute. Done one after another, the GPU waits while the CPU works. The fix is Chapter 2's **pipeline**: prepare the next batches while the GPU computes on this one. PyTorch's `DataLoader` runs the preparation in **worker processes** (processes, because of Python's GIL, Chapter 2) that keep batches ready ahead of time.[^cite-pytorch-loader] **Pinned** (page-locked) host memory lets the GPU's copy engine read the batch directly, so with `non_blocking=True` the copy is **asynchronous**: it is queued and the CPU carries on.
+
+[^cite-pytorch-loader]: Paszke et al., 2019 [@paszke2019].
+
+```python
+loader = torch.utils.data.DataLoader(
+    dataset, batch_size=256, shuffle=True,
+    num_workers=8,      # worker processes decode and augment in parallel
+    pin_memory=True,    # batches land in page-locked host memory
+    prefetch_factor=2)  # each worker keeps 2 batches ready
+for x, y in loader:
+    x = x.to("cuda", non_blocking=True)  # an async copy from pinned memory
+    y = y.to("cuda", non_blocking=True)
+    loss = loss_fn(model(x), y)
+    opt.zero_grad(); loss.backward(); opt.step()
+```
+
+GPU work is queued in **CUDA streams**: the operations of one stream run in order, while those of different streams may overlap, so a copy in one stream can run beside a kernel in another (the GPU has separate copy engines). The CPU only queues work; it waits only when it needs a result, such as a loss to print.[^fig-overlap]
+
+[^fig-overlap]: **Try it:** switch between the three schedules and compare the GPU's busy time. Load 3, copy 1 and compute 4 units per batch; made up.
+
+```p5
+// Overlapping data loading with compute, 4 batches. Each batch is loaded on
+// the CPU (3 units, amber), copied to the GPU (1 unit, green) and computed on
+// (4 units, accent). Serial: one after another. Prefetch: two loader workers
+// prepare batches ahead, but the copy still blocks compute. + async copy: the
+// copy runs in its own stream beside compute. Times made up.
+// The pills choose the schedule.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680);
+const H = 160, L = 3, C = 1, G = 4, NB = 4, MAXT = 32;
+const MODES = ["Serial", "Prefetch", "+ async copy"];
+const ROWS = ["loader 1", "loader 2", "copy", "GPU compute"];
+const LABEL = 78 * k, SX = (W - LABEL - 8) / MAXT, RY = 16, RH = 27;
+let canvas, chosen = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : MODES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+// The schedule: for each batch, [row, start, length, kind] bars.
+const schedule = (mode) => {
+  const bars = [], loadEnd = [], copyEnd = [], compEnd = [];
+  let t = 0;
+  for (let b = 0; b < NB; b++) {
+    if (mode === 0) {
+      bars.push([0, t, L, "load", b], [2, t + L, C, "copy", b], [3, t + L + C, G, "compute", b]);
+      t += L + C + G;
+      compEnd[b] = t;
+      continue;
+    }
+    loadEnd[b] = (b >= 2 ? loadEnd[b - 2] : 0) + L;
+    bars.push([b % 2, loadEnd[b] - L, L, "load", b]);
+    const cs = mode === 1 ? Math.max(loadEnd[b], compEnd[b - 1] || 0) : Math.max(loadEnd[b], copyEnd[b - 1] || 0);
+    copyEnd[b] = cs + C;
+    const gs = Math.max(copyEnd[b], compEnd[b - 1] || 0);
+    compEnd[b] = gs + G;
+    bars.push([2, cs, C, "copy", b], [3, gs, G, "compute", b]);
+  }
+  return { bars, total: compEnd[NB - 1] };
+};
+const tx = (t) => LABEL + t * SX;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const hit = pillAt(mx, my);
+  if (hit >= 0) chosen = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my), { bars, total } = schedule(chosen);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12], green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const colour = { load: amber, copy: green, compute: theme.accent };
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  p.textAlign(p.CENTER, p.CENTER);
+  MODES.forEach((label, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === chosen ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === chosen ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.text(label, pillX(i) + PILL / 2, 12);
+  });
+
+  ROWS.forEach((name, r) => {
+    const y = RY + r * RH, unused = chosen === 0 && r === 1;
+    p.noStroke();
+    p.fill(...theme.ink, unused ? 90 : 255);
+    setFont(11.5 * k, r === 3);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(chosen === 0 && r === 0 ? "main process" : name, 2, y + 10);
+    p.stroke(...theme.soft, 60);
+    p.strokeWeight(1);
+    p.line(tx(0), y + 20, tx(MAXT), y + 20);
+  });
+  for (const [r, t0, len, kind, b] of bars) {
+    const y = RY + r * RH;
+    p.stroke(...colour[kind]);
+    p.strokeWeight(1);
+    p.fill(...colour[kind], kind === "compute" ? 200 : 150);
+    p.rect(tx(t0) + 0.5, y, len * SX - 1, 20, 3);
+    p.noStroke();
+    p.fill(...theme.paper);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    if (len * SX > 16) p.text(`b${b}`, tx(t0) + (len * SX) / 2, y + 10);
+  }
+  // The end of the run.
+  p.stroke(...theme.ink, 200);
+  p.strokeWeight(1.4);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(tx(total), RY - 6, tx(total), RY + 4 * RH - 4);
+  p.drawingContext.setLineDash([]);
+  const busy = NB * G;
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`Done at ${total} units; the GPU computes ${busy} of them: busy ${Math.round((100 * busy) / total)}%.`, 2, H - 10);
+
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5, false);
+  p.fill(...theme.ink);
+  const say = [
+    "The main process loads a batch, copies it, waits for the GPU, then starts the next. The GPU idles half the time.",
+    "Two workers load batches ahead, so batch 1 is ready when batch 0 finishes. The copy still stalls compute.",
+    "Copies from pinned memory run in their own stream, beside compute. Only the first load is exposed.",
+  ];
+  p.text(say[chosen], W + 16, 32, SIDE - 18);
+};
+```
+
+Figure: Four training steps with serial loading, prefetching workers, and asynchronous copies (times made up): switch between the schedules and compare the GPU's busy time.
+
+**In machine learning.** A GPU that waits for data is the most common waste in training. The symptoms are low GPU utilization and a step time that does not improve with a faster GPU; the cures are more loader workers, pinned memory, data in a fast format on local disk, and moving decoding or augmentation onto the GPU. The same overlap of communication with compute appears in distributed training, where gradient buckets are all-reduced while the backward pass is still running.
+
+## The Parallelism Toolbox of Large-Scale Training
+
+```notes
+- Large models use four ways of splitting the work; each is a pattern from this subject.
+- Data parallel: map plus all-reduce. Tensor parallel: blocked matrix multiply. Pipeline: Chapter 2's pipeline. Expert: scatter/gather by key, all-to-all.
+- The table maps each to what is split and what is communicated.
+- The figure: pipeline bubbles shrink as micro-batches grow, (p - 1)/(m + p - 1).
+```
+
+A model too large or too slow for one GPU is split across many, in four main ways. Each is a pattern from this subject applied to a network, and real systems combine them (the details are in [parallelism](/large-language-models/distributed-training#section-parallelism)).
+
+Table: The four main ways of splitting training across GPUs, and the patterns of this subject they apply.
+
+| Parallelism | What is split | What is communicated | The pattern |
+| --- | --- | --- | --- |
+| Data[^cite-dp] | the batch; every GPU holds the model | all-reduce of gradients each step | map, then reduce (Chapters 2, 4) |
+| Tensor[^cite-tp] | each layer's weight matrices | all-reduce or all-gather of activations in every layer | blocked matrix multiply (Chapter 3) |
+| Pipeline[^cite-pp] | the layers, into consecutive stages | activations and gradients between neighbours | pipeline of micro-batches (Chapter 2) |
+| Expert[^cite-ep] | the experts of a mixture-of-experts layer | tokens sent to their experts and back (all-to-all) | scatter and gather by key |
+
+[^cite-dp]: Li et al., 2020 [@li2020]; sharded variants: Rajbhandari et al., 2020 [@rajbhandari2020].
+
+[^cite-tp]: Shoeybi et al., 2019 [@shoeybi2019].
+
+[^cite-pp]: Huang et al., 2019 [@huang2019].
+
+[^cite-ep]: Lepikhin et al., 2021 [@lepikhin2021].
+
+The choice is driven by communication cost. Tensor parallelism talks in every layer, so it stays inside one server's fast NVLink domain; pipeline parallelism sends only activations between neighbours, so it crosses servers; data parallelism, which needs one all-reduce per step that overlaps with the backward pass, spans the rest. Pipelines pay a different price, the **bubble**: at the start and end of each batch, stages wait for work. Splitting the batch into $m$ micro-batches shrinks it to $(p - 1)/(m + p - 1)$ of the time for $p$ stages.[^fig-bubble]
+
+[^fig-bubble]: **Try it:** change the number of micro-batches. The batch's total work is fixed; forward and backward take one unit each per micro-batch, made up (backward really costs about twice the forward).
+
+```p5
+// A pipeline-parallel schedule (GPipe-style) on p = 4 stages: every
+// micro-batch's forward (F, accent) passes through the stages in order, then
+// the backward passes (B, green) run in reverse. The batch's work is fixed, so
+// m micro-batches take 1/m of the time each. Empty cells are the bubble,
+// (p - 1)/(m + p - 1) of each GPU's time. The pills choose m. Times made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680);
+const H = 140, P = 4, MS = [1, 4, 8];
+const LABEL = 56 * k, UNIT = (W - LABEL - 8) / 8, RY = 18, RH = 26;
+let canvas, chosen = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : MS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const hit = pillAt(mx, my);
+  if (hit >= 0) chosen = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my), m = MS[chosen], slots = 2 * (m + P - 1), cw = UNIT / m;
+  const green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  p.textAlign(p.CENTER, p.CENTER);
+  MS.forEach((n, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === chosen ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === chosen ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.text(`m = ${n}`, pillX(i) + PILL / 2, 12);
+  });
+
+  for (let s = 0; s < P; s++) {
+    const y = RY + s * RH;
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, false);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`GPU ${s}`, 2, y + 10);
+    // The slots: forward of micro-batch j at s + j; backward after all forwards, in reverse.
+    for (let t = 0; t < slots; t++) {
+      const x = LABEL + t * cw, f = t - s, b = t - (m + P - 1) - (P - 1 - s);
+      const kind = f >= 0 && f < m ? "F" : b >= 0 && b < m ? "B" : "";
+      if (!kind) {
+        p.stroke(...theme.soft, 110);
+        p.strokeWeight(1);
+        p.drawingContext.setLineDash([2, 3]);
+        p.noFill();
+        p.rect(x + 0.5, y, cw - 1, 20, 2);
+        p.drawingContext.setLineDash([]);
+        continue;
+      }
+      const c = kind === "F" ? theme.accent : green;
+      p.noStroke();
+      p.fill(...c, 200);
+      p.rect(x + 0.5, y, cw - 1, 20, 2);
+      if (cw > 22) {
+        p.fill(...theme.paper);
+        setFont(10.5 * k, true);
+        p.textAlign(p.CENTER, p.CENTER);
+        p.text(`${kind}${(kind === "F" ? f : b) + 1}`, x + cw / 2, y + 10);
+      }
+    }
+  }
+  // The ideal: the same work with no bubble takes 2 units.
+  p.stroke(...theme.ink, 160);
+  p.strokeWeight(1.2);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(LABEL + 2 * UNIT, RY - 6, LABEL + 2 * UNIT, RY + P * RH - 2);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("no bubble", LABEL + 2 * UNIT, RY - 6);
+  const total = slots / m, bubble = (P - 1) / (m + P - 1);
+  p.fill(...theme.ink);
+  setFont(12 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`Time ${+total.toFixed(2)} units for 2 units of work per GPU; bubble (p − 1)/(m + p − 1) = ${P - 1}/${m + P - 1} = ${Math.round(100 * bubble)}%.`, 2, H - 12);
+
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5, false);
+  p.fill(...theme.ink);
+  const say = [
+    "One batch, no micro-batches: each GPU works only while the batch passes through it. Three quarters of the time is idle.",
+    "Four micro-batches: GPU 1 starts as soon as the first micro-batch leaves GPU 0. The bubble falls to 43%.",
+    "Eight micro-batches: the stages overlap for most of the step. More micro-batches shrink the bubble further, at the cost of smaller, less efficient matrix multiplies.",
+  ];
+  p.text(say[chosen], W + 16, 32, SIDE - 18);
+};
+```
+
+Figure: A pipeline-parallel schedule on four GPUs (times made up): choose the number of micro-batches and watch the idle bubble shrink.
+
+**In machine learning.** A large training run is all of this subject at once: vectorized kernels on each GPU (Chapter 3), tensor parallelism inside a server, pipeline stages across servers, data parallelism across the rest, with all-reduces overlapped with the backward pass (Section 4.1) and loaders overlapped with compute. Amdahl's law (Chapter 1) still sets the limit: every exposed communication and every bubble is a serial fraction.
