@@ -1,0 +1,700 @@
+---
+title: Local Features
+description: Corners, scale-invariant keypoints and descriptors, and matching them robustly with RANSAC
+date: 2026-12-29
+tags: [Computer Vision]
+order: 1
+---
+
+```notes
+Section 2.1: finding the same points in two images.
+- Three steps: detect points worth finding (corners), describe them so they survive zoom and rotation (SIFT), and match them while throwing out the wrong matches (RANSAC).
+```
+
+## Corners and the Harris Detector
+
+```notes
+- A good feature is a patch you can find again exactly.
+- Slide a window: flat, nothing changes; edge, nothing changes along it; corner, every shift changes it.
+- The structure tensor M measures that; its eigenvalues are the largest and smallest change.
+- Harris's R avoids computing them; the two worked examples: R negative for an edge, large for a corner.
+- On the figure: move the window over flat ground, an edge, a corner; watch the dot cross the regions and the ellipse change shape. Then show Corners.
+```
+
+To match two images, or follow an object through a video, we need **features**: small patches that can be found again, exactly, in another view. Picture sliding a small window over the image. On flat ground nothing changes as it moves; on an edge, moving along the edge changes nothing; at a **corner**, every move changes what the window sees, so a corner can be pinned down in both directions.[^cite-harris]
+
+[^cite-harris]: Harris and Stephens, 1988 [@harris1988].
+
+> **Definition** (Structure tensor). With image gradients $I_x, I_y$ and window weights $w$ (a small Gaussian), the **structure tensor** of a window is $\mathbf{M} = \sum_{x, y} w(x, y) \begin{bmatrix} I_x^2 & I_x I_y \\ I_x I_y & I_y^2 \end{bmatrix}$.
+
+> **Proposition** (Shift error). Shifting the window by $\boldsymbol{\delta} = (\delta_x, \delta_y)$ changes it by $E(\boldsymbol{\delta}) = \sum w\,[I(x + \delta_x, y + \delta_y) - I(x, y)]^2 \approx \boldsymbol{\delta}^\top \mathbf{M} \boldsymbol{\delta}$, by a first-order Taylor expansion. So the [eigenvalues](/linear-algebra/decompositions#section-eigen) $\lambda_1 \ge \lambda_2$ of $\mathbf{M}$ are the largest and smallest change over all directions: both small on flat ground, one large on an edge, both large at a corner.
+
+Harris and Stephens score a window without computing the eigenvalues, by $R = \det \mathbf{M} - \kappa\,(\operatorname{tr} \mathbf{M})^2 = \lambda_1 \lambda_2 - \kappa\,(\lambda_1 + \lambda_2)^2$ with $\kappa \approx 0.04$ to $0.06$; corners are the local maxima of $R$ above a threshold. Shi and Tomasi use $\min(\lambda_1, \lambda_2)$ instead.[^cite-shi]
+
+[^cite-shi]: Shi and Tomasi, 1994 [@shi1994].
+
+> **Example** (Edge or corner). With $\kappa = 0.05$ and made-up tensors, $\mathbf{M} = \operatorname{diag}(50, 2)$ gives $R = 100 - 0.05 \cdot 52^2 = -35.2$, an edge, while $\mathbf{M} = \operatorname{diag}(40, 30)$ gives $R = 1200 - 0.05 \cdot 70^2 = 955$, a corner.
+
+The ellipse on the figure is the set of shifts that change the window by the same amount: long where the window can slide unnoticed.[^fig8-plane][^fig8-try]
+
+[^fig8-plane]: **The λ-plane.** Each window is a dot at its two eigenvalues (scaled to the image's largest; square-root axes): flat near the origin, edge (amber) along the bottom, corner (blue) toward the diagonal.
+
+[^fig8-try]: **Try it.** Point at flat ground, an edge and a corner; then show the response $R$ or the corners found.
+
+```p5
+// The Harris detector on a made-up image (96 × 52: a bright square and a
+// triangle on a dark ground, slightly blurred). Point at the image to place a
+// 7 × 7 window (Gaussian weights): its structure tensor M has two
+// eigenvalues, shown as a dot in the λ-plane on the right (flat, edge or
+// corner, by the sign and size of R = det M − 0.05 (tr M)²), and as an ellipse
+// on the image: the shifts that change the window equally, long where it can
+// slide unnoticed. Pills overlay the response R, or the corners found.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const IW = 96, IH = 52, KAPPA = 0.05;
+const field = (f) => {
+  const A = new Float32Array(IW * IH);
+  for (let y = 0; y < IH; y++) for (let x = 0; x < IW; x++) A[y * IW + x] = f(x, y);
+  return A;
+};
+const get = (A, x, y) => A[Math.min(IH - 1, Math.max(0, y)) * IW + Math.min(IW - 1, Math.max(0, x))];
+const RAW = field((x, y) => {
+  if (x >= 12 && x <= 40 && y >= 10 && y <= 40) return 200;
+  const t = (y - 10) / 34;
+  if (y >= 10 && y <= 44 && x >= 70 - 14 * t && x <= 70 + 16 * t) return 150;
+  return 45;
+});
+const B1 = field((x, y) => (get(RAW, x - 1, y) + 2 * get(RAW, x, y) + get(RAW, x + 1, y)) / 4);
+const IMG = field((x, y) => (get(B1, x, y - 1) + 2 * get(B1, x, y) + get(B1, x, y + 1)) / 4);
+const IX = field((x, y) => (get(IMG, x + 1, y) - get(IMG, x - 1, y)) / 2);
+const IY = field((x, y) => (get(IMG, x, y + 1) - get(IMG, x, y - 1)) / 2);
+// The structure tensor of the window round each pixel: [[A, C], [C, B]].
+const WIN = [];
+for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) WIN.push([dx, dy, Math.exp(-(dx * dx + dy * dy) / (2 * 1.5 * 1.5))]);
+const tensor = (f) => field((x, y) => WIN.reduce((s, [dx, dy, w]) => s + w * f(get(IX, x + dx, y + dy), get(IY, x + dx, y + dy)), 0));
+const TA = tensor((gx) => gx * gx), TB = tensor((gx, gy) => gy * gy), TC = tensor((gx, gy) => gx * gy);
+const eig = (i) => {
+  const m = (TA[i] + TB[i]) / 2, d = Math.sqrt(((TA[i] - TB[i]) / 2) ** 2 + TC[i] ** 2);
+  return [m + d, Math.max(0, m - d)];
+};
+const LMAX = Math.max(...Array.from({ length: IW * IH }, (_, i) => eig(i)[0]));
+// R in units of the largest eigenvalue, so 1 is the strongest edge's λ₁.
+const R = field((x, y) => {
+  const i = y * IW + x, a = TA[i] / LMAX, b = TB[i] / LMAX, c = TC[i] / LMAX;
+  return a * b - c * c - KAPPA * (a + b) ** 2;
+});
+const RMAX = Math.max(...R), RMIN = Math.min(...R), TAU = 0.003;
+const kind = (r) => (r > TAU ? 2 : r < -TAU ? 1 : 0); // flat, edge, corner
+const CORNERS = [];
+for (let y = 2; y < IH - 2; y++)
+  for (let x = 2; x < IW - 2; x++) {
+    const r = R[y * IW + x];
+    let best = r > 0.03;
+    for (let dy = -2; dy <= 2 && best; dy++) for (let dx = -2; dx <= 2; dx++) if (R[(y + dy) * IW + x + dx] > r) best = false;
+    if (best) CORNERS.push([x, y]);
+  }
+const PS = Math.min((H - 4) / IH, (0.58 * W) / IW), PWID = IW * PS, PHT = IH * PS;
+const QS = Math.min(W - PWID - 44, H - 30), QX = PWID + 34, QY = 6; // the λ-plane, a square
+const MODES = ["Window", "Response R", "Corners"];
+const KINDS = ["Flat ground", "Edge", "Corner"];
+const ABOUT = [
+  "Both eigenvalues are small: no shift changes the window much (the large round ellipse). Nothing to lock on to.",
+  "One eigenvalue is large: a shift across the edge changes the window, a shift along it doesn't (the long ellipse), so the position along the edge is uncertain.",
+  "Both eigenvalues are large: every shift changes the window (the small ellipse), so it can be found again exactly.",
+];
+let canvas, mode = 0, wx = 12, wy = 10, layers, dark;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const mix = (a, b, t) => a.map((c, i) => c + (b[i] - c) * t);
+// The image, the response, and the regions of the λ-plane: drawn once per theme.
+const paint = () => {
+  if (layers) Object.values(layers).forEach((g) => g.remove());
+  const make = (w, h, colour) => {
+    const g = p.createGraphics(w, h);
+    g.pixelDensity(1);
+    g.noStroke();
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++) {
+        g.fill(...colour(x, y));
+        g.rect(x, y, 1, 1);
+      }
+    return g;
+  };
+  layers = {
+    image: make(IW, IH, (x, y) => [IMG[y * IW + x], IMG[y * IW + x], IMG[y * IW + x]]),
+    response: make(IW, IH, (x, y) => {
+      const r = R[y * IW + x], g = IMG[y * IW + x] * 0.35;
+      return r > 0 ? mix([g, g, g], theme.accent, Math.min(1, Math.sqrt(r / RMAX))) : mix([g, g, g], amber(), Math.min(1, Math.sqrt(r / RMIN)));
+    }),
+    plane: make(Math.ceil(QS / 2), Math.ceil(QS / 2), (x, y) => {
+      const a = ((x + 0.5) / (QS / 2)) ** 2, b = (1 - (y + 0.5) / (QS / 2)) ** 2;
+      if (b > a) return mix(theme.paper, theme.soft, 0.12);
+      const t = kind(a * b - KAPPA * (a + b) ** 2);
+      return t === 2 ? mix(theme.paper, theme.accent, 0.28) : t === 1 ? mix(theme.paper, amber(), 0.28) : theme.paper;
+    }),
+  };
+  dark = theme.dark;
+};
+const pw = (SIDE - 18 - 2 * 6) / 3;
+const pills = MODES.map((label, i) => ({ i, label, x: W + 16 + i * (pw + 6), w: pw }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+  paint();
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = pillAt(mx, my);
+  if (c) mode = c.i;
+};
+
+p.draw = () => {
+  if (dark !== theme.dark) paint();
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  if (mx >= 0 && mx < PWID && my >= 0 && my < PHT) {
+    wx = Math.min(IW - 4, Math.max(3, Math.floor(mx / PS)));
+    wy = Math.min(IH - 4, Math.max(3, Math.floor(my / PS)));
+  }
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const i = wy * IW + wx, [l1, l2] = eig(i), a = l1 / LMAX, b = l2 / LMAX, r = R[i], cls = kind(r);
+
+  // The image (or the response), the corners, the window and its ellipse.
+  p.drawingContext.imageSmoothingEnabled = false;
+  p.image(mode === 1 ? layers.response : layers.image, 0, 0, PWID, PHT);
+  p.drawingContext.imageSmoothingEnabled = true;
+  if (mode === 2)
+    CORNERS.forEach(([x, y]) => {
+      p.noFill();
+      p.stroke(...theme.accent);
+      p.strokeWeight(2);
+      p.circle((x + 0.5) * PS, (y + 0.5) * PS, 14);
+    });
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.6);
+  p.rect((wx - 3) * PS, (wy - 3) * PS, 7 * PS, 7 * PS);
+  const angle = 0.5 * Math.atan2(2 * TC[i], TA[i] - TB[i]);
+  const half = (l) => Math.min(34, 9 / Math.sqrt(l / LMAX + 0.004));
+  p.push();
+  p.translate((wx + 0.5) * PS, (wy + 0.5) * PS);
+  p.rotate(angle);
+  p.stroke(...(cls === 2 ? theme.accent : cls === 1 ? amber() : theme.soft));
+  p.strokeWeight(2);
+  p.ellipse(0, 0, 2 * half(l1), 2 * half(l2));
+  p.pop();
+
+  // The λ-plane: regions, the diagonal, and this window's dot.
+  p.drawingContext.imageSmoothingEnabled = false;
+  p.image(layers.plane, QX, QY, QS, QS);
+  p.drawingContext.imageSmoothingEnabled = true;
+  p.noFill();
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(QX, QY, QX, QY + QS);
+  p.line(QX, QY + QS, QX + QS, QY + QS);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(QX, QY + QS, QX + QS, QY);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("λ₁ (larger)", QX + QS / 2, QY + QS + 3);
+  p.push();
+  p.translate(QX - 4, QY + QS / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("λ₂ (smaller)", 0, 0);
+  p.pop();
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.fill(...theme.soft);
+  p.text("flat", QX + 5, QY + QS - 9);
+  p.fill(...amber());
+  p.text("edge", QX + QS * 0.72, QY + QS - 9);
+  p.fill(...theme.accent);
+  p.text("corner", QX + QS * 0.6, QY + QS * 0.3);
+  const dx = QX + Math.sqrt(a) * QS, dy = QY + QS - Math.sqrt(b) * QS;
+  p.fill(...(cls === 2 ? theme.accent : cls === 1 ? amber() : theme.ink));
+  p.stroke(...theme.paper);
+  p.strokeWeight(1.5);
+  p.circle(dx, dy, 11);
+
+  // The explanation column: the overlays, then this window.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  for (const c of pills) {
+    const on = c.i === mode;
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...theme.accent, on ? 255 : c === hit ? 60 : 0);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(14, true);
+  p.fill(...theme.accent);
+  p.text(KINDS[cls], W + 16, 32);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const extra = [
+    "",
+    " The response R is blue at corners, amber along edges, dark on flat ground.",
+    ` The corners: the ${CORNERS.length} local maxima of R above a threshold.`,
+  ][mode];
+  p.text(`λ₁ = ${a.toFixed(2)}, λ₂ = ${b.toFixed(2)}, R = ${r.toFixed(3)}. ${ABOUT[cls]}${extra}`, W + 16, 52, SIDE - 18);
+};
+```
+
+Figure: The Harris detector on a made-up image: point at it to place a window, whose two eigenvalues place it in the λ-plane as flat, edge or corner; show the response R or the corners found.
+
+**In practice.** Corners are what trackers follow from frame to frame ([Chapter 7](/computer-vision/video-and-motion)), and what visual odometry on phones, drones and robots is built from. There the fast variants rule: FAST corners with binary ORB descriptors, cheap enough for every frame.[^cite-orb]
+
+[^cite-orb]: Rublee et al., 2011 [@rublee2011].
+
+## Scale-Invariant Features
+
+```notes
+- Harris finds where, not how big: zoom in and a corner becomes a gentle curve.
+- Scale space: the image blurred at every σ; the scale-normalized Laplacian (SIFT: difference of Gaussians) peaks at a blob's own size.
+- The proposition: response ∝ σ²/(s² + σ²)², largest at σ = s, and equally high for every s.
+- The descriptor: 4 × 4 cells × 8 orientation bins = 128 numbers, normalized.
+- On the figure: step σ; each blob lights up in turn, and its circle fits it at its peak.
+```
+
+Harris finds *where* a feature is, but not *how big*: zoom in, and a sharp corner becomes a gentle curve. **SIFT** (the scale-invariant feature transform) finds each feature at its own scale, and describes it in a way that survives rotation and changes of light.[^cite-lowe]
+
+[^cite-lowe]: Lowe, 2004 [@lowe2004].
+
+> **Definition** (Scale space). The **scale space** of an image is $L(x, y, \sigma) = G_\sigma * I$, the image blurred at every scale $\sigma$. Its **scale-normalized Laplacian** is $\sigma^2 \nabla^2 L$. SIFT approximates it by a **difference of Gaussians**, $L(\cdot, k\sigma) - L(\cdot, \sigma) \approx (k - 1)\,\sigma^2 \nabla^2 L$, and keeps the points that are extrema in position and scale at once: larger or smaller than all 26 neighbours.
+
+> **Proposition** (Scale selection). For a Gaussian blob of size $s$, the response $|\sigma^2 \nabla^2 L|$ at its centre is proportional to $\sigma^2 / (s^2 + \sigma^2)^2$, which is largest at $\sigma = s$, with the same height for every $s$. So the scale found follows the blob: zoom by 2, and it doubles.[^cite-lindeberg]
+
+[^cite-lindeberg]: Lindeberg, 1998 [@lindeberg1998].
+
+> **Proof** (Sketch). Blurring a Gaussian blob of variance $s^2$ gives a Gaussian of variance $t = s^2 + \sigma^2$ and height $s^2/t$, whose Laplacian at the centre is $-2s^2/t^2$. Times $\sigma^2$, this is largest in size where $\frac{d}{d\sigma^2}\frac{\sigma^2}{t^2} = \frac{s^2 - \sigma^2}{t^3} = 0$, at $\sigma = s$, with value $\frac{1}{2}$.
+
+Around each keypoint SIFT takes a window sized by its scale and turned to its main gradient direction, splits it into $4 \times 4$ cells, and histograms the gradient directions in each cell into 8 bins: a **descriptor** of $4 \times 4 \times 8 = 128$ numbers. Normalizing it to unit length removes changes of contrast; clipping entries at 0.2 and normalizing again tames strong highlights.[^fig9-map][^fig9-try]
+
+[^fig9-map]: **The map.** The scale-normalized Laplacian (sign flipped, so blobs are positive) of three made-up blobs of sizes 2, 4 and 8; circles have radius $\sqrt{2}\,\sigma$.
+
+[^fig9-try]: **Try it.** Step σ with Next, or drag on the plot, and watch each blob answer in turn.
+
+```p5
+// Scale selection on three Gaussian blobs of sizes s = 2, 4 and 8 (made up).
+// The map is the scale-normalized Laplacian at scale σ, sign flipped, −σ²∇²L
+// (blue positive, amber negative), worked out exactly for Gaussian blobs; the
+// circles have radius √2·σ. On the right, each blob's response at its centre
+// against σ (log scale): each curve peaks at σ = s, all at the same height.
+// Back and Next step σ by √2, like the levels of a scale space; Play sweeps;
+// drag on the plot to set σ.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const MW = 120, MH = 56;
+const BLOBS = [
+  { x: 16, y: 28, s: 2 },
+  { x: 44, y: 28, s: 4 },
+  { x: 88, y: 28, s: 8 },
+];
+const PS = Math.min((H - 22) / MH, (0.56 * W) / MW), PWID = MW * PS, PHT = MH * PS;
+const QX = PWID + 30, QW = W - QX - 4, QY = 18, QH = H - QY - 24;
+const LO = -1, HI = 5; // log2 σ, from 0.5 to 32
+const qx = (sigma) => QX + ((Math.log2(sigma) - LO) / (HI - LO)) * QW, qy = (v) => QY + QH - (v / 0.55) * QH;
+// −σ²∇²L at (x, y) for one blob, exactly: L is a Gaussian of variance s² + σ².
+const answer = (b, x, y, sigma) => {
+  const t = b.s * b.s + sigma * sigma, r2 = (x - b.x) ** 2 + (y - b.y) ** 2;
+  return sigma * sigma * (b.s * b.s / t) * Math.exp(-r2 / (2 * t)) * (2 / t - r2 / (t * t));
+};
+const peak = (b, sigma) => (2 * b.s * b.s * sigma * sigma) / (b.s * b.s + sigma * sigma) ** 2;
+let canvas, sigma = 4, playing = false, dragging = false, dir = 1, map, mapKey;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const hues = () => [theme.ink, amber(), green()];
+const mix = (a, b, t) => a.map((c, i) => c + (b[i] - c) * t);
+const paint = () => {
+  if (map) map.remove();
+  map = p.createGraphics(MW, MH);
+  map.pixelDensity(1);
+  map.noStroke();
+  for (let y = 0; y < MH; y++)
+    for (let x = 0; x < MW; x++) {
+      const v = BLOBS.reduce((s, b) => s + answer(b, x + 0.5, y + 0.5, sigma), 0);
+      map.fill(...(v >= 0 ? mix(theme.paper, theme.accent, Math.min(1, v / 0.5)) : mix(theme.paper, amber(), Math.min(1, -v / 0.25))));
+      map.rect(x, y, 1, 1);
+    }
+  mapKey = `${sigma}|${theme.dark}`;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 60, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const onPlot = (mx, my) => mx >= QX - 4 && mx <= QX + QW + 4 && my >= QY && my <= QY + QH + 14;
+const setSigma = (mx) => (sigma = 2 ** Math.max(LO, Math.min(HI, LO + ((mx - QX) / QW) * (HI - LO))));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = controlAt(mx, my);
+  if (onPlot(mx, my)) {
+    dragging = true;
+    playing = false;
+    setSigma(mx);
+  } else if (c) {
+    if (c.go === 0) playing = !playing;
+    else {
+      playing = false;
+      sigma = 2 ** (Math.max(2 * LO, Math.min(2 * HI, Math.round(2 * Math.log2(sigma)) + c.go)) / 2);
+    }
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setSigma(mouse()[0]);
+};
+p.mouseReleased = () => {
+  dragging = false;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(hit || onPlot(mx, my) ? p.HAND : p.ARROW);
+  if (playing) {
+    sigma *= 2 ** (dir * 0.04);
+    if (sigma >= 2 ** HI || sigma <= 2 ** LO) dir = -dir;
+    sigma = Math.max(2 ** LO, Math.min(2 ** HI, sigma));
+  }
+  if (mapKey !== `${sigma}|${theme.dark}`) paint();
+  p.background(...theme.paper);
+
+  // The map, with each blob's circle of radius √2·σ.
+  p.noStroke();
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.drawingContext.imageSmoothingEnabled = false;
+  p.image(map, 0, 0, PWID, PHT);
+  p.drawingContext.imageSmoothingEnabled = true;
+  p.noFill();
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.rect(0, 0, PWID, PHT);
+  BLOBS.forEach((b, j) => {
+    p.stroke(...hues()[j]);
+    p.strokeWeight(1.5);
+    p.drawingContext.setLineDash([4, 3]);
+    p.circle(b.x * PS, b.y * PS, 2 * Math.SQRT2 * sigma * PS);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...hues()[j]);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`s = ${b.s}`, b.x * PS, PHT + 4);
+  });
+
+  // The curves: each blob's response at its centre, against σ.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(QX, QY + QH, QX + QW, QY + QH);
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  [0.5, 1, 2, 4, 8, 16, 32].forEach((v) => p.text(v, qx(v), QY + QH + 3));
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("response at each centre, against σ", QX, 1);
+  BLOBS.forEach((b, j) => {
+    p.noFill();
+    p.stroke(...hues()[j]);
+    p.strokeWeight(1.8);
+    p.beginShape();
+    for (let u = LO; u <= HI + 1e-9; u += 0.05) p.vertex(qx(2 ** u), qy(peak(b, 2 ** u)));
+    p.endShape();
+    p.noStroke();
+    p.fill(...hues()[j]);
+    p.circle(qx(sigma), qy(peak(b, sigma)), 8);
+  });
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.5);
+  p.line(qx(sigma), QY, qx(sigma), QY + QH);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...theme.paper);
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.go === 0 && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  const best = BLOBS.reduce((a, b) => (peak(b, sigma) > peak(a, sigma) ? b : a));
+  const near = Math.abs(Math.log2(sigma / best.s)) < 0.25;
+  const text = near
+    ? `σ = ${sigma.toFixed(1)}: the blob of size ${best.s} is at its own scale. Its response peaks here, at ${peak(best, sigma).toFixed(2)}, as high as the others' peaks, and its circle fits it.`
+    : `σ = ${sigma.toFixed(1)}: the blob of size ${best.s} answers most strongly. Each blob's response rises until σ reaches its size, then falls.`;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(text, W + 16, 32, SIDE - 18);
+};
+```
+
+Figure: Scale selection on three made-up blobs of sizes 2, 4 and 8: the normalized Laplacian at scale σ, and each blob's response against σ, peaking at its own size; step σ, press Play, or drag on the plot.
+
+**In practice.** SIFT, free to use since its patent expired in 2020, is still a standard baseline for 3D reconstruction ([Chapter 3](/computer-vision/multi-view-and-3d)). Learned detectors and descriptors such as SuperPoint, and the features of self-supervised vision transformers ([Chapter 8](/computer-vision/vision-foundation-models)), now hold up better under large changes of viewpoint and light.[^cite-superpoint]
+
+[^cite-superpoint]: DeTone et al., 2018 [@detone2018].
+
+## Matching and RANSAC
+
+```notes
+- Match by nearest neighbour in descriptor space; the ratio test drops ambiguous matches.
+- Some matches are still wrong, and least squares on all of them is ruined by the outliers.
+- RANSAC: fit to a minimal random sample, count inliers, keep the best, refit.
+- The formula for the number of tries: 72 for a homography with half the matches wrong.
+- On the figure: step through the tries; the right matches are parallel lines; a wrong sample gathers almost no support.
+```
+
+Matching pairs each feature of image A with its **nearest neighbour** among those of image B, by distance between descriptors. Repeated texture (windows on a façade, leaves) makes matches ambiguous, so Lowe's **ratio test** keeps a match only if its nearest neighbour is clearly closer than the second, $d_1/d_2 \lt 0.8$. Some matches are still wrong, and a least-squares fit to all of them is dragged off by these **outliers**. **RANSAC** (random sample consensus) fits many models to tiny random samples and trusts the one most matches agree with:[^cite-ransac]
+a. Fit the model to a minimal random sample: $s$ matches (1 for a translation, 4 for a homography).
+b. Count its **inliers**: the matches it predicts to within a threshold $\tau$.
+c. Repeat, keep the model with the most inliers, and refit it to all of them.
+
+[^cite-ransac]: Fischler and Bolles, 1981 [@fischler1981].
+
+> **Proposition** (How many tries). If a fraction $w$ of the matches are inliers, a sample is all inliers with probability $w^s$, so drawing at least one such sample with probability $p$ takes $N = \frac{\log(1 - p)}{\log(1 - w^s)}$ tries.
+
+> **Example** (A homography). Half the matches wrong ($w = 0.5$), $s = 4$, $p = 0.99$: $N = \log 0.01 / \log 0.9375 \approx 71.4$, so 72 tries; for a line ($s = 2$), 17.
+
+```python
+sift = cv2.SIFT_create()
+kp_a, des_a = sift.detectAndCompute(img_a, None)
+kp_b, des_b = sift.detectAndCompute(img_b, None)
+pairs = cv2.BFMatcher().knnMatch(des_a, des_b, k=2)
+good = [m for m, n in pairs if m.distance < 0.8 * n.distance]  # the ratio test
+```
+
+The figure fits the simplest model, a translation, from one match at a time.[^fig10-try]
+
+[^fig10-try]: **Try it.** Step through the tries: a right match predicts where every other point goes (dashed circles), and the right matches agree; a wrong one gathers almost no support.
+
+```p5
+// RANSAC for a translation between two images (made up): 12 matches, 8 right
+// (the same shift t, plus a little noise) and 4 wrong. Each try picks one
+// match (the minimal sample for a translation), takes its shift as the model,
+// predicts where every point of A should land in B (dashed circles of radius
+// τ) and counts the matches that land there: the inliers. The best try wins,
+// and the shift is refit on its inliers. Back, Next, Reset, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const G = 40, PW = (W - G) / 2, PT = 18, PH = H - PT - 4, TAU = 0.05;
+const T = [0.22, -0.16];
+const NOISE = [[0.01, -0.005], [-0.008, 0.01], [0.004, 0.008], [-0.01, -0.006], [0.006, -0.01], [-0.004, 0.004], [0.009, 0.006], [-0.006, -0.009]];
+const A_PTS = [[0.12, 0.35], [0.25, 0.62], [0.31, 0.28], [0.42, 0.81], [0.48, 0.45], [0.55, 0.66], [0.63, 0.31], [0.7, 0.88], [0.18, 0.85], [0.36, 0.52], [0.58, 0.22], [0.66, 0.58]];
+const WRONG = [[0.15, 0.2], [0.85, 0.75], [0.3, 0.88], [0.2, 0.45]];
+const B_PTS = A_PTS.map((a, i) => (i < 8 ? [a[0] + T[0] + NOISE[i][0], a[1] + T[1] + NOISE[i][1]] : WRONG[i - 8]));
+const TRIES = [9, 3, 11, 6, 8];
+const STEPS = ["Matches", ...TRIES.map((_, i) => `Try ${i + 1}`), "Refit"];
+const shiftOf = (i) => [B_PTS[i][0] - A_PTS[i][0], B_PTS[i][1] - A_PTS[i][1]];
+const inliersOf = (t) =>
+  A_PTS.map((a, j) => Math.hypot(B_PTS[j][0] - a[0] - t[0], B_PTS[j][1] - a[1] - t[1]) < TAU).reduce((s, v, j) => (v ? [...s, j] : s), []);
+const RESULTS = TRIES.map((i) => ({ i, t: shiftOf(i), inliers: inliersOf(shiftOf(i)) }));
+const BEST = RESULTS.reduce((a, b) => (b.inliers.length > a.inliers.length ? b : a));
+const FIT = [0, 1].map((d) => BEST.inliers.reduce((s, j) => s + shiftOf(j)[d], 0) / BEST.inliers.length);
+// A house drawn faintly in both images, so they look like two views of one scene.
+const HOUSE = [[0.2, 0.9], [0.2, 0.5], [0.4, 0.3], [0.6, 0.5], [0.6, 0.9]];
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const ax = ([x, y]) => [x * PW, PT + y * PH], bx = ([x, y]) => [PW + G + x * PW, PT + y * PH];
+// Back, Next and Reset at the top of the explanation column; the steps under
+// them, in two columns, are step buttons too.
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const fmt = (t) => `(${t.map((v) => (Math.abs(v) < 0.005 ? 0 : v).toFixed(2)).join(", ")})`;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const trying = step >= 1 && step <= TRIES.length ? RESULTS[step - 1] : undefined, refit = step === STEPS.length - 1;
+
+  // The two images: a frame, the faint house, and their keypoints.
+  [
+    [ax, "image A", [0, 0]],
+    [bx, "image B", T],
+  ].forEach(([to, name, shift], panel) => {
+    const x0 = panel ? PW + G : 0;
+    p.noStroke();
+    setFont(11 * k, true);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(name, x0, 1);
+    p.noFill();
+    p.stroke(...theme.soft, 120);
+    p.strokeWeight(1);
+    p.rect(x0, PT, PW, PH);
+    p.stroke(...theme.soft, 70);
+    p.beginShape();
+    HOUSE.forEach(([x, y]) => p.vertex(...to([x + shift[0], y + shift[1]])));
+    p.endShape(p.CLOSE);
+  });
+
+  // While trying: where the model sends every point of A, within τ.
+  if (trying) {
+    p.noFill();
+    p.stroke(...theme.accent, 150);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    A_PTS.forEach((a) => {
+      const u = a[0] + trying.t[0], v = a[1] + trying.t[1];
+      if (u < 0 || u > 1 || v < 0 || v > 1) return; // lands outside image B
+      const [x, y] = bx([u, v]);
+      p.ellipse(x, y, 2 * TAU * PW, 2 * TAU * PH);
+    });
+    p.drawingContext.setLineDash([]);
+  }
+
+  // The matches.
+  A_PTS.forEach((a, j) => {
+    const [x1, y1] = ax(a), [x2, y2] = bx(B_PTS[j]);
+    let colour = [...theme.ink, 110], weight = 1;
+    if (trying) {
+      const isIn = trying.inliers.includes(j);
+      colour = j === trying.i ? theme.accent : isIn ? [...theme.accent, 200] : [...theme.soft, 70];
+      weight = j === trying.i ? 3 : isIn ? 1.6 : 1;
+    }
+    if (refit) {
+      const isIn = BEST.inliers.includes(j);
+      colour = isIn ? green() : amber();
+      weight = isIn ? 1.8 : 1.4;
+    }
+    p.stroke(...colour);
+    p.strokeWeight(weight);
+    p.line(x1, y1, x2, y2);
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.circle(x1, y1, 6);
+    p.circle(x2, y2, 6);
+  });
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const best = Math.max(...RESULTS.slice(0, Math.max(0, step)).map((r) => r.inliers.length), 0);
+  const text =
+    step === 0
+      ? "12 matches by nearest descriptor. The right ones share one shift, so their lines are parallel; we don't know which they are yet."
+      : refit
+        ? `The best try had ${BEST.inliers.length} inliers (green). Refit on all of them: t = ${fmt(FIT)}. The ${12 - BEST.inliers.length} amber matches were wrong.`
+        : `Match ${trying.i + 1} says t = ${fmt(trying.t)}. ${trying.inliers.length} of 12 matches agree${trying.inliers.length === 1 ? ": only itself, so it was a wrong match" : ""}. Best so far: ${best}.`;
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(text, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: RANSAC for a translation, on 12 made-up matches of which 4 are wrong: each try takes the shift of one match and counts the matches that agree; step through the tries.
+
+**In practice.** RANSAC runs inside panorama stitching, structure from motion and SLAM ([Chapter 3](/computer-vision/multi-view-and-3d)), usually with a homography or the geometry of two views as its model. Learned matchers such as SuperGlue reason over all the features of both images at once, which removes most outliers before RANSAC runs.[^cite-superglue] It is a robust kind of [estimation](/statistics-and-probability/inference#section-estimation): a fit that ignores the data that disagree.
+
+[^cite-superglue]: Sarlin et al., 2020 [@sarlin2020].
