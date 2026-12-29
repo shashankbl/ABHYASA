@@ -1,0 +1,529 @@
+---
+title: Processes and Signals
+description: How processes are born with fork and exec, how signals stop and steer them, and how systemd keeps services running
+date: 2026-12-29
+tags: [Linux]
+order: 1
+---
+
+```notes
+Section 2.1: processes and signals.
+- Where processes come from (fork, exec), how to see them (ps, pstree).
+- How to stop and steer them: signals and job control.
+- How the system keeps long-running ones alive: systemd.
+```
+
+## Processes: fork, exec and the Process Tree
+
+```notes
+A **process** is a running program: memory, open files, a PID, a parent.
+- New processes come from **fork** (copy the caller) then **exec** (load a new program into the copy).
+- Step through the figure: bash forks, the copy becomes python, python forks DataLoader workers, exit, zombie, reap.
+- Point at the STAT column in the strip under the tree: S, R, Z.
+- Every process has a parent, up to PID 1.
+```
+
+A **process** is a running program: its memory, its open files, a **process ID** (PID), and the PID of its **parent** (PPID). Linux makes new processes in two steps. `fork()` makes a near-exact copy of the caller, with a new PID; then the copy calls `execve()`, which replaces its program with another while keeping its PID and open files.[^cite-fork] Splitting the two lets the shell set up redirections in the copy, between the steps. A finished process stays as a **zombie** until its parent collects its exit status with `wait()`.
+
+[^cite-fork]: Bach, 1986 [@bach1986], chapter 7; Kerrisk, 2010 [@kerrisk2010], chapters 24–28.
+
+```p5
+// The process tree as the shell runs `python train.py`: fork makes a copy,
+// exec turns it into python, python forks DataLoader workers, and at the end
+// the finished process is a zombie until its parent reaps it.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232, k = Math.min(1, W / 680);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const STEPS = [
+  { name: "The shell", ps: " 812   690 Ss   -bash", text: "You are at a bash prompt, process 812. Its parent is sshd (690), and above that is systemd, PID 1, the first process the kernel starts." },
+  { name: "fork", ps: "4242   812 R+   -bash", text: "To run python train.py, bash calls fork(). The kernel makes a copy with a new PID, 4242, and parent 812. Memory is shared copy-on-write, so copying is cheap." },
+  { name: "exec", ps: "4242   812 Rl+  python train.py", text: "The copy calls execve(). Its program and memory are replaced by Python's; the PID, the parent and the open files (stdin, stdout, stderr) stay." },
+  { name: "Workers", ps: "4243  4242 S+   python train.py", text: "PyTorch's DataLoader forks worker processes, 4243 to 4245: children of 4242, each loading batches in parallel." },
+  { name: "Exit", ps: "4242   812 Z+   [python] <defunct>", text: "Training ends: the workers exit, then python calls exit(0). Until its parent collects the status it is a zombie, Z: no memory left, just an entry in the table." },
+  { name: "Reap", ps: " 812   690 Ss   -bash", text: "bash's wait() collects the exit status, 0, into $?, and the entry is gone. Had bash died first, PID 1 would have adopted the orphan and reaped it." },
+];
+const COL = W / 5, BW = COL - 16, BH = 38, MID = 92;
+let canvas, step = 0;
+
+const setFont = (size, bold, mono) => {
+  p.textFont(mono ? "JetBrains Mono" : "Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const buttons = [
+  { name: "Back", x: W + 16, ok: () => step > 0, go: () => (step -= 1) },
+  { name: "Next", x: W + 78, ok: () => step < STEPS.length - 1, go: () => (step += 1) },
+  { name: "Reset", x: W + 140, ok: () => step > 0, go: () => (step = 0) },
+];
+const buttonAt = (mx, my) => (my < 1 || my > 23 ? undefined : buttons.find((b) => mx >= b.x && mx <= b.x + 56));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+
+// The nodes of the tree at the current step.
+const nodes = () => {
+  const s = step, list = [
+    { level: 0, y: MID, name: "systemd", pid: "PID 1" },
+    { level: 1, y: MID, name: "sshd", pid: "PID 690 · PPID 1" },
+    { level: 2, y: MID, name: s === 5 ? "bash   $? = 0" : "bash", pid: "PID 812 · PPID 690", on: s === 0 || s === 5 },
+  ];
+  if (s >= 1 && s <= 4) {
+    const name = s === 1 ? "bash (the copy)" : s === 4 ? "[python] <defunct>" : "python train.py";
+    list.push({ level: 3, y: MID, name, pid: "PID 4242 · PPID 812", on: s <= 2 || s === 4, copy: s === 1, zombie: s === 4 });
+  }
+  if (s === 3) [MID - 50, MID, MID + 50].forEach((y, i) => list.push({ level: 4, y, name: "worker", pid: `PID ${4243 + i} · PPID 4242`, on: true, worker: true }));
+  return list;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = buttonAt(mx, my);
+  if (b && b.ok()) return b.go();
+  const s = stepHit(mx, my, STEPS.length, W, 32);
+  if (s >= 0) step = s;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = buttonAt(mx, my);
+  p.cursor((hit && hit.ok()) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const k2 = Math.max(k, 0.85), list = nodes();
+  const xOf = (n) => n.level * COL + 4;
+
+  // Edges from each parent (the node one level up on the main line).
+  list.forEach((n) => {
+    if (!n.level) return;
+    const px = (n.level - 1) * COL + 4 + BW, cx = xOf(n);
+    p.noFill();
+    p.stroke(...(n.on && n.level >= 3 ? theme.accent : theme.soft), n.on ? 255 : 140);
+    p.strokeWeight(n.on && n.level >= 3 ? 1.6 : 1);
+    p.beginShape();
+    p.vertex(px, MID);
+    p.vertex((px + cx) / 2, MID);
+    p.vertex((px + cx) / 2, n.y);
+    p.vertex(cx, n.y);
+    p.endShape();
+  });
+
+  // The nodes: the one that changed in the accent, workers in green.
+  list.forEach((n) => {
+    const x = xOf(n), y = n.y - BH / 2, c = n.worker ? green() : theme.accent;
+    p.strokeWeight(n.on ? 1.6 : 1);
+    p.stroke(...(n.on ? c : theme.soft), n.zombie ? 140 : 255);
+    p.fill(...(n.on && !n.copy && !n.zombie ? [...c, 40] : theme.paper));
+    if (n.copy || n.zombie) p.drawingContext.setLineDash([4, 3]);
+    p.rect(x, y, BW, BH, 5);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.textAlign(p.CENTER, p.CENTER);
+    setFont(11.5 * k2, true, !["systemd", "sshd", "worker"].includes(n.name));
+    if (p.textWidth(n.name) > BW - 8) p.textSize((11.5 * k2 * (BW - 8)) / p.textWidth(n.name));
+    p.fill(...theme.ink, n.zombie ? 140 : 255);
+    p.text(n.name, x + BW / 2, y + 13);
+    setFont(10 * k2, false);
+    p.fill(...theme.soft);
+    p.text(n.pid, x + BW / 2, y + 28);
+  });
+
+  // What ps would show for the process at work.
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.accent, 18);
+  p.rect(0, H - 50, W, 48, 4);
+  setFont(11 * k2, false, true);
+  p.fill(...theme.soft);
+  p.text("$ ps -o pid,ppid,stat,cmd", 8, H - 46);
+  p.text(" PID  PPID STAT CMD", 8, H - 31);
+  setFont(11 * k2, true, true);
+  p.fill(...theme.ink);
+  p.text(STEPS[step].ps, 8, H - 17);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  for (const b of buttons) {
+    p.noStroke();
+    p.fill(...theme.accent, !b.ok() ? 28 : b === hit ? 200 : 255);
+    p.rect(b.x, 1, 56, 22, 4);
+    p.fill(...(b.ok() ? theme.paper : theme.soft));
+    setFont(12, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(b.name, b.x + 28, 12);
+  }
+  const stepNames = STEPS.map((x) => x.name), stepAt = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * k2, i === stepAt);
+    p.fill(...(i === stepAt ? theme.accent : i < stepAt ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * k2, false);
+  p.fill(...theme.ink);
+  p.text(STEPS[step].text, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The process tree as a shell runs a training script that starts three data-loading workers (PIDs made up); press Next, or click a step.
+
+Table: The STAT column of `ps`: the first letter is the state.
+
+| STAT | State | What it usually means |
+| --- | --- | --- |
+| `R` | running or ready to run | using a CPU, or waiting for one |
+| `S` | sleeping, interruptible | waiting for input, a timer, a lock, a child |
+| `D` | sleeping, uninterruptible | inside the kernel waiting for I/O; even SIGKILL waits |
+| `T` | stopped | paused by Ctrl-Z or SIGSTOP |
+| `Z` | zombie | finished, waiting for its parent to `wait()` |
+
+```bash
+ps -ef | head                          # every process: UID PID PPID … CMD
+ps -o pid,ppid,stat,etime,cmd -p $$    # this shell ($$ is its PID)
+ps aux --sort=-%mem | head -5          # the biggest users of memory
+pgrep -af train.py                     # PIDs and command lines that match
+pstree -p ana                          # the tree of ana's processes, with PIDs
+```
+
+**In machine learning.** A DataLoader with `num_workers=8` is nine processes, so `ps` and `top` list the training script nine times. A run that "hangs" with its processes in `D` is usually stuck on storage, often a network filesystem; in `S` with no CPU use, it is waiting on something else, such as another rank in a [collective operation](/large-language-models/distributed-training#section-parallelism). Workers whose parent was killed with SIGKILL can be left behind, still holding GPU memory: find them with `pgrep -af train.py`.
+
+## Signals and Job Control
+
+```notes
+A **signal** is a small asynchronous message to a process: a number with a default action.
+- Most can be caught; SIGKILL and SIGSTOP can't.
+- Play with the figure: Ctrl-Z, bg, fg, then kill. Show that kill on a stopped job waits.
+- Exit status of a killed process is 128 + the signal number: 130, 137, 143.
+- ML: handle SIGTERM to save a checkpoint before a scheduler kills you.
+```
+
+A **signal** is a small message, just a number such as 15 for SIGTERM, that the kernel delivers to a process, interrupting whatever it is doing. Each has a default action (terminate, stop, continue or ignore), and a program can catch most signals with a handler of its own; SIGKILL and SIGSTOP can't be caught.[^cite-signals] The shell uses signals for **job control**: running, pausing and resuming the programs started from it.
+
+[^cite-signals]: Kerrisk, 2010 [@kerrisk2010], chapters 20–22, and chapter 34 on job control.
+
+```p5
+// A job's life under job control. Its state is one of four boxes; the keys
+// and commands above the explanation send it signals and move it between them.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 204, k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const NW = Math.min(150, W * 0.24), NH = 42;
+const STATES = {
+  fg: { x: W * 0.15, y: 90, name: "Running", sub: "in the foreground" },
+  stopped: { x: W * 0.5, y: 90, name: "Stopped", sub: "T in ps" },
+  bg: { x: W * 0.85, y: 90, name: "Running", sub: "in the background" },
+  dead: { x: W * 0.5, y: 178, name: "Terminated", sub: "" },
+};
+const EDGES = [
+  ["fg", "stopped", "Ctrl-Z", -9],
+  ["stopped", "fg", "fg", 9],
+  ["stopped", "bg", "bg", 0],
+  ["fg", "dead", "Ctrl-C, kill, hang-up", 0],
+  ["bg", "dead", "kill, hang-up", 0],
+  ["stopped", "dead", "kill -9, hang-up", 0],
+];
+const START = "python train.py runs in the foreground: the shell waits, and the keys you press go to it. Try the keys and commands above.";
+let canvas, state = "fg", last = null, pending = false, status = "", title = "Running", text = START;
+
+const setFont = (size, bold, mono) => {
+  p.textFont(mono ? "JetBrains Mono" : "Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const move = (to, edge, t, why, code) => {
+  last = edge;
+  state = to;
+  title = t;
+  text = why;
+  if (code) status = code;
+};
+const ACTIONS = {
+  "Ctrl-C": () => {
+    if (state === "fg") return move("dead", "fg>dead", "Ctrl-C: SIGINT (2)", "The terminal sends SIGINT to the foreground job. Python raises KeyboardInterrupt, so a loop can catch it and save first. Exit status 130 = 128 + 2.", "130");
+    if (state === "bg") return move("bg", null, "Ctrl-C: nothing happens", "Ctrl-C reaches only the foreground job. This one is in the background, so it keeps running.");
+    return move(state, null, "Ctrl-C: nothing happens", "Ctrl-C reaches only the foreground job, and there is none: you are at the prompt.");
+  },
+  "Ctrl-Z": () => {
+    if (state === "fg") return move("stopped", "fg>stopped", "Ctrl-Z: SIGTSTP", "The job is paused and you get the prompt back: [1]+ Stopped python train.py. It keeps its memory, including GPU memory, but uses no CPU.");
+    return move(state, null, "Ctrl-Z: nothing happens", "Ctrl-Z reaches only the foreground job.");
+  },
+  bg: () => {
+    if (state === "stopped") {
+      if (pending) return move("dead", "stopped>bg", "bg: SIGCONT, then the pending SIGTERM", "As soon as the job continues, the SIGTERM it was holding is delivered, and it ends. Exit status 143 = 128 + 15.", "143");
+      return move("bg", "stopped>bg", "bg: SIGCONT", "The job carries on, in the background: you keep the prompt. Its output still goes to the terminal unless you redirected it.");
+    }
+    return move(state, null, "bg: nothing to do", "bg continues a stopped job in the background; there is none.");
+  },
+  fg: () => {
+    if (state === "stopped" || state === "bg") {
+      if (pending) return move("dead", "stopped>fg", "fg: SIGCONT, then the pending SIGTERM", "As soon as the job continues, the SIGTERM it was holding is delivered, and it ends. Exit status 143 = 128 + 15.", "143");
+      return move("fg", state === "bg" ? "bg>fg" : "stopped>fg", "fg", "The job is in the foreground again: the shell waits for it, and Ctrl-C and Ctrl-Z reach it.");
+    }
+    return move(state, null, "fg: nothing to do", "The job is already in the foreground (or gone).");
+  },
+  kill: () => {
+    if (state === "fg" || state === "bg") return move("dead", `${state}>dead`, "kill 4242: SIGTERM (15)", "A polite request to stop. The program can catch it, save and exit cleanly; by default it terminates. Exit status 143.", "143");
+    if (state === "stopped") {
+      pending = true;
+      return move("stopped", null, "kill 4242: SIGTERM, held", "A stopped process can't act on SIGTERM: the signal waits, pending, until the job continues. Try fg or bg.");
+    }
+    return move(state, null, "kill: no such process", "The process has already ended.");
+  },
+  "kill -9": () => {
+    if (state !== "dead") return move("dead", `${state}>dead`, "kill -9 4242: SIGKILL (9)", "SIGKILL can't be caught, blocked or ignored: the kernel ends the process at once, with no chance to clean up or save. Exit status 137.", "137");
+    return move(state, null, "kill: no such process", "The process has already ended.");
+  },
+  "hang up": () => {
+    if (state !== "dead") return move("dead", `${state}>dead`, "The terminal closes: SIGHUP (1)", "Closing the terminal or losing SSH sends SIGHUP to the shell, which passes it on to its jobs. Unless it was started with nohup or inside tmux, the job dies.", "129");
+    return move(state, null, "Nothing left to hang up", "The process has already ended.");
+  },
+  Reset: () => {
+    state = "fg";
+    last = null;
+    pending = false;
+    status = "";
+    title = "Running";
+    text = START;
+  },
+};
+const NAMES = Object.keys(ACTIONS), PW = (SIDE - 18 - 3 * 5) / 4;
+const pills = NAMES.map((name, i) => ({ name, x: W + 16 + (i % 4) * (PW + 5), y: 1 + Math.floor(i / 4) * 27 }));
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + PW && my >= b.y && my <= b.y + 22);
+
+const edgeEnds = (a, b, off) => {
+  const A = STATES[a], B = STATES[b];
+  if (A.y === B.y) {
+    const dir = Math.sign(B.x - A.x);
+    return [A.x + (dir * NW) / 2, A.y + off, B.x - (dir * NW) / 2, B.y + off];
+  }
+  return [A.x + ((B.x - A.x) * (NH / 2)) / (B.y - A.y), A.y + NH / 2, A.x + (B.x - A.x) * (1 - NH / 2 / (B.y - A.y)), B.y - NH / 2];
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (b) ACTIONS[b.name]();
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const k2 = Math.max(k, 0.85);
+
+  // The command at the top.
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * k2, true, true);
+  p.fill(...theme.accent);
+  p.text("$ python train.py", 0, 4);
+  setFont(11 * k2, false);
+  p.fill(...theme.soft);
+  p.text("job [1], PID 4242" + (pending && state === "stopped" ? " · SIGTERM pending" : ""), 0, 24);
+
+  // The edges, with the one just taken in the accent.
+  const arrow = (x1, y1, x2, y2, on) => {
+    const a = Math.atan2(y2 - y1, x2 - x1);
+    p.stroke(...(on ? theme.accent : theme.soft), on ? 255 : 150);
+    p.strokeWeight(on ? 2 : 1);
+    p.line(x1, y1, x2, y2);
+    p.line(x2, y2, x2 - 7 * Math.cos(a - 0.4), y2 - 7 * Math.sin(a - 0.4));
+    p.line(x2, y2, x2 - 7 * Math.cos(a + 0.4), y2 - 7 * Math.sin(a + 0.4));
+  };
+  EDGES.forEach(([a, b, label, off]) => {
+    const [x1, y1, x2, y2] = edgeEnds(a, b, off), on = last === `${a}>${b}`;
+    arrow(x1, y1, x2, y2, on);
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.soft));
+    setFont(10.5 * k2, on);
+    if (y1 === y2) {
+      p.textAlign(p.CENTER, off > 0 ? p.TOP : p.BOTTOM);
+      p.text(label, (x1 + x2) / 2, y1 + (off > 0 ? 3 : -3));
+    } else {
+      // Set the label away from the middle: left of a line going right, and so on.
+      const side = x2 > x1 + 1 ? -1 : 1;
+      p.textAlign(side < 0 ? p.RIGHT : p.LEFT, p.CENTER);
+      p.text(label, (x1 + x2) / 2 + side * 8, (y1 + y2) / 2);
+    }
+  });
+  // From the background back to the foreground, over the top.
+  {
+    const A = STATES.bg, B = STATES.fg, on = last === "bg>fg", top = A.y - NH / 2 - 26;
+    p.noFill();
+    p.stroke(...(on ? theme.accent : theme.soft), on ? 255 : 150);
+    p.strokeWeight(on ? 2 : 1);
+    p.beginShape();
+    p.vertex(A.x, A.y - NH / 2);
+    p.vertex(A.x, top);
+    p.vertex(B.x, top);
+    p.vertex(B.x, B.y - NH / 2 - 1);
+    p.endShape();
+    p.line(B.x, B.y - NH / 2 - 1, B.x - 4, B.y - NH / 2 - 8);
+    p.line(B.x, B.y - NH / 2 - 1, B.x + 4, B.y - NH / 2 - 8);
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.soft));
+    setFont(10.5 * k2, on);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text("fg", (A.x + B.x) / 2 + 60, top - 2);
+  }
+
+  // The states, the current one filled.
+  Object.entries(STATES).forEach(([key, s]) => {
+    const on = key === state, c = key === "dead" ? amber() : theme.accent;
+    p.strokeWeight(on ? 1.8 : 1);
+    p.stroke(...(on ? c : theme.soft));
+    p.fill(...(on ? c : theme.paper));
+    p.rect(s.x - NW / 2, s.y - NH / 2, NW, NH, 6);
+    p.noStroke();
+    p.textAlign(p.CENTER, p.CENTER);
+    setFont(12.5 * k2, true);
+    p.fill(...(on ? theme.paper : theme.ink));
+    const sub = key === "dead" ? (status ? `exit status ${status}` : "") : s.sub;
+    p.text(s.name, s.x, s.y - (sub ? 8 : 0));
+    if (sub) {
+      setFont(10.5 * k2, false);
+      p.fill(...(on ? theme.paper : theme.soft));
+      p.text(sub, s.x, s.y + 9);
+    }
+  });
+
+  // The explanation column: the actions, then what the last one did.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  for (const b of pills) {
+    const reset = b.name === "Reset";
+    p.strokeWeight(1);
+    if (reset) {
+      p.noStroke();
+      p.fill(...theme.accent, b === hit ? 200 : 255);
+    } else {
+      p.stroke(...theme.accent);
+      p.fill(...theme.accent, b === hit ? 40 : 0);
+    }
+    p.rect(b.x, b.y, PW, 22, 4);
+    p.noStroke();
+    p.fill(...(reset ? theme.paper : theme.accent));
+    setFont(11 * Math.min(1, PW / 54), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(b.name, b.x + PW / 2, b.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 57, W + SIDE - 4, 57);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * k2, true);
+  p.fill(...theme.accent);
+  p.text(title, W + 16, 63, SIDE - 18);
+  setFont(12.5 * k2, false);
+  p.fill(...theme.ink);
+  p.text(text, W + 16, 99, SIDE - 18);
+};
+```
+
+Figure: A job under job control: four states, and the keys and commands that move it between them (PID made up); click the actions, in any order.
+
+To start a job in the background, end the line with `&` (`python train.py > train.log 2>&1 &`); `jobs -l` lists the jobs, `fg %1` brings one back, and `nohup` in front keeps it alive when the terminal closes.
+
+Table: Signals you will meet (numbers as on Linux for x86 and Arm). A process killed by signal N exits with status 128 + N.
+
+| Signal | No. | Sent by | Default action |
+| --- | --- | --- | --- |
+| SIGHUP | 1 | the terminal closing, SSH dropping | terminate |
+| SIGINT | 2 | Ctrl-C | terminate |
+| SIGKILL | 9 | `kill -9`, the OOM killer | terminate; can't be caught |
+| SIGTERM | 15 | `kill`, shutdown, schedulers | terminate |
+
+**In machine learning.** Slurm and Kubernetes stop a job with SIGTERM and, after a grace period, SIGKILL. Catch SIGTERM to save a checkpoint in that window: set a flag, and act on it between steps rather than inside the handler.
+
+```python
+import signal
+stop = False
+def on_term(signum, frame):
+    global stop; stop = True          # acted on between steps
+signal.signal(signal.SIGTERM, on_term)
+for step, batch in enumerate(loader):
+    train_step(batch)
+    if stop: save_checkpoint(step); break
+```
+
+## Services with systemd
+
+```notes
+PID 1 on most distributions is **systemd**: it starts services at boot, restarts them, and collects their logs.
+- A **unit file** describes one thing to manage; walk through the example: what to run, as whom, when to restart.
+- The diagram: unit file → systemd → process → journal → journalctl.
+- The daily commands: status, restart, enable, journalctl -u -f.
+- ML: an inference server as a service that comes back after a crash or a reboot.
+```
+
+On most distributions PID 1 is **systemd**. It starts the system's services at boot, in the right order, restarts them when they fail, and collects everything they print into a log called the **journal**. Each thing it manages is a **unit**, described by a small text file: a `.service` runs a program, a `.timer` runs one on a schedule, a `.mount` mounts a filesystem.[^cite-systemd] `systemctl` controls units and `journalctl` reads the journal.
+
+[^cite-systemd]: The manual pages systemd.unit(5) and systemd.service(5) describe every setting [@systemd].
+
+```mermaid
+flowchart LR
+  A["Unit file<br/>/etc/systemd/system/llm.service"] -->|"daemon-reload"| B["systemd<br/>PID 1"]
+  B -->|"start, and restart on failure"| C["vllm serve<br/>PID 5310"]
+  C -->|"stdout and stderr"| D["journald<br/>the journal"]
+  D -->|"journalctl -u llm"| E["You"]
+  F["systemctl start, stop, status"] --> B
+```
+
+Figure: How systemd runs a service from its unit file and keeps its output in the journal (names and PID made up).
+
+A unit file for a model server might read as below. `ExecStart` is the command, run directly rather than by a shell, so give full paths; `Restart=on-failure` brings it back after a crash; `WantedBy=multi-user.target` starts it at boot once it is enabled.
+
+```ini
+[Unit]
+Description=LLM inference server
+After=network-online.target
+[Service]
+User=ana
+Environment=CUDA_VISIBLE_DEVICES=0
+ExecStart=/home/ana/serve/.venv/bin/vllm serve /models/my-model --port 8000
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload              # after creating or editing a unit file
+sudo systemctl enable --now llm.service   # start now, and at every boot
+systemctl status llm                      # state, PID, the last lines of its log
+journalctl -u llm -f                      # follow its log
+journalctl -u llm --since "1 hour ago" -p err   # only recent errors
+```
+
+**In machine learning.** Running a model server as a service means it comes back by itself after a crash or a reboot, its logs are kept and searchable, and it runs as an ordinary user rather than as root. The same pattern serves the engines of [production serving](/large-language-models/production-serving#section-capstone-lab); on a GPU machine, NVIDIA's persistence daemon (`nvidia-persistenced`) is usually a systemd service too.
