@@ -1,0 +1,535 @@
+---
+title: Semantic Segmentation
+description: A class for every pixel, from fully convolutional networks and upsampling to U-Net, with the losses and scores of dense prediction
+date: 2026-12-29
+tags: [Computer Vision]
+order: 1
+---
+
+```notes
+Section 6.1: label every pixel with a class.
+- The problem: classification networks shrink the image 32-fold; segmentation needs the full size back.
+- Three parts: how to upsample, how to bring back detail (U-Net), how to score.
+```
+
+## Fully Convolutional Networks and Upsampling
+
+```notes
+Semantic segmentation: one class per pixel; two touching cars are one "car" region.
+- FCN: a classifier with its dense layers turned into 1 × 1 convolutions gives a coarse score map for an image of any size.
+- Then upsample it. Transposed convolution: each input pixel stamps the kernel onto the output, stride 2 apart.
+- Figure: step the stamps with the ones kernel (checkerboard of 1, 2, 4), then switch to bilinear (flat).
+```
+
+> **Definition** (Semantic segmentation). Given an image of $H \times W$ pixels and $K$ classes, predict for every pixel $(i, j)$ a probability vector $\mathbf{p}_{ij}$ over the classes; the **label map** is $\hat y_{ij} = \arg\max_k p_{ijk}$.
+
+A **fully convolutional network** (FCN) turns a classifier into a segmenter: its fully connected layers become $1 \times 1$ convolutions, so it outputs a coarse map of class scores, one per 32 × 32 block of pixels, for an image of any size. Upsampling restores the full size, and skip connections from earlier, finer layers sharpen it.[^s-fcn]
+
+[^s-fcn]: Long et al., 2015 [@long2015]; dilated convolutions, which keep resolution instead: Yu and Koltun, 2016 [@yu2016]; DeepLab: Chen et al., 2018 [@chen2018].
+
+> **Definition** (Transposed convolution). With stride $s$ and a $k \times k$ kernel, each input value is multiplied by the kernel and **added** into the output at $s$ times its position. An $n \times n$ input gives $(n - 1)s + k$ outputs per side. It is the gradient of a strided convolution, and its kernel can be learned.[^s-tconv]
+
+[^s-tconv]: Convolution arithmetic: Dumoulin and Visin, 2016 [@dumoulin2016]; checkerboard artifacts: Odena et al., 2016 [@odena2016].
+
+```p5
+// A transposed convolution, stride 2, of a flat 3 × 3 input (every value 1)
+// with a 3 × 3 kernel, giving 7 × 7. Each Next stamps one input pixel's copy
+// of the kernel onto the output; overlaps add. Choose the kernel: all ones
+// (overlaps differ: a checkerboard) or bilinear (overlaps add up to 1).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const KERNELS = [
+  { name: "Ones", m: [[1, 1, 1], [1, 1, 1], [1, 1, 1]] },
+  { name: "Bilinear", m: [[0.25, 0.5, 0.25], [0.5, 1, 0.5], [0.25, 0.5, 0.25]] },
+];
+const N = 3, S = 2, KS = 3, OUT = (N - 1) * S + KS, STAMPS = N * N;
+const input = [[1, 1, 1], [1, 1, 1], [1, 1, 1]];
+const stamp = (kern, n) => {
+  const o = Array.from({ length: OUT }, () => Array(OUT).fill(0)), c = Array.from({ length: OUT }, () => Array(OUT).fill(0));
+  for (let t = 0; t < n; t++) {
+    const i = Math.floor(t / N), j = t % N;
+    for (let a = 0; a < KS; a++)
+      for (let b = 0; b < KS; b++) {
+        o[S * i + a][S * j + b] += input[i][j] * KERNELS[kern].m[a][b];
+        c[S * i + a][S * j + b] += 1;
+      }
+  }
+  return { o, c };
+};
+const CW = Math.min(26, Math.floor((W - 150 * k) / 17.5)), CH = 19, GAP = 2;
+const XI = 0, XO = N * (CW + GAP) + 60 * k, XC = XO + OUT * (CW + GAP) + 28 * k, Y0 = 26, YK = Y0 + N * (CH + GAP) + 34;
+let canvas, step = 0, kern = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Reset at the top of the explanation column; the kernels under them.
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go <= STAMPS);
+const PW = (SIDE - 24) / 2;
+const kernAt = (mx, my) => (my < 28 || my > 49 ? -1 : KERNELS.findIndex((_, i) => mx >= W + 16 + i * (PW + 6) && mx <= W + 16 + i * (PW + 6) + PW));
+
+// One square per number, deeper accent the larger it is; an outline when empty.
+const cell = (x, y, v, scale, edge) => {
+  p.stroke(...(edge ? theme.ink : theme.soft), edge ? 255 : 90);
+  p.strokeWeight(edge ? 1.6 : 0.8);
+  if (v === 0 || v === undefined) p.noFill();
+  else p.fill(...theme.accent.map((c, i) => theme.paper[i] + (c - theme.paper[i]) * (0.1 + 0.9 * Math.min(1, v / scale))));
+  p.rect(x, y, CW, CH, 2);
+  if (v) {
+    p.noStroke();
+    p.fill(...(v / scale > 0.55 ? theme.paper : theme.ink));
+    setFont(8.5 * Math.max(k, 0.9), false);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(Number.isInteger(v) ? v : v.toFixed(2), x + CW / 2, y + CH / 2 + 0.5);
+  }
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = controlAt(mx, my), kh = kernAt(mx, my);
+  if (kh >= 0) kern = kh;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), khit = kernAt(mx, my);
+  p.cursor(usable(hit) || khit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const { o, c } = stamp(kern, step), full = stamp(kern, STAMPS), scale = Math.max(...full.o.flat());
+  const ci = step > 0 ? Math.floor((step - 1) / N) : -1, cj = step > 0 ? (step - 1) % N : -1;
+  const title = (text, x, y, on) => {
+    p.noStroke();
+    setFont(11 * k, true);
+    p.fill(...(on ? theme.accent : theme.ink));
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(text, x, y);
+  };
+  const G = (v) => v * (CW + GAP), GY = (v) => v * (CH + GAP);
+
+  title("input, 3 × 3", XI, Y0 - 11, false);
+  input.forEach((row, i) => row.forEach((v, j) => cell(XI + G(j), Y0 + GY(i), v, 1, i === ci && j === cj)));
+  title(`kernel: ${KERNELS[kern].name.toLowerCase()}`, XI, YK - 11, false);
+  KERNELS[kern].m.forEach((row, a) => row.forEach((v, b) => cell(XI + G(b), YK + GY(a), v, 1, false)));
+  title("output, 7 × 7 (stride 2)", XO, Y0 - 11, step > 0);
+  o.forEach((row, i) =>
+    row.forEach((v, j) => cell(XO + G(j), Y0 + GY(i), v, scale, ci >= 0 && i >= S * ci && i < S * ci + KS && j >= S * cj && j < S * cj + KS)),
+  );
+  title("stamps covering each pixel", XC, Y0 - 11, false);
+  c.forEach((row, i) => row.forEach((v, j) => cell(XC + G(j), Y0 + GY(i), v, 4, false)));
+  // The arrow from the input to the output.
+  const ay = Y0 + GY(1.5);
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.5);
+  p.line(XI + G(N) + 6, ay, XO - 8, ay);
+  p.line(XO - 13, ay - 4, XO - 8, ay);
+  p.line(XO - 13, ay + 4, XO - 8, ay);
+
+  // The explanation column: the buttons, the kernels, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of controls) {
+    p.fill(...theme.accent, !usable(b) ? 28 : b === hit ? 255 : 200);
+    p.rect(b.x, 1, b.w, 22, 4);
+    p.fill(...(usable(b) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, 12);
+  }
+  KERNELS.forEach(({ name }, i) => {
+    const x = W + 16 + i * (PW + 6);
+    p.fill(...theme.accent, i === kern ? 255 : i === khit ? 70 : 28);
+    p.rect(x, 28, PW, 21, 4);
+    p.fill(...(i === kern ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(`${name} kernel`, x + PW / 2, 39);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(13, true);
+  p.fill(...theme.accent);
+  p.text(step === 0 ? "Before the first stamp" : `Stamp ${step} of ${STAMPS}`, W + 16, 58);
+  let lesson;
+  if (step === 0) lesson = "Each input pixel will add a copy of the kernel, times its value, to the output, 2 pixels further along per input pixel: (3 − 1) × 2 + 3 = 7.";
+  else if (step < STAMPS) lesson = `Input pixel (${ci + 1}, ${cj + 1}) adds the kernel at rows ${S * ci + 1}–${S * ci + 3}, columns ${S * cj + 1}–${S * cj + 3}. Where stamps overlap, they add.`;
+  else if (kern === 0) lesson = "Done. Pixels are covered by 1, 2 or 4 stamps, so a flat input comes out as a checkerboard of 1, 2 and 4. Try the bilinear kernel.";
+  else lesson = "Done. The bilinear kernel's weights add up to 1 wherever stamps overlap, so the flat input stays flat inside: bilinear upsampling.";
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, 78, SIDE - 18);
+};
+```
+
+Figure: A transposed convolution with stride 2 of a flat 3 × 3 input: with a kernel of ones, uneven overlaps make a checkerboard; with a bilinear kernel, the output stays flat; press Next to stamp each input pixel, and switch kernels.
+
+**In practice.** Decoders now mostly upsample bilinearly and then convolve, or use a transposed convolution whose kernel size is a multiple of its stride, to avoid checkerboards; FCN initialized its learned upsampling to the bilinear kernel.
+
+## U-Net and Encoder–Decoder Designs
+
+```notes
+An encoder–decoder: the encoder learns *what* while shrinking; the decoder restores *where* while growing.
+- The bottleneck has lost the fine detail; U-Net's skip connections hand it over from the encoder, level by level.
+- Step through the figure; point at any block for its shape.
+- Mention U-Net's reach: medical images, satellites, and the denoiser inside diffusion models.
+```
+
+An **encoder–decoder** network shrinks the image while learning *what* is in it, then grows it back to say *where*. The bottleneck knows the classes but has lost the edges; **U-Net** hands the detail over with a skip connection at every level.[^s-unet]
+
+[^s-unet]: U-Net: Ronneberger et al., 2015 [@ronneberger2015]; SegNet, which reuses the pooling positions instead: Badrinarayanan et al., 2017 [@badrinarayanan2017]; DeepLabv3+: Chen et al., 2018 [@chen2018plus].
+
+> **Definition** (U-Net). The **encoder** has $L$ levels, each two $3 \times 3$ convolutions with ReLU, then a $2 \times 2$ max pooling, doubling the channels as it halves the size. The **decoder** mirrors it: upsample by 2 with a $2 \times 2$ up-convolution that halves the channels, **concatenate** the encoder's map of the same level, and apply two $3 \times 3$ convolutions. A final $1 \times 1$ convolution gives $K$ class scores per pixel.
+
+```p5
+// A U-Net with four poolings, on a 256 × 256 input (padded convolutions, as
+// most implementations use today): the encoder, the bottleneck, the decoder,
+// the skip connections, and the output. Block heights follow the size (not to
+// scale), widths the channels. Back, Next, Reset, or click a step; point at a block.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const LEVELS = [64, 128, 256, 512, 1024].map((ch, l) => ({ ch, res: 256 >> l }));
+const STEPS = ["Encoder", "Bottleneck", "Decoder", "Skip connections", "Output"];
+const BH = [40, 30, 22, 16, 11], BW = (l) => (9 + 4 * l) * k, CY = (l) => 26 + l * 42;
+const DX = (W - 30 * k) / 10;
+// Every block: its stage, level, place and shape.
+const blocks = [];
+for (let l = 0; l < 4; l++) blocks.push({ stage: 0, l, x: DX * l, ch: LEVELS[l].ch, res: LEVELS[l].res });
+blocks.push({ stage: 1, l: 4, x: DX * 4, ch: 1024, res: 16 });
+for (let l = 3; l >= 0; l--) blocks.push({ stage: 2, l, x: DX * (8 - l), ch: LEVELS[l].ch, res: LEVELS[l].res });
+blocks.push({ stage: 4, l: 0, x: DX * 9 + 10 * k, ch: 3, res: 256 });
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const STEPY = 32, perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < STEPY - 2 || my > STEPY + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * perCol + Math.floor((my - STEPY + 2) / 15);
+  return i < STEPS.length ? i : -1;
+};
+const shown = (b) => (b.stage === 4 ? step >= 4 : b.stage <= step);
+const width_ = (b) => (b.stage === 4 ? BW(0) : b.stage === 2 && step >= 3 ? BW(b.l) * 1.6 : BW(b.l));
+const blockAt = (mx, my) => blocks.findIndex((b) => shown(b) && mx >= b.x && mx <= b.x + width_(b) && Math.abs(my - CY(b.l)) <= BH[b.l] / 2);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+const arrow = (x1, y1, x2, y2) => {
+  p.line(x1, y1, x2, y2);
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x2, y2, x2 - 6 * Math.cos(a - 0.45), y2 - 6 * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - 6 * Math.cos(a + 0.45), y2 - 6 * Math.sin(a + 0.45));
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), over = blockAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The skip connections: dashed until their step.
+  for (let l = 0; l < 4; l++) {
+    const e = blocks.find((b) => b.stage === 0 && b.l === l), d = blocks.find((b) => b.stage === 2 && b.l === l);
+    if (step < 2) continue;
+    p.stroke(...(step >= 3 ? theme.accent : theme.soft), step >= 3 ? 220 : 120);
+    p.strokeWeight(step === 3 ? 2 : 1.2);
+    if (step < 3) p.drawingContext.setLineDash([4, 4]);
+    arrow(e.x + BW(l) + 3, CY(l), d.x - 3, CY(l));
+    p.drawingContext.setLineDash([]);
+  }
+  if (step >= 3) {
+    p.noStroke();
+    setFont(10.5 * k, true);
+    p.fill(...theme.accent);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text("copy and concatenate", DX * 4 + BW(4) / 2, CY(0) - 3);
+  }
+  // Pooling down the encoder, up-convolution up the decoder.
+  const at = (stage, l) => blocks.find((b) => b.stage === stage && b.l === l);
+  for (let l = 0; l < 4; l++) {
+    const a = at(0, l), b = l < 3 ? at(0, l + 1) : at(1, 4);
+    p.stroke(...(step >= 0 ? theme.ink : theme.soft), 150);
+    p.strokeWeight(1.2);
+    arrow(a.x + BW(l) / 2, CY(l) + BH[l] / 2 + 2, b.x + BW(l + 1) / 2, CY(l + 1) - BH[l + 1] / 2 - 2);
+    if (step >= 2) {
+      const lo = l < 3 ? at(2, l + 1) : at(1, 4), hi = at(2, l);
+      arrow(lo.x + width_(lo) / 2, CY(l + 1) - BH[l + 1] / 2 - 2, hi.x + width_(hi) / 2, CY(l) + BH[l] / 2 + 2);
+    }
+  }
+  if (step >= 4) {
+    const last = at(2, 0), out = at(4, 0);
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.5);
+    arrow(last.x + width_(last) + 3, CY(0), out.x - 3, CY(0));
+  }
+  // The blocks.
+  blocks.forEach((b, i) => {
+    if (!shown(b)) return;
+    const w = width_(b), h = BH[b.l], on = b.stage === step || (step === 3 && b.stage === 2) || i === over;
+    p.stroke(...theme.accent);
+    p.strokeWeight(on ? 2 : 1);
+    p.fill(...theme.accent, on ? 150 : 45);
+    p.rect(b.x, CY(b.l) - h / 2, w, h, 2);
+    if (b.stage === 2 && step >= 3) {
+      // The concatenated half, copied from the encoder.
+      p.noStroke();
+      p.fill(...theme.paper, 150);
+      p.rect(b.x + 1, CY(b.l) - h / 2 + 1, w * 0.4, h - 2);
+    }
+  });
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("encoder", 0, H - 14);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("decoder", DX * 8 + BW(0), H - 14);
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, STEPY + (i % perCol) * 15);
+  });
+  const ly = STEPY + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    "Each level: two 3 × 3 convolutions, then 2 × 2 max pooling. The size halves and the channels double: more about what, less about where.",
+    "The bottleneck, 16 × 16 × 1024: every position sees a wide context, but each stands for a 16 × 16 patch of the input.",
+    "Each level of the decoder upsamples by 2 with an up-convolution that halves the channels, then convolves twice.",
+    "Each encoder map is copied across and concatenated with the decoder's (the pale part): the detail lost on the way down returns.",
+    "A 1 × 1 convolution turns each pixel's 64 features into K class scores: a label for every pixel, at full size.",
+  ];
+  let lesson = lessons[step];
+  if (over >= 0) {
+    const b = blocks[over], name = ["Encoder", "Bottleneck", "Decoder", "", "Output"][b.stage];
+    lesson = `${name}${b.stage === 1 || b.stage === 4 ? "" : `, level ${b.l + 1}`}: ${b.res} × ${b.res} × ${b.stage === 4 ? "K" : b.stage === 2 && step >= 3 ? `(${b.ch} + ${b.ch} after concatenation)` : b.ch}.`;
+  }
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A U-Net on a 256 × 256 input: the encoder halves the size and doubles the channels, the decoder reverses it, and skip connections bring each level's detail across; press Next to step through, and point at a block for its shape.
+
+**In practice.** U-Net is the default for medical images, where a self-configuring version wins many benchmarks,[^s-nnunet] and for satellite and microscope images; the same shape is the denoiser of many diffusion models, in [Generative Vision](/computer-vision/generative-vision).
+
+[^s-nnunet]: Isensee et al., 2021 [@isensee2021].
+
+## Losses and Metrics
+
+```notes
+How a segmenter is trained and scored.
+- Pixel-wise cross-entropy treats each pixel as a classification. Small objects contribute few pixels.
+- Dice and IoU measure overlap of a class's region; Dice = 2 IoU / (1 + IoU), so they rank the same way.
+- Figure: choose each prediction. "All background" keeps 86% pixel accuracy and scores 0 on IoU and Dice.
+- Benchmarks report mIoU: IoU per class, averaged over classes.
+```
+
+> **Definition** (Losses and scores). The **pixel-wise cross-entropy** is $-\frac{1}{\lvert \Omega \rvert} \sum_{(i, j) \in \Omega} \log p_{ij, y_{ij}}$ over the pixels $\Omega$. For one class with predicted pixels $P$ and true pixels $G$, $\mathrm{IoU} = \lvert P \cap G \rvert / \lvert P \cup G \rvert$ and $\mathrm{Dice} = 2 \lvert P \cap G \rvert / (\lvert P \rvert + \lvert G \rvert)$. The **soft Dice loss** is $1 - 2 \sum_i p_i g_i / (\sum_i p_i + \sum_i g_i)$, and the **mIoU** is the IoU averaged over classes.[^s-dice]
+
+[^s-dice]: Dice loss: Milletari et al., 2016 [@milletari2016]; mIoU on street scenes: Cordts et al., 2016 [@cordts2016].
+
+> **Proposition**. $\mathrm{Dice} = 2\,\mathrm{IoU} / (1 + \mathrm{IoU})$, so $\mathrm{Dice} \ge \mathrm{IoU}$, and both rank predictions alike.
+
+> **Proof**. Let $a = \lvert P \cap G \rvert$ and $u = \lvert P \cup G \rvert$. Then $\lvert P \rvert + \lvert G \rvert = u + a$, so $\mathrm{Dice} = 2a / (u + a) = 2 (a/u) / (1 + a/u)$, an increasing function of $a/u = \mathrm{IoU}$.
+
+```p5
+// Scoring a segmentation of one small object (26 pixels of 192, made up):
+// five predictions, shown as true positives (accent), false positives
+// (amber) and misses (green), with pixel accuracy, IoU and Dice of the
+// object, IoU of the background, and their mean (mIoU). Choose a prediction.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 210, GW = 16, GH = 12;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const inside = (r, c, r0, r1, c0, c1) => r >= r0 && r <= r1 && c >= c0 && c <= c1;
+const corner = (r, c) => (r === 4 || r === 8) && (c === 5 || c === 10);
+const truth = (r, c) => inside(r, c, 4, 8, 5, 10) && !corner(r, c);
+const PREDS = [
+  { name: "Close", f: (r, c) => (truth(r, c) && !(r === 6 && c === 10)) || (r === 6 && c === 11) || (r === 3 && c === 7) },
+  { name: "Shifted", f: (r, c) => truth(r, c - 2) },
+  { name: "Too small", f: (r, c) => inside(r, c, 5, 7, 6, 9) },
+  { name: "Too big", f: (r, c) => inside(r, c, 3, 9, 4, 11) },
+  { name: "All background", f: () => false },
+];
+const lessons = [
+  "Nearly right: two extra pixels and one missed. Every score is high.",
+  "The right shape, two pixels to the right. Pixel accuracy drops a little; IoU halves, and Dice drops by a third.",
+  "Only the core: no false alarms, but over half the object missed. Dice is kinder than IoU.",
+  "The whole object and a wide margin: nothing missed, but IoU is poor.",
+  "Nothing predicted: 86% of pixels are still right. Accuracy rewards ignoring small things; IoU and Dice do not.",
+];
+const scores = PREDS.map(({ f }) => {
+  let tp = 0, fp = 0, fn = 0, tn = 0;
+  for (let r = 0; r < GH; r++)
+    for (let c = 0; c < GW; c++) {
+      const t = truth(r, c), q = f(r, c);
+      if (t && q) tp++;
+      else if (q) fp++;
+      else if (t) fn++;
+      else tn++;
+    }
+  const iou = tp / (tp + fp + fn), bg = tn / (tn + fp + fn);
+  return [
+    ["Pixel accuracy", (tp + tn) / (GW * GH)],
+    ["IoU, object", iou],
+    ["Dice, object", (2 * tp) / (2 * tp + fp + fn)],
+    ["IoU, background", bg],
+    ["mIoU (mean of the two)", (iou + bg) / 2],
+  ];
+});
+const CS = Math.min(14, (H - 26) / GH, (W * 0.42) / GW), MX = GW * CS + 34 * k;
+let canvas, chosen = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pill = (i) => ({ x: W + 16, y: 1 + i * 24, w: SIDE - 18 });
+const pillAt = (mx, my) => PREDS.findIndex((_, i) => mx >= pill(i).x && mx <= pill(i).x + pill(i).w && my >= pill(i).y && my <= pill(i).y + 21);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const hit = pillAt(...mouse());
+  if (hit >= 0) chosen = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const f = PREDS[chosen].f;
+
+  // The grid: each pixel coloured by what the prediction got right or wrong.
+  for (let r = 0; r < GH; r++)
+    for (let c = 0; c < GW; c++) {
+      const t = truth(r, c), q = f(r, c);
+      p.stroke(...theme.soft, 60);
+      p.strokeWeight(0.6);
+      p.fill(...(t && q ? theme.accent : q ? AMBER : t ? GREEN : theme.paper), t || q ? 200 : 255);
+      p.rect(c * CS, 4 + r * CS, CS, CS);
+    }
+  // The legend.
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  [["true positive", theme.accent], ["false positive", AMBER], ["missed", GREEN]].forEach(([name, hue], i) => {
+    const x = i * 84 * k;
+    p.fill(...hue, 200);
+    p.rect(x, H - 15, 10, 10);
+    p.fill(...theme.ink);
+    p.text(name, x + 14, H - 10);
+  });
+
+  // The scores, as bars from 0 to 1.
+  const BAR = W - MX - 150 * k - 40 * k;
+  scores[chosen].forEach(([name, v], i) => {
+    const y = 18 + i * 38;
+    setFont(11.5 * k, i === 1 || i === 2);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, MX, y);
+    p.fill(...theme.soft, 50);
+    p.rect(MX, y + 9, BAR + 150 * k, 10, 2);
+    p.fill(...theme.accent, i === 0 ? 120 : 230);
+    p.rect(MX, y + 9, (BAR + 150 * k) * v, 10, 2);
+    setFont(11.5 * k, true);
+    p.fill(...theme.ink);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(i === 0 ? `${(100 * v).toFixed(1)}%` : v.toFixed(2), W - 2, y);
+  });
+
+  // The explanation column: the predictions, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  PREDS.forEach(({ name }, i) => {
+    const { x, y, w } = pill(i);
+    p.fill(...theme.accent, i === chosen ? 255 : i === hit ? 70 : 28);
+    p.rect(x, y, w, 21, 4);
+    p.fill(...(i === chosen ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(name, x + w / 2, y + 11);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[chosen], W + 16, 5 * 24 + 8, SIDE - 18);
+};
+```
+
+Figure: Five made-up predictions of one small object, scored by pixel accuracy, IoU, Dice and mIoU; choose a prediction to see which scores notice its mistakes.
+
+**In practice.** Cross-entropy, often summed with a Dice loss when the foreground is small, trains most segmenters; benchmarks such as Cityscapes and ADE20K rank them by mIoU.
