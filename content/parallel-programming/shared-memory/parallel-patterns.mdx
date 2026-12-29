@@ -1,0 +1,745 @@
+---
+title: Parallel Patterns
+description: The few shapes most parallel programs are built from, map, fork–join, reduction, scan and pipeline, and how to use them from Python
+date: 2026-12-29
+tags: [Parallel Programming]
+order: 2
+---
+
+```notes
+Section 2.2: patterns rather than primitives.
+- Most parallel code is a handful of shapes: map, fork–join, reduction, scan, pipeline.
+- Libraries implement them well, so we mostly choose the pattern and let a runtime do the threads and locks.
+- Last part: what all of this means in Python, where the GIL changes the rules.
+```
+
+## Map and Fork–Join
+
+```notes
+Map: the same function on every element, no dependencies. The easiest parallelism there is.
+- OpenMP's parallel for: one pragma; schedules static and dynamic.
+- Fork–join: split a problem recursively, solve the halves in parallel, join.
+- Step through work stealing: idle workers steal the oldest, biggest task from a busy one's deque.
+```
+
+The simplest pattern is **map**: apply one function to every element of a collection, where no element depends on another. It is called **embarrassingly parallel**, since the work splits into independent pieces with nothing to coordinate.[^cite-patterns] In C and C++, OpenMP turns a loop into a map with one line; the runtime starts a team of threads and divides the iterations among them:[^cite-omp]
+
+```c
+#pragma omp parallel for schedule(static)   // split the iterations evenly
+for (int i = 0; i < n; ++i)
+  y[i] = f(x[i]);                            // independent: no shared writes
+// gcc -O2 -fopenmp map.c && OMP_NUM_THREADS=8 ./a.out
+```
+
+[^cite-patterns]: McCool et al., 2012 [@mccool2012].
+
+[^cite-omp]: The OpenMP standard [@openmp]. `schedule(dynamic)` hands out chunks as threads free up, for uneven iterations.
+
+Not every problem is a flat loop. **Fork–join** splits a problem recursively: *fork* a task for one half, work on the other half yourself, then *join*, waiting for the forked task, and combine. Divide-and-conquer algorithms (sums, sorts, tree walks) fit naturally. The runtime balances the load by **work stealing**: each worker keeps a double-ended queue (a **deque**) of tasks, pushing and popping its own at the bottom, while an idle worker steals from the top of someone else's, where the oldest and largest tasks wait.[^cite-steal]
+
+[^cite-steal]: Blumofe and Leiserson, 1999 [@blumofe1999]: a work-stealing scheduler runs in expected time $T_1/P + O(T_\infty)$, close to the greedy bound of chapter 1.
+
+```p5
+// Work stealing on four workers, summing 16 elements by fork–join (made-up
+// sizes). Each worker runs one task and keeps a deque of tasks it has forked:
+// it pushes and pops at the bottom, and idle workers steal from the top.
+// Back, Next, Reset, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+// Each step: what each worker runs, its deque (top first), and the steals [from, to].
+const RUN = [
+  { name: "W0 starts", run: ["0–16", "", "", ""], dq: [[], [], [], []], steals: [] },
+  { name: "W0 forks", run: ["0–8", "", "", ""], dq: [["8–16"], [], [], []], steals: [] },
+  { name: "W1 steals", run: ["0–8", "8–16", "", ""], dq: [[], [], [], []], steals: [[0, 1]] },
+  { name: "Both fork", run: ["0–4", "8–12", "", ""], dq: [["4–8"], ["12–16"], [], []], steals: [] },
+  { name: "W2, W3 steal", run: ["0–4", "8–12", "4–8", "12–16"], dq: [[], [], [], []], steals: [[0, 2], [1, 3]] },
+];
+const STEPS = RUN.map((s) => s.name);
+const LESSONS = [
+  "One task, sum the elements 0–16, starts on worker W0. The others are idle, looking for work.",
+  "W0 forks: it pushes the right half, 8–16, onto its deque and goes on with the left half itself.",
+  "Idle W1 steals 8–16 from the top of W0's deque. Stealing from the top takes the oldest, largest task.",
+  "Each forks again: W0 keeps 0–4 and pushes 4–8; W1 keeps 8–12 and pushes 12–16.",
+  "W2 and W3 steal one each. All four are busy with 4 elements, and no one assigned the work.",
+];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const STEPY = 32, perCol = 3, colW = (SIDE - 18) / 2;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE || my < STEPY - 2 || my > STEPY - 2 + perCol * 15) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * perCol + Math.floor((my - STEPY + 2) / 15);
+  return i < STEPS.length ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const st = RUN[step], CW = W / 4, BW = Math.min(CW - 24, 120);
+  const cx = (w) => CW * w + CW / 2;
+  const RUNY = 30, DQY = 96, CELL = 24;
+  const stolenTo = new Set(st.steals.map(([, to]) => to));
+
+  for (let w = 0; w < 4; w++) {
+    const x = cx(w), busy = st.run[w] !== "";
+    p.noStroke();
+    setFont(12.5 * k, true);
+    p.fill(...(busy ? theme.ink : theme.soft));
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`Worker W${w}`, x, 4);
+    // The task it runs.
+    p.stroke(...(stolenTo.has(w) ? theme.accent : busy ? theme.ink : theme.soft), busy ? 255 : 110);
+    p.strokeWeight(stolenTo.has(w) ? 2.2 : 1);
+    if (!busy) p.drawingContext.setLineDash([3, 3]);
+    p.fill(...(busy ? theme.paper.map((c, j) => c + (theme.accent[j] - c) * 0.3) : theme.paper));
+    p.rect(x - BW / 2, RUNY, BW, 34, 5);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...(busy ? theme.ink : theme.soft));
+    setFont((busy ? 13 : 11) * k, busy);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(busy ? `runs ${st.run[w]}` : "idle", x, RUNY + 17);
+    // Its deque: top and bottom labelled, two slots.
+    p.noStroke();
+    setFont(9.5 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text("top: thieves take here", x, DQY - 2);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text("bottom: owner works here", x, DQY + 2 * CELL + 3);
+    for (let s = 0; s < 2; s++) {
+      const task = st.dq[w][s];
+      p.stroke(...theme.soft, 140);
+      p.strokeWeight(0.8);
+      p.fill(...(task ? theme.paper.map((c, j) => c + (theme.accent[j] - c) * 0.3) : theme.paper));
+      p.rect(x - BW / 2 + 10, DQY + s * CELL, BW - 20, CELL - 2, 3);
+      if (task) {
+        p.noStroke();
+        p.fill(...theme.ink);
+        setFont(11.5 * k, true);
+        p.textAlign(p.CENTER, p.CENTER);
+        p.text(task, x, DQY + s * CELL + CELL / 2 - 1);
+      }
+    }
+  }
+  // Steals: an arc from the top of the victim's deque to the thief's task.
+  st.steals.forEach(([from, to]) => {
+    const x1 = cx(from) + (BW - 20) / 2, y1 = DQY + 11, x2 = cx(to) - BW / 2, y2 = RUNY + 17;
+    p.noFill();
+    p.stroke(...theme.accent);
+    p.strokeWeight(2);
+    p.bezier(x1, y1, x1 + 30, y1, x2 - 40, y2, x2 - 2, y2);
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.triangle(x2, y2, x2 - 9, y2 - 5, x2 - 9, y2 + 5);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`stolen from W${from}`, cx(to), RUNY + 38);
+  });
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, STEPY + (i % perCol) * 15);
+  });
+  const ly = STEPY + perCol * 15 + 6;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 4, W + SIDE - 4, ly - 4);
+  p.noStroke();
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly + 2, SIDE - 18);
+};
+```
+
+Figure: Work stealing on four workers summing 16 elements by fork–join: forked halves wait on the owner's deque, and idle workers steal them from the top; step through.
+
+**In machine learning.** Much of data preparation is a map: tokenize every document, resize every image, compute features for every row. Libraries such as Hugging Face `datasets` (its `map` with `num_proc`) and Spark split it over processes or machines, and the same pattern scales from a laptop to a cluster.
+
+## Reduction and Scan
+
+```notes
+Reduction: combine all elements into one with an associative operator. Scan: all the running totals.
+- Step through Reduce on Blelloch's example 3 1 7 0 4 1 6 3: three levels, seven additions, 25.
+- Then Scan (Hillis–Steele): every element gets its prefix sum in log n steps, at the cost of more additions.
+- The OpenMP reduction clause; and the floating-point caveat.
+- ML: softmax and LayerNorm are reductions; cumulative sums are scans.
+```
+
+A **reduction** combines all the elements into one value with an associative operator: a sum, a maximum, a logical and. Associativity lets us regroup $((a_0 + a_1) + a_2) + a_3$ as $(a_0 + a_1) + (a_2 + a_3)$, so the work forms a tree of depth $\log_2 n$, as in chapter 1. A **scan**, or **prefix sum**, keeps every running total: the scan of $3, 1, 7, 0$ is $3, 4, 11, 11$. It looks hopelessly sequential, yet it too takes $\log_2 n$ steps.[^cite-scan]
+
+[^cite-scan]: Hillis and Steele, 1986 [@hillis1986]; Blelloch, 1990 [@blelloch1990]. Try it: step through a reduction, then a scan, of eight made-up numbers.
+
+```p5
+// A reduction and a scan of eight made-up numbers, in log₂ 8 = 3 steps. In
+// each step, the elements at a stride (1, 2, 4) are added in parallel: lines
+// show which two numbers make each new one. Reduce builds a tree whose root,
+// the last element, is the total; Scan (Hillis–Steele) leaves every running
+// total. Choose Reduce or Scan; Back, Next, Reset, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const MODES = ["Reduce", "Scan"], STEPS = ["Input", "Stride 1", "Stride 2", "Stride 4"];
+const X = [3, 1, 7, 0, 4, 1, 6, 3], N = X.length;
+// Which elements change at a stride: Reduce, the right end of each block of 2·stride; Scan, every i ≥ stride.
+const changes = (mode, s, i) => (mode === 0 ? (i + 1) % (2 * s) === 0 : i >= s);
+const rows = MODES.map((_, mode) => {
+  const out = [X.slice()];
+  for (let s = 1; s < N; s *= 2) {
+    const prev = out[out.length - 1];
+    out.push(prev.map((v, i) => (changes(mode, s, i) ? prev[i - s] + v : v)));
+  }
+  return out;
+});
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const LABEL = 70 * k, CW = Math.min(46, (W - LABEL - 10) / N - 8), GAP = (W - LABEL - 10 - N * CW) / (N - 1), CH = 22, ROW = 46, TOP = 10;
+const cx = (i) => LABEL + i * (CW + GAP) + CW / 2, ry = (d) => TOP + d * ROW;
+let canvas, step = 0, mode = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next, Reset; the two modes under them; then the steps.
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const MW = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (MW + 6);
+const modeAt = (mx, my) => (my < 29 || my > 51 ? -1 : MODES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + MW));
+const STEPY = 60, perCol = 2, colW = (SIDE - 18) / 2;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE || my < STEPY - 2 || my > STEPY - 2 + perCol * 15) return -1;
+  return Math.floor((mx - W - 16) / colW) * perCol + Math.floor((my - STEPY + 2) / 15);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my), m = modeAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (m >= 0) mode = m;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 || modeAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const R = rows[mode], top = Math.max(...R[3]);
+  let ops = 0;
+  for (let d = 0; d <= 3; d++) {
+    const s = d === 0 ? 0 : 2 ** (d - 1), shown = d <= step, now = d === step;
+    // The lines into each new number, from the two it adds.
+    if (d > 0 && shown) {
+      for (let i = 0; i < N; i++) {
+        if (!changes(mode, s, i)) continue;
+        ops++;
+        p.stroke(...(now ? theme.accent : theme.soft), now ? 255 : 150);
+        p.strokeWeight(now ? 1.6 : 1);
+        p.line(cx(i - s), ry(d - 1) + CH, cx(i), ry(d));
+        p.line(cx(i), ry(d - 1) + CH, cx(i), ry(d));
+      }
+    }
+    p.noStroke();
+    setFont(11 * k, now);
+    p.fill(...(now ? theme.accent : shown ? theme.ink : theme.soft));
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(d === 0 ? "input" : `stride ${s}`, 2, ry(d) + CH / 2);
+    for (let i = 0; i < N; i++) {
+      const v = R[d][i], changed = d > 0 && changes(mode, s, i), x = cx(i) - CW / 2;
+      const quiet = shown && d > 0 && !changed; // carried down unchanged
+      p.stroke(...(shown && now && changed ? theme.ink : theme.soft), shown ? 200 : 90);
+      p.strokeWeight(shown && now && changed ? 1.6 : 0.8);
+      p.fill(...(shown && !quiet ? theme.paper.map((c, j) => c + (theme.accent[j] - c) * (0.1 + 0.8 * (v / top))) : theme.paper));
+      p.rect(x, ry(d), CW, CH, 3);
+      if (shown) {
+        p.noStroke();
+        p.fill(...(quiet ? theme.soft : v / top > 0.55 ? theme.paper : theme.ink));
+        setFont(11 * Math.max(k, 0.85), changed);
+        p.textAlign(p.CENTER, p.CENTER);
+        p.text(v, cx(i), ry(d) + CH / 2 + 0.5);
+      }
+    }
+  }
+
+  // The explanation column: the buttons, the modes, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  const over = modeAt(mx, my);
+  MODES.forEach((name, i) => {
+    p.fill(...theme.accent, i === mode ? 255 : i === over ? 70 : 28);
+    p.rect(pillX(i), 29, MW, 22, 4);
+    p.fill(...(i === mode ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(name, pillX(i) + MW / 2, 40);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, STEPY + (i % perCol) * 15);
+  });
+  const ly = STEPY + perCol * 15 + 6;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 4, W + SIDE - 4, ly - 4);
+  p.noStroke();
+  const lessons = mode === 0
+    ? [
+        "Eight numbers to add. One processor would need 7 additions in a row.",
+        "Neighbouring pairs, all at once: 4 additions in one step.",
+        "Pairs of pairs: 2 additions.",
+        "The last addition: the total, 25, after 3 steps and 7 additions in all, the same work as the loop.",
+      ]
+    : [
+        "Goal: every running total, 3, 4, 11, 11, 15, 16, 22, 25.",
+        "Each element adds its neighbour 1 to the left: now each holds the sum of up to 2 numbers.",
+        "Each adds the element 2 to the left: sums of up to 4.",
+        "Each adds the element 4 to the left: every prefix sum, in 3 steps, but with 17 additions instead of 7.",
+      ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly + 2, SIDE - 18);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`additions so far: ${ops}`, W + 16, H - 16);
+};
+```
+
+Figure: A reduction and a scan of eight made-up numbers in three steps: each step adds elements a stride apart, all at once; choose Reduce or Scan and step through.
+
+This simple scan does $O(n \log n)$ additions; Blelloch's **work-efficient** scan does $O(n)$ in about twice as many steps, by sweeping a reduction tree up and then back down. In OpenMP, a reduction is a clause: each thread sums privately, and the partial sums are combined at the end, with no lock and no false sharing:
+
+```c
+double s = 0.0;
+#pragma omp parallel for reduction(+:s)
+for (int i = 0; i < n; ++i)
+  s += x[i];
+```
+
+Floating-point addition is not exactly associative, so a parallel sum can differ from a sequential one in the last bits, and from run to run if the grouping changes.
+
+**In machine learning.** A softmax needs two reductions over each row, a maximum (for numerical stability) and a sum; LayerNorm needs a mean and a variance; a loss averages over the batch; and data-parallel training sums gradients across GPUs with an all-reduce. Scans appear as cumulative sums, in top-$p$ sampling for instance, and as the parallel scan that lets state-space models train over a whole sequence at once.
+
+## Pipelines and Producer–Consumer Queues
+
+```notes
+A pipeline: stages connected by queues, each item passing through every stage.
+- Laundry analogy: wash, dry, fold. While one load dries, the next washes.
+- Switch Serial / Pipelined / Balanced: 30 → 18 → 14 time units. The slowest stage sets the pace.
+- Producer–consumer with a bounded queue: back-pressure.
+- ML: the input pipeline overlaps loading with training; pipeline parallelism across GPUs.
+```
+
+When each item must pass through several stages in order, the stages can work on different items at once: a **pipeline**. Think of laundry: while one load is in the dryer, the next is in the washer, and a third is being folded. Each item still takes as long, its **latency**, but items come out faster, the **throughput**. In steady state the pipeline delivers one item per time of its *slowest* stage, so balancing the stages matters more than speeding up the fast ones.[^try-pipe]
+
+[^try-pipe]: Try it: compare the three schedules for five items; point at an item to follow it. Stage times are made up.
+
+```p5
+// Five items through three stages, Read (2), Decode (3) and Use (1), in
+// made-up time units: one item at a time, pipelined (stages work on
+// different items at once), and pipelined with Decode cut to 2 (balanced).
+// Choose a schedule; point at an item to follow it through the stages.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 160;
+const MODES = ["Serial", "Pipelined", "Balanced"], NAMES = ["Read", "Decode", "Use"];
+const TIMES = [[2, 3, 1], [2, 3, 1], [2, 2, 2]], ITEMS = 5, T = 30;
+// The start of every (stage, item), and the time the last item is done.
+const plan = (m) => {
+  const d = TIMES[m], start = d.map(() => Array(ITEMS).fill(0)), end = d.map(() => Array(ITEMS).fill(0));
+  let t = 0;
+  for (let i = 0; i < ITEMS; i++)
+    d.forEach((len, s) => {
+      start[s][i] = m === 0 ? t : Math.max(s ? end[s - 1][i] : 0, i ? end[s][i - 1] : 0);
+      end[s][i] = start[s][i] + len;
+      t = end[s][i];
+    });
+  return { start, end, total: Math.max(...end[d.length - 1]) };
+};
+const PLANS = MODES.map((_, m) => plan(m));
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const LABEL = 76 * k, LANE = 30, TOP = 6;
+const tx = (t) => LABEL + ((W - LABEL - 10) * t) / T;
+let canvas, mode = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PW + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : MODES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PW));
+const itemAt = (mx, my) => {
+  const { start } = PLANS[mode];
+  for (let s = 0; s < 3; s++) {
+    const y = TOP + s * (LANE + 6);
+    if (my < y || my > y + LANE) continue;
+    for (let i = 0; i < ITEMS; i++) if (mx >= tx(start[s][i]) && mx <= tx(start[s][i] + TIMES[mode][s])) return i;
+  }
+  return -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const m = pillAt(...mouse());
+  if (m >= 0) mode = m;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), over = pillAt(mx, my), item = itemAt(mx, my);
+  p.cursor(over >= 0 || item >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const { start, total } = PLANS[mode];
+
+  NAMES.forEach((name, s) => {
+    const y = TOP + s * (LANE + 6);
+    p.noStroke();
+    setFont(11.5 * k, true);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${name} (${TIMES[mode][s]})`, 2, y + LANE / 2);
+    p.noFill();
+    p.stroke(...theme.soft, 80);
+    p.strokeWeight(1);
+    p.rect(tx(0), y, tx(T) - tx(0), LANE, 3);
+    for (let i = 0; i < ITEMS; i++) {
+      const x0 = tx(start[s][i]), x1 = tx(start[s][i] + TIMES[mode][s]), on = item === i;
+      const depth = 0.35 + (0.5 * i) / (ITEMS - 1);
+      p.stroke(...(on ? theme.ink : theme.paper));
+      p.strokeWeight(on ? 2 : 1.5);
+      p.fill(...theme.paper.map((c, j) => c + (theme.accent[j] - c) * depth), item >= 0 && !on ? 110 : 255);
+      p.rect(x0, y + 2, x1 - x0, LANE - 4, 3);
+      p.noStroke();
+      p.fill(...(depth > 0.55 ? theme.paper : theme.ink));
+      setFont(11 * k, true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(i + 1, (x0 + x1) / 2, y + LANE / 2);
+    }
+  });
+  // Time axis and the finish line.
+  const ay = TOP + 3 * (LANE + 6);
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(tx(0), ay, tx(T), ay);
+  p.noStroke();
+  setFont(9.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= T; t += 5) p.text(t, tx(t), ay + 3);
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.6);
+  p.line(tx(total), TOP - 4, tx(total), ay);
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(`done at ${total}`, tx(total), ay + 15);
+
+  // The explanation column: the pills, then the reading.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  MODES.forEach((name, i) => {
+    p.fill(...theme.accent, i === mode ? 255 : i === over ? 70 : 28);
+    p.rect(pillX(i), 1, PW, 22, 4);
+    p.fill(...(i === mode ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(name, pillX(i) + PW / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const lat = item >= 0 ? PLANS[mode].end[2][item] - start[0][item] : -1;
+  const say = [
+    "Each item goes through all three stages before the next starts: 6 per item, 30 for five. Two stages are always idle.",
+    "Read starts the next item as soon as it is free. Decode, at 3, is the bottleneck: one item every 3, done at 18.",
+    "With Decode cut to 2, every stage takes 2: one item every 2, done at 14. Balance sets the pace.",
+  ][mode];
+  p.text(say, W + 16, 32, SIDE - 18);
+  if (item >= 0) {
+    setFont(12 * Math.max(k, 0.85), true);
+    p.fill(...theme.accent);
+    p.text(`Item ${item + 1}: in at ${start[0][item]}, out at ${PLANS[mode].end[2][item]}, latency ${lat}.`, W + 16, H - 34, SIDE - 18);
+  }
+};
+```
+
+Figure: Five items through a three-stage pipeline (made-up stage times): one at a time, pipelined, and with the slowest stage sped up; choose a schedule, and point at an item.
+
+Between stages sits a queue: one thread, the **producer**, puts items in, and another, the **consumer**, takes them out. A **bounded** queue gives **back-pressure**: when the consumer falls behind, the queue fills, and the producer waits instead of filling memory. Python's `queue.Queue` does the locking:
+
+```python
+import queue, threading
+
+q = queue.Queue(maxsize=8)        # bounded: a fast producer waits
+def producer(items):
+    for item in items:
+        q.put(load(item))         # blocks while the queue is full
+    q.put(None)                   # a sentinel: no more items
+def consumer():
+    while (item := q.get()) is not None:
+        process(item)
+
+threading.Thread(target=producer, args=(range(100),)).start()
+consumer()
+```
+
+**In machine learning.** The input pipeline of training is exactly this: read, decode and augment the next batches while the GPU trains on the current one, so the GPU never waits (PyTorch's `DataLoader` with `prefetch_factor`, `tf.data` with `prefetch`). The same idea across GPUs, each holding some of the layers, is [pipeline parallelism](/large-language-models/distributed-training#section-parallelism).
+
+## Parallelism in Python
+
+```notes
+Python's special case: the GIL.
+- In CPython only one thread runs Python bytecode at a time. Show "Threads, CPU": four threads, no faster than one.
+- "Threads, I/O": waiting releases the GIL, so threads are fine for downloads and disks.
+- "Processes": each has its own interpreter and GIL: true parallelism, at a start-up and copying cost.
+- NumPy and PyTorch release the GIL inside their C code. Free-threaded CPython exists since 3.13.
+- ML: DataLoader num_workers are processes, for exactly this reason.
+```
+
+CPython, the standard Python, has a **global interpreter lock** (GIL): only one thread at a time may run Python bytecode. Threads still help when they *wait*, for a disk or the network, since a waiting thread releases the GIL. But four threads running pure-Python arithmetic take as long as one. For that, use **processes**: each has its own interpreter and its own GIL, at the price of start-up time and of copying (pickling) data between them.[^try-gil]
+
+[^try-gil]: Try it: four jobs of 4 made-up time units each, as threads (computing, or mostly waiting on I/O) and as processes.
+
+```p5
+// Four jobs on four workers in CPython, in made-up time units. Threads
+// running Python code share one GIL, so only one computes at a time (16
+// units, as for one thread); threads that mostly wait on I/O release the GIL
+// while waiting; processes each have their own GIL, after a start-up cost.
+// Choose a case with the pills.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 168;
+const CASES = ["Threads, Python code", "Threads, waiting on I/O", "Processes, Python code"], T = 16;
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+// Blocks: [worker, start, end, kind]; kinds: cpu, gil (waiting for the GIL), io, spawn.
+const BLOCKS = [
+  [0, 1, 2, 3].flatMap((w) => [
+    ...[0, 1, 2, 3].map((j) => [w, w + 4 * j, w + 4 * j + 1, "cpu"]),
+    ...[0, 1, 2, 3].map((j) => [w, j === 0 ? 0 : w + 4 * (j - 1) + 1, w + 4 * j, "gil"]).filter((b) => b[2] > b[1]),
+  ]),
+  [0, 1, 2, 3].flatMap((w) => [[w, 0, w, "gil"], [w, w, w + 1, "cpu"], [w, w + 1, w + 4, "io"]].filter((b) => b[2] > b[1])),
+  [0, 1, 2, 3].flatMap((w) => [[w, 0, 1, "spawn"], [w, 1, 5, "cpu"]]),
+];
+const LESSONS = [
+  "Each thread needs 4 units of Python computation, but the GIL lets only one run at a time. All four finish at 16, as if there were one thread.",
+  "Each thread computes for 1 unit, then waits 3 on the network. Waiting releases the GIL, so the waits overlap: done at 7 instead of 16.",
+  "Four processes, four interpreters, four GILs: all compute at once. After 1 unit of start-up they finish at 5.",
+];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const LABEL = 66 * k, LANE = 24, TOP = 6;
+const tx = (t) => LABEL + ((W - LABEL - 10) * t) / T;
+let canvas, ci = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The three cases, stacked at the top of the explanation column.
+const pillAt = (mx, my) => (mx < W + 16 || mx > W + SIDE - 4 ? -1 : CASES.findIndex((_, i) => my >= 1 + i * 26 && my <= 23 + i * 26));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const i = pillAt(...mouse());
+  if (i >= 0) ci = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), over = pillAt(mx, my);
+  p.cursor(over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const blocks = BLOCKS[ci], end = Math.max(...blocks.map((b) => b[2])), who = ci === 2 ? "process" : "thread";
+
+  for (let w = 0; w < 4; w++) {
+    const y = TOP + w * (LANE + 6);
+    p.noStroke();
+    setFont(11 * k, false);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${who} ${w + 1}`, 2, y + LANE / 2);
+  }
+  for (const [w, s, e, kind] of blocks) {
+    const y = TOP + w * (LANE + 6);
+    if (kind === "gil") {
+      p.noFill();
+      p.stroke(...theme.soft, 160);
+      p.strokeWeight(1);
+      p.drawingContext.setLineDash([3, 3]);
+      p.rect(tx(s) + 1, y + 6, tx(e) - tx(s) - 2, LANE - 12, 2);
+      p.drawingContext.setLineDash([]);
+      continue;
+    }
+    p.noStroke();
+    p.fill(...(kind === "cpu" ? theme.accent : kind === "io" ? GREEN : AMBER));
+    p.rect(tx(s) + 1, y + 1, tx(e) - tx(s) - 2, LANE - 2, 2);
+  }
+  // Time axis and the finish line.
+  const ay = TOP + 4 * (LANE + 6);
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(tx(0), ay, tx(T), ay);
+  p.noStroke();
+  setFont(9.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= T; t += 2) p.text(t, tx(t), ay + 3);
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.6);
+  p.line(tx(end), TOP - 4, tx(end), ay);
+  // A legend.
+  const legend = [["running Python", theme.accent], ["waiting for the GIL", null], ["waiting on I/O", GREEN], ["start-up", AMBER]];
+  let lx = LABEL;
+  setFont(10 * k, false);
+  legend.forEach(([name, hue]) => {
+    if (hue) {
+      p.noStroke();
+      p.fill(...hue);
+      p.rect(lx, ay + 21, 14, 9, 2);
+    } else {
+      p.noFill();
+      p.stroke(...theme.soft, 160);
+      p.drawingContext.setLineDash([3, 3]);
+      p.rect(lx, ay + 21, 14, 9, 2);
+      p.drawingContext.setLineDash([]);
+    }
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, lx + 18, ay + 26);
+    lx += 18 + p.textWidth(name) + 16;
+  });
+
+  // The explanation column: the three cases, then the reading.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  CASES.forEach((name, i) => {
+    p.fill(...theme.accent, i === ci ? 255 : i === over ? 70 : 28);
+    p.rect(W + 16, 1 + i * 26, SIDE - 20, 22, 4);
+    p.fill(...(i === ci ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, W + 16 + (SIDE - 20) / 2, 12 + i * 26);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[ci], W + 16, 84, SIDE - 18);
+};
+```
+
+Figure: Four jobs in CPython (made-up times): threads running Python code take turns on the GIL, threads waiting on I/O overlap, and processes run truly in parallel; choose a case.
+
+Python offers both through one interface, `concurrent.futures`. Extension code is the third way out: NumPy, PyTorch and most numerical libraries release the GIL while their compiled loops run, so threads calling them do run in parallel. And since Python 3.13 there is an optional **free-threaded** build of CPython without the GIL.[^cite-pep703]
+
+[^cite-pep703]: Gross, 2023 [@pep703].
+
+```python
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+
+def cpu_heavy(n):                  # pure Python: holds the GIL
+    return sum(i * i for i in range(n))
+
+if __name__ == "__main__":         # needed where processes are spawned
+    with ProcessPoolExecutor(max_workers=4) as pool:    # 4 processes, 4 GILs
+        print(list(pool.map(cpu_heavy, [10**7] * 4)))
+    with ThreadPoolExecutor(max_workers=16) as pool:    # fine for I/O-bound work
+        pages = list(pool.map(fetch, urls))
+```
+
+**In machine learning.** This is why PyTorch's `DataLoader` uses worker *processes*: decoding and augmenting images is Python-heavy work that threads couldn't parallelize. Each worker builds whole batches and hands them back through shared memory; `pin_memory=True` speeds the copy to the GPU, and `persistent_workers=True` avoids restarting the workers every epoch:
+
+```python
+loader = torch.utils.data.DataLoader(dataset, batch_size=64, shuffle=True,
+                                     num_workers=8, pin_memory=True,
+                                     prefetch_factor=2, persistent_workers=True)
+```
