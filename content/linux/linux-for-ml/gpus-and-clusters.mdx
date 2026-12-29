@@ -1,0 +1,365 @@
+---
+title: GPUs and Clusters
+description: Getting the hardware right, from drivers and nvidia-smi to choosing GPUs and sharing a cluster with Slurm
+date: 2026-12-29
+tags: [Linux, GPU]
+order: 2
+---
+
+```notes
+Section 4.2: from one GPU to a shared cluster.
+- What sits between PyTorch and the GPU, and how to read `nvidia-smi`; how a process is told which GPUs are its own; how Slurm hands GPUs out on a cluster.
+```
+
+## NVIDIA Drivers, CUDA and nvidia-smi
+
+```notes
+Two pieces people mix up: the **driver**, one per machine, and the **CUDA toolkit**, as many as you like.
+- Walk the stack in the diagram from PyTorch down to the GPU.
+- The rule: the driver must be at least as new as the CUDA your framework was built with.
+- The "CUDA Version" in nvidia-smi's header is what the driver supports, not what is installed.
+- Then read the example output: memory, utilization, power, the process list.
+```
+
+Between a training script and the GPU sit several layers of software. Two of them are easy to confuse. The **driver** (a kernel module plus the user-space library `libcuda.so`) is installed once per machine, usually by its administrator. The **CUDA toolkit** (the compiler `nvcc`, the runtime `libcudart` and libraries such as cuBLAS) can exist in many versions side by side, and PyTorch's wheels bring their own.[^cite-cuda]
+
+[^cite-cuda]: The runtime and the driver API are described in NVIDIA's *CUDA C++ Programming Guide* [@cudaguide].
+
+```mermaid
+flowchart LR
+  A["PyTorch"] --> B["cuBLAS, cuDNN, NCCL"]
+  B --> C["CUDA runtime (libcudart)"]
+  C --> D["libcuda.so (driver)"]
+  D --> E["nvidia kernel module (driver)"]
+  E --> F["GPU"]
+```
+
+Figure: The software between a training script and the GPU; the last two layers come with the driver, the rest with CUDA or the framework.
+
+A driver supports CUDA up to some version, and every older one. So the rule is simple: **the driver must be at least as new as the CUDA the framework was built with**. The "CUDA Version" in the header of `nvidia-smi` is the newest CUDA the driver supports, not a toolkit that is installed; `nvcc --version` reports a toolkit, and `torch.version.cuda` the CUDA PyTorch was built with.
+
+```bash
+nvidia-smi -L                                   # list the GPUs and their UUIDs
+watch -n 1 nvidia-smi                           # refresh every second
+nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total \
+           --format=csv -l 5                    # one CSV line per GPU every 5 s
+```
+
+```text
+NVIDIA-SMI 550.54.15     Driver Version: 550.54.15     CUDA Version: 12.4
+GPU  Name        Temp   Pwr:Usage/Cap   Memory-Usage           GPU-Util
+  0  A100-SXM4    61C    312W / 400W    71200MiB / 81920MiB       98%
+  1  A100-SXM4    34C     62W / 400W        4MiB / 81920MiB        0%
+Processes:   GPU   PID     Type   Process name   GPU Memory Usage
+               0   48213   C      python         71180MiB
+```
+
+| Field | What it tells you |
+| --- | --- |
+| Memory-Usage | memory held on the GPU; PyTorch's caching allocator keeps freed blocks, so it is more than the live tensors |
+| GPU-Util | the share of recent time in which some kernel was running; 100% does not mean every core is busy |
+| Pwr:Usage/Cap, Temp | power against the limit, and temperature; a hot GPU lowers its clocks |
+| Processes | the PIDs using each GPU, and the memory each holds |
+
+Table: Reading `nvidia-smi` (the output above is trimmed, and its numbers made up).
+
+**In machine learning.** Full memory with low utilization usually means the GPU is waiting for data: more `DataLoader` workers, or data in the page cache or on local disk (Chapter 2 covers the page cache), will help. `CUDA out of memory` with nothing of yours running points at a leftover process: find its PID in the process list and end it (Chapter 2 covers `kill`).
+
+## Selecting and Sharing GPUs
+
+```notes
+`CUDA_VISIBLE_DEVICES` decides which GPUs a process can see, and renumbers them from zero.
+- Step through the figure: unset, a subset, a reversed subset, two jobs side by side, empty, torchrun.
+- The trap: nvidia-smi's numbers and CUDA's can differ; set `CUDA_DEVICE_ORDER=PCI_BUS_ID` to line them up.
+- torchrun starts one process per GPU and tells each who it is through environment variables.
+```
+
+A process sees the GPUs listed in the environment variable `CUDA_VISIBLE_DEVICES`, and numbers them from zero in that order; without it, it sees them all.[^order] Like seat numbers on a ticket: the process only knows "seat 0" and "seat 1", whatever the hall calls them.[^try-gpus]
+
+[^order]: CUDA's own order can differ from `nvidia-smi`'s on mixed machines; `CUDA_DEVICE_ORDER=PCI_BUS_ID` makes them the same.
+
+[^try-gpus]: Try it: press Next, or click a setting. Under each GPU is the name the process uses for it.
+
+```p5
+// CUDA_VISIBLE_DEVICES on an eight-GPU machine: which GPUs each process can
+// see, the name it uses for each (cuda:0, cuda:1, ...), and the one it uses
+// (thick line). The settings and machine are made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const STEPS = ["Unset", "=2,3", "=3,1", "Two jobs", "Empty", "torchrun"];
+const LESSONS = [
+  "Without the variable the process sees all eight GPUs, and PyTorch uses cuda:0, GPU 0, unless told otherwise.",
+  "Only GPUs 2 and 3 are visible, renumbered from 0: cuda:0 is GPU 2, cuda:1 is GPU 3. The others don't exist for this process.",
+  "Order matters: with 3,1, cuda:0 is GPU 3 and cuda:1 is GPU 1.",
+  "Two jobs, each with its own list, share the machine without touching each other's GPUs. Each calls its first GPU cuda:0.",
+  "An empty value hides every GPU: torch.cuda.is_available() returns False, and the job runs on the CPU.",
+  "torchrun starts one process per GPU and gives each a LOCAL_RANK; process r uses cuda:r, here GPUs 4 to 7.",
+];
+const ALL = [0, 1, 2, 3, 4, 5, 6, 7];
+const CASES = [
+  { cmd: "python train.py", procs: [{ name: "train.py", sees: ALL, uses: [0] }] },
+  { cmd: "CUDA_VISIBLE_DEVICES=2,3 python train.py", procs: [{ name: "train.py", sees: [2, 3], uses: [2] }] },
+  { cmd: "CUDA_VISIBLE_DEVICES=3,1 python train.py", procs: [{ name: "train.py", sees: [3, 1], uses: [3] }] },
+  {
+    cmd: "CUDA_VISIBLE_DEVICES=0,1,2,3 python a.py &  CUDA_VISIBLE_DEVICES=4,5,6,7 python b.py &",
+    procs: [
+      { name: "job A: a.py", sees: [0, 1, 2, 3], uses: [0, 1, 2, 3], hue: "amber" },
+      { name: "job B: b.py", sees: [4, 5, 6, 7], uses: [4, 5, 6, 7], hue: "green" },
+    ],
+  },
+  { cmd: 'CUDA_VISIBLE_DEVICES="" python train.py', procs: [{ name: "train.py: CPU only", sees: [], uses: [] }] },
+  {
+    cmd: "CUDA_VISIBLE_DEVICES=4,5,6,7 torchrun --nproc_per_node=4 train.py",
+    procs: [0, 1, 2, 3].map((r) => ({ name: `rank ${r}`, sees: [4, 5, 6, 7], uses: [4 + r] })),
+  },
+];
+const GAP = 8, GW = (W - 7 * GAP) / 8, PY = 40, GY = 108, GH = 46;
+const gx = (g) => g * (GW + GAP) + GW / 2; // the centre of GPU g
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+let canvas, now = 0, since = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mono = (size) => {
+  p.textFont("JetBrains Mono, monospace");
+  p.textStyle(p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back and Next, at the top of the explanation column.
+const buttons = [
+  { name: "Back", x: W + 16, go: -1 },
+  { name: "Next", x: W + 86, go: 1 },
+];
+const buttonAt = (mx, my) => (my < 1 || my > 23 ? undefined : buttons.find((b) => mx >= b.x && mx <= b.x + 64));
+const usable = (b) => b && now + b.go >= 0 && now + b.go < STEPS.length;
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const goTo = (i) => {
+  now = i;
+  since = p.millis();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return; // a click elsewhere on the page
+  const b = buttonAt(mx, my), s = stepHit(mx, my, STEPS.length, W, 32);
+  if (usable(b)) goTo(now + b.go);
+  else if (s >= 0) goTo(s);
+};
+
+// The column: buttons, the numbered steps, and what the current step does.
+const column = (lesson) => {
+  const [mx, my] = mouse();
+  const hit = buttonAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of buttons) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(b) ? 28 : b === hit ? 200 : 255);
+    p.rect(b.x, 1, 64, 22, 4);
+    p.fill(...(usable(b) ? theme.paper : theme.soft));
+    setFont(12, true);
+    p.text(b.name, b.x + 32, 12);
+  }
+  p.textAlign(p.RIGHT, p.CENTER);
+  setFont(12, false);
+  p.fill(...theme.soft);
+  p.text(`${now + 1} / ${STEPS.length}`, width - 4, 12);
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = STEPS.length > 4 ? Math.ceil(STEPS.length / 2) : STEPS.length;
+  const colW = (SIDE - 18) / (STEPS.length > 4 ? 2 : 1);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === now);
+    p.fill(...(i === now ? theme.accent : i < now ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, ly, SIDE - 18);
+};
+
+p.draw = () => {
+  p.background(...theme.paper);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const t = ease((p.millis() - since) / 600);
+  const { cmd, procs } = CASES[now];
+  const hue = (pr) => (pr.hue === "amber" ? amber : pr.hue === "green" ? green : theme.accent);
+
+  // The command.
+  p.noStroke();
+  p.textAlign(p.LEFT, p.CENTER);
+  mono(11 * k);
+  p.fill(...theme.soft);
+  p.text("$", 0, 12);
+  p.fill(...theme.ink);
+  p.text(cmd, 14, 12);
+
+  // Who sees and uses which GPU, and what it calls it.
+  const seen = new Map(), used = new Map();
+  procs.forEach((pr) => {
+    pr.sees.forEach((g, j) => seen.set(g, { name: `cuda:${j}`, col: hue(pr) }));
+    pr.uses.forEach((g) => used.set(g, hue(pr)));
+  });
+
+  // The processes, and their lines to the GPUs.
+  procs.forEach((pr) => {
+    const col = hue(pr);
+    const xs = (pr.uses.length ? pr.uses : [3.5]).map((g) => gx(g));
+    const cx = xs.reduce((a, b) => a + b, 0) / xs.length;
+    setFont(11.5 * k, true);
+    const bw = procs.length > 2 ? GW - 4 : p.textWidth(pr.name) + 24;
+    if (procs.length === 1)
+      pr.sees.forEach((g) => {
+        p.stroke(...col, 90 * t);
+        p.strokeWeight(1);
+        p.line(cx, PY + 26, gx(g), GY);
+      });
+    pr.uses.forEach((g) => {
+      p.stroke(...col, 255 * t);
+      p.strokeWeight(2.4);
+      p.line(cx, PY + 26, gx(g), GY);
+    });
+    p.stroke(...col);
+    p.strokeWeight(1.4);
+    p.fill(...theme.paper);
+    p.rect(cx - bw / 2, PY, bw, 26, 5);
+    p.noStroke();
+    p.fill(...col);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(pr.name, cx, PY + 13);
+  });
+
+  // The eight GPUs, faded when no process can see them.
+  ALL.forEach((g) => {
+    const x = g * (GW + GAP), s = seen.get(g), u = used.get(g), a = s ? 255 : 70;
+    p.stroke(...(u || theme.soft), a);
+    p.strokeWeight(u ? 1.6 : 1);
+    if (u) p.fill(...u, 30);
+    else p.fill(...theme.paper);
+    p.rect(x, GY, GW, GH, 5);
+    p.noStroke();
+    p.fill(...theme.ink, a);
+    setFont(12 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`GPU ${g}`, x + GW / 2, GY + 17);
+    setFont(10.5 * k, false);
+    p.fill(...theme.soft, a);
+    p.text("80 GB", x + GW / 2, GY + 33);
+    setFont(11.5 * k, Boolean(s));
+    if (s) p.fill(...s.col);
+    else p.fill(...theme.soft, 140);
+    p.text(s ? s.name : "hidden", x + GW / 2, GY + GH + 13);
+  });
+
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("GPU n: the machine's number, as in nvidia-smi.   cuda:n: the number inside the process.", 0, H - 10);
+
+  column(LESSONS[now]);
+};
+```
+
+Figure: Which GPUs a process sees under `CUDA_VISIBLE_DEVICES`, and what it calls them, on a made-up eight-GPU machine; press Next, or click a setting.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python train.py --lr 1e-3 > lr1e-3.log 2>&1 &
+CUDA_VISIBLE_DEVICES=1 python train.py --lr 3e-4 > lr3e-4.log 2>&1 &
+CUDA_VISIBLE_DEVICES=4,5,6,7 torchrun --nproc_per_node=4 train.py
+```
+
+**torchrun** launches one process per GPU and tells each who it is through environment variables; the script reads them and calls `torch.cuda.set_device(local_rank)`.[^cite-torch] Several processes may also share one GPU: their memory adds up and they take turns computing, so it suits small jobs only.
+
+[^cite-torch]: PyTorch, Paszke et al., 2019 [@paszke2019]; the variables are those of its distributed package.
+
+| Variable | Meaning |
+| --- | --- |
+| `RANK` | the process's number among all processes of the job, from 0 |
+| `LOCAL_RANK` | its number on this machine: which GPU it should take |
+| `WORLD_SIZE` | the number of processes in the job |
+| `MASTER_ADDR`, `MASTER_PORT` | where the processes meet to set up communication |
+
+Table: What torchrun tells each process.
+
+**In machine learning.** Pin every job to its GPUs: two runs that both default to `cuda:0` crowd onto one GPU and run out of memory while the others idle. How the processes then split the model and the data is the subject of distributed training.
+
+More in [Distributed Training](/large-language-models/distributed-training#section-parallelism): data, tensor and pipeline parallelism across many GPUs.
+
+## Cluster Scheduling with Slurm
+
+```notes
+On a shared cluster we don't log in to a GPU machine; we ask the scheduler for one.
+- The model: a login node, compute nodes, a controller with a queue. A job script says what it needs in `#SBATCH` lines.
+- Walk the script: name, partition, GPUs with `--gres`, CPUs, memory, time limit, log file.
+- The commands: sbatch, squeue, scancel, srun for interactive work. Point at the job-state diagram.
+- Tie back to Chapter 3: `--signal` plus a trap saves a checkpoint before the time limit.
+```
+
+A cluster has **login nodes**, where you edit and submit, and **compute nodes**, where jobs run. **Slurm** sits between them: you describe a job's needs, a controller queues it by priority, and when the resources are free it runs the job on a node it chose.[^cite-slurm] Nodes are grouped into **partitions**, which act as queues. A batch job is a shell script whose `#SBATCH` comments are options for Slurm:
+
+[^cite-slurm]: Slurm: Yoo et al., 2003 [@yoo2003].
+
+```bash
+#!/bin/bash
+#SBATCH --job-name=sft-7b
+#SBATCH --partition=gpu
+#SBATCH --gres=gpu:4
+#SBATCH --cpus-per-task=32
+#SBATCH --time=24:00:00
+#SBATCH --output=logs/%x-%j.out
+source ~/venvs/llm/bin/activate
+srun torchrun --nproc_per_node=4 train.py --config configs/sft.yaml
+```
+
+`--gres=gpu:4` asks for four GPUs on the node, `--time` is the limit after which the job is stopped, and in the log's name `%x` is the job name and `%j` its ID. Slurm sets `CUDA_VISIBLE_DEVICES` to the GPUs it gave the job.
+
+```mermaid
+flowchart LR
+  A["sbatch job.sh"] --> B["PENDING (PD)"]
+  B -->|"resources free"| C["RUNNING (R)"]
+  C --> D["COMPLETED"]
+```
+
+Figure: The life of a Slurm job. A run can also end `FAILED` or `TIMEOUT`, and `scancel` makes any job `CANCELLED`; `sacct` shows how it ended.
+
+| Command | Does |
+| --- | --- |
+| `sbatch job.sh` | submit a batch job; prints its ID |
+| `squeue -u $USER` | your jobs, with state and node (or the reason for waiting) |
+| `scancel 123456` | cancel a job |
+| `srun --gres=gpu:1 --time=1:00:00 --pty bash` | an interactive shell on a GPU node |
+| `sinfo` | partitions and the state of their nodes |
+| `sacct -j 123456` | accounting for a finished job: state, time, exit code |
+
+Table: The Slurm commands used most.
+
+**In machine learning.** Checkpoint before `--time` runs out: `#SBATCH --signal=B:USR1@300` sends `SIGUSR1` to the batch script five minutes before the limit, and a `trap` there (Chapter 3) can pass it on to training, started in the background with `wait`, since Bash runs a trap only between commands. A job in `PD` with reason `Resources` is waiting for GPUs. One job across several nodes is the subject of [Distributed Training](/large-language-models/distributed-training#section-parallelism).

@@ -1,0 +1,389 @@
+---
+title: Environments and Packages
+description: Getting the software right, from system packages and shared libraries to Python environments and containers
+date: 2026-12-29
+tags: [Linux, Docker]
+order: 1
+---
+
+```notes
+Section 4.1: three layers of software, from the bottom up.
+- The OS's packages and the shared libraries programs load; Python environments per project; containers that freeze the lot into one image.
+```
+
+## System Packages
+
+```notes
+apt installs software with its dependencies, and remembers every file it put down.
+- Show the commands: update, install, search, show, `dpkg -L`.
+- Shared libraries: code loaded at start-up, shared by many programs. The dynamic linker searches in a fixed order: walk the diagram.
+- `ldd` shows the result, and `not found` is the line to look for.
+```
+
+A **package manager** installs software from a distribution's repositories together with everything it depends on, and records every file it installs so it can update or remove them cleanly. On Debian and Ubuntu it is **apt**, built on the lower-level `dpkg`.
+
+```bash
+sudo apt update                       # refresh the list of available packages
+sudo apt install build-essential git-lfs
+apt search sndfile                    # find a package by name or description
+apt show git-lfs                      # its version, size and dependencies
+dpkg -L git-lfs                       # every file it installed
+apt list --installed | grep -i cuda   # what is installed
+```
+
+Most programs don't carry all their code. They load **shared libraries** (`.so` files, *shared objects*) when they start, like borrowing a reference book from a library instead of each owning a copy. The **dynamic linker**, `ld.so`, finds each library by searching a fixed list of places.[^cite-ld] `ldd` shows what it found.[^ldd-safe]
+
+[^cite-ld]: Shared libraries and the search order are covered in Kerrisk, 2010 [@kerrisk2010], Chapters 41–42. An older `RPATH` entry is searched even before `LD_LIBRARY_PATH`.
+
+[^ldd-safe]: Run `ldd` only on files you trust: it may run the program to find its libraries.
+
+```mermaid
+flowchart LR
+  A["program starts"] --> B["ld.so"]
+  B --> C["LD_LIBRARY_PATH"]
+  C --> D["paths stored in the program (RUNPATH)"]
+  D --> E["/etc/ld.so.cache, built by ldconfig"]
+  E --> F["/lib and /usr/lib"]
+```
+
+Figure: Where the dynamic linker looks for a shared library, in order; the first match wins.
+
+```text
+$ ldd ./my_ext.so                     # made-up output
+    libcudart.so.12 => /usr/local/cuda/lib64/libcudart.so.12 (0x00007f3a1c000000)
+    libcudnn.so.9 => not found
+    libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x00007f3a1bc00000)
+    libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f3a1b800000)
+```
+
+**In machine learning.** `ImportError: libcudnn.so.9: cannot open shared object file` means the linker searched and failed. Run `ldd` on the extension that failed to load, look for `not found`, then install the library or add its folder to `LD_LIBRARY_PATH`; `ldconfig -p | grep cudnn` lists what the system cache knows.
+
+## Python Environments
+
+```notes
+One system Python, many projects that disagree on versions: each project gets its own environment.
+- A venv is just a folder; activating it puts its `bin/` first on PATH. Show `which python`.
+- Pin versions: `pip freeze` writes every package at its exact version.
+- Conda goes further: it installs Python itself and non-Python libraries. The table compares them.
+```
+
+The system's Python belongs to the operating system, and two projects rarely agree on versions: one needs `numpy` 1, the other `numpy` 2. A **virtual environment** is a folder with its own `python` and its own installed packages. **Activating** it does nothing magic: it puts the folder's `bin/` first on `PATH`, so `python` and `pip` now mean its copies (Chapter 1 covers `PATH`).
+
+```bash
+python3 -m venv .venv                 # create it, once per project
+source .venv/bin/activate             # use it in this shell
+which python                          # /home/ada/proj/.venv/bin/python
+pip install -r requirements.txt       # e.g. numpy==1.26.4, transformers>=4.40,<5
+pip freeze > requirements.lock        # every package at its exact version
+deactivate
+```
+
+**Conda** manages environments too, but installs Python itself and non-Python libraries (compilers, CUDA libraries, `ffmpeg`) from its own channels.
+
+```bash
+conda create -n llm python=3.11       # an environment with its own Python
+conda activate llm
+conda install -c conda-forge ffmpeg
+conda env export > environment.yml    # recreate: conda env create -f environment.yml
+```
+
+| | venv and pip | conda |
+| --- | --- | --- |
+| Python itself | uses one already installed | installs its own, any version |
+| Non-Python libraries | only what wheels bundle | yes: CUDA libraries, compilers, codecs |
+| Exact versions | `pip freeze` | `conda env export` |
+| Where it lives | a folder in the project, `.venv` | conda's own `envs/` folder, by name |
+
+Table: Two ways to keep a project's packages apart.
+
+**In machine learning.** PyTorch's wheels from `pip` bring their own CUDA runtime libraries, so a project needs no system CUDA toolkit, only a new enough driver (Section 4.2). Save `pip freeze` and the output of `python -c "import torch; print(torch.__version__, torch.version.cuda)"` with every run: a result you cannot rebuild is hard to trust.
+
+## Containers with Docker
+
+```notes
+A container is not a virtual machine: it is ordinary processes, isolated by the kernel, sharing the host's kernel.
+- An image is a stack of read-only layers, one per Dockerfile instruction; step through the figure.
+- Point at step 4: code copied last, so a code change rebuilds one small layer.
+- Steps 5–7: the writable layer, a volume for data and checkpoints, and the two flags every training container needs.
+```
+
+A **container** is a group of ordinary processes that the kernel isolates: they get their own view of the filesystem, process IDs and network (**namespaces**), within limits on CPU and memory (**cgroups**). There is no second kernel, as in a virtual machine: containers share the host's.[^cite-docker] Its filesystem comes from an **image**, a stack of read-only **layers**, like transparent sheets on an overhead projector: each adds or changes a few files, and you see the stack from the top.[^try-docker]
+
+[^cite-docker]: Docker made this practical: Merkel, 2014 [@merkel2014].
+
+[^try-docker]: Try it: press Next to build the image line by line, then run a container. Sizes are made up.
+
+```p5
+// Building a Docker image layer by layer from a Dockerfile, then running a
+// container from it: a writable layer on top, a host folder mounted in, and
+// the GPUs and a larger /dev/shm passed through. Sizes are made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const STEPS = ["FROM base", "RUN apt-get", "RUN pip", "COPY code", "Run it", "Mount data", "GPUs, /dev/shm"];
+const LESSONS = [
+  "Each instruction adds a read-only layer. The base image brings Ubuntu's files and the CUDA runtime.",
+  "RUN apt-get adds only the files it changed, as a new layer on top.",
+  "pip install brings PyTorch and its friends: the largest layer. It is built once, then reused from the cache.",
+  "Code changes most, so it is copied last: a rebuild after an edit redoes only this small layer.",
+  "docker run adds a thin writable layer and starts train.py. What it writes there vanishes with the container.",
+  "-v mounts a host folder: the dataset is read in place, and checkpoints written there outlive the container.",
+  "--gpus all passes the GPUs in; --shm-size enlarges /dev/shm, where data-loader workers hand over batches.",
+];
+const DOCKERFILE = [
+  "FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04",
+  "RUN apt-get install -y python3-pip",
+  "RUN pip install -r requirements.txt",
+  "COPY . /app",
+  'CMD ["python3", "train.py"]',
+];
+const LAYERS = [
+  ["Ubuntu + CUDA runtime", "2.9 GB"],
+  ["python3-pip", "0.4 GB"],
+  ["PyTorch, NumPy, …", "5.1 GB"],
+  ["your code", "12 MB"],
+];
+const COMMANDS = [
+  "docker build -t trainer:0.1 .",
+  "docker build -t trainer:0.1 .",
+  "docker build -t trainer:0.1 .",
+  "docker build -t trainer:0.1 .",
+  "docker run --rm trainer:0.1",
+  "docker run --rm -v /data:/data trainer:0.1",
+  "docker run --rm --gpus all --shm-size=16g -v /data:/data trainer:0.1",
+];
+const DFW = Math.round(W * 0.4), SX = DFW + 16, SW = Math.round(W * 0.27), HX = SX + SW + 68;
+const LH = 22, BOT = H - 46;
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+let canvas, now = 0, since = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mono = (size) => {
+  p.textFont("JetBrains Mono, monospace");
+  p.textStyle(p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back and Next, at the top of the explanation column.
+const buttons = [
+  { name: "Back", x: W + 16, go: -1 },
+  { name: "Next", x: W + 86, go: 1 },
+];
+const buttonAt = (mx, my) => (my < 1 || my > 23 ? undefined : buttons.find((b) => mx >= b.x && mx <= b.x + 64));
+const usable = (b) => b && now + b.go >= 0 && now + b.go < STEPS.length;
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const goTo = (i) => {
+  now = i;
+  since = p.millis();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return; // a click elsewhere on the page
+  const b = buttonAt(mx, my), s = stepHit(mx, my, STEPS.length, W, 32);
+  if (usable(b)) goTo(now + b.go);
+  else if (s >= 0) goTo(s);
+};
+
+// The column: buttons, the numbered steps, and what the current step does.
+const column = (lesson) => {
+  const [mx, my] = mouse();
+  const hit = buttonAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of buttons) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(b) ? 28 : b === hit ? 200 : 255);
+    p.rect(b.x, 1, 64, 22, 4);
+    p.fill(...(usable(b) ? theme.paper : theme.soft));
+    setFont(12, true);
+    p.text(b.name, b.x + 32, 12);
+  }
+  p.textAlign(p.RIGHT, p.CENTER);
+  setFont(12, false);
+  p.fill(...theme.soft);
+  p.text(`${now + 1} / ${STEPS.length}`, width - 4, 12);
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = STEPS.length > 4 ? Math.ceil(STEPS.length / 2) : STEPS.length;
+  const colW = (SIDE - 18) / (STEPS.length > 4 ? 2 : 1);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === now);
+    p.fill(...(i === now ? theme.accent : i < now ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, ly, SIDE - 18);
+};
+
+p.draw = () => {
+  p.background(...theme.paper);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const t = ease((p.millis() - since) / 700);
+
+  // The Dockerfile, the current line in the accent.
+  p.noStroke();
+  p.textAlign(p.LEFT, p.CENTER);
+  setFont(12.5 * k, true);
+  p.fill(...theme.ink);
+  p.text("Dockerfile", 0, 12);
+  DOCKERFILE.forEach((line, i) => {
+    const on = i === Math.min(now, 4);
+    mono(9 * k);
+    p.fill(...(on ? theme.accent : i < now ? theme.ink : theme.soft));
+    if (on) {
+      p.fill(...theme.accent, 30);
+      p.rect(-2, 30 + i * 19, DFW, 17, 3);
+      p.fill(...theme.accent);
+    }
+    p.text(line, 2, 39 + i * 19);
+  });
+
+  // The image: layers from the bottom up.
+  const shown = Math.min(now, 3);
+  for (let i = 0; i <= shown; i++) {
+    const y = BOT - (i + 1) * LH, a = i === now ? t : 1;
+    p.stroke(...(i === now ? theme.accent : theme.soft), 255 * a);
+    p.strokeWeight(i === now ? 1.6 : 1);
+    p.fill(...theme.soft, 45 * a);
+    p.rect(SX, y, SW, LH - 3, 3);
+    p.noStroke();
+    p.fill(...theme.ink, 255 * a);
+    setFont(11 * k, false);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(LAYERS[i][0], SX + 6, y + LH / 2 - 1);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.fill(...theme.soft, 255 * a);
+    p.text(LAYERS[i][1], SX + SW - 6, y + LH / 2 - 1);
+  }
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("image trainer:0.1, read-only", SX + SW / 2, BOT + 3);
+
+  // The container: a writable layer and its own /dev/shm.
+  if (now >= 4) {
+    const a = now === 4 ? t : 1, top = BOT - 5 * LH - 30;
+    p.stroke(...theme.accent, 255 * a);
+    p.strokeWeight(1.4);
+    p.noFill();
+    p.rect(SX - 8, top, SW + 16, BOT - top + 2, 6);
+    p.drawingContext.setLineDash([4, 3]);
+    p.rect(SX, BOT - 5 * LH, SW, LH - 3, 3);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.accent, 255 * a);
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text("container: python3 train.py", SX - 2, top + 12);
+    setFont(11 * k, false);
+    p.text("writable layer", SX + 6, BOT - 5 * LH + LH / 2 - 1);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.fill(...(now === 6 ? theme.accent : theme.soft));
+    setFont(10.5 * k, now === 6);
+    p.text(now === 6 ? "/dev/shm 16 GB" : "/dev/shm 64 MB", SX + SW - 6, BOT - 5 * LH + LH / 2 - 1);
+  }
+
+  // The host: a data folder and two GPUs, wired in by flags.
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("host", HX, 12);
+  const disk = 70, gpu = 128, edge = SX + SW + 8;
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.noFill();
+  p.rect(HX, disk - 13, W - HX - 2, 26, 4);
+  p.rect(HX, gpu - 13, (W - HX - 8) / 2, 26, 4);
+  p.rect(HX + (W - HX + 4) / 2, gpu - 13, (W - HX - 8) / 2, 26, 4);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, false);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("/data", HX + (W - HX) / 2, disk);
+  p.text("GPU 0", HX + (W - HX - 8) / 4, gpu);
+  p.text("GPU 1", HX + (3 * (W - HX) + 4) / 4, gpu);
+  const wire = (y, col, label, a) => {
+    p.stroke(...col, 255 * a);
+    p.strokeWeight(2);
+    p.line(HX - 2, y, HX - 2 - (HX - 2 - edge) * a, y);
+    p.noStroke();
+    p.fill(...col, 255 * a);
+    setFont(10 * k, false);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(label, (HX + edge) / 2, y - 3);
+  };
+  if (now >= 5) wire(disk, green, "-v", now === 5 ? t : 1);
+  if (now >= 6) wire(gpu, amber, "--gpus", t);
+
+  // The command for this step.
+  p.noStroke();
+  p.textAlign(p.LEFT, p.CENTER);
+  mono(11.5 * k);
+  p.fill(...theme.soft);
+  p.text("$", 0, H - 14);
+  p.fill(...theme.ink);
+  p.text(COMMANDS[now], 16, H - 14);
+
+  column(LESSONS[now]);
+};
+```
+
+Figure: A Docker image built layer by layer, then run as a container with data and GPUs, with made-up sizes; press Next, or click a step.
+
+```dockerfile
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+RUN apt-get update && apt-get install -y --no-install-recommends python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY requirements.txt .
+RUN pip3 install --no-cache-dir -r requirements.txt
+COPY . .
+CMD ["python3", "train.py"]
+```
+
+```bash
+docker build -t trainer:0.1 .                   # build the image from ./Dockerfile
+docker run --rm -it --gpus all --shm-size=16g \
+    -v /data:/data -v "$PWD/runs":/app/runs trainer:0.1
+docker ps                                       # running containers
+docker logs -f <container>                      # follow its output
+docker exec -it <container> bash                # a shell inside it
+```
+
+**In machine learning.** `--gpus all` passes the GPUs in.[^toolkit] Docker gives a container only 64 MB of `/dev/shm` by default. PyTorch's `DataLoader` workers pass batches to the training process through shared memory, so with `num_workers > 0` the default often ends in a `Bus error` or a shared-memory error; `--shm-size=16g` (or `--ipc=host`) fixes it. Mount datasets and checkpoint folders with `-v`: anything written inside the container's own layer is lost with `--rm`.
+
+[^toolkit]: It needs the NVIDIA Container Toolkit on the host. The driver stays on the host; the image brings only the CUDA libraries above it.
+
+More on serving models with vLLM and SGLang in [Production Serving](/large-language-models/production-serving).
