@@ -1,0 +1,770 @@
+---
+title: Parallel Hardware
+description: The machines parallel programs run on, from multicore CPUs and their caches to SIMD units and GPUs, and why memory sets the pace
+date: 2026-12-29
+tags: [Parallel Programming]
+order: 2
+---
+
+```notes
+Section 1.2: the hardware under the models.
+- Caches and coherence, SIMD, GPUs, and the memory wall with a first roofline.
+- The thread through it all: moving data costs more than computing on it.
+```
+
+## Multicore CPUs, Caches and Coherence
+
+```notes
+A multicore chip: each core has its own small, fast caches; they share a big slow memory.
+- Data moves in cache lines of 64 bytes, not in single variables.
+- Coherence keeps copies in step: a write invalidates the other cores' copies.
+- On the figure, step through "Same line": the line ping-pongs. Then "Padded": no traffic at all.
+- False sharing is a classic way for a correct parallel program to be slow.
+```
+
+A multicore CPU has several **cores** on one chip, each with its own small, fast caches (L1 and L2) and a larger cache shared by all (L3), in front of main memory. Data moves between them in **cache lines**, blocks of 64 bytes on most current CPUs, never one variable at a time. When several cores hold copies of a line, a **coherence protocol** such as MESI keeps them consistent: before a core writes, every other copy of the line is invalidated.[^cite-hp] This has a surprising cost. If two threads write *different* variables that happen to sit on the *same* line, the line bounces between their cores on every write. This is **false sharing**.[^try-fs]
+
+[^cite-hp]: Caches and coherence protocols: Hennessy and Patterson, 2017 [@hennessy2017].
+
+[^try-fs]: Try it: step through with the variables on one line, then padded onto lines of their own.
+
+```p5
+// False sharing, in four steps: core 0 writes x and core 1 writes y. On the
+// same 64-byte line (8 slots of 8 bytes), every write invalidates the other
+// core's copy and the line moves; padded onto two lines, the cores never
+// disturb each other. States: M (modified, mine alone), S (shared, read
+// only), I (invalid). Choose the layout; Back, Next, Reset, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const LAYOUTS = ["Same line", "Padded"];
+const STEPS = ["Both read", "Core 0 writes x", "Core 1 writes y", "Core 0 writes x"];
+// Per layout and step: each core's copy of the line it uses, and the moves so far.
+const STATES = [
+  [{ c: ["S", "S"], moves: 0 }, { c: ["M", "I"], moves: 0, inv: 1 }, { c: ["I", "M"], moves: 1, inv: 0, move: 1 }, { c: ["M", "I"], moves: 2, inv: 1, move: 0 }],
+  [{ c: ["S", "S"], moves: 0 }, { c: ["M", "S"], moves: 0 }, { c: ["M", "M"], moves: 0 }, { c: ["M", "M"], moves: 0 }],
+];
+const WRITER = [-1, 0, 1, 0];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, layout = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next, Reset; the two layouts under them; then the steps.
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const LW = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (LW + 6);
+const layoutAt = (mx, my) => (my < 29 || my > 51 ? -1 : LAYOUTS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + LW));
+const STEPY = 60;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE || my < STEPY - 2 || my > STEPY - 2 + STEPS.length * 15) return -1;
+  return Math.floor((my - STEPY + 2) / 15);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my), l = layoutAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (l >= 0) layout = l;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+// One cache line: 8 slots of 8 bytes, with x and/or y in them.
+const line = (x, y, w, names, state, hot) => {
+  const sw = w / 8;
+  for (let s = 0; s < 8; s++) {
+    p.stroke(...(hot ? theme.ink : theme.soft), hot ? 255 : 140);
+    p.strokeWeight(hot ? 1.6 : 0.8);
+    const name = names[s];
+    const valid = state !== "I";
+    p.fill(...(name && valid ? theme.paper.map((c, j) => c + (theme.accent[j] - c) * (state === "M" ? 0.7 : 0.3)) : theme.paper));
+    p.rect(x + s * sw, y, sw, 18, 2);
+    if (name) {
+      p.noStroke();
+      p.fill(...(valid ? (state === "M" ? theme.paper : theme.ink) : theme.soft));
+      setFont(10.5 * Math.max(k, 0.85), true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(name, x + s * sw + sw / 2, y + 9);
+    }
+  }
+  if (state) {
+    p.noStroke();
+    setFont(11 * k, true);
+    p.fill(...(state === "I" ? theme.soft : theme.accent));
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(state, x + w + 6, y + 9);
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 || layoutAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const st = STATES[layout][step], same = layout === 0;
+  const LINEW = Math.min(W * 0.32, 200), cx = [W * 0.27, W * 0.73];
+  // Which slots hold what: on one line x and y are neighbours; padded, each has its own line.
+  const slotsFor = (core) => (same ? ["x", "y"] : core === 0 ? ["x"] : [null, null, null, null, null, null, null, null].map((_, s) => (s === 0 ? "y" : null)));
+
+  [0, 1].forEach((core) => {
+    const x0 = cx[core] - LINEW / 2;
+    // The core.
+    const writing = WRITER[step] === core;
+    p.stroke(...(writing ? theme.accent : theme.ink));
+    p.strokeWeight(writing ? 2 : 1);
+    p.fill(...theme.paper);
+    p.rect(x0 - 10, 6, LINEW + 30, 30, 5);
+    p.noStroke();
+    p.fill(...(writing ? theme.accent : theme.ink));
+    setFont(12 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`Core ${core}`, x0, 21);
+    setFont(11 * k, writing);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(writing ? `writes ${core === 0 ? "x" : "y"}` : step === 0 ? `reads ${core === 0 ? "x" : "y"}` : "", x0 + LINEW + 14, 21);
+    // Its L1 cache, holding a copy of the line.
+    p.stroke(...theme.soft, 140);
+    p.strokeWeight(1);
+    p.noFill();
+    p.rect(x0 - 10, 44, LINEW + 30, 44, 5);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("L1 cache", x0 - 6, 47);
+    line(x0, 63, LINEW, slotsFor(core), st.c[core], writing);
+  });
+  // Memory: the line(s) as they are laid out.
+  const my0 = 150, MW = same ? LINEW : 2 * LINEW + 24, mx0 = W / 2 - MW / 2;
+  p.stroke(...theme.soft, 140);
+  p.noFill();
+  p.rect(mx0 - 10, my0 - 18, MW + 20, 46, 5);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(same ? "shared L3 / memory: one 64-byte line" : "shared L3 / memory: two lines, x and y each padded to 64 bytes", mx0 - 6, my0 - 15);
+  if (same) line(mx0, my0, LINEW, ["x", "y"], null, false);
+  else {
+    line(mx0, my0, LINEW, ["x"], null, false);
+    line(mx0 + LINEW + 24, my0, LINEW, ["y"], null, false);
+  }
+  // What travels: an invalidation, or the whole line.
+  if (st.inv !== undefined || st.move !== undefined) {
+    const to = st.move !== undefined ? st.move : st.inv, from = 1 - to;
+    const ay = 72, a = cx[from] + (to > from ? LINEW / 2 + 22 : -LINEW / 2 - 12), b = cx[to] + (to > from ? -LINEW / 2 - 12 : LINEW / 2 + 22);
+    p.stroke(...theme.accent);
+    p.strokeWeight(2);
+    p.line(a, ay, b, ay);
+    p.noStroke();
+    p.fill(...theme.accent);
+    const d = Math.sign(b - a);
+    p.triangle(b, ay, b - 8 * d, ay - 5, b - 8 * d, ay + 5);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(st.move !== undefined ? "line moves" : "invalidate", (a + b) / 2, ay - 4);
+  }
+  p.noStroke();
+  setFont(11.5 * k, true);
+  p.fill(...(st.moves ? theme.accent : theme.ink));
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(`line transfers between cores: ${st.moves}`, 4, H - 4);
+
+  // The explanation column: the buttons, the layouts, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  const over = layoutAt(mx, my);
+  LAYOUTS.forEach((name, i) => {
+    p.fill(...theme.accent, i === layout ? 255 : i === over ? 70 : 28);
+    p.rect(pillX(i), 29, LW, 22, 4);
+    p.fill(...(i === layout ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(name, pillX(i) + LW / 2, 40);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, STEPY + i * 15);
+  });
+  const ly = STEPY + STEPS.length * 15 + 6;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 4, W + SIDE - 4, ly - 4);
+  p.noStroke();
+  const lessons = same
+    ? [
+        "x and y are different variables, but they share one line. Both cores read it: two shared copies (S).",
+        "Core 0 writes x. Its copy becomes M, and core 1's copy, with y in it, is invalidated (I).",
+        "Core 1 writes y. Its copy is invalid, so the whole line moves over, and core 0's copy is invalidated.",
+        "Core 0 writes x again: the line moves back. With millions of writes, the line ping-pongs.",
+      ]
+    : [
+        "x and y are each padded to a line of their own. Each core reads its own line.",
+        "Core 0 writes x: its line becomes M. Core 1's line is not touched.",
+        "Core 1 writes y on its own line: no message to core 0.",
+        "Core 0 writes x again: a hit in its own cache. No traffic between cores.",
+      ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly + 2, SIDE - 18);
+};
+```
+
+Figure: False sharing: two cores writing different variables on one cache line make it bounce between them; padded onto separate lines, they don't (a simplified MESI); choose a layout and step through.
+
+The fix is to keep data written by different threads on different lines: pad or align it to 64 bytes, or let each thread accumulate privately and combine at the end. Latencies show why it matters. As rough orders of magnitude, an L1 hit takes about a nanosecond, the L3 around ten, and main memory around a hundred.
+
+```cpp
+struct alignas(64) Counter { long value; };  // one counter per cache line
+Counter counts[8];                             // thread t updates only counts[t].value
+```
+
+**In machine learning.** The same rule shows up wherever threads fill shared arrays: per-thread histograms, statistics gathered by data-loading workers, gradient buffers updated by different threads. Giving each thread its own padded slot, then combining once, is the usual fix.
+
+## SIMD and Vector Units
+
+```notes
+Inside each core, another layer of parallelism: one instruction, many numbers.
+- AVX2 registers hold 8 floats, AVX-512 16, Arm NEON 4.
+- Press Play: the scalar loop needs 16 additions, the vector one 2 instructions.
+- Compilers vectorize simple loops; restrict and omp simd help them.
+- In ML, NumPy and PyTorch are fast because each call runs one such compiled loop.
+```
+
+Inside each core is a second level of parallelism. A **SIMD** (single instruction, multiple data) instruction applies one operation to a whole register of numbers: a 256-bit AVX2 register holds 8 single-precision floats, a 512-bit AVX-512 register 16, a 128-bit Arm NEON register 4. One vector addition then does the work of 8 or 16 scalar ones. Compilers turn simple loops into such instructions, **auto-vectorization**, when the iterations are independent and the data is contiguous.[^try-simd]
+
+[^try-simd]: Try it: press Play to race the scalar loop against the vector one, on the same clock.
+
+```p5
+// Adding two arrays of 16 numbers (made up), c = a + b, with scalar
+// instructions (one pair per tick) and with 8-lane SIMD instructions (eight
+// pairs per tick), on the same clock. Play runs the clock; Reset starts again.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const N = 16, LANES = 8;
+const A = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3], B = [2, 7, 1, 8, 2, 8, 1, 8, 2, 8, 4, 5, 9, 0, 4, 5];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const LABEL = 22 * k + 50, CW = (W - LABEL - 6) / N, CH = 17;
+let canvas, tick = 0, playing = false, last = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { id: "play", x: W + 16, w: 62 },
+  { id: "reset", x: W + 84, w: 62, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.id === "play" ? tick < N || !playing : tick > 0);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const c = controlAt(...mouse());
+  if (!usable(c)) return;
+  if (c.id === "reset") {
+    tick = 0;
+    playing = false;
+  } else {
+    if (tick >= N) tick = 0;
+    playing = !playing;
+    last = p.millis();
+  }
+};
+
+// One panel: rows a, b, c; the lanes being added now outlined.
+const panel = (y0, title, done, now) => {
+  p.noStroke();
+  setFont(12 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(title, 4, y0);
+  [["a", A], ["b", B], ["c", A.map((v, i) => v + B[i])]].forEach(([name, vals], r) => {
+    const y = y0 + 18 + r * (CH + 3);
+    p.noStroke();
+    setFont(11 * k, true);
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, LABEL - 6, y + CH / 2);
+    vals.forEach((v, i) => {
+      const x = LABEL + i * CW, active = now.includes(i), shown = r < 2 || i < done;
+      p.stroke(...(active ? theme.ink : theme.soft), active ? 255 : 110);
+      p.strokeWeight(active ? 1.6 : 0.8);
+      p.fill(...(r === 2 && shown ? theme.paper.map((c, j) => c + (theme.accent[j] - c) * 0.35) : theme.paper));
+      p.rect(x + 1, y, CW - 2, CH, 2);
+      if (shown) {
+        p.noStroke();
+        p.fill(...theme.ink);
+        setFont(10 * Math.max(k, 0.85), false);
+        p.textAlign(p.CENTER, p.CENTER);
+        p.text(v, x + CW / 2, y + CH / 2 + 0.5);
+      }
+    });
+  });
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - last > 450) {
+    tick += 1;
+    last = p.millis();
+    if (tick >= N) playing = false;
+  }
+  p.background(...theme.paper);
+  const scalarDone = Math.min(tick, N), simdDone = Math.min(tick * LANES, N);
+  const scalarNow = tick > 0 && tick <= N ? [tick - 1] : [];
+  const simdNow = tick > 0 && tick <= N / LANES ? Array.from({ length: LANES }, (_, i) => (tick - 1) * LANES + i) : [];
+  panel(2, `Scalar: one addition per instruction (${scalarDone} of ${N} done)`, scalarDone, scalarNow);
+  panel(100, `SIMD, 8 lanes: eight additions per instruction (${simdDone} of ${N} done)`, simdDone, simdNow);
+  // A bracket under the eight lanes of the current vector instruction.
+  if (simdNow.length) {
+    const x0 = LABEL + simdNow[0] * CW, x1 = x0 + LANES * CW, y = 100 + 18 + 3 * (CH + 3) + 2;
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.6);
+    p.noFill();
+    p.line(x0 + 1, y, x1 - 1, y);
+    p.line(x0 + 1, y, x0 + 1, y - 4);
+    p.line(x1 - 1, y, x1 - 1, y - 4);
+    p.noStroke();
+    p.fill(...theme.accent);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text("one vector instruction", (x0 + x1) / 2, y + 2);
+  }
+
+  // The explanation column: Play and Reset, then the clock.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.id === "play" ? (playing ? "Pause" : "Play") : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Tick ${tick}`, W + 16, 34);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const say =
+    tick === 0
+      ? "Each tick, the core issues one instruction. Press Play."
+      : tick < 2
+        ? "The scalar loop adds one pair; the vector unit adds eight pairs in the same tick."
+        : tick < N
+          ? `The vector loop finished at tick 2. The scalar loop is still going: ${scalarDone} of ${N}.`
+          : "The scalar loop needed 16 ticks, the vector loop 2: eight times faster, from the same core.";
+  p.text(say, W + 16, 56, SIDE - 18);
+};
+```
+
+Figure: Adding two arrays of 16 made-up numbers with scalar instructions and with 8-lane SIMD instructions, on the same clock; press Play.
+
+A loop vectorizes well when each iteration is independent, the arrays are contiguous, and the compiler can tell they don't overlap. In C, `restrict` promises no overlap, and OpenMP's `simd` asks for vectorization outright:
+
+```c
+void saxpy(int n, float a, const float *restrict x, float *restrict y) {
+  #pragma omp simd
+  for (int i = 0; i < n; ++i)
+    y[i] = a * x[i] + y[i];   // independent iterations: 8 at a time with AVX2
+}
+// gcc -O3 -march=native -fopenmp-simd saxpy.c
+```
+
+**In machine learning.** A Python loop over a million floats runs one interpreted step per element; `y = a * x + y` in NumPy or PyTorch is one call into a compiled, vectorized loop, often a hundred times faster. That is why tensor code is written as whole-array operations: **vectorization** in the NumPy sense hands the loop to code that uses these SIMD units.
+
+## GPUs and the SIMT Model
+
+```notes
+GPUs take the other bet: many simple cores, and hide memory latency with more work rather than caches.
+- Vocabulary: SMs, warps of 32 threads, SIMT.
+- On the figure, pick 1, 2, 3, 5 warps: with one, the SM waits most of the time; with five, it is always busy.
+- Highway analogy: a sports car (CPU) vs a wide highway of slow trucks (GPU): lower speed, far more cargo per hour.
+- Show the first CUDA kernel: one thread per element.
+```
+
+A CPU spends its transistors on a few powerful cores with large caches and clever control, to make one thread fast. A **GPU** spends them on thousands of simple lanes, to make many threads fast together. NVIDIA's GPUs group them into **streaming multiprocessors** (SMs). Threads run in groups of 32, called **warps**, that execute one instruction at a time for all 32: **SIMT**, single instruction, multiple threads.[^cite-cuda] A GPU doesn't avoid the long wait for memory, often hundreds of cycles; it **hides** it. Each SM keeps many warps resident, and when one waits, another that is ready runs in its place, at no cost.[^try-warps]
+
+[^cite-cuda]: NVIDIA's CUDA C++ Programming Guide [@nvidia-cuda]; Hwu et al., 2022 [@hwu2022].
+
+[^try-warps]: Try it: choose how many warps the SM holds. Each computes for 1 tick, then waits 4 ticks for memory (made-up numbers).
+
+```p5
+// Latency hiding on one SM (made-up numbers): every warp computes for 1 tick,
+// then waits 4 ticks for memory, over and over. Each tick the SM runs one
+// ready warp. With 1 warp the SM idles 4 ticks in 5; with 5 warps there is
+// always one ready. Choose the number of warps with the pills.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 190;
+const COUNTS = [1, 2, 3, 5], T = 20, COMPUTE = 1, WAIT = 4;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const LABEL = 56 * k, ROW = 20, TOP = 6;
+const tx = (t) => LABEL + ((W - LABEL - 8) * t) / T;
+// Simulate: each tick, the ready warp that has waited longest computes.
+const simulate = (n) => {
+  const readyAt = Array(n).fill(0), runs = Array.from({ length: n }, () => []);
+  for (let t = 0; t < T; t++) {
+    const ready = readyAt.map((r, w) => [r, w]).filter(([r]) => r <= t).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    if (!ready.length) continue;
+    const w = ready[0][1];
+    runs[w].push(t);
+    readyAt[w] = t + COMPUTE + WAIT;
+  }
+  return runs;
+};
+let canvas, ci = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 36) / 4, pillX = (i) => W + 16 + i * (PW + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : COUNTS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PW));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const i = pillAt(...mouse());
+  if (i >= 0) ci = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), over = pillAt(mx, my);
+  p.cursor(over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const n = COUNTS[ci], runs = simulate(n), busy = new Set(runs.flat());
+
+  // One row per warp: compute in the accent, waiting for memory dashed.
+  for (let w = 0; w < n; w++) {
+    const y = TOP + w * (ROW + 4);
+    p.noStroke();
+    setFont(11 * k, false);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`warp ${w}`, 2, y + ROW / 2);
+    runs[w].forEach((t) => {
+      p.noFill();
+      p.stroke(...theme.soft, 150);
+      p.strokeWeight(1);
+      p.drawingContext.setLineDash([3, 3]);
+      const e = Math.min(T, t + 1 + WAIT);
+      if (e > t + 1) p.rect(tx(t + 1) + 1, y + 5, tx(e) - tx(t + 1) - 2, ROW - 10, 2);
+      p.drawingContext.setLineDash([]);
+      p.noStroke();
+      p.fill(...theme.accent);
+      p.rect(tx(t) + 1, y + 1, tx(t + 1) - tx(t) - 2, ROW - 2, 2);
+    });
+  }
+  // The SM: busy or idle at each tick.
+  const sy = TOP + 5 * (ROW + 4) + 4;
+  p.noStroke();
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("SM", 2, sy + ROW / 2);
+  for (let t = 0; t < T; t++) {
+    p.stroke(...theme.soft, 110);
+    p.strokeWeight(0.8);
+    p.fill(...(busy.has(t) ? theme.ink : theme.paper));
+    p.rect(tx(t) + 1, sy, tx(t + 1) - tx(t) - 2, ROW, 2);
+  }
+  p.noStroke();
+  setFont(9.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= T; t += 5) p.text(t, tx(t), sy + ROW + 3);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("ticks  ·  filled: computing  ·  dashed: waiting for memory  ·  SM filled: busy", LABEL, sy + ROW + 16);
+
+  // The explanation column: the pills, then the reading.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  COUNTS.forEach((c, i) => {
+    p.fill(...theme.accent, i === ci ? 255 : i === over ? 70 : 28);
+    p.rect(pillX(i), 1, PW, 22, 4);
+    p.fill(...(i === ci ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(`${c} warp${c > 1 ? "s" : ""}`, pillX(i) + PW / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`SM busy ${Math.round((100 * busy.size) / T)}% of the time`, W + 16, 34, SIDE - 18);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const say =
+    n === 1
+      ? "One warp computes for 1 tick, then waits 4 for memory. The SM has nothing else to do, so it idles 80% of the time."
+      : n < 5
+        ? `While one warp waits, another computes. ${n} warps keep the SM busy ${n} ticks in every 5.`
+        : "Five warps: whenever one starts waiting, another is ready. The memory latency is completely hidden.";
+  p.text(say, W + 16, 56, SIDE - 18);
+};
+```
+
+Figure: Latency hiding on one SM (made-up numbers): each warp computes 1 tick and waits 4 for memory; with enough warps the SM never idles; choose the number of warps.
+
+Think of a highway: a sports car (a CPU core) gets one passenger there fast; a wide road full of slow trucks (a GPU) moves far more cargo per hour. A first CUDA kernel runs one thread per element; the grid of thread blocks is set at launch:
+
+```cpp
+__global__ void add(const float* a, const float* b, float* c, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;   // this thread's element
+  if (i < n) c[i] = a[i] + b[i];
+}
+// add<<<(n + 255) / 256, 256>>>(a, b, c, n);       // blocks of 256 threads
+```
+
+**In machine learning.** Matrix multiplications, convolutions and attention are made of millions of independent multiply-adds, exactly what thousands of lanes need. Writing kernels that keep those lanes fed, by tiling through on-chip memory, is the subject of [hardware-aware kernels](/large-language-models/distributed-training#section-hardware-aware-kernels).
+
+## The Memory Wall
+
+```notes
+Compute has outgrown memory bandwidth for decades: the memory wall.
+- Arithmetic intensity = FLOPs per byte moved. Compare it with the machine's ratio, peak / bandwidth.
+- Walk the kernels on the roofline: vector add and matrix-vector sit on the slope (memory-bound), a small matmul in between, a big matmul on the flat roof.
+- Numbers: made-up machine, 100 TFLOP/s and 2 TB/s, so the ridge is at 50 FLOPs per byte.
+- Lead into ML: LLM decode is memory-bound, prefill compute-bound.
+```
+
+Processors have become faster much more quickly than memory: the **memory wall**.[^cite-wall] Many programs now wait on data, not arithmetic. The **arithmetic intensity** of a kernel, $I$, is the number of floating-point operations it does per byte it moves to or from memory. The **roofline model** bounds its speed by whichever runs out first, the compute or the bandwidth $\beta$:[^cite-roofline]
+
+$$
+\text{attainable FLOP/s} = \min\left(\text{peak FLOP/s},\; I \times \beta\right).
+$$
+
+[^cite-wall]: Wulf and McKee, 1995 [@wulf1995].
+
+[^cite-roofline]: Williams et al., 2009 [@williams2009]. Try it: click a kernel. The machine (100 TFLOP/s, 2 TB/s) is made up, but in proportion to a modern GPU.
+
+```p5
+// A roofline on a made-up machine: 100 TFLOP/s of compute and 2 TB/s of
+// memory bandwidth, so the ridge is at 50 FLOPs per byte. Both axes double
+// at each line. Kernels sit under the roof at their arithmetic intensity
+// (float32, ideal reuse): vector add, matrix × vector, and matrix
+// multiplications of n = 64 and n = 4096. Click a step, or Back and Next.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const PEAK = 100, BW = 2, RIDGE = PEAK / BW;
+const KERNELS = [
+  null,
+  { name: "Vector add", I: 1 / 12, why: "c = a + b: 1 FLOP per 12 bytes (two floats in, one out). I = 0.08: far left, on the slope." },
+  { name: "Matrix × vector", I: 0.5, why: "Each matrix entry (4 bytes) is used once, for 2 FLOPs. I = 0.5: still memory-bound." },
+  { name: "Matmul, n = 64", I: 64 / 6, why: "2n³ FLOPs over 3n² floats: I = n/6 ≈ 11. Better, but still left of the ridge: memory-bound." },
+  { name: "Matmul, n = 4096", I: 4096 / 6, why: "I = n/6 ≈ 680, well past the ridge: compute-bound, at the full 100 TFLOP/s." },
+];
+const STEPS = ["The roof", ...KERNELS.slice(1).map((c) => c.name)];
+const attain = (I) => Math.min(PEAK, I * BW);
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const X0 = 40 * k + 14, X1 = W - 10, Y0 = 10, Y1 = H - 30;
+const LX = [-4, 10], LY = [-4, 7]; // log₂ ranges: I from 1/16 to 1024, FLOP/s from 1/16 to 128 T
+const xOf = (I) => X0 + ((X1 - X0) * (Math.log2(I) - LX[0])) / (LX[1] - LX[0]);
+const yOf = (F) => Y1 - ((Y1 - Y0) * (Math.log2(F) - LY[0])) / (LY[1] - LY[0]);
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const STEPY = 32, perCol = 3, colW = (SIDE - 18) / 2;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE || my < STEPY - 2 || my > STEPY - 2 + perCol * 15) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * perCol + Math.floor((my - STEPY + 2) / 15);
+  return i < STEPS.length ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+const fmt = (v) => (v >= 10 ? v.toFixed(0) : v >= 1 ? v.toFixed(1) : v.toFixed(2));
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Grid and labels.
+  setFont(9.5 * k, false);
+  for (let e = LX[0]; e <= LX[1]; e += 2) {
+    const v = Math.pow(2, e);
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(xOf(v), Y0, xOf(v), Y1);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(v >= 1 ? v : `1/${1 / v}`, xOf(v), Y1 + 4);
+  }
+  for (let e = LY[0] + 2; e <= LY[1]; e += 2) {
+    const v = Math.pow(2, e);
+    p.stroke(...theme.soft, 40);
+    p.line(X0, yOf(v), X1, yOf(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(v >= 1 ? v : `1/${1 / v}`, X0 - 5, yOf(v));
+  }
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("arithmetic intensity (FLOPs per byte)", X1, Y1 + 16);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("TFLOP/s", X0 + 4, Y0);
+
+  // The roof: the bandwidth slope, then the compute ceiling.
+  p.stroke(...theme.ink);
+  p.strokeWeight(2.4);
+  p.line(xOf(Math.pow(2, LX[0])), yOf(attain(Math.pow(2, LX[0]))), xOf(RIDGE), yOf(PEAK));
+  p.line(xOf(RIDGE), yOf(PEAK), X1, yOf(PEAK));
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(xOf(RIDGE), yOf(PEAK), xOf(RIDGE), Y1);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("peak 100 TFLOP/s", (xOf(RIDGE) + X1) / 2, yOf(PEAK) - 4);
+  p.push();
+  p.translate(xOf(0.5), yOf(attain(0.5)) - 8);
+  p.rotate(-Math.atan2(yOf(1) - yOf(2), xOf(2) - xOf(1)));
+  p.text("bandwidth 2 TB/s", 0, 0);
+  p.pop();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("ridge: 50", xOf(RIDGE) + 4, Y1 - 2);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("memory-bound", X0 + 4, Y0 + 16);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text("compute-bound", X1 - 4, Y1 - 2);
+
+  // The kernels shown so far; the current one in the accent.
+  KERNELS.forEach((c, i) => {
+    if (!c || i > step) return;
+    const x = xOf(c.I), y = yOf(attain(c.I)), on = i === step;
+    p.stroke(...theme.paper);
+    p.strokeWeight(1.5);
+    p.fill(...(on ? theme.accent : theme.ink));
+    p.circle(x, y, on ? 11 : 8);
+    p.noStroke();
+    setFont(10.5 * k, on);
+    p.textAlign(i === 4 ? p.RIGHT : p.LEFT, p.TOP);
+    p.text(c.name, x + (i === 4 ? -6 : 6), y + 4);
+  });
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, STEPY + (i % perCol) * 15);
+  });
+  const ly = STEPY + perCol * 15 + 6;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 4, W + SIDE - 4, ly - 4);
+  p.noStroke();
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const c = KERNELS[step];
+  const say = c
+    ? `${c.why} Attainable: ${fmt(attain(c.I))} TFLOP/s.`
+    : "Left of the ridge, bandwidth limits speed (the slope, I × 2 TB/s); right of it, compute does (the flat roof). The ridge is 100 / 2 = 50 FLOPs per byte.";
+  p.text(say, W + 16, ly + 2, SIDE - 18);
+};
+```
+
+Figure: A roofline for a made-up machine (100 TFLOP/s, 2 TB/s): kernels left of the ridge are limited by memory, right of it by compute; step through the kernels.
+
+The ridge point, peak compute over bandwidth, says how much work a kernel must do per byte to use the chip fully: 50 FLOPs per byte here. Elementwise operations, like vector add, are far below it and will always wait on memory; a large matrix multiplication, reusing each number $n$ times, is far above it. To speed up a memory-bound kernel, move fewer bytes: fuse operations, reuse data from cache, or use smaller number formats.
+
+**In machine learning.** The roofline explains why LLM inference has [two phases with different bottlenecks](/large-language-models/inference-optimization#section-inference-phases): prefill multiplies matrices over many tokens at once and is compute-bound, while decoding one token at a time is close to matrix × vector and memory-bound. Kernels such as FlashAttention win by cutting memory traffic, not FLOPs ([hardware-aware kernels](/large-language-models/distributed-training#section-hardware-aware-kernels)).

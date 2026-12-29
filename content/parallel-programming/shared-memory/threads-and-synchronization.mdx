@@ -1,0 +1,718 @@
+---
+title: Threads and Synchronization
+description: Threads that share memory, the races they run into, and the locks and atomics that keep them correct
+date: 2026-12-29
+tags: [Parallel Programming]
+order: 1
+---
+
+```notes
+Section 2.1: threads and how to keep them from tripping over each other.
+- Threads share memory; that is their power and their danger.
+- Four parts: threads, races and locks, atomics and memory ordering, deadlock and friends.
+```
+
+## Threads and Shared State
+
+```notes
+A thread is a stream of instructions inside a process; all the threads of a process share its memory.
+- Walk the table: shared code, globals and heap; private stack, registers, program counter.
+- Show the std::thread example: create, then join. The output order changes from run to run.
+- ML link: PyTorch and NumPy run their own thread pools on the CPU.
+```
+
+A **process** is a running program with its own address space. A **thread** is one stream of instructions within it, and a process can have many. The threads of a process share most of it, but each keeps its own stack and registers.[^cite-herlihy] Sharing makes threads cheap to start and fast to communicate, since one thread can simply read what another wrote. It is also what makes them dangerous, as the next part shows.
+
+[^cite-herlihy]: Herlihy and Shavit, 2008 [@herlihy2008]. More on processes in the [Linux](/linux) notes.
+
+| Shared by all threads | Private to each thread |
+| --- | --- |
+| Code and global variables | Stack: local variables and calls |
+| Heap: dynamically allocated data | Registers and program counter |
+| Open files and sockets | Thread-local storage |
+
+Table: What the threads of one process share, and what each keeps to itself.
+
+The POSIX threads library (**pthreads**) creates a thread with `pthread_create` and waits for it with `pthread_join`; C++ wraps the same idea in `std::thread`. The four threads below run at the same time, so their lines can print in any order, and the order changes from run to run:
+
+```cpp
+#include <cstdio>
+#include <thread>
+#include <vector>
+
+void work(int id) { std::printf("hello from thread %d\n", id); }
+
+int main() {
+  std::vector<std::thread> pool;
+  for (int t = 0; t < 4; ++t) pool.emplace_back(work, t);  // start four threads
+  for (auto& th : pool) th.join();                          // wait for all of them
+}
+// g++ -std=c++17 -pthread hello.cpp
+```
+
+**In machine learning.** On the CPU, PyTorch and NumPy's linear algebra libraries run their own pools of threads, one per core by default. `torch.set_num_threads` or the `OMP_NUM_THREADS` variable sets their size, which matters when several processes share one machine and would otherwise oversubscribe its cores.
+
+## Race Conditions and Mutual Exclusion
+
+```notes
+The classic bug: two threads add 1 to a shared counter and one update is lost.
+- counter++ is three steps: load, add, store. Step through "No lock": both load 0, both store 1.
+- Then "With lock": the second thread waits, and the result is 2.
+- Define data race, critical section, mutex. Analogy: one key to the whiteboard.
+```
+
+Adding one to a shared counter looks like a single step, but it is three: **load** the value into a register, **add** one, **store** it back. If two threads interleave those steps, both can load the same old value, and one increment is lost. A **race condition** is a bug whose outcome depends on such timing. In C and C++, two unsynchronized accesses to one variable, at least one a write, are a **data race**, and the program's behaviour is undefined.[^try-race]
+
+[^try-race]: Try it: step through without a lock, then with one. Both threads run `counter = counter + 1` once, from 0.
+
+```p5
+// Two threads each add 1 to a shared counter, starting from 0. Each runs
+// load, add, store (in a register r). Without a lock, the steps interleave
+// and an update is lost (the counter ends at 1); with a lock, the second
+// thread waits until the first is done (2). Choose No lock or With lock;
+// Back, Next, Reset, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const MODES = ["No lock", "With lock"];
+const CODE = ["lock(m)", "r = counter", "r = r + 1", "counter = r", "unlock(m)"];
+// Per mode, each step: who acts, which lines, the registers, the counter, the lock's owner, who waits.
+const RUNS = [
+  [
+    { name: "T1 loads", act: 0, lines: [1], r: [0, null], c: 0 },
+    { name: "T2 loads", act: 1, lines: [1], r: [0, 0], c: 0 },
+    { name: "T1 adds", act: 0, lines: [2], r: [1, 0], c: 0 },
+    { name: "T2 adds", act: 1, lines: [2], r: [1, 1], c: 0 },
+    { name: "T1 stores", act: 0, lines: [3], r: [1, 1], c: 1 },
+    { name: "T2 stores", act: 1, lines: [3], r: [1, 1], c: 1 },
+  ],
+  [
+    { name: "T1 locks", act: 0, lines: [0], r: [null, null], c: 0, owner: 0 },
+    { name: "T2 waits", act: 1, lines: [0], r: [null, null], c: 0, owner: 0, wait: 1 },
+    { name: "T1 updates", act: 0, lines: [1, 2, 3], r: [1, null], c: 1, owner: 0, wait: 1 },
+    { name: "T1 unlocks", act: 0, lines: [4], r: [1, null], c: 1, owner: -1, wait: 1 },
+    { name: "T2 locks", act: 1, lines: [0], r: [1, null], c: 1, owner: 1 },
+    { name: "T2 updates", act: 1, lines: [1, 2, 3, 4], r: [1, 2], c: 2, owner: -1 },
+  ],
+];
+const LESSONS = [
+  [
+    "T1 loads the counter, 0, into its register.",
+    "Before T1 stores, T2 loads the counter too: still 0.",
+    "T1 adds 1 in its register: 1. The counter itself is still 0.",
+    "T2 adds 1 in its own register: also 1.",
+    "T1 stores 1. So far, so good.",
+    "T2 stores 1 over it. Two increments, but the counter is 1: T1's update is lost.",
+  ],
+  [
+    "T1 takes the lock: the critical section is now its alone.",
+    "T2 tries to take the lock and has to wait.",
+    "T1 loads 0, adds 1 and stores 1, with no one in between.",
+    "T1 releases the lock.",
+    "T2 gets the lock at last.",
+    "T2 loads 1, stores 2, and releases the lock. Correct: 2.",
+  ],
+];
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, mode = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next, Reset; the two modes under them; then the steps, in two columns.
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < RUNS[mode].length);
+const MW = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (MW + 6);
+const modeAt = (mx, my) => (my < 29 || my > 51 ? -1 : MODES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + MW));
+const STEPY = 60, perCol = 3, colW = (SIDE - 18) / 2;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE || my < STEPY - 2 || my > STEPY - 2 + perCol * 15) return -1;
+  return Math.floor((mx - W - 16) / colW) * perCol + Math.floor((my - STEPY + 2) / 15);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my), m = modeAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (m >= 0 && m !== mode) {
+    mode = m;
+    step = 0;
+  } else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 || modeAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const run = RUNS[mode], st = run[step];
+  // Each thread: its code (the lines run so far, the current ones marked) and its register.
+  const colX = [6, W * 0.64], CODEW = W * 0.34;
+  // The last step each thread reached, to grey out what is still to come.
+  const reached = [0, 1].map((t) => {
+    let at = -1;
+    for (let s = 0; s <= step; s++) if (run[s].act === t && !run[s].wait) at = Math.max(at, ...run[s].lines);
+    return at;
+  });
+  [0, 1].forEach((t) => {
+    const x = colX[t], acting = st.act === t, waiting = st.wait === t;
+    p.noStroke();
+    setFont(13 * k, true);
+    p.fill(...(acting ? theme.accent : theme.ink));
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`Thread T${t + 1}${waiting ? "  (waiting)" : ""}`, x, 4);
+    CODE.forEach((line, i) => {
+      const y = 26 + i * 22, used = mode === 1 || (i > 0 && i < 4), now = acting && st.lines.includes(i);
+      if (now) {
+        p.fill(...(waiting ? AMBER : theme.accent), 40);
+        p.stroke(...(waiting ? AMBER : theme.accent));
+        p.strokeWeight(1.4);
+        p.rect(x - 2, y - 2, CODEW, 20, 3);
+      }
+      p.noStroke();
+      setFont(12 * k, now);
+      p.fill(...(!used ? theme.soft : i <= reached[t] || now ? theme.ink : theme.soft), used ? 255 : 90);
+      p.textFont("monospace");
+      p.text(line, x + 6, y + 1);
+      if (!used) {
+        p.stroke(...theme.soft, 140);
+        p.strokeWeight(1);
+        p.line(x + 4, y + 9, x + 6 + p.textWidth(line), y + 9);
+      }
+    });
+    // The register.
+    const ry = 26 + 5 * 22 + 6;
+    p.noStroke();
+    setFont(11 * k, false);
+    p.fill(...theme.soft);
+    p.text("register r", x + 6, ry);
+    p.stroke(...theme.ink);
+    p.strokeWeight(1);
+    p.fill(...theme.paper);
+    p.rect(x + 6, ry + 16, 44, 24, 3);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(13 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(st.r[t] === null ? "–" : st.r[t], x + 28, ry + 28);
+  });
+  // In the middle: the shared counter, and the lock.
+  const cx = W * 0.5 - 6;
+  p.noStroke();
+  setFont(11 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("shared counter", cx, 30);
+  const wrong = mode === 0 && step === run.length - 1;
+  p.stroke(...(wrong ? AMBER : theme.accent));
+  p.strokeWeight(2);
+  p.fill(...theme.paper);
+  p.rect(cx - 30, 48, 60, 40, 5);
+  p.noStroke();
+  p.fill(...(wrong ? AMBER : theme.accent));
+  setFont(22 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(st.c, cx, 68);
+  if (mode === 1) {
+    // A padlock: closed and labelled with its owner, or open.
+    const ly = 128, held = st.owner >= 0;
+    p.noFill();
+    p.stroke(...(held ? theme.ink : theme.soft));
+    p.strokeWeight(3);
+    p.arc(cx, ly, 22, 26, Math.PI, held ? 2 * Math.PI : 1.75 * Math.PI);
+    p.noStroke();
+    p.fill(...(held ? theme.ink : theme.soft));
+    p.rect(cx - 16, ly, 32, 24, 3);
+    setFont(11 * k, true);
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(held ? `lock m: held by T${st.owner + 1}` : "lock m: free", cx, ly + 30);
+  }
+
+  // The explanation column: the buttons, the modes, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  const over = modeAt(mx, my);
+  MODES.forEach((name, i) => {
+    p.fill(...theme.accent, i === mode ? 255 : i === over ? 70 : 28);
+    p.rect(pillX(i), 29, MW, 22, 4);
+    p.fill(...(i === mode ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(name, pillX(i) + MW / 2, 40);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  run.forEach(({ name }, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, STEPY + (i % perCol) * 15);
+  });
+  const ly = STEPY + perCol * 15 + 6;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 4, W + SIDE - 4, ly - 4);
+  p.noStroke();
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[mode][step], W + 16, ly + 2, SIDE - 18);
+};
+```
+
+Figure: Two threads incrementing a shared counter: without a lock their steps interleave and an update is lost; with a lock the second waits; choose a mode and step through.
+
+The cure is **mutual exclusion**: make the load–add–store a **critical section** that only one thread at a time may enter, guarded by a **lock** (a **mutex**). It is like a shared whiteboard with one marker: whoever holds the marker writes, the others wait. In C++, `std::lock_guard` takes the lock and releases it when it goes out of scope, even if an exception is thrown:
+
+```cpp
+std::mutex m;
+long counter = 0;
+
+void work() {
+  for (int i = 0; i < 1000000; ++i) {
+    std::lock_guard<std::mutex> guard(m);  // lock here...
+    ++counter;                             // ...one thread at a time...
+  }                                        // ...unlock here
+}
+```
+
+Locks cost time, and while a thread waits for one it does nothing, so keep critical sections short.
+
+**In machine learning.** Python's `x += 1` is not atomic either: threads that update a shared count or dictionary, say in a data-loading or logging thread, need a `threading.Lock`. Most tensor libraries avoid the problem by design: each output element is written by exactly one thread.
+
+## Atomics and Memory Ordering
+
+```notes
+Atomics: a read-modify-write the hardware does as one indivisible step. No lock needed.
+- Step through the CAS figure: T2's compare-and-swap fails because the value moved on, and it retries.
+- Memory ordering, carefully: compilers and CPUs reorder memory operations; atomics say what must stay in order.
+- Release/acquire is the pattern to remember: publish data, then set a flag.
+- Default seq_cst is the safest; relaxed only for counters whose value nobody synchronizes on.
+```
+
+An **atomic** operation is one that other threads can never see half done. For a counter, `std::atomic<long>` with `fetch_add(1)` does the load, add and store as one indivisible hardware instruction, with no lock. The building block of most lock-free code is **compare-and-swap** (CAS): *if* the value is still what I expect, replace it with a new one; otherwise tell me what it is now. A thread computes from the value it saw and retries when someone got there first.[^try-cas]
+
+[^try-cas]: Try it: two threads each add 1 to an atomic x = 5 with a CAS loop. Step through to see one CAS fail and retry.
+
+```p5
+// Two threads each add 1 to an atomic x, starting at 5, with a CAS loop:
+// read x into "expected", then CAS(x, expected, expected + 1). A CAS fails if
+// x changed in between, and then loads the new value into "expected", and the
+// thread tries again. Back, Next, Reset, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const CODE = ["expected = x.load()", "while (!CAS(x, expected, expected + 1))", "    ;  // expected now holds the new x"];
+const RUN = [
+  { name: "T1 reads 5", act: 0, line: 0, e: [5, null], x: 5 },
+  { name: "T2 reads 5", act: 1, line: 0, e: [5, 5], x: 5 },
+  { name: "T1's CAS: 5 → 6", act: 0, line: 1, e: [5, 5], x: 6, ok: true },
+  { name: "T2's CAS fails", act: 1, line: 1, e: [5, 6], x: 6, ok: false },
+  { name: "T2's CAS: 6 → 7", act: 1, line: 1, e: [5, 6], x: 7, ok: true },
+];
+const STEPS = RUN.map((s) => s.name);
+const LESSONS = [
+  "T1 reads x = 5 into its expected value.",
+  "T2 reads x too, before T1 has written: it also expects 5.",
+  "T1's CAS: x is still 5, as expected, so it becomes 6 in one indivisible step. T1 is done.",
+  "T2's CAS expects 5, but x is now 6: it fails and changes nothing, and T2's expected value becomes 6.",
+  "T2 tries again: x is 6, as expected, so it becomes 7. Both increments count, with no lock.",
+];
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const STEPY = 32, perCol = 3, colW = (SIDE - 18) / 2;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE || my < STEPY - 2 || my > STEPY - 2 + perCol * 15) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * perCol + Math.floor((my - STEPY + 2) / 15);
+  return i < STEPS.length ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const st = RUN[step];
+  // The atomic x, in the middle at the top.
+  const cx = W / 2;
+  p.noStroke();
+  setFont(11 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("atomic x (shared)", cx, 16);
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.fill(...theme.paper);
+  p.rect(cx - 30, 20, 60, 36, 5);
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(20 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(st.x, cx, 38);
+  // The two threads, side by side under it.
+  const colX = [6, W / 2 + 10], CW = W / 2 - 22;
+  [0, 1].forEach((t) => {
+    const x = colX[t], acting = st.act === t, y0 = 70;
+    p.noStroke();
+    setFont(12.5 * k, true);
+    p.fill(...(acting ? theme.accent : theme.ink));
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`Thread T${t + 1}`, x, y0);
+    CODE.forEach((line, i) => {
+      const y = y0 + 22 + i * 20, now = acting && st.line === i;
+      if (now) {
+        const hue = st.ok === false ? AMBER : theme.accent;
+        p.fill(...hue, 40);
+        p.stroke(...hue);
+        p.strokeWeight(1.4);
+        p.rect(x - 2, y - 2, CW, 19, 3);
+      }
+      p.noStroke();
+      p.fill(...theme.ink);
+      p.textFont("monospace");
+      p.textStyle(now ? p.BOLD : p.NORMAL);
+      p.textSize(10.5 * k);
+      p.text(line, x + 4, y + 1);
+    });
+    // Its expected value, and the CAS's answer when it just ran.
+    const ey = y0 + 22 + 3 * 20 + 6;
+    p.noStroke();
+    setFont(11 * k, false);
+    p.fill(...theme.soft);
+    p.text("expected", x + 4, ey + 5);
+    p.stroke(...theme.ink);
+    p.strokeWeight(1);
+    p.fill(...theme.paper);
+    p.rect(x + 66 * k, ey, 40, 22, 3);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(12.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(st.e[t] === null ? "–" : st.e[t], x + 66 * k + 20, ey + 11);
+    if (acting && st.ok !== undefined) {
+      setFont(12 * k, true);
+      p.fill(...(st.ok ? GREEN : AMBER));
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(st.ok ? "CAS succeeded" : "CAS failed: retry", x + 66 * k + 52, ey + 11);
+    }
+  });
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, STEPY + (i % perCol) * 15);
+  });
+  const ly = STEPY + perCol * 15 + 6;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 4, W + SIDE - 4, ly - 4);
+  p.noStroke();
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly + 2, SIDE - 18);
+};
+```
+
+Figure: Two threads adding 1 to an atomic x = 5 with compare-and-swap: one CAS fails because x moved on, and the thread retries with the new value; step through.
+
+Atomicity is half the story; the other half is **ordering**. Compilers and CPUs reorder memory operations when a single thread can't tell the difference, but another thread can. Each atomic operation therefore takes a **memory order**.[^cite-sc] The default, `seq_cst` (**sequentially consistent**), makes all such operations appear in one order that every thread agrees on. A **release** store and an **acquire** load that reads its value pair up: everything the first thread wrote before the release is visible to the second after the acquire. `relaxed` guarantees atomicity only, which is enough for a counter that nobody uses to coordinate.
+
+[^cite-sc]: Sequential consistency: Lamport, 1979 [@lamport1979].
+
+```cpp
+int data = 0;
+std::atomic<bool> ready{false};
+
+void producer() { data = 42; ready.store(true, std::memory_order_release); }
+void consumer() {
+  while (!ready.load(std::memory_order_acquire)) {}  // wait for the flag
+  assert(data == 42);  // guaranteed: the acquire saw the release
+}
+```
+
+**In machine learning.** On GPUs, atomics resolve collisions when many threads write to one place: the gradient of an embedding table, where the same token appears many times in a batch, can be accumulated with atomic adds, as PyTorch's `index_add_` and scatter-add do on GPUs. Floating-point atomics finish in whatever order threads arrive, and float addition isn't associative, which is one source of run-to-run differences on GPUs.
+
+## Deadlock, Livelock and Starvation
+
+```notes
+What goes wrong once there are several locks.
+- Step through "Opposite order": each thread holds one lock and waits for the other's: a cycle, forever.
+- Coffman's four conditions; break any one. The practical fix: one global lock order, or std::scoped_lock.
+- Then "Same order": T2 just waits a little and everyone finishes.
+- Livelock: the corridor dance. Starvation: always losing the race.
+```
+
+With more than one lock comes a new failure. Suppose thread T1 takes lock A and then wants B, while T2 takes B and then wants A. Each holds what the other needs, and both wait forever: a **deadlock**. It needs four conditions at once: locks that only one thread can hold, threads that hold one lock while waiting for another, no way to take a lock away, and a **cycle** of threads each waiting for the next.[^cite-coffman] Break any one and deadlock is impossible.[^try-dead]
+
+[^cite-coffman]: The four conditions: Coffman et al., 1971 [@coffman1971].
+
+[^try-dead]: Try it: step through with the two threads taking the locks in opposite orders, then in the same order.
+
+```p5
+// Two threads and two locks. Solid arrows: a lock held by a thread; dashed
+// amber arrows: a thread waiting for a lock. Taking A and B in opposite
+// orders can end in a cycle of waiting (deadlock); taking them in the same
+// order, the second thread just waits its turn. Choose the order;
+// Back, Next, Reset, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const ORDERS = ["Opposite order", "Same order"];
+// Per order, each step: who holds A and B (-1 free), and who waits for which lock.
+const RUNS = [
+  [
+    { name: "T1 locks A", hold: { A: 0, B: -1 }, waits: [] },
+    { name: "T2 locks B", hold: { A: 0, B: 1 }, waits: [] },
+    { name: "T1 waits for B", hold: { A: 0, B: 1 }, waits: [[0, "B"]] },
+    { name: "T2 waits for A", hold: { A: 0, B: 1 }, waits: [[0, "B"], [1, "A"]] },
+  ],
+  [
+    { name: "T1 locks A", hold: { A: 0, B: -1 }, waits: [] },
+    { name: "T2 waits for A", hold: { A: 0, B: -1 }, waits: [[1, "A"]] },
+    { name: "T1 locks B", hold: { A: 0, B: 0 }, waits: [[1, "A"]] },
+    { name: "T1 done; T2 runs", hold: { A: 1, B: 1 }, waits: [] },
+  ],
+];
+const CODES = [["lock(A); lock(B);", "lock(B); lock(A);"], ["lock(A); lock(B);", "lock(A); lock(B);"]];
+const LESSONS = [
+  [
+    "T1 takes lock A.",
+    "Meanwhile T2 takes lock B.",
+    "T1 now needs B, which T2 holds: T1 waits.",
+    "T2 needs A, which T1 holds. Each waits for the other: a cycle. Neither will ever move: deadlock.",
+  ],
+  [
+    "T1 takes lock A.",
+    "T2 also starts with A, so it waits, holding nothing.",
+    "T1 takes B as well: no one can be holding B while waiting for A.",
+    "T1 finishes and releases both; T2 takes A, then B. With one global order, no cycle can form.",
+  ],
+];
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, order = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next, Reset; the two orders under them; then the steps.
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < RUNS[order].length);
+const OW = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (OW + 6);
+const orderAt = (mx, my) => (my < 29 || my > 51 ? -1 : ORDERS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + OW));
+const STEPY = 60, perCol = 4;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE || my < STEPY - 2 || my > STEPY - 2 + perCol * 15) return -1;
+  return Math.floor((my - STEPY + 2) / 15);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my), o = orderAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (o >= 0 && o !== order) {
+    order = o;
+    step = 0;
+  } else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+// An arrow from (x1, y1) to (x2, y2), stopping short of both ends.
+const arrow = (x1, y1, x2, y2, hue, dashed) => {
+  const a = Math.atan2(y2 - y1, x2 - x1), s = 30, e = 30;
+  const ax = x1 + Math.cos(a) * s, ay = y1 + Math.sin(a) * s, bx = x2 - Math.cos(a) * e, by = y2 - Math.sin(a) * e;
+  p.stroke(...hue);
+  p.strokeWeight(2.2);
+  if (dashed) p.drawingContext.setLineDash([6, 4]);
+  p.line(ax, ay, bx, by);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...hue);
+  p.triangle(bx, by, bx - 10 * Math.cos(a) + 5 * Math.sin(a), by - 10 * Math.sin(a) - 5 * Math.cos(a), bx - 10 * Math.cos(a) - 5 * Math.sin(a), by - 10 * Math.sin(a) + 5 * Math.cos(a));
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 || orderAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const st = RUNS[order][step];
+  const T = [[W * 0.18, 92], [W * 0.82, 92]], L = { A: [W * 0.5, 34], B: [W * 0.5, 150] };
+  const cycle = order === 0 && step === 3;
+  // Held: lock → thread, solid; waiting: thread → lock, dashed amber.
+  Object.entries(st.hold).forEach(([name, t]) => {
+    if (t >= 0) arrow(...L[name], ...T[t], theme.ink, false);
+  });
+  st.waits.forEach(([t, name]) => arrow(...T[t], ...L[name], AMBER, true));
+  // The locks.
+  Object.entries(L).forEach(([name, [x, y]]) => {
+    const held = st.hold[name] >= 0;
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.4);
+    p.fill(...(held ? theme.ink : theme.paper));
+    p.rect(x - 22, y - 16, 44, 32, 4);
+    p.noStroke();
+    p.fill(...(held ? theme.paper : theme.ink));
+    setFont(14 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, x, y);
+  });
+  // The threads, with their code under them.
+  T.forEach(([x, y], t) => {
+    const stuck = st.waits.some(([w]) => w === t);
+    p.stroke(...(stuck ? AMBER : theme.accent));
+    p.strokeWeight(2);
+    p.fill(...theme.paper);
+    p.circle(x, y, 50);
+    p.noStroke();
+    p.fill(...(stuck ? AMBER : theme.accent));
+    setFont(14 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`T${t + 1}`, x, y);
+    p.fill(...theme.ink);
+    p.textFont("monospace");
+    p.textStyle(p.NORMAL);
+    p.textSize(11 * k);
+    p.text(CODES[order][t], x, y + 42);
+  });
+  if (cycle) {
+    p.noStroke();
+    p.fill(...AMBER);
+    setFont(13 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text("cycle: deadlock", W * 0.5, 172);
+  }
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("solid: holds  ·  dashed: waits for", 4, H - 2);
+
+  // The explanation column: the buttons, the orders, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  const over = orderAt(mx, my);
+  ORDERS.forEach((name, i) => {
+    p.fill(...theme.accent, i === order ? 255 : i === over ? 70 : 28);
+    p.rect(pillX(i), 29, OW, 22, 4);
+    p.fill(...(i === order ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(name, pillX(i) + OW / 2, 40);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  RUNS[order].forEach(({ name }, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, STEPY + i * 15);
+  });
+  const ly = STEPY + perCol * 15 + 6;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 4, W + SIDE - 4, ly - 4);
+  p.noStroke();
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[order][step], W + 16, ly + 2, SIDE - 18);
+};
+```
+
+Figure: Two threads taking two locks: in opposite orders they can end in a cycle of waiting, a deadlock; in the same order they can't; choose the order and step through.
+
+The usual cure breaks the cycle: give all locks one global order and always take them in that order. C++17's `std::scoped_lock` takes several mutexes at once with a deadlock-avoiding algorithm, whatever order they are listed in:
+
+```cpp
+std::mutex a, b;
+void transfer_ab() { std::scoped_lock both(a, b); /* ... */ }
+void transfer_ba() { std::scoped_lock both(b, a); /* safe: no deadlock */ }
+```
+
+Two relatives are subtler. In a **livelock**, threads keep changing state in response to each other without making progress, like two people in a corridor who step aside the same way again and again. In **starvation**, a thread is ready to run but never gets its turn, because others always win the lock first; fair locks and queues prevent it.
+
+**In machine learning.** Distributed training has its own deadlocks. Collective operations such as all-reduce must be called by every process in the same order; if one rank skips a call or reaches the collectives in a different order, the others wait for it forever and the job hangs without an error. See [data parallelism](/large-language-models/distributed-training#section-parallelism).
