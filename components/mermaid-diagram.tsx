@@ -21,10 +21,12 @@ export function MermaidDiagram({ chart }: { chart: string }) {
       try {
         // Measure labels in the real typeface, not a fallback.
         await document.fonts.ready;
-        const { svg, bindFunctions } = await mermaid.render(`${id}-${attempt}`, chart);
+        // (Mermaid's bindFunctions isn't called: it wires click and tooltip
+        // handlers that no note uses, and its hover tooltips throw, needing a
+        // d3 transition module the bundle leaves out.)
+        const { svg } = await mermaid.render(`${id}-${attempt}`, chart);
         if (cancelled || attempt !== run || !ref.current) return;
         ref.current.innerHTML = svg;
-        bindFunctions?.(ref.current);
         setError(undefined);
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err));
