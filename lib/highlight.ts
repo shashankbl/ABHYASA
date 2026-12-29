@@ -39,6 +39,15 @@ const LANGUAGES = [
   "latex",
   "diff",
   "verilog",
+  // Systems notes (Linux, networking, architecture): Dockerfiles, unit files
+  // and configs, Makefiles, protobuf, and RISC-V and generic assembly.
+  "dockerfile",
+  "ini",
+  "systemd",
+  "make",
+  "proto",
+  "riscv",
+  "asm",
 ] as const;
 
 const ALIASES: Record<string, string> = {
@@ -58,6 +67,12 @@ const ALIASES: Record<string, string> = {
   tex: "latex",
   cuda: "cpp",
   cu: "cpp",
+  docker: "dockerfile",
+  conf: "ini",
+  makefile: "make",
+  protobuf: "proto",
+  "risc-v": "riscv",
+  assembly: "asm",
 };
 
 let highlighter: Promise<Highlighter> | undefined;
