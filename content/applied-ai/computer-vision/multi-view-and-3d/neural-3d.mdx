@@ -1,0 +1,979 @@
+---
+title: Learning-Based 3D
+description: Depth from one image, scenes stored as radiance fields or Gaussians, and networks that read point clouds
+date: 2026-12-29
+tags: [Computer Vision, 3D, Deep Learning]
+order: 2
+---
+
+```notes
+Section 3.2: where learning meets 3D.
+- Depth from a single image: impossible by geometry alone, learnable from experience.
+- Two ways to store a scene so it can be rendered from anywhere: a network (NeRF) or millions of Gaussians (3DGS).
+- And how a network should read a point cloud: as a set, whatever its order.
+```
+
+## Monocular Depth Estimation
+
+```notes
+Open with the paradox: geometry says one image can't give depth, yet we judge depth with one eye closed.
+- The proposition: scale the scene about the camera and the image does not change. Show it on the figure.
+- So what can be learned: relative depth always; metric depth only from priors (familiar sizes) or known intrinsics.
+- The scale-invariant loss: a prediction off by a constant factor scores zero. Work the example.
+- Four ways to get training signal: sensors, stereo/video self-supervision, mixed data, pseudo-labels at scale.
+```
+
+Geometry alone cannot recover depth from one image, yet people judge it with one eye closed, from **monocular cues**: familiar sizes, perspective, occlusion, finer texture far away, haze, shading, defocus. A network can learn them and predict a **depth map**, a depth per pixel. First, what no network can do:
+
+> **Proposition** (Scale ambiguity). Scaling a scene about the camera centre by any $s > 0$ maps each point $\mathbf{X}$ to $s\mathbf{X}$, and leaves every projection $x = fX/Z$, $y = fY/Z$ unchanged. So one image fixes depth at most up to a global scale; only prior knowledge (a person is about 1.7 m tall) can fix the scale.
+
+> **Definition** (Scale-invariant loss). With $g_i = \log \hat z_i - \log z_i$ the log-error at pixel $i$ of $n$, $\displaystyle L = \frac{1}{n} \sum_i g_i^2 - \frac{\lambda}{n^2} \Big( \sum_i g_i \Big)^2$, with $0 \le \lambda \le 1$. For $\lambda = 1$ it is the variance of the $g_i$, so multiplying every predicted depth by one constant changes nothing.[^cite-eigen]
+
+[^cite-eigen]: Eigen et al., 2014 [@eigen2014].
+
+> **Example** (Right up to scale, made up). Predicted depths $(2, 4, 8)$ m against true $(1, 2, 4)$ m: every $g_i = \log 2$, so with $\lambda = 1$, $L = (\log 2)^2 - (3 \log 2)^2 / 9 = 0$. The *shape* of the scene is perfect; only its size is off.
+
+Training signals come in four kinds:
+a. Supervised, from depth sensors (LiDAR, structured light), with a loss like this one.
+b. Self-supervised, from stereo or video: warp the other view with the predicted depth, and penalize the difference.[^cite-godard]
+c. Mixed datasets, with a loss blind to each one's unknown scale and shift: the network learns **relative depth**.[^cite-midas]
+d. Pseudo-labels: a teacher labels millions of unlabelled images, and a student learns from them.[^cite-da]
+
+[^cite-godard]: Godard et al., 2017 [@godard2017].
+[^cite-midas]: MiDaS: Ranftl et al., 2022 [@ranftl2022].
+[^cite-da]: Depth Anything: Yang et al., 2024 [@yang2024].
+
+**In practice.** Relative-depth models (the MiDaS and Depth Anything families) give phones portrait blur and AR occlusion, robots a cheap depth prior, and image generators a guide ([Chapter 9](/computer-vision/generative-vision)); metric depth needs the camera's intrinsics or a sensor's data.[^fig4-try]
+
+[^fig4-try]: **Try it:** drag s. Every length, the camera's height included, scales about the camera; the rays and the image stay put. Sizes and distances are made up.
+
+```p5
+// Scale ambiguity, seen from the side: a camera, a person and a tree (made-up
+// sizes). Dragging s scales the whole scene about the camera, camera height
+// included: every ray stays where it was, so the image (right) never changes.
+// The ratio of the two depths survives; their size does not.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const IMW = 104 * k, SW = W - IMW - 30; // the image inset, and the scene beside it
+const CAMH = 1.5, PERSON = { Z: 4, X: -0.6, h: 1.8 }, TREE = { Z: 10, X: 1.5, h: 4 };
+const ZMAX = 15.5, S = Math.min((SW - 34) / ZMAX, (H - 30) / 6.3);
+const sx = (Z) => 26 + Z * S, BASE = 18 + 3.9 * S, sy = (Y) => BASE - Y * S;
+let canvas;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const lerp = (a, b, t) => a + (b - a) * t;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const inside = (mx, my) => mx >= 0 && mx <= width && my >= 0 && my <= H;
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// A slider in the explanation column: its label and value over a track.
+const TRACK0 = W + 22, TRACK1 = W + SIDE - 12;
+let dragging = null;
+const sliderAt = (mx, my, list) => list.find((s) => my >= s.y && my <= s.y + 26 && mx >= TRACK0 - 8 && mx <= TRACK1 + 8);
+const dragTo = (s, mx) => {
+  const t = clamp((mx - TRACK0) / (TRACK1 - TRACK0), 0, 1);
+  s.value = Math.round((s.min + t * (s.max - s.min)) / s.step) * s.step;
+};
+const drawSlider = (s, hover) => {
+  const t = (s.value - s.min) / (s.max - s.min), x = lerp(TRACK0, TRACK1, t), y = s.y + 19;
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(s.label, W + 16, s.y);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text(s.show(s.value), W + SIDE - 6, s.y);
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(2);
+  p.line(TRACK0, y, TRACK1, y);
+  p.stroke(...theme.accent);
+  p.line(TRACK0, y, x, y);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(x, y, s === hover || s === dragging ? 13 : 11);
+};
+const SLIDERS = [{ label: "s, the scale of the whole scene", min: 0.5, max: 1.5, step: 0.05, value: 1, y: 2, show: (v) => v.toFixed(2) }];
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (!inside(mx, my)) return;
+  const s = sliderAt(mx, my, SLIDERS);
+  if (s) {
+    dragging = s;
+    dragTo(s, mx);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) dragTo(dragging, mouse()[0]);
+};
+p.mouseReleased = () => {
+  dragging = null;
+};
+
+// The person (a box) and the tree (a trunk and a crown), at scale s.
+const person = (s) => p.rect(sx(PERSON.Z * s) - 0.25 * s * S, sy((PERSON.h - CAMH) * s), 0.5 * s * S, PERSON.h * s * S, 2);
+const tree = (s) => {
+  p.rect(sx(TREE.Z * s) - 0.15 * s * S, sy((1.6 - CAMH) * s), 0.3 * s * S, 1.6 * s * S);
+  p.circle(sx(TREE.Z * s), sy((2.8 - CAMH) * s), 2.4 * s * S);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hover = sliderAt(mx, my, SLIDERS);
+  p.cursor(hover || dragging ? p.HAND : p.ARROW);
+  const s = SLIDERS[0].value;
+  p.background(...theme.paper);
+
+  // The ground, at the camera's height below it (scaled too).
+  p.stroke(...theme.soft, 160);
+  p.strokeWeight(1.5);
+  p.line(sx(0), sy(-CAMH * s), sx(ZMAX), sy(-CAMH * s));
+  // The scene at s = 1, dashed, for comparison.
+  if (Math.abs(s - 1) > 0.01) {
+    p.noFill();
+    p.stroke(...theme.soft, 170);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    person(1);
+    tree(1);
+    p.line(sx(0), sy(-CAMH), sx(ZMAX), sy(-CAMH));
+    p.drawingContext.setLineDash([]);
+  }
+  // The rays to the tops and feet, on past the objects (faint).
+  [[PERSON, PERSON.h, amber()], [TREE, TREE.h, green()]].forEach(([o, h, hue]) => {
+    [h - CAMH, -CAMH].forEach((Y) => {
+      const slope = Y / o.Z;
+      p.stroke(...hue, 90);
+      p.strokeWeight(1);
+      p.line(sx(0), sy(0), sx(ZMAX), sy(slope * ZMAX));
+      p.stroke(...hue);
+      p.strokeWeight(1.6);
+      p.line(sx(0), sy(0), sx(o.Z * s), sy(Y * s));
+    });
+  });
+  p.noStroke();
+  p.fill(...amber(), 200);
+  person(s);
+  p.fill(...green(), 200);
+  tree(s);
+  // The camera.
+  p.fill(...theme.ink);
+  p.rect(sx(0) - 16, sy(0) - 6, 14, 12, 2);
+  p.triangle(sx(0) - 3, sy(0), sx(0) + 4, sy(0) - 5, sx(0) + 4, sy(0) + 5);
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("side view; dashed: the scene at s = 1", 4, H - 2);
+
+  // The image: what the camera records, in normalized coordinates x/z, y/z.
+  const IX = SW + 30, IY = 22, U = IMW / 0.62, IH = 0.8 * U, ix = (u) => IX + (u + 0.31) * U, iy = (v) => IY + (0.35 - v) * U;
+  p.noStroke();
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("The image", IX, IY - 4);
+  p.fill(...theme.soft, 40);
+  p.rect(IX, iy(0), IMW, iy(-0.45) - iy(0));
+  p.stroke(...theme.soft, 160);
+  p.strokeWeight(1);
+  p.noFill();
+  p.rect(IX, IY, IMW, IH);
+  p.noStroke();
+  p.fill(...amber(), 220);
+  const pz = PERSON.Z, pw = 0.25 / pz;
+  p.rect(ix(PERSON.X / pz - pw), iy((PERSON.h - CAMH) / pz), 2 * pw * U, (PERSON.h / pz) * U, 2);
+  p.fill(...green(), 220);
+  const tz = TREE.Z;
+  p.rect(ix(TREE.X / tz - 0.15 / tz), iy((1.6 - CAMH) / tz), (0.3 / tz) * U, (1.6 / tz) * U);
+  p.circle(ix(TREE.X / tz), iy((2.8 - CAMH) / tz), (2.4 / tz) * U);
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("the same for every s", IX, IY + IH + 4);
+
+  // The explanation column: the slider, the sizes, and what they show.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  SLIDERS.forEach((sl) => drawSlider(sl, hover));
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...amber());
+  p.text(`person ${(PERSON.h * s).toFixed(2)} m tall, ${(PERSON.Z * s).toFixed(1)} m away`, W + 16, 38);
+  p.fill(...green());
+  p.text(`tree ${(TREE.h * s).toFixed(1)} m tall, ${(TREE.Z * s).toFixed(1)} m away`, W + 16, 54);
+  p.fill(...theme.ink);
+  p.text(`ratio of depths ${(TREE.Z * s).toFixed(1)} / ${(PERSON.Z * s).toFixed(1)} = 2.5`, W + 16, 70);
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 91, W + SIDE - 4, 91);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    Math.abs(s - 1) < 0.01
+      ? "Drag s: every length in the scene, the camera's height included, is multiplied by s. Watch the image."
+      : `At s = ${s.toFixed(2)} the person is ${(PERSON.h * s).toFixed(2)} m tall, yet every ray, and so the image, is unchanged. One image fixes depth only up to scale; the ratio 2.5 survives.`,
+    W + 16,
+    97,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: Scale ambiguity (made-up sizes): scaling the whole scene about the camera moves nothing in the image, so only relative depth is certain; drag s.
+
+## Neural Radiance Fields
+
+```notes
+A new way to store a scene: not points or a mesh, but a function you can query anywhere.
+- The field: position and view direction in, density and colour out. Density depends on position only.
+- Rendering is volume rendering: walk along the ray, each sample takes a share of what light is left. Use the fog analogy.
+- Work the three-sample example: weights 0.2, 0.4, 0.36.
+- Training: render a pixel, compare with the photo, backpropagate through the renderer.
+- On the figure: step through ray, samples, density, transmittance, weights, colour; point at a sample.
+```
+
+A **neural radiance field** (NeRF) stores a scene as a function that a network computes, and renders it the way light crosses fog.[^cite-nerf]
+
+> **Definition** (Radiance field). A network $F_\theta : (\mathbf{x}, \mathbf{d}) \mapsto (\sigma, \mathbf{c})$ gives, at each 3D point $\mathbf{x}$ seen from direction $\mathbf{d}$, a **density** $\sigma \ge 0$ (how strongly the point blocks light) and a **colour** $\mathbf{c}$. The density depends on $\mathbf{x}$ alone, the colour also on $\mathbf{d}$, so shiny surfaces can change with the view.
+
+[^cite-nerf]: Mildenhall et al., 2020 [@mildenhall2020]. Volume rendering: Max, 1995 [@max1995].
+
+> **Definition** (Volume rendering, sampled). A pixel's ray $\mathbf{r}(t) = \mathbf{o} + t\mathbf{d}$ is sampled at depths $t_1 \lt \dots \lt t_N$, with gaps $\delta_i = t_{i+1} - t_i$. Its colour is
+> $$\hat{\mathbf{C}}(\mathbf{r}) = \sum_{i=1}^{N} T_i\, \alpha_i\, \mathbf{c}_i, \qquad \alpha_i = 1 - e^{-\sigma_i \delta_i}, \qquad T_i = \prod_{j \lt i} (1 - \alpha_j).$$
+
+Read $\alpha_i$ as the chance that the ray stops in sample $i$'s interval, and $T_i$, the **transmittance**, as the chance that it got that far. Like a lamp seen through panes of tinted glass, each pane takes its share of what light is left. The weights $w_i = T_i \alpha_i$ add up to at most 1, and the rest is background.
+
+> **Example** (Three samples, made up). With $\alpha = (0.2, 0.5, 0.9)$: $T = (1, 0.8, 0.4)$, so $w = (0.2, 0.4, 0.36)$. The pixel is 96% these three colours and 4% background.
+
+The renderer is differentiable, so training is plain gradient descent: render pixels of photos with known camera poses (from SfM, Section 3.1), and minimize $\sum_{\mathbf{r}} \lVert \hat{\mathbf{C}}(\mathbf{r}) - \mathbf{C}(\mathbf{r}) \rVert^2$. Two details matter: inputs pass through a **positional encoding** of sines and cosines at many frequencies, without which an MLP renders only blur; and a coarse pass places the fine samples where the weights are high.
+
+**In practice.** The first NeRFs took a day or more to fit one scene, and many seconds to render an image. Multiresolution hash grids cut fitting to minutes and rendering to interactive rates,[^cite-ngp] and Gaussian splatting (next) made it real time. The volume-rendering sum lives on in both, and in 3D generation ([Chapter 9](/computer-vision/generative-vision)).[^fig5-try]
+
+[^cite-ngp]: Instant NGP: Müller et al., 2022 [@muller2022].
+[^fig5-try]: **Try it:** step through, and point at a sample to read its numbers. The fog, the object and their densities are made up; the arithmetic is the formula above.
+
+```p5
+// Volume rendering along one ray (made-up densities): a patch of fog (amber)
+// and a solid object (green). Points are sampled along the ray (one per bin),
+// the field gives each a density σ and a colour, the transmittance T falls as
+// light is blocked, and the weights w = T α decide the pixel's colour. Steps:
+// Back, Next, Reset, or click one; point at a sample to read its numbers.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const LAB = 96 * k, SWATCH = 96 * k, X0 = LAB, X1 = W - SWATCH - 12, TMAX = 6;
+const tx = (t) => X0 + (t / TMAX) * (X1 - X0);
+const RAY = [8, 34], PS = [50, 88], PT = [100, 138], PW = [150, 188], AXIS = 194;
+const STEPS = ["Cast a ray", "Sample points", "Query the field", "Transmittance", "Weights", "Composite"];
+const seeded = (seed) => () => {
+  seed |= 0;
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const rand = seeded(4);
+const logistic = (x) => 1 / (1 + Math.exp(-x));
+const sigma = (t) => 0.45 * Math.exp(-(((t - 2.1) / 0.5) ** 2)) + 9 * logistic((t - 3.9) / 0.03) * logistic((4.7 - t) / 0.03);
+const NS = 18, BIN = 0.3;
+const TS = [...Array(NS)].map((_, i) => 0.3 + (i + 0.15 + 0.7 * rand()) * BIN);
+const DEL = TS.map((t, i) => (i < NS - 1 ? TS[i + 1] - t : BIN));
+const SIG = TS.map(sigma), ALPHA = SIG.map((s, i) => 1 - Math.exp(-s * DEL[i]));
+const TR = [];
+let TEND = 1;
+ALPHA.forEach((a) => {
+  TR.push(TEND);
+  TEND *= 1 - a;
+});
+const WT = ALPHA.map((a, i) => TR[i] * a);
+const isFog = (t) => t < 3.3;
+const FOG = WT.reduce((s, w, i) => s + (isFog(TS[i]) ? w : 0), 0), OBJ = WT.reduce((s, w, i) => s + (isFog(TS[i]) ? 0 : w), 0);
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const hueOf = (i) => (SIG[i] < 0.02 ? theme.soft : isFog(TS[i]) ? amber() : green());
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const STEPY = 32, perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < STEPY - 2 || my > STEPY + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * perCol + Math.floor((my - STEPY + 2) / 15);
+  return i < STEPS.length ? i : -1;
+};
+const sampleAt = (mx, my) => {
+  if (step < 1 || my < RAY[0] || my > PW[1] || mx < X0 || mx > X1) return -1;
+  let best = -1;
+  TS.forEach((t, i) => {
+    if (Math.abs(tx(t) - mx) < 7 && (best < 0 || Math.abs(tx(t) - mx) < Math.abs(tx(TS[best]) - mx))) best = i;
+  });
+  return best;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+const label = (text, y0, y1, on) => {
+  p.noStroke();
+  setFont(11 * k, true);
+  p.fill(...(on ? theme.ink : theme.soft));
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(text, 0, (y0 + y1) / 2);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), hover = sampleAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 || hover >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The ray through the scene: fog, then the object.
+  label("the ray", RAY[0], RAY[1], true);
+  for (let x = X0; x <= X1; x += 1) {
+    const t = ((x - X0) / (X1 - X0)) * TMAX, s = sigma(t);
+    if (s < 0.02) continue;
+    p.stroke(...(isFog(t) ? amber() : green()), isFog(t) ? 220 * Math.min(1, s / 0.45) : 210);
+    p.line(x, RAY[0], x, RAY[1]);
+  }
+  p.noFill();
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.rect(X0, RAY[0], X1 - X0, RAY[1] - RAY[0], 2);
+  const ym = (RAY[0] + RAY[1]) / 2;
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.5);
+  p.line(X0 - 10, ym, X1 + 6, ym);
+  p.line(X1 + 2, ym - 3, X1 + 6, ym);
+  p.line(X1 + 2, ym + 3, X1 + 6, ym);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.triangle(X0 - 20, ym - 7, X0 - 20, ym + 7, X0 - 9, ym);
+  if (step >= 1)
+    TS.forEach((t, i) => {
+      p.fill(...(step >= 2 ? hueOf(i) : theme.ink));
+      p.stroke(...theme.paper);
+      p.strokeWeight(1);
+      p.circle(tx(t), ym, i === hover ? 9 : 6);
+    });
+
+  // Density: the curve (clipped at 3), and the samples' values.
+  label("density σ", PS[0], PS[1], step >= 2);
+  if (step >= 2) {
+    const sy = (v) => PS[1] - (Math.min(v, 3) / 3) * (PS[1] - PS[0]);
+    p.noStroke();
+    p.fill(...theme.soft, 70);
+    p.beginShape();
+    p.vertex(X0, PS[1]);
+    for (let x = X0; x <= X1; x += 2) p.vertex(x, sy(sigma(((x - X0) / (X1 - X0)) * TMAX)));
+    p.vertex(X1, PS[1]);
+    p.endShape(p.CLOSE);
+    TS.forEach((t, i) => {
+      p.fill(...hueOf(i), i === hover ? 255 : 200);
+      p.rect(tx(t) - 2, sy(SIG[i]), 4, PS[1] - sy(SIG[i]));
+    });
+    setFont(9.5 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.TOP);
+    p.text("clipped at 3 (the object's is 9)", X1, PS[0] - 9);
+  }
+  // Transmittance: what is left of the light before each sample.
+  label("transmittance T", PT[0], PT[1], step >= 3);
+  if (step >= 3) {
+    const ty = (v) => PT[1] - v * (PT[1] - PT[0]);
+    p.noFill();
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.6);
+    p.beginShape();
+    p.vertex(X0, ty(1));
+    TS.forEach((t, i) => {
+      p.vertex(tx(t), ty(TR[i]));
+      p.vertex(tx(t), ty(TR[i] * (1 - ALPHA[i])));
+    });
+    p.vertex(X1, ty(TEND));
+    p.endShape();
+    p.noStroke();
+    TS.forEach((t, i) => {
+      p.fill(...theme.accent);
+      p.circle(tx(t), ty(TR[i]), i === hover ? 8 : 5);
+    });
+  }
+  // Weights: where the ray ends.
+  label("weight w = T α", PW[0], PW[1], step >= 4);
+  if (step >= 4) {
+    const wy = (v) => PW[1] - v * (PW[1] - PW[0]);
+    p.noStroke();
+    TS.forEach((t, i) => {
+      p.fill(...hueOf(i), i === hover ? 255 : 210);
+      p.rect(tx(t) - 3, wy(WT[i]), 6, PW[1] - wy(WT[i]));
+    });
+  }
+  [PS, PT, PW].forEach(([, y1]) => {
+    p.stroke(...theme.soft, 130);
+    p.strokeWeight(1);
+    p.line(X0, y1, X1, y1);
+  });
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= TMAX; t++) p.text(t, tx(t), AXIS);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("depth t along the ray", 0, AXIS + 14);
+  if (hover >= 0) {
+    p.stroke(...theme.ink, 90);
+    p.strokeWeight(1);
+    p.line(tx(TS[hover]), RAY[1] + 2, tx(TS[hover]), PW[1]);
+  }
+
+  // The pixel: the weighted colours, plus the background for what is left.
+  if (step >= 5) {
+    const mix = theme.paper.map((c, j) => FOG * amber()[j] + OBJ * green()[j] + TEND * c);
+    const x = X1 + 22, size = 46;
+    p.noStroke();
+    setFont(11 * k, true);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("pixel", x, PS[0]);
+    p.stroke(...theme.ink, 120);
+    p.strokeWeight(1);
+    p.fill(...mix);
+    p.rect(x, PS[0] + 18, size, size, 3);
+    p.noStroke();
+    setFont(10.5 * k, false);
+    p.fill(...amber());
+    p.text(`fog ${Math.round(FOG * 100)}%`, x, PT[0] + 18);
+    p.fill(...green());
+    p.text(`object ${Math.round(OBJ * 100)}%`, x, PT[0] + 33);
+    p.fill(...theme.soft);
+    p.text(`background ${Math.round(TEND * 100)}%`, x, PT[0] + 48);
+  }
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, STEPY + (i % perCol) * 15);
+  });
+  const ly = STEPY + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    "A pixel's ray leaves the camera and crosses the scene: a patch of fog (amber) and a solid object (green). The densities are made up.",
+    "Pick points along the ray, one at a random place in each of 18 equal bins, so that training sees every depth.",
+    "Ask the network at each point: a density σ (how much it blocks) and a colour. The object's density, 9, is clipped in the plot.",
+    "Transmittance T is the light still unblocked: each sample keeps 1 − α of it, with α = 1 − e^(−σδ). Behind the object it is almost 0.",
+    "The weight w = T α is where the ray ends. It peaks at the object's front face; the fog takes a little, and nothing behind the object counts.",
+    `Pixel = Σ w c + T × background: ${Math.round(FOG * 100)}% fog, ${Math.round(OBJ * 100)}% object, ${Math.round(TEND * 100)}% background. Training compares it with the photo.`,
+  ];
+  const lesson =
+    hover >= 0 && step >= 2
+      ? `Sample ${hover + 1} at t = ${TS[hover].toFixed(2)}: σ = ${SIG[hover].toFixed(2)}, δ = ${DEL[hover].toFixed(2)}, α = ${ALPHA[hover].toFixed(2)}, T = ${TR[hover].toFixed(2)}, w = ${WT[hover].toFixed(2)}.`
+      : lessons[step];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Volume rendering along one ray (made-up fog and object): sample, query density and colour, follow the transmittance, and mix the colours by their weights; step through, and point at a sample.
+
+## 3D Gaussian Splatting
+
+```notes
+Same rendering sum as NeRF, a different way to store the scene: millions of small, fuzzy, coloured ellipsoids.
+- Each Gaussian: centre, shape (rotation and scales), opacity, view-dependent colour.
+- Rendering: project each to a 2D ellipse, sort by depth, blend front to back. It's rasterization, so it's fast.
+- Training: start from the SfM points, fit everything by gradient descent, and split, clone or prune Gaussians as it goes.
+- On the figure: point at a pixel; read the list front to back, T falling as each splat takes its share.
+```
+
+**3D Gaussian splatting** (3DGS) keeps NeRF's rendering formula but stores the scene *explicitly*, as millions of small fuzzy ellipsoids, and draws them by rasterization instead of marching rays through a network.[^cite-3dgs]
+
+[^cite-3dgs]: Kerbl et al., 2023 [@kerbl2023]. Projecting Gaussians (EWA splatting): Zwicker et al., 2001 [@zwicker2001].
+
+> **Definition** (A Gaussian splat). Each primitive has a centre $\boldsymbol{\mu} \in \mathbb{R}^3$, a covariance $\boldsymbol{\Sigma} = \mathbf{R}\mathbf{S}\mathbf{S}^\top\mathbf{R}^\top$ (a rotation and three scales, so it stays a valid [Gaussian](/statistics-and-probability/multivariate#section-gaussian) shape), an opacity $o \in (0, 1)$ and a colour that varies with the view (spherical-harmonic coefficients).
+
+To render, each Gaussian is projected to a 2D Gaussian on the image, with covariance $\boldsymbol{\Sigma}' = \mathbf{J}\mathbf{W}\boldsymbol{\Sigma}\mathbf{W}^\top\mathbf{J}^\top$ ($\mathbf{W}$ the camera's rotation, $\mathbf{J}$ the Jacobian of the projection at $\boldsymbol{\mu}$). At pixel $\mathbf{p}$, the splats covering it are sorted by depth and blended front to back,
+$$\mathbf{C}(\mathbf{p}) = \sum_i \mathbf{c}_i\, \alpha_i \prod_{j \lt i} (1 - \alpha_j), \qquad \alpha_i = o_i\, \exp\!\big(-\tfrac12 (\mathbf{p} - \boldsymbol{\mu}'_i)^\top \boldsymbol{\Sigma}'^{-1}_i (\mathbf{p} - \boldsymbol{\mu}'_i)\big):$$
+the NeRF sum, with $\alpha_i$ read off an ellipse instead of computed by a network along the ray.
+
+> **Remark** (Why it is fast). The work is a sort and a blend per screen tile, which GPUs do well, and nothing is evaluated in empty space. NeRF must query its network at many samples per pixel; splats are drawn only where they are.
+
+Training starts from SfM's sparse points, one Gaussian each, and fits all parameters by gradient descent on the photometric error. As it goes, **adaptive density control** clones small Gaussians and splits large ones where the gradients say detail is missing, and prunes those that become transparent.
+
+**In practice.** 3DGS renders captured scenes in real time at high resolution, and has become a common format for capture-to-view: phone scanning apps, real estate and heritage tours, visual effects and digital twins. Variants add time (dynamic scenes), compress the millions of splats, run inside SLAM, or predict splats from a few images in one forward pass.[^fig6-try]
+
+[^fig6-try]: **Try it:** point at the image. Four splats with made-up shapes, depths and opacities; the list blends them front to back for the pixel under the pointer.
+
+```p5
+// Alpha blending of 2D Gaussian splats (made up): four coloured splats at
+// different depths, drawn as the renderer would, sorted front to back. Point
+// at a pixel: the list shows each splat's α there, the transmittance T before
+// it, its weight T α, and the blended colour.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const IW = Math.round(W * 0.56), LX = IW + 20;
+const SPLATS = [
+  { x: 0.42, y: 0.47, sx: 0.13, sy: 0.05, rot: 0.5, z: 2.0, o: 0.85, hue: "amber" },
+  { x: 0.56, y: 0.52, sx: 0.09, sy: 0.09, rot: 0, z: 3.5, o: 0.9, hue: "green" },
+  { x: 0.47, y: 0.62, sx: 0.16, sy: 0.045, rot: -0.25, z: 1.2, o: 0.7, hue: "accent" },
+  { x: 0.66, y: 0.4, sx: 0.055, sy: 0.12, rot: 0.3, z: 5.0, o: 0.95, hue: "ink" },
+].sort((a, b) => a.z - b.z);
+let canvas, gfx, drawnDark = null;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const hueOf = (name) =>
+  name === "amber" ? (theme.dark ? [240, 175, 85] : [196, 112, 12]) : name === "green" ? (theme.dark ? [110, 205, 150] : [36, 135, 82]) : theme[name];
+const alphaOf = (g, px, py) => {
+  const dx = px - g.x * IW, dy = py - g.y * H, c = Math.cos(g.rot), s = Math.sin(g.rot);
+  const a = (dx * c + dy * s) / (g.sx * IW), b = (-dx * s + dy * c) / (g.sy * IW);
+  return g.o * Math.exp(-0.5 * (a * a + b * b));
+};
+// Front to back: each splat takes α of the light still left (T).
+const blend = (px, py) => {
+  let T = 1;
+  const color = [0, 0, 0], rows = [];
+  SPLATS.forEach((g) => {
+    const a = alphaOf(g, px, py);
+    if (a < 0.004) return;
+    rows.push({ g, a, T, w: T * a });
+    hueOf(g.hue).forEach((v, j) => (color[j] += T * a * v));
+    T *= 1 - a;
+  });
+  theme.paper.forEach((v, j) => (color[j] += T * v));
+  return { rows, T, color };
+};
+// The blended image, drawn once (and again when the theme changes).
+const render = () => {
+  gfx.pixelDensity(1);
+  gfx.loadPixels();
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < IW; x++) {
+      const { color } = blend(x + 0.5, y + 0.5), o = 4 * (y * IW + x);
+      gfx.pixels[o] = color[0];
+      gfx.pixels[o + 1] = color[1];
+      gfx.pixels[o + 2] = color[2];
+      gfx.pixels[o + 3] = 255;
+    }
+  gfx.updatePixels();
+  drawnDark = theme.dark;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  gfx = p.createGraphics(IW, H);
+  p.frameRate(30);
+};
+
+p.draw = () => {
+  if (drawnDark !== theme.dark) render();
+  const [mx, my] = mouse(), pointing = mx >= 0 && mx < IW && my >= 0 && my < H;
+  p.cursor(pointing ? p.CROSS : p.ARROW);
+  p.background(...theme.paper);
+  p.image(gfx, 0, 0);
+  const px = pointing ? mx : 0.5 * IW, py = pointing ? my : 0.54 * H;
+  const { rows, T, color } = blend(px, py);
+
+  // Each splat's 2σ ellipse (dashed; in ink if it reaches the pixel), and its depth at its centre.
+  SPLATS.forEach((g) => {
+    const on = rows.some((r) => r.g === g);
+    p.push();
+    p.translate(g.x * IW, g.y * H);
+    p.rotate(g.rot);
+    p.noFill();
+    p.stroke(...(on ? theme.ink : theme.soft), on ? 200 : 90);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.ellipse(0, 0, 4 * g.sx * IW, 4 * g.sy * IW);
+    p.drawingContext.setLineDash([]);
+    p.pop();
+  });
+  SPLATS.forEach((g) => {
+    const label = `z ${g.z.toFixed(1)}`;
+    setFont(10 * k, true);
+    const w = p.textWidth(label) + 6;
+    p.noStroke();
+    p.fill(...theme.paper, 210);
+    p.rect(g.x * IW - w / 2, g.y * H - 7, w, 14, 3);
+    p.fill(...theme.ink);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(label, g.x * IW, g.y * H);
+  });
+  // The pixel.
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.2);
+  p.line(px - 8, py, px - 3, py);
+  p.line(px + 3, py, px + 8, py);
+  p.line(px, py - 8, px, py - 3);
+  p.line(px, py + 3, px, py + 8);
+  p.stroke(...theme.soft, 160);
+  p.noFill();
+  p.rect(0.5, 0.5, IW - 1, H - 1);
+
+  // The list for this pixel, front to back.
+  const cols = [LX, LX + 26 * k, LX + 74 * k, LX + 118 * k, LX + 162 * k];
+  p.noStroke();
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(pointing ? "The pixel under the pointer" : "A pixel (point at the image)", LX, 2);
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  ["", "depth", "α", "T", "T·α"].forEach((h, j) => p.text(h, cols[j], 22));
+  rows.forEach((r, i) => {
+    const y = 40 + i * 19;
+    p.fill(...hueOf(r.g.hue));
+    p.rect(cols[0], y, 14, 12, 2);
+    setFont(11 * k, false);
+    p.fill(...theme.ink);
+    p.text(r.g.z.toFixed(1), cols[1], y);
+    p.text(r.a.toFixed(2), cols[2], y);
+    p.text(r.T.toFixed(2), cols[3], y);
+    setFont(11 * k, true);
+    p.fill(...theme.accent);
+    p.text(r.w.toFixed(2), cols[4], y);
+  });
+  const yb = 40 + rows.length * 19;
+  setFont(11 * k, false);
+  p.fill(...theme.soft);
+  p.text(`background: T = ${T.toFixed(2)}`, LX, yb + 2);
+  p.stroke(...theme.ink, 120);
+  p.strokeWeight(1);
+  p.fill(...color);
+  p.rect(LX, yb + 24, 40, 40, 3);
+  p.noStroke();
+  setFont(11 * k, false);
+  p.fill(...theme.ink);
+  p.text("the pixel: Σ T·α·c", LX + 48, yb + 30);
+  p.text("+ T × background", LX + 48, yb + 46);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text("Front to back", W + 16, 2);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `${rows.length} of the 4 splats reach this pixel. Sorted by depth, each takes α of the light still left (T), so a near, opaque splat hides what is behind it. The weights T·α and the background's T add up to 1.`,
+    W + 16,
+    22,
+    SIDE - 18,
+  );
+  p.fill(...theme.soft);
+  p.text("Point at the image: where splats overlap, the nearest wins.", W + 16, H - 34, SIDE - 18);
+};
+```
+
+Figure: Blending Gaussian splats front to back (four made-up splats): each takes its opacity's share of the light that is left; point at the image to read the sum for one pixel.
+
+## Point Clouds and 3D Representations
+
+```notes
+How to store 3D for a network: five answers, each with its trade-off (walk the table).
+- Point clouds are what sensors give, but they are sets: no order.
+- So a network must be permutation-invariant. Link to the symmetric group.
+- PointNet's recipe: same small network per point, then a symmetric pooling (max). Prove it in one line.
+- On the figure: step to the max pool, then Shuffle: the rows move, the answer doesn't.
+```
+
+There is no single standard for 3D data, as pixels are for images. Each representation trades memory, detail and ease of learning:
+
+Table: Ways to represent 3D shape for learning.
+
+| Representation | What is stored | Strength | Weakness |
+| --- | --- | --- | --- |
+| Voxel grid | Occupancy of each cell of an $N^3$ grid | Regular: 3D convolutions apply[^t-voxnet] | Memory grows as $N^3$; coarse |
+| Point cloud | An unordered set of points $(x, y, z)$, maybe with colour | What LiDAR and depth cameras give; light | No surface, no neighbours, no order |
+| Mesh | Vertices and triangles | The standard of graphics; sharp surfaces | Its structure (topology) is hard to predict |
+| Implicit field | A function: signed distance, occupancy or radiance[^t-sdf] | Continuous, any resolution | Must be queried; slow to render |
+| Gaussians | Millions of splats (above) | Fast to render, photo-real | Many parameters; no clean surface |
+
+[^t-voxnet]: VoxNet: Maturana and Scherer, 2015 [@maturana2015].
+[^t-sdf]: DeepSDF: Park et al., 2019 [@park2019].
+
+A point cloud of $n$ points is a *set*: listing it in another order describes the same shape. A network that reads it should not care.
+
+> **Definition** (Permutation invariance). $f$ is permutation-invariant if $f(\mathbf{x}_{\pi(1)}, \dots, \mathbf{x}_{\pi(n)}) = f(\mathbf{x}_1, \dots, \mathbf{x}_n)$ for every permutation $\pi$: it is invariant under the symmetric group $S_n$ ([groups and symmetry](/discrete-algebra/algebraic-structures#section-groups-and-symmetry)).
+
+> **Proposition** (The PointNet form). $f(\mathbf{x}_1, \dots, \mathbf{x}_n) = \gamma\big(\max_i h(\mathbf{x}_i)\big)$, with $h$ and $\gamma$ any networks and the max taken per feature, is permutation-invariant.
+
+> **Proof.** A permutation only reorders the terms of each max, and max is commutative and associative.
+
+Functions of this form can approximate any continuous set function, as PointNet shows;[^cite-pointnet] Deep Sets proves the same for a sum, $\rho\big(\sum_i \phi(\mathbf{x}_i)\big)$.[^cite-deepsets] PointNet++ adds local neighbourhoods: PointNet on small balls of points, then on balls of those, like a CNN's growing receptive field.[^cite-pointnet2]
+
+[^cite-pointnet]: Qi et al., 2017 [@qi2017].
+[^cite-deepsets]: Zaheer et al., 2017 [@zaheer2017].
+[^cite-pointnet2]: Qi et al., 2017 [@qi2017b].
+
+> **Example** (Made up). With $h(x, y) = (x,\ y,\ x + y)$ and points $(1, 0)$, $(0, 2)$, the max is $(1, 2, 2)$ in either order; a concatenation, $(1, 0, 0, 2)$ or $(0, 2, 1, 0)$, is not.
+
+**In practice.** LiDAR detectors in self-driving cars ([Chapter 5](/computer-vision/detection)) run PointNet-style encoders inside voxels or pillars; robots find grasps with point networks.[^fig7-try]
+
+[^fig7-try]: **Try it:** step to the max pool, then press Shuffle. The points and the weights of $h$ are made up.
+
+```p5
+// PointNet on six made-up 2-D points: the same small network h (one layer,
+// ReLU, made-up weights) turns each point into 4 features, and a per-feature
+// max over the points gives the global feature g. Shuffle reorders the rows:
+// each h(p) moves with its point, and g stays the same. Back, Next, Shuffle,
+// or click a step; point at a row or a point.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const PTS = [["A", -0.8, 0.5], ["B", -0.3, -0.7], ["C", 0.1, 0.2], ["D", 0.6, 0.8], ["E", 0.9, -0.4], ["F", -0.5, -0.1]];
+const WM = [[1.2, 0.4], [-0.8, 1.0], [0.3, -1.3], [0.9, 0.9]], BM = [0.1, 0.2, 0, -0.3];
+const FEAT = PTS.map(([, x, y]) => WM.map((w, r) => Math.max(0, w[0] * x + w[1] * y + BM[r])));
+const G = WM.map((_, c) => Math.max(...FEAT.map((f) => f[c])));
+const ARG = WM.map((_, c) => FEAT.findIndex((f) => f[c] === G[c]));
+const SCALE = Math.max(...G);
+const STEPS = ["A set of points", "Shared network h", "Max pool", "Any order"];
+const NEG = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const SC = 118 * k, SY = 40; // the scatter plot: SC wide, from y = SY
+const CW = 34 * k, CH = 19, TX = SC + 34 * k, RY = 26, RH = 23, GY = RY + 6 * RH + 14;
+const colX = [TX + 18 * k, TX + 18 * k + CW + 3, TX + 18 * k + 2 * (CW + 3) + 40 * k];
+const fX = (c) => colX[2] + c * (CW + 3);
+let canvas, step = 0, order = [0, 1, 2, 3, 4, 5], shown = [0, 1, 2, 3, 4, 5], hover = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Shuffle" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? true : step + c.go >= 0 && step + c.go < STEPS.length);
+const STEPY = 32;
+const stepAt = (mx, my) => (mx < W + 16 || mx > W + SIDE - 2 || my < STEPY - 2 || my > STEPY + STEPS.length * 15 - 2 ? -1 : Math.floor((my - STEPY + 2) / 15));
+const px = (x) => SC / 2 + x * (SC / 2 - 10), py = (y) => SY + SC / 2 - y * (SC / 2 - 10);
+const rowY = (slot) => RY + slot * RH;
+const hoverAt = (mx, my) => {
+  const onDot = PTS.findIndex(([, x, y]) => Math.hypot(px(x) - mx, py(y) - my) < 8);
+  if (onDot >= 0) return onDot;
+  if (mx < TX || mx > fX(4) || my < RY || my >= rowY(6)) return -1;
+  return order[Math.floor((my - RY) / RH)];
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) {
+    if (c.go !== 0) step += c.go;
+    else {
+      const next = order.slice();
+      do {
+        for (let i = next.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [next[i], next[j]] = [next[j], next[i]];
+        }
+      } while (next.every((v, i) => v === order[i]));
+      order = next;
+      step = Math.max(step, 3);
+    }
+  }
+};
+
+// One square per number: the accent for positive, amber for negative, deeper the larger.
+const cell = (x, y, value, scale, edge) => {
+  p.stroke(...(edge ? theme.ink : theme.soft), edge ? 255 : 90);
+  p.strokeWeight(edge ? 1.8 : 0.8);
+  if (value === undefined) {
+    p.noFill();
+    p.rect(x, y, CW, CH, 2);
+    return;
+  }
+  const t = Math.min(1, Math.abs(value) / scale), hue = value < 0 ? NEG : theme.accent;
+  p.fill(...hue.map((c, i) => theme.paper[i] + (c - theme.paper[i]) * (0.1 + 0.9 * t)));
+  p.rect(x, y, CW, CH, 2);
+  p.noStroke();
+  p.fill(...(t > 0.55 ? theme.paper : theme.ink));
+  setFont(9.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text((Math.abs(value) < 0.05 ? 0 : value).toFixed(1), x + CW / 2, y + CH / 2 + 0.5);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  hover = hoverAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 || hover >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  // Rows glide to their new places after a shuffle.
+  shown = shown.map((s, i) => s + (order.indexOf(i) - s) * 0.2);
+
+  // The points, in the plane.
+  p.noFill();
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.rect(0, SY, SC, SC, 3);
+  p.noStroke();
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("The point cloud", 0, SY - 4);
+  PTS.forEach(([name, x, y], i) => {
+    p.fill(...(i === hover ? theme.accent : theme.ink));
+    p.circle(px(x), py(y), i === hover ? 9 : 7);
+    setFont(10 * k, i === hover);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, px(x) + 6, py(y) - 6);
+  });
+
+  // The table: one row per point, in the current order.
+  setFont(10.5 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("x", colX[0] + CW / 2, RY - 4);
+  p.text("y", colX[1] + CW / 2, RY - 4);
+  p.text("h(p): 4 features", fX(2), RY - 4);
+  PTS.forEach(([name, x, y], i) => {
+    const yy = rowY(shown[i]) + (RH - CH) / 2;
+    p.noStroke();
+    setFont(11 * k, true);
+    p.fill(...(i === hover ? theme.accent : theme.ink));
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, TX, yy + CH / 2);
+    cell(colX[0], yy, x, 1, false);
+    cell(colX[1], yy, y, 1, false);
+    p.noStroke();
+    setFont(10 * k, false);
+    p.fill(...(step >= 1 ? theme.accent : theme.soft));
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text("h →", colX[1] + CW + 20 * k + 1, yy + CH / 2);
+    FEAT[i].forEach((v, c) => cell(fX(c), yy, step >= 1 ? v : undefined, SCALE, step >= 2 && ARG[c] === i));
+  });
+  // The max over the rows: the global feature g.
+  p.noStroke();
+  setFont(11 * k, true);
+  p.fill(...(step >= 2 ? theme.accent : theme.soft));
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("max ↓  g", fX(0) - 6, GY + CH / 2);
+  G.forEach((v, c) => cell(fX(c), GY, step >= 2 ? v : undefined, SCALE, false));
+  if (step >= 2) {
+    p.noStroke();
+    setFont(10.5 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text("→ γ(g): class scores", fX(4) + 4, GY + CH / 2);
+  }
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, STEPY + i * 15);
+  });
+  const ly = STEPY + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    "A point cloud is a set: these six points could be listed in any order. The table is one such order.",
+    "The same small network h turns each point into 4 features, row by row. It never looks at the other rows.",
+    "Max pooling keeps each column's largest value (outlined): the global feature g, which a last network γ turns into class scores.",
+    "Shuffle the rows: each h(p) moves with its point, every column's max stays the same, and so do g and the answer.",
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: PointNet on six made-up points: a shared network per point, then a max over the points; press Shuffle to reorder the rows and watch the global feature stay put.

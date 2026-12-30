@@ -1,0 +1,554 @@
+---
+title: Motion and Optical Flow
+description: The motion of every pixel, from one assumption about brightness to networks that refine it step by step
+date: 2026-12-29
+tags: [Computer Vision, Video]
+order: 1
+---
+
+```notes
+Section 7.1: the motion of every pixel between two frames.
+- One assumption (brightness constancy) gives one equation per pixel, with two unknowns.
+- Two classic ways to close the gap: a window (Lucas–Kanade) or smoothness (Horn–Schunck).
+- Then networks that match and refine: FlowNet, RAFT.
+```
+
+## The Brightness Constancy Equation
+
+```notes
+Define optical flow: a displacement per pixel. Stress it is apparent motion, not true 3D motion (the spinning sphere, the moving light).
+- The assumption: a point keeps its brightness as it moves. Taylor-expand it: one linear equation.
+- One equation, two unknowns: only the component along the gradient is fixed (normal flow).
+- 1-D example: slope 0.2, change −0.1, motion 0.5 pixels.
+- On the figure: drag u; small shifts are estimated well, big ones are not (the tangent line stops being a good model); a flat spot says nothing.
+```
+
+**Optical flow** is the apparent motion of the image: for every pixel, a displacement $(u, v)$ from frame $t$ to frame $t + 1$.[^cite-hs] It is *apparent*: a uniform sphere spinning under fixed light shows no flow at all, and a moving light makes a still scene flow. Most of the time, though, it is the projection of real motion, and all methods start from one assumption.
+
+> **Definition** (Brightness constancy). A point keeps its brightness as it moves: $I(x + u,\ y + v,\ t + 1) = I(x, y, t)$.
+
+> **Proposition** (The optical flow constraint). For small motions, brightness constancy becomes linear in $(u, v)$:
+> $$I_x\, u + I_y\, v + I_t = 0, \qquad \text{i.e.} \qquad \nabla I \cdot (u, v) = -I_t,$$
+> where $I_x, I_y$ are the image's spatial derivatives and $I_t$ its change in time at the pixel.
+
+> **Proof.** Expand the left side to first order ([Taylor](/calculus/single-variable#section-derivatives)): $I(x + u, y + v, t + 1) \approx I + I_x u + I_y v + I_t$. Setting it equal to $I$ leaves the equation.
+
+[^cite-hs]: Horn and Schunck, 1981 [@horn1981].
+
+One equation and two unknowns: only the motion *along* the gradient is fixed, the **normal flow** $-I_t / \lVert \nabla I \rVert$. Motion along an edge leaves the image unchanged, and no single pixel can see it. This is the **aperture problem**, and the next sub-section deals with it.
+
+> **Example** (One dimension, made up). A brightness profile rises by $I_x = 0.2$ per pixel. In the next frame, the value at a pixel drops by $I_t = -0.1$, so the profile moved by $u = -I_t / I_x = 0.5$ pixels to the right.
+
+The linearization holds only while the motion is small, about a pixel, and the profile smooth. Larger motions are handled **coarse to fine**: estimate on a blurred, downsampled image pyramid ([Chapter 1](/computer-vision/image-processing)), where they are small, then warp and refine level by level.
+
+**In practice.** The same assumption is behind video codecs' motion vectors (found by block search, as in stereo), digital stabilization, slow-motion frame interpolation and motion-based effects; and flow is an input to the action recognizers of Section 7.2.[^fig8-try]
+
+[^fig8-try]: **Try it:** drag u, and click the plot to move the point. The brightness profile is made up, in pixels.
+
+```p5
+// Brightness constancy in one dimension (a made-up profile): frame t (ink) and
+// frame t + 1 (accent), shifted by u. At the chosen pixel, the slope I_x and the
+// change in time I_t give the estimate û = −I_t / I_x (accent arrow), against
+// the true shift (green). Drag u; click or drag on the plot to move the pixel.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const X0 = 30 * k, X1 = W - 8, XMAX = 12, PY0 = 30, PY1 = H - 24;
+const I = (x) => 0.5 + 0.22 * Math.sin(0.8 * x) + 0.12 * Math.sin(2.1 * x + 1);
+const dI = (x) => 0.176 * Math.cos(0.8 * x) + 0.252 * Math.cos(2.1 * x + 1);
+const gx = (x) => X0 + (x / XMAX) * (X1 - X0), gy = (v) => PY1 - ((v - 0.1) / 0.8) * (PY1 - PY0);
+const xOf = (sx) => ((sx - X0) / (X1 - X0)) * XMAX;
+let canvas, x0 = 4.2, draggingPlot = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const lerp = (a, b, t) => a + (b - a) * t;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// A slider in the explanation column: its label and value over a track.
+const TRACK0 = W + 22, TRACK1 = W + SIDE - 12;
+let dragging = null;
+const sliderAt = (mx, my, list) => list.find((s) => my >= s.y && my <= s.y + 26 && mx >= TRACK0 - 8 && mx <= TRACK1 + 8);
+const dragTo = (s, mx) => {
+  const t = clamp((mx - TRACK0) / (TRACK1 - TRACK0), 0, 1);
+  s.value = Math.round((s.min + t * (s.max - s.min)) / s.step) * s.step;
+};
+const drawSlider = (s, hover) => {
+  const t = (s.value - s.min) / (s.max - s.min), x = lerp(TRACK0, TRACK1, t), y = s.y + 19;
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(s.label, W + 16, s.y);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text(s.show(s.value), W + SIDE - 6, s.y);
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(2);
+  p.line(TRACK0, y, TRACK1, y);
+  p.stroke(...theme.accent);
+  p.line(TRACK0, y, x, y);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(x, y, s === hover || s === dragging ? 13 : 11);
+};
+const fmt = (v) => (v < 0 ? "−" : "") + Math.abs(v).toFixed(2);
+const SLIDERS = [{ label: "u, the true shift (pixels)", min: -2.5, max: 2.5, step: 0.1, value: 0.6, y: 2, show: fmt }];
+const onPlot = (mx, my) => mx >= X0 && mx <= X1 && my >= PY0 - 10 && my <= PY1 + 10;
+const arrow = (x1, x2, y, color, weight) => {
+  p.stroke(...color);
+  p.strokeWeight(weight);
+  p.line(x1, y, x2, y);
+  const d = x2 > x1 ? -5 : 5;
+  if (Math.abs(x2 - x1) > 4) {
+    p.line(x2, y, x2 + d, y - 3.5);
+    p.line(x2, y, x2 + d, y + 3.5);
+  }
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  const s = sliderAt(mx, my, SLIDERS);
+  if (s) {
+    dragging = s;
+    dragTo(s, mx);
+  } else if (onPlot(mx, my)) {
+    draggingPlot = true;
+    x0 = clamp(xOf(mx), 0.5, XMAX - 0.5);
+  }
+};
+p.mouseDragged = () => {
+  const [mx] = mouse();
+  if (dragging) dragTo(dragging, mx);
+  else if (draggingPlot) x0 = clamp(xOf(mx), 0.5, XMAX - 0.5);
+};
+p.mouseReleased = () => {
+  dragging = null;
+  draggingPlot = false;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hover = sliderAt(mx, my, SLIDERS);
+  p.cursor(hover || dragging ? p.HAND : onPlot(mx, my) ? p.CROSS : p.ARROW);
+  const u = SLIDERS[0].value, Ix = dI(x0), It = I(x0 - u) - I(x0), est = Math.abs(Ix) > 1e-6 ? -It / Ix : 0;
+  p.background(...theme.paper);
+
+  // The axis, in pixels.
+  p.stroke(...theme.soft, 130);
+  p.strokeWeight(1);
+  p.line(X0, PY1, X1, PY1);
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let x = 0; x <= XMAX; x += 2) p.text(x, gx(x), PY1 + 3);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("brightness", 0, PY0 - 14);
+  // The two frames.
+  [[(x) => I(x), theme.ink], [(x) => I(x - u), theme.accent]].forEach(([f, color]) => {
+    p.noFill();
+    p.stroke(...color);
+    p.strokeWeight(2);
+    p.beginShape();
+    for (let sx = X0; sx <= X1; sx += 2) p.vertex(sx, gy(f(xOf(sx))));
+    p.endShape();
+  });
+  // The legend.
+  setFont(11 * k, false);
+  [["frame t", theme.ink], ["frame t + 1", theme.accent]].forEach(([name, color], i) => {
+    const lx = X0 + 90 * k + i * 100 * k;
+    p.stroke(...color);
+    p.strokeWeight(2);
+    p.line(lx, PY0 - 14, lx + 18, PY0 - 14);
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, lx + 24, PY0 - 14);
+  });
+  // The tangent of frame t at the pixel: the linear model.
+  p.stroke(...theme.soft, 200);
+  p.strokeWeight(1.2);
+  p.drawingContext.setLineDash([4, 3]);
+  const tdx = gx(x0 + 1) - gx(x0), tdy = gy(I(x0) + Ix) - gy(I(x0)), tn = Math.hypot(tdx, tdy) / 55;
+  p.line(gx(x0) - tdx / tn, gy(I(x0)) - tdy / tn, gx(x0) + tdx / tn, gy(I(x0)) + tdy / tn);
+  p.drawingContext.setLineDash([]);
+  // I_t: the change at the pixel, in amber.
+  p.stroke(...amber());
+  p.strokeWeight(3);
+  p.line(gx(x0), gy(I(x0)), gx(x0), gy(I(x0 - u)));
+  p.noStroke();
+  p.fill(...amber());
+  setFont(11 * k, true);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("I_t", gx(x0) - 5, (gy(I(x0)) + gy(I(x0 - u))) / 2);
+  // The true shift (green) and the estimate (accent), from the pixel.
+  const y = gy(I(x0));
+  arrow(gx(x0), gx(clamp(x0 + u, 0, XMAX)), y, green(), 2.4);
+  arrow(gx(x0), gx(clamp(x0 + est, 0, XMAX)), y + 9, theme.accent, 2.4);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.circle(gx(x0), y, 7);
+  setFont(11 * k, true);
+  p.fill(...green());
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("u", gx(clamp(x0 + u, 0, XMAX)), y - 5);
+  p.fill(...theme.accent);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("û", gx(clamp(x0 + est, 0, XMAX)), y + 13);
+
+  // The explanation column: the slider, the numbers, and what they say.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  SLIDERS.forEach((s) => drawSlider(s, hover));
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`slope I_x = ${fmt(Ix)} per pixel`, W + 16, 38);
+  p.fill(...amber());
+  p.text(`change I_t = ${fmt(It)}`, W + 16, 54);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`û = −I_t / I_x = ${Math.abs(Ix) < 0.01 ? "?" : fmt(est)}`, W + 16, 70);
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 91, W + SIDE - 4, 91);
+  p.noStroke();
+  const good = Math.abs(est - u) <= 0.2 * Math.max(0.5, Math.abs(u));
+  const lesson =
+    Math.abs(Ix) < 0.04
+      ? "Here the profile is flat (I_x ≈ 0): the brightness hardly changes whatever the motion, so it says nothing. Click a slope."
+      : good
+        ? `A small shift: the tangent line (dashed) is a good model, and û = ${fmt(est)} is close to u = ${fmt(u)}.`
+        : Math.abs(u) < 1
+          ? `The profile bends within this shift, so the tangent line is a poor model: û = ${fmt(est)}, but u = ${fmt(u)}. Blurring the images first smooths the bends.`
+          : `Too far for the tangent line: û = ${fmt(est)}, but u = ${fmt(u)}. Coarse-to-fine pyramids shrink the motion first.`;
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, 97, SIDE - 18);
+};
+```
+
+Figure: Brightness constancy on a made-up profile: the change in time divided by the slope estimates the shift, well for small shifts and badly for large ones; drag u, and click the plot to move the point.
+
+## Lucas–Kanade and Horn–Schunck
+
+```notes
+Two classic ways around the aperture problem: assume more.
+- Lucas–Kanade: the flow is constant in a small window. Least squares; the 2×2 matrix is the structure tensor, as in Harris corners.
+- Solvable only where both eigenvalues are large: corners. That's "good features to track".
+- Horn–Schunck: one global energy, data term plus smoothness. Smoothness fills in flat regions from their neighbours.
+- On the figure: Edge (parallel lines, only normal flow), Corner (lines cross: unique answer), Flat (nothing).
+```
+
+**Lucas–Kanade** assumes the flow is the same for all pixels in a small window, and solves the window's equations by least squares ([projections](/linear-algebra/geometry#section-projections)):[^cite-lk]
+$$\underbrace{\begin{bmatrix} \sum I_x^2 & \sum I_x I_y \\ \sum I_x I_y & \sum I_y^2 \end{bmatrix}}_{\mathbf{G}} \begin{bmatrix} u \\ v \end{bmatrix} = -\begin{bmatrix} \sum I_x I_t \\ \sum I_y I_t \end{bmatrix}.$$
+
+[^cite-lk]: Lucas and Kanade, 1981 [@lucas1981]. Choosing windows where it works: Shi and Tomasi, 1994 [@shi1994].
+
+> **Proposition** (When Lucas–Kanade works). The **structure tensor** $\mathbf{G}$ is the Harris corner matrix ([Chapter 2](/computer-vision/features-and-geometry)). Its [eigenvalues](/linear-algebra/decompositions#section-eigen) $\lambda_1 \ge \lambda_2 \ge 0$: both small, a flat region (no information); $\lambda_2 \approx 0$, an edge (only normal flow); both large, a corner or texture, where the solution is unique and stable.
+
+> **Example** (A textured window, made up). With $\sum I_x^2 = 10$, $\sum I_x I_y = 0$, $\sum I_y^2 = 5$, $\sum I_x I_t = -8$ and $\sum I_y I_t = 2.5$: $u = 8/10 = 0.8$ and $v = -2.5/5 = -0.5$ pixels.
+
+**Horn–Schunck** instead finds one flow field for the whole image, trading the data term against **smoothness**:
+$$E(u, v) = \iint \big(I_x u + I_y v + I_t\big)^2 + \alpha^2 \big(\lVert \nabla u \rVert^2 + \lVert \nabla v \rVert^2\big)\, dx\, dy.$$
+Where the image is flat, smoothness fills in the flow from the neighbours; the price is blurred motion boundaries. It is solved by iterating: each pixel's $u$ moves from its neighbours' average $\bar u$ by $-I_x (I_x \bar u + I_y \bar v + I_t) / (\alpha^2 + I_x^2 + I_y^2)$, and likewise $v$.
+
+```python
+def lucas_kanade(Ix, Iy, It):                 # gradients of one window, flattened
+    A = np.stack([Ix, Iy], 1)                 # (n, 2): one row per pixel
+    G = A.T @ A                               # the structure tensor
+    ok = np.linalg.eigvalsh(G)[0] > 1e-3      # else edge or flat: the aperture problem
+    return np.linalg.solve(G, -A.T @ It) if ok else None   # (u, v)
+```
+
+**In practice.** Pyramidal Lucas–Kanade (the KLT tracker, OpenCV's `calcOpticalFlowPyrLK`) still tracks corners in visual odometry and SLAM on drones and phones. Dense variational methods descend from Horn–Schunck, with robust penalties that keep motion boundaries sharp.[^fig9-try]
+
+[^fig9-try]: **Try it:** choose a pattern. Each line holds the motions one pixel allows; the true motion (green) is the same made-up $(0.8, -0.5)$ throughout, with a little noise.
+
+```p5
+// The aperture problem and Lucas–Kanade, on a made-up 9 × 9 window moving by
+// (0.8, −0.5) pixels. Left: the window, with each pixel's gradient. Middle: the
+// (u, v) plane, where each pixel allows one line of motions (I_x u + I_y v = −I_t).
+// An edge makes all lines parallel (only the normal flow, amber, is known); a
+// corner makes them cross at one point (the least-squares solution, accent).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const TRUE = [0.8, -0.5], N = 9, HALF = 4;
+const SQ = Math.min(H - 34, (W - 40) / 2.75), CELL = SQ / N, WX = 0, VX = SQ + 34 * k, TOPY = 22;
+const VR = 2; // the (u, v) plane shows −2 … 2
+const PATTERNS = ["Edge", "Corner", "Flat"];
+const seeded = (seed) => () => {
+  seed |= 0;
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const rand = seeded(21);
+const NOISE = [...Array(N * N)].map(() => 0.004 * Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand()));
+const logistic = (x) => 1 / (1 + Math.exp(-x));
+const SHAPES = [
+  (x, y) => logistic((x * Math.cos(0.5) + y * Math.sin(0.5)) / 1.3),
+  (x, y) => logistic((x + 0.5) / 1.3) * logistic((y + 0.5) / 1.3),
+  (x, y) => 0.5 + 0.001 * x,
+];
+// Every pixel of the window: brightness, gradient, and change in time.
+const pixelsOf = (shape) => {
+  const out = [];
+  for (let j = 0; j < N; j++)
+    for (let i = 0; i < N; i++) {
+      const x = i - HALF, y = j - HALF, h = 0.01;
+      const Ix = (shape(x + h, y) - shape(x - h, y)) / (2 * h), Iy = (shape(x, y + h) - shape(x, y - h)) / (2 * h);
+      out.push({ i, j, v: shape(x, y), Ix, Iy, It: -(Ix * TRUE[0] + Iy * TRUE[1]) + NOISE[j * N + i] });
+    }
+  return out;
+};
+const DATA = SHAPES.map(pixelsOf);
+// Lucas–Kanade: the structure tensor G, its eigenvalues, and the solution.
+const solveLK = (px) => {
+  let a = 0, b = 0, c = 0, bx = 0, by = 0;
+  px.forEach(({ Ix, Iy, It }) => {
+    a += Ix * Ix;
+    b += Ix * Iy;
+    c += Iy * Iy;
+    bx -= Ix * It;
+    by -= Iy * It;
+  });
+  const half = (a + c) / 2, root = Math.sqrt(((a - c) / 2) ** 2 + b * b), l1 = half + root, l2 = half - root;
+  const det = a * c - b * b;
+  const full = l2 > 0.01 ? [(c * bx - b * by) / det, (a * by - b * bx) / det] : null;
+  // With one strong direction, the smallest motion that fits: the normal flow.
+  const e = Math.abs(b) > 1e-9 ? [b, l1 - a] : a >= c ? [1, 0] : [0, 1], n = Math.hypot(...e);
+  const along = (e[0] * bx + e[1] * by) / n / l1;
+  const normal = !full && l1 > 0.01 ? [(along * e[0]) / n, (along * e[1]) / n] : null;
+  return { l1, l2, full, normal };
+};
+const SOL = DATA.map(solveLK);
+let canvas, pattern = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const pills = PATTERNS.map((label, i) => ({ i, label, x: W + 16 + i * 62, w: 56 }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const ux = (u) => VX + ((u + VR) / (2 * VR)) * SQ, vy = (v) => TOPY + ((v + VR) / (2 * VR)) * SQ;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = pillAt(mx, my);
+  if (c) pattern = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const px = DATA[pattern], sol = SOL[pattern];
+  const ctx = p.drawingContext;
+
+  // The window: brightness as grey, each gradient as a small arrow.
+  p.noStroke();
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("The window, 9 × 9 pixels", WX, TOPY - 5);
+  p.text("Motions each pixel allows", VX, TOPY - 5);
+  px.forEach(({ i, j, v }) => {
+    p.fill(...theme.paper.map((c, q) => c + (theme.ink[q] - c) * (0.08 + 0.75 * v)));
+    p.rect(WX + i * CELL, TOPY + j * CELL, CELL - 1, CELL - 1, 1.5);
+  });
+  px.forEach(({ i, j, Ix, Iy }) => {
+    const g = Math.hypot(Ix, Iy);
+    if (g < 0.02) return;
+    const cx = WX + (i + 0.5) * CELL, cy = TOPY + (j + 0.5) * CELL, L = Math.min(0.48, g * 2.2) * CELL;
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.4);
+    p.line(cx - (Ix / g) * L, cy - (Iy / g) * L, cx + (Ix / g) * L, cy + (Iy / g) * L);
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.circle(cx + (Ix / g) * L, cy + (Iy / g) * L, 3.2);
+  });
+  // The true motion, from the window's centre.
+  const c0 = WX + SQ / 2, c1 = TOPY + SQ / 2;
+  p.stroke(...green());
+  p.strokeWeight(3);
+  p.line(c0, c1, c0 + TRUE[0] * 2.5 * CELL, c1 + TRUE[1] * 2.5 * CELL);
+  p.noStroke();
+  p.fill(...green());
+  p.circle(c0 + TRUE[0] * 2.5 * CELL, c1 + TRUE[1] * 2.5 * CELL, 7);
+
+  // The (u, v) plane: one line per pixel with a usable gradient.
+  p.noFill();
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.rect(VX, TOPY, SQ, SQ);
+  p.line(ux(0), TOPY, ux(0), TOPY + SQ);
+  p.line(VX, vy(0), VX + SQ, vy(0));
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("u →", VX + SQ - 3, vy(0) + 3);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("v ↓", ux(0) + 4, TOPY + SQ - 3);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(VX, TOPY, SQ, SQ);
+  ctx.clip();
+  px.forEach(({ Ix, Iy, It }) => {
+    const g = Math.hypot(Ix, Iy);
+    if (g < 0.01) return;
+    const f = [(-It * Ix) / (g * g), (-It * Iy) / (g * g)], d = [-Iy / g, Ix / g];
+    p.stroke(...theme.accent, Math.min(150, 40 + 400 * g));
+    p.strokeWeight(1);
+    p.line(ux(f[0] - 9 * d[0]), vy(f[1] - 9 * d[1]), ux(f[0] + 9 * d[0]), vy(f[1] + 9 * d[1]));
+  });
+  ctx.restore();
+  p.noStroke();
+  p.fill(...green());
+  p.circle(ux(TRUE[0]), vy(TRUE[1]), 11);
+  if (sol.full) {
+    p.fill(...theme.accent);
+    p.circle(ux(sol.full[0]), vy(sol.full[1]), 7);
+    p.noFill();
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.5);
+    p.circle(ux(sol.full[0]), vy(sol.full[1]), 15);
+  } else if (sol.normal) {
+    p.fill(...amber());
+    p.circle(ux(sol.normal[0]), vy(sol.normal[1]), 9);
+  }
+
+  // The readout, beside the plane.
+  const RX = VX + SQ + 16 * k;
+  const f2 = (v) => (v < 0 ? "−" : "") + Math.abs(v).toFixed(2);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.text("Structure tensor G", RX, TOPY);
+  setFont(11 * k, false);
+  p.text(`λ₁ = ${sol.l1.toFixed(3)}`, RX, TOPY + 18);
+  p.text(`λ₂ = ${Math.max(0, sol.l2).toFixed(3)}`, RX, TOPY + 34);
+  setFont(11 * k, true);
+  p.fill(...green());
+  p.text(`true (${f2(TRUE[0])}, ${f2(TRUE[1])})`, RX, TOPY + 62);
+  if (sol.full) {
+    p.fill(...theme.accent);
+    p.text(`LK (${f2(sol.full[0])}, ${f2(sol.full[1])})`, RX, TOPY + 80);
+  } else if (sol.normal) {
+    p.fill(...amber());
+    p.text(`normal flow`, RX, TOPY + 80);
+    p.text(`(${f2(sol.normal[0])}, ${f2(sol.normal[1])})`, RX, TOPY + 96);
+  } else {
+    p.fill(...theme.soft);
+    p.text("no estimate", RX, TOPY + 80);
+  }
+
+  // The explanation column: the patterns, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  pills.forEach((c) => {
+    const on = c.i === pattern;
+    p.fill(...theme.accent, on ? 255 : c === hit ? 90 : 35);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 31, W + SIDE - 4, 31);
+  p.noStroke();
+  const lessons = [
+    "Along an edge every gradient points the same way, so all the lines are parallel: only the motion across the edge is known (amber, the normal flow). λ₂ ≈ 0. This is the aperture problem.",
+    "At a corner the gradients point different ways, the lines cross near one point, and least squares (Lucas–Kanade) finds it: both eigenvalues of G are large.",
+    "With no texture the gradients vanish: no pixel gives a usable line, and no motion can be read off. Horn–Schunck would fill this in from the neighbours.",
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(lessons[pattern], W + 16, 37, SIDE - 18);
+};
+```
+
+Figure: The aperture problem on a made-up window: an edge allows a line of motions, a corner pins down one, a flat patch none; choose a pattern.
+
+## Learned Optical Flow
+
+```notes
+Why learn flow: big motions, occlusions, blank regions, sharp boundaries all break the classic assumptions.
+- Training data is synthetic (flying chairs, an open movie), where the true flow is known.
+- FlowNet: the first end-to-end network, with a correlation layer.
+- RAFT: all-pairs correlation volume once, then a recurrent unit that refines one flow field many times. Analogy: iterative Lucas–Kanade with a learned update and global matching.
+- Walk the Mermaid diagram left to right; quote the size of the volume.
+```
+
+The classic assumptions break where flow matters most: large motions, occlusions, blank regions, motion boundaries. Networks learn to handle them from examples. Real video has no ground-truth flow, so they are trained on synthetic scenes where it is known, such as rendered chairs flying over photos, or an open-source animated film.[^cite-sintel]
+
+[^cite-sintel]: Sintel: Butler et al., 2012 [@butler2012].
+
+**FlowNet** was the first network to learn flow end to end: a CNN encoder–decoder whose key layer correlates the features of the two frames over a range of shifts.[^cite-flownet] Its successors put back the classic structure: a pyramid, warping, and a cost volume at each level.[^cite-pwc]
+
+[^cite-flownet]: Dosovitskiy et al., 2015 [@dosovitskiy2015].
+[^cite-pwc]: PWC-Net: Sun et al., 2018 [@sun2018].
+
+**RAFT** (Recurrent All-Pairs Field Transforms) compares *every* pixel with every pixel once, then refines a single flow field over many small steps.[^cite-raft]
+
+[^cite-raft]: Teed and Deng, 2020 [@teed2020].
+
+> **Definition** (All-pairs correlation volume). With feature maps $\mathbf{g}_1, \mathbf{g}_2$ of the two frames (at $\tfrac18$ resolution), $C(\mathbf{x}, \mathbf{y}) = \langle \mathbf{g}_1(\mathbf{x}), \mathbf{g}_2(\mathbf{y}) \rangle$ for every pixel $\mathbf{x}$ of frame 1 and $\mathbf{y}$ of frame 2: a 4D volume, pooled over $\mathbf{y}$ into a pyramid so that large motions are seen coarsely.
+
+At each iteration, a recurrent unit (a convolutional GRU) looks up the correlations around where the current flow points, together with context features of frame 1, and outputs a correction $\Delta \mathbf{f}$; the loss counts every iteration's flow, later ones more. It is iterative Lucas–Kanade in spirit, with a learned update and global matching.
+
+```mermaid
+flowchart LR
+  A["Frame 1"] --> F1["Feature encoder"]
+  B["Frame 2"] --> F2["Feature encoder (shared)"]
+  A --> CX["Context encoder"]
+  F1 --> V["All-pairs correlation volume, 4 scales"]
+  F2 --> V
+  V --> L["Look up around the current flow"]
+  L --> G["Recurrent update: Δf"]
+  CX --> G
+  G -->|"f ← f + Δf, repeat"| L
+  G --> O["Flow field"]
+```
+
+Figure: RAFT's structure: correlations of all pixel pairs are computed once, then a recurrent unit refines one flow field step by step.
+
+> **Example** (Sizes, made up). A 1024 × 448 frame at $\tfrac18$ resolution has 128 × 56 = 7,168 positions, so the volume holds $7{,}168^2 \approx 51$ million correlations, computed once with one matrix product. Accuracy is reported as the **end-point error**, the mean distance $\lVert \hat{\mathbf{f}} - \mathbf{f} \rVert$ in pixels.
+
+**In practice.** RAFT and its transformer-based successors are the default flow estimators; flow is used for frame interpolation, video editing (propagating an edit from one frame to the next), stabilization and as training signal for self-supervised depth (Chapter 3). The same recipe serves stereo, where the search is one row.
