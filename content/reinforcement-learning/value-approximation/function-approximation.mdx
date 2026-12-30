@@ -1,0 +1,1010 @@
+---
+title: Value Function Approximation
+description: Replacing the value table by a function with few weights; linear methods, semi-gradient TD and its fixed point; and why bootstrapping with off-policy data can diverge
+date: 2026-12-30
+tags: [Reinforcement Learning]
+order: 1
+---
+
+```notes
+Section 5.1: values from a function, not a table.
+- Why: too many states, and generalization between similar ones.
+- Linear functions and semi-gradient TD: what converges, and to what.
+- The deadly triad: the one combination that can blow up.
+```
+
+## Why Approximate
+
+```notes
+Start from the problem: tables do not scale, and they do not generalize.
+- Backgammon has about 10^20 states; a camera image has more than anyone can count. Most states are seen once or never.
+- The fix: a function v̂(s, w) with d weights, d much smaller than the number of states.
+- The objective is VE, weighted by μ, how often the policy visits each state: we cannot be right everywhere, so we choose where.
+- Figure: state aggregation on a 100-state random walk. Step through; then switch between 5, 10 and 20 groups.
+```
+
+A table needs one entry per state, and an entry is only learned by visiting its state. Backgammon has about $10^{20}$ states, and a camera image far more: almost every state the agent meets is new.[^cite-tesauro] What we need is **generalization**: what is learned in one state should carry over to similar ones.
+
+> **Definition** (Value function approximation). Approximate $v_\pi(s)$ by $\hat{v}(s, \mathbf{w})$ with weights $\mathbf{w} \in \mathbb{R}^d$, $d \ll \lvert \mathcal{S} \rvert$. Since $d$ weights cannot fit every state, the **mean squared value error** $\overline{\mathrm{VE}}(\mathbf{w}) = \sum_s \mu(s) \big[v_\pi(s) - \hat{v}(s, \mathbf{w})\big]^2$ says which errors matter, weighting each state by $\mu(s)$, the fraction of time the policy spends there (the **on-policy distribution**).
+
+> **Definition** (Features and state aggregation). Most approximators start from a **feature vector** $\mathbf{x}(s) \in \mathbb{R}^d$: a state's position and speed, tiles that cover it, or pixels. The simplest is **state aggregation**: partition the states into $d$ groups and let $\mathbf{x}(s)$ be one-hot for the group of $s$, so all states in a group share one value.
+
+> **Example** (A random walk). 100 states in a row, start in the middle; each step jumps 1 to 10 states left or right at random, and leaving the row ends the episode with reward $-1$ (left) or $+1$ (right) (made up, after Sutton and Barto's 1000-state walk). With 10 groups, 10 weights stand for 100 values; the best weight for a group is the $\mu$-weighted mean of its states' true values.[^cite-sb-walk]
+
+The figure aggregates the walk's states and shows where the error lands.[^fig-agg]
+
+```p5
+// State aggregation on a random walk of 100 states: the true values, the
+// states grouped, one value per group (the visit-weighted mean, where
+// gradient Monte Carlo settles), and the visits that weight it. Made-up task.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d).replace("-", "−");
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 220, STEPS = ["True values", "Group the states", "One value per group", "Weighted by visits"], CHOICES = ["5 groups", "10 groups", "20 groups"], STEP_MS = 2600;
+// The walk: from state s jump 1–10 states left or right, all equally likely;
+// leaving at the left ends the episode with −1, at the right with +1.
+const N = 100, J = 10, START = 50;
+const v = new Array(N + 2).fill(0), visits = new Array(N + 2).fill(0);
+for (let it = 0; it < 1500; it++)
+  for (let s = 1; s <= N; s++) {
+    let t = 0;
+    for (let j = 1; j <= J; j++) t += (s - j < 1 ? -1 : v[s - j]) + (s + j > N ? 1 : v[s + j]);
+    v[s] = t / (2 * J);
+  }
+// Expected visits per episode, then μ, the on-policy distribution.
+for (let it = 0; it < 1500; it++) {
+  const next = new Array(N + 2).fill(0);
+  next[START] = 1;
+  for (let s = 1; s <= N; s++)
+    for (let j = 1; j <= J; j++) {
+      if (s - j >= 1) next[s - j] += visits[s] / (2 * J);
+      if (s + j <= N) next[s + j] += visits[s] / (2 * J);
+    }
+  for (let s = 1; s <= N; s++) visits[s] = next[s];
+}
+const total = visits.reduce((a, b) => a + b, 0), mu = visits.map((x) => x / total), muMax = Math.max(...mu);
+const FITS = [5, 10, 20].map((G) => {
+  const size = N / G, w = [];
+  for (let g = 0; g < G; g++) {
+    let a = 0, b = 0;
+    for (let s = g * size + 1; s <= (g + 1) * size; s++) {
+      a += mu[s] * v[s];
+      b += mu[s];
+    }
+    w.push(a / b);
+  }
+  let ve = 0;
+  for (let s = 1; s <= N; s++) ve += mu[s] * (v[s] - w[Math.floor((s - 1) / size)]) ** 2;
+  return { G, size, w, ve: Math.sqrt(ve) };
+});
+const X0 = 30, X1 = W - 8, Y0 = 10, Y1 = H - 78, B0 = H - 66, B1 = H - 26;
+const X = (s) => X0 + ((s - 0.5) / N) * (X1 - X0), Y = (y) => Y0 + ((1 - y) / 2) * (Y1 - Y0);
+
+const drawFigure = () => {
+  const fit = FITS[choice], t = progress(900), fade = (s) => (step > s ? 1 : step === s ? t : 0);
+  // Groups: every other one shaded.
+  p.noStroke();
+  for (let g = 0; g < fit.G; g += 2) {
+    p.fill(...theme.accent, 22 * fade(1));
+    p.rect(X(g * fit.size + 0.5), Y0, X((g + 1) * fit.size + 0.5) - X(g * fit.size + 0.5), B1 - Y0);
+  }
+  // Axes.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(X0, Y0, X0, Y1);
+  p.line(X0, Y(0), X1, Y(0));
+  p.line(X0, B1, X1, B1);
+  [-1, 0, 1].forEach((y) => label(y < 0 ? "−1" : String(y), X0 - 6, Y(y), theme.soft, false, 10.5, p.RIGHT));
+  [1, 50, 100].forEach((s) => label(String(s), X(s), B1 + 9, theme.soft, false, 10.5, p.CENTER));
+  label("state", X1, B1 + 20, theme.soft, false, 11, p.RIGHT);
+  label("start", X(START), B1 + 20, theme.soft, false, 11, p.CENTER);
+  // Errors, faded by how rarely the state is visited.
+  if (step >= 3)
+    for (let s = 1; s <= N; s++) {
+      p.stroke(...amber(), (40 + 215 * (mu[s] / muMax)) * fade(3));
+      p.strokeWeight(1.5);
+      p.line(X(s), Y(v[s]), X(s), Y(fit.w[Math.floor((s - 1) / fit.size)]));
+    }
+  // The true values.
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.6);
+  p.beginShape();
+  for (let s = 1; s <= N; s++) p.vertex(X(s), Y(v[s]));
+  p.endShape();
+  // One value per group.
+  p.stroke(...theme.accent, 255 * fade(2));
+  p.strokeWeight(2.6);
+  fit.w.forEach((w, g) => p.line(X(g * fit.size + 0.5), Y(w), X((g + 1) * fit.size + 0.5), Y(w)));
+  // Visits.
+  p.noStroke();
+  for (let s = 1; s <= N; s++) {
+    p.fill(...amber(), 200 * fade(3));
+    const h = (mu[s] / muMax) * (B1 - B0 - 4);
+    p.rect(X(s) - 1.6, B1 - h, 3.2, h);
+  }
+  if (step >= 3) label("visits μ(s)", X0 + 6, B0 + 2, amber(), true, 11.5);
+  // Legend.
+  label("true value vπ(s)", X0 + 10, Y0 + 8, theme.ink, true, 11.5);
+  if (step >= 2) label(`one weight per group (${fit.G} weights)`, X0 + 10, Y0 + 24, theme.accent, true, 11.5);
+};
+
+const lesson = () => {
+  const fit = FITS[choice];
+  return [
+    "A random walk over 100 states. Each step jumps 1 to 10 states left or right; leaving at the left pays −1, at the right +1. The true values rise from −1 to +1.",
+    `${fit.G} groups of ${fit.size} states. Aggregation is a linear model with one-hot features: x(s) marks the group of s, and the group's weight is the value of all its states.`,
+    `One weight per group (blue): the visit-weighted mean of the group's true values, where gradient Monte Carlo settles. ${fit.G} numbers instead of ${N}.`,
+    `Bars: how often each state is visited. Errors (amber) near the start count most, those at the ends least.\n\n√VE = ${fmt(fit.ve, 3)}.`,
+  ][step];
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: State aggregation on a made-up 100-state random walk: the true values, one shared value per group, and the visit frequencies that weight the errors; step through, and compare 5, 10 and 20 groups.
+
+**In practice.** Aggregation is too crude for most tasks, but its successors are everywhere: **tile coding** (several offset grids, summed) drove classic control, and every deep reinforcement learning agent is the same idea with learned features, a network whose last layer is a linear value function on top of them. Choosing $\mu$ as the weighting is what makes on-policy methods work, and what breaks when the data come from another policy (sub-section c).
+
+[^cite-tesauro]: TD-Gammon learned backgammon with a neural network value function trained by TD, reaching master level: Tesauro, 1995 [@tesauro1995].
+
+[^cite-sb-walk]: Sutton and Barto, 2018 [@sutton2018], ch. 9, use a 1000-state walk with jumps of up to 100; the figures here scale it down.
+
+[^fig-agg]: The plot. Ink: the true values. Blue: one weight per group. Amber lines: each state's error, darker where the state is visited more; amber bars: the visits.
+
+## Linear Methods and Semi-Gradient TD
+
+```notes
+The workhorse: a linear function of features, trained by stochastic gradient descent.
+- Linear: v̂ = wᵀx(s), gradient x(s). The same model as linear regression, but the target is not given; we make it.
+- Gradient MC uses the return G: unbiased, so it is true SGD on VE.
+- Semi-gradient TD uses R + γ v̂(S'): it depends on w, and we ignore that. Faster, lower variance, but biased.
+- The TD fixed point theorem: converges, with error at most 1/(1−γ) times the best.
+- Figure: switch MC and TD; TD is ahead early, but settles flatter (last step).
+```
+
+A **linear** approximator is $\hat{v}(s, \mathbf{w}) = \mathbf{w}^\top \mathbf{x}(s)$, the model of [linear regression](/machine-learning/linear-models) with the state's features as inputs; its gradient is just $\nabla_{\mathbf{w}} \hat{v}(s, \mathbf{w}) = \mathbf{x}(s)$. What is new is the target: no one gives us $v_\pi(S_t)$, so we substitute an estimate $U_t$ of it and take a step of stochastic gradient descent on $\big[U_t - \hat{v}(S_t, \mathbf{w})\big]^2$.
+
+> **Definition** (Gradient MC and semi-gradient TD). Both update $\mathbf{w} \leftarrow \mathbf{w} + \alpha \big[U_t - \hat{v}(S_t, \mathbf{w})\big] \nabla_{\mathbf{w}} \hat{v}(S_t, \mathbf{w})$. **Gradient Monte Carlo** uses the return, $U_t = G_t$: an unbiased target, so this is true SGD on $\overline{\mathrm{VE}}$. **Semi-gradient TD(0)** uses $U_t = R_{t+1} + \gamma \hat{v}(S_{t+1}, \mathbf{w})$, available after one step; the target depends on $\mathbf{w}$, but the update ignores that dependence, hence *semi*-gradient.
+
+> **Theorem** (TD fixed point). With linear features and on-policy data, semi-gradient TD(0) with suitably decreasing $\alpha$ converges to the $\mathbf{w}_{\mathrm{TD}}$ that solves $\mathbf{A}\mathbf{w} = \mathbf{b}$, where $\mathbf{A} = \mathbb{E}\big[\mathbf{x}_t(\mathbf{x}_t - \gamma\mathbf{x}_{t+1})^\top\big]$ and $\mathbf{b} = \mathbb{E}[R_{t+1}\mathbf{x}_t]$. In the continuing discounted case, $\overline{\mathrm{VE}}(\mathbf{w}_{\mathrm{TD}}) \le \frac{1}{1 - \gamma} \min_{\mathbf{w}} \overline{\mathrm{VE}}(\mathbf{w})$.[^cite-tvr]
+
+```python
+def td0_update(w, x, r, x_next, done, alpha=0.04, gamma=1.0):
+    target = r + (0.0 if done else gamma * w @ x_next)  # bootstrap
+    return w + alpha * (target - w @ x) * x             # semi-gradient step
+```
+
+The figure runs both on the walk with 10 groups.[^fig-td]
+
+```p5
+// Gradient Monte Carlo and semi-gradient TD(0) with state aggregation (10
+// groups) on the 100-state random walk: one seeded run after 10, 100 and
+// 1000 episodes, its error as it learns, and where each method settles
+// (its fixed point, as α → 0). Made-up task.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d).replace("-", "−");
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 230, STEPS = ["Start: all weights 0", "100 episodes", "1000 episodes", "Where each settles"], CHOICES = ["Gradient MC", "Semi-gradient TD(0)"], STEP_MS = 2600;
+const N = 100, J = 10, START = 50, G = 10, SIZE = N / G, grp = (s) => Math.floor((s - 1) / SIZE);
+const v = new Array(N + 2).fill(0), visits = new Array(N + 2).fill(0);
+for (let it = 0; it < 1500; it++)
+  for (let s = 1; s <= N; s++) {
+    let t = 0;
+    for (let j = 1; j <= J; j++) t += (s - j < 1 ? -1 : v[s - j]) + (s + j > N ? 1 : v[s + j]);
+    v[s] = t / (2 * J);
+  }
+for (let it = 0; it < 1500; it++) {
+  const next = new Array(N + 2).fill(0);
+  next[START] = 1;
+  for (let s = 1; s <= N; s++)
+    for (let j = 1; j <= J; j++) {
+      if (s - j >= 1) next[s - j] += visits[s] / (2 * J);
+      if (s + j <= N) next[s + j] += visits[s] / (2 * J);
+    }
+  for (let s = 1; s <= N; s++) visits[s] = next[s];
+}
+const total = visits.reduce((a, b) => a + b, 0), mu = visits.map((x) => x / total);
+const veOf = (w) => {
+  let e = 0;
+  for (let s = 1; s <= N; s++) e += mu[s] * (v[s] - w[grp(s)]) ** 2;
+  return Math.sqrt(e);
+};
+// Fixed points: MC's is the visit-weighted mean per group; TD's solves the
+// expected update (iterated to convergence).
+const BEST = [], TDFIX = new Array(G).fill(0);
+for (let g = 0; g < G; g++) {
+  let a = 0, b = 0;
+  for (let s = g * SIZE + 1; s <= (g + 1) * SIZE; s++) {
+    a += mu[s] * v[s];
+    b += mu[s];
+  }
+  BEST.push(a / b);
+}
+for (let it = 0; it < 2500; it++) {
+  const u = new Array(G).fill(0);
+  for (let s = 1; s <= N; s++) {
+    let e = 0;
+    for (let j = 1; j <= J; j++) e += (s - j < 1 ? -1 : TDFIX[grp(s - j)]) + (s + j > N ? 1 : TDFIX[grp(s + j)]) - 2 * TDFIX[grp(s)];
+    u[grp(s)] += (mu[s] * e) / (2 * J);
+  }
+  for (let g = 0; g < G; g++) TDFIX[g] += 2 * u[g];
+}
+// One seeded run of each method, α = 0.002 for MC and 0.04 for TD.
+const RUNS = [["mc", 0.002, BEST], ["td", 0.04, TDFIX]].map(([method, alpha, fix]) => {
+  const r = rng(2), w = new Array(G).fill(0), snaps = [w.slice()], ve = [veOf(w)];
+  for (let ep = 1; ep <= 1000; ep++) {
+    let s = START;
+    const seen = [];
+    for (;;) {
+      const j = 1 + Math.floor(r() * J), x = s + (r() < 0.5 ? -j : j), done = x < 1 || x > N, reward = x < 1 ? -1 : x > N ? 1 : 0;
+      if (method === "td") w[grp(s)] += alpha * (reward + (done ? 0 : w[grp(x)]) - w[grp(s)]);
+      else seen.push(s);
+      if (done) {
+        if (method === "mc") for (const u of seen) w[grp(u)] += alpha * (reward - w[grp(u)]);
+        break;
+      }
+      s = x;
+    }
+    ve.push(veOf(w));
+    if (ep === 100 || ep === 1000) snaps.push(w.slice());
+  }
+  snaps.push(fix);
+  return { snaps, ve, fixVe: veOf(fix) };
+});
+let prevStep = 0, lastStep = 0;
+onStep = () => {
+  prevStep = lastStep;
+  lastStep = step;
+};
+onChoice = () => {
+  prevStep = step;
+  lastStep = step;
+};
+const X0 = 30, X1 = W - 8, Y0 = 8, Y1 = H - 92, L0 = H - 76, L1 = H - 26;
+const X = (s) => X0 + ((s - 0.5) / N) * (X1 - X0), Y = (y) => Y0 + ((1 - y) / 2) * (Y1 - Y0);
+const LX = (ep) => X0 + (Math.log10(ep) / 3) * (X1 - X0), LY = (e) => L1 - (e / 0.45) * (L1 - L0);
+const EPS = [0, 100, 1000, 1000];
+
+const drawFigure = () => {
+  const run = RUNS[choice], t = progress(1000);
+  const a = run.snaps[prevStep], b = run.snaps[step], w = a.map((x, g) => lerp(x, b[g], t));
+  // Axes.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(X0, Y0, X0, Y1);
+  p.line(X0, Y(0), X1, Y(0));
+  [-1, 0, 1].forEach((y) => label(y < 0 ? "−1" : String(y), X0 - 6, Y(y), theme.soft, false, 10.5, p.RIGHT));
+  // True values, the best fit (dashed green, last step), the estimate.
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.4);
+  p.beginShape();
+  for (let s = 1; s <= N; s++) p.vertex(X(s), Y(v[s]));
+  p.endShape();
+  if (step === 3) {
+    p.stroke(...green(), 255 * t);
+    p.strokeWeight(1.6);
+    p.drawingContext.setLineDash([4, 3]);
+    BEST.forEach((y, g) => p.line(X(g * SIZE + 0.5), Y(y), X((g + 1) * SIZE + 0.5), Y(y)));
+    p.drawingContext.setLineDash([]);
+  }
+  p.stroke(...theme.accent);
+  p.strokeWeight(2.6);
+  w.forEach((y, g) => p.line(X(g * SIZE + 0.5) + 1, Y(y), X((g + 1) * SIZE + 0.5) - 1, Y(y)));
+  label("true value", X0 + 10, Y0 + 8, theme.ink, true, 11.5);
+  label(step === 3 ? `${CHOICES[choice]}: where it settles` : `${CHOICES[choice]}, one run`, X0 + 10, Y0 + 24, theme.accent, true, 11.5);
+  if (step === 3) label("best fit with 10 groups", X0 + 10, Y0 + 40, green(), true, 11.5);
+  // The error of this run against episodes (log scale); the other method faint.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(X0, L0, X0, L1);
+  p.line(X0, L1, X1, L1);
+  [0, 0.4].forEach((e) => label(String(e), X0 - 6, LY(e), theme.soft, false, 10.5, p.RIGHT));
+  label("√VE", X0 + 6, L0 - 4, theme.soft, false, 11);
+  [1, 10, 100, 1000].forEach((ep) => label(String(ep), LX(ep), L1 + 9, theme.soft, false, 10.5, p.CENTER));
+  label("episodes", X1, L1 + 20, theme.soft, false, 11, p.RIGHT);
+  const upTo = step === 0 ? 0 : Math.round(lerp(EPS[prevStep], EPS[step], t));
+  [1 - choice, choice].forEach((c) => {
+    const now = c === choice, n = now ? upTo : 1000;
+    if (!now && step < 3) return;
+    p.noFill();
+    p.stroke(...(now ? theme.accent : theme.soft), now ? 255 : 140);
+    p.strokeWeight(now ? 1.6 : 1.1);
+    p.beginShape();
+    for (let ep = 1; ep <= n; ep++) p.vertex(LX(ep), LY(Math.min(0.45, RUNS[c].ve[ep])));
+    p.endShape();
+  });
+  if (step === 3) {
+    p.stroke(...green());
+    p.strokeWeight(1.2);
+    p.drawingContext.setLineDash([4, 3]);
+    p.line(X0, LY(RUNS[0].fixVe), X1, LY(RUNS[0].fixVe));
+    p.stroke(...theme.accent);
+    p.line(X0, LY(run.fixVe), X1, LY(run.fixVe));
+    p.drawingContext.setLineDash([]);
+  }
+};
+
+const TEXT = [
+  [
+    "Ten groups, ten weights, all 0. Gradient MC waits for the end of each episode, then moves every visited state's weight toward the return, −1 or +1.",
+    "After 100 episodes: the shape is there, but each return is a single ±1, so the estimates are noisy.",
+    "After 1000 episodes: close to the true values. With a constant α it keeps jittering around the best fit.",
+    "As α → 0 it settles on the best fit the ten groups allow: gradient MC is true gradient descent on VE.",
+  ],
+  [
+    "Same start. Semi-gradient TD(0) updates at every step, toward R + v̂(S′, w): a target built from its own estimate.",
+    "After 100 episodes TD is ahead of MC: its targets vary far less than a ±1 return.",
+    "After 1000 episodes: good in the middle, but too flat at the ends.",
+    "As α → 0 it settles on the TD fixed point (blue), flatter than the best fit (green): bias, the price of bootstrapping.",
+  ],
+];
+const lesson = () => {
+  const run = RUNS[choice], e = step === 3 ? run.fixVe : run.ve[EPS[step]];
+  return `${TEXT[choice][step]}\n\n√VE = ${fmt(e, 3)}${step === 3 ? ` (best ${fmt(RUNS[0].fixVe, 3)})` : ""}.`;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Gradient Monte Carlo and semi-gradient TD(0) with 10 groups on the made-up random walk, one seeded run each: switch methods and step through; the last step shows where each settles as $\alpha \to 0$.
+
+**In practice.** Semi-gradient TD with linear features is the classic, well-understood case; least-squares TD (LSTD) solves $\mathbf{A}\mathbf{w} = \mathbf{b}$ directly from data. With a neural network in place of the linear model, the update is the same line of code with $\nabla_{\mathbf{w}}\hat{v}$ from backpropagation ([Backpropagation](/calculus/calculus-for-learning#section-backpropagation)), but the guarantees are gone: Section 5.2 is about keeping such training stable.
+
+[^cite-tvr]: Tsitsiklis and Van Roy, 1997 [@tsitsiklis1997]. Further reading: Sutton and Barto, 2018 [@sutton2018], ch. 9.
+
+[^fig-td]: The plot. Ink: true values; blue: the estimate; dashed green (last step): the best fit. Below: the error of this run as it learns, episodes on a log scale.
+
+## The Deadly Triad
+
+```notes
+The warning label of value-based RL.
+- Three ingredients: function approximation, bootstrapping, off-policy training. Any two are safe; all three can diverge.
+- The two-state example: v̂(s1) = w, v̂(s2) = 2w, all rewards 0. Each off-policy update multiplies w by 1 + α(2γ − 1).
+- Figure: off-policy, w grows without bound; on-policy, the visit to s2 pulls it back.
+- Why we care: Q-learning with a network is all three at once. That is DQN, next section.
+```
+
+Tabular TD always converges, and so does linear TD on-policy. Divergence needs three things at once.
+
+> **Definition** (The deadly triad). **Function approximation** (generalizing across states), **bootstrapping** (targets built from current estimates, as in TD and dynamic programming) and **off-policy training** (learning from data of another policy than the one evaluated). Together they can make the weights diverge, even on a simple task with exact expected updates; remove any one and the instability goes away.[^cite-triad]
+
+> **Example** (Two states, one weight). $\hat{v}(s_1) = w$ and $\hat{v}(s_2) = 2w$; the agent moves $s_1 \to s_2 \to$ end with reward 0, so the true values are 0. Take $\alpha = 0.1$, $\gamma = 0.9$, $w = 1$. A TD update at $s_1$ has target $\gamma \cdot 2w = 1.8$, so $w \leftarrow w + \alpha(1.8 - 1) = 1.08$: raising $\hat{v}(s_1)$ raised $\hat{v}(s_2)$, the target, even more. If the data contain only this transition, as off-policy data can, $w$ grows by 8% per update. On-policy, $s_2$'s own update follows, $w \leftarrow w(1 - 4\alpha) = 0.6\,w$, and $w \to 0$.
+
+The figure runs both.[^fig-triad]
+
+```p5
+// The deadly triad in miniature: two states share one weight, v̂(s₁) = w and
+// v̂(s₂) = 2w, all rewards 0. Off-policy, only s₁ → s₂ is updated and w
+// grows; on-policy, s₂ → end follows and pulls w back. α = 0.1, γ = 0.9.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d).replace("-", "−");
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 210, STEPS = ["Two states, one weight", "First round", "20 rounds", "100 rounds"], CHOICES = ["Off-policy", "On-policy"], STEP_MS = 2600;
+const ALPHA = 0.1, GAMMA = 0.9, SHOW = [0, 1, 20, 100];
+const PATHS = [0, 1].map((on) => {
+  const w = [1];
+  for (let i = 0; i < 100; i++) {
+    let x = w[i];
+    x += ALPHA * (GAMMA * 2 * x - x); // the update at s₁: features 1, target γ·2w
+    if (on) x += ALPHA * (0 - 2 * x) * 2; // the update at s₂: feature 2, target 0
+    w.push(x);
+  }
+  return w;
+});
+let prevStep = 0, lastStep = 0;
+onStep = () => {
+  prevStep = lastStep;
+  lastStep = step;
+};
+onChoice = () => {
+  prevStep = lastStep = step;
+};
+const PX0 = W * 0.47, PX1 = W - 8, PY0 = 16, PY1 = H - 30;
+const PX = (i) => PX0 + (i / 100) * (PX1 - PX0), PY = (w) => PY0 + ((4 - Math.log10(w)) / 8) * (PY1 - PY0);
+
+const drawFigure = () => {
+  const t = progress(1100), n = lerp(SHOW[prevStep], SHOW[step], t), path = PATHS[choice];
+  const i0 = Math.floor(n), w = i0 >= 100 ? path[100] : lerp(path[i0], path[i0 + 1], n - i0);
+  // The two states and the end.
+  const r = 30 * Math.max(k, 0.8), s1 = [W * 0.08 + r, H * 0.42], s2 = [W * 0.3, H * 0.42], end = [W * 0.3, H * 0.84];
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.4);
+  arrow(s1[0] + r, s1[1], s2[0] - r - 2, s2[1], 7);
+  if (choice === 0) {
+    p.stroke(...theme.soft, 120);
+    p.drawingContext.setLineDash([3, 3]);
+  }
+  arrow(s2[0], s2[1] + r, end[0], end[1] - 12, 7);
+  p.drawingContext.setLineDash([]);
+  label("R = 0", (s1[0] + s2[0]) / 2, s1[1] + 12, theme.soft, false, 11, p.CENTER);
+  label(choice === 0 ? "never in the data" : "R = 0", s2[0] + 8, (s2[1] + end[1]) / 2 + 6, theme.soft, false, 11);
+  [[s1, "s₁", "w", 1], [s2, "s₂", "2w", 2]].forEach(([c, name, f, m]) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(step === 1 ? 2.2 : 1.4);
+    p.fill(...theme.paper);
+    p.circle(c[0], c[1], 2 * r);
+    label(name, c[0], c[1] - 8, theme.soft, false, 11, p.CENTER);
+    label(f, c[0], c[1] + 8, theme.ink, true, 13, p.CENTER);
+    const val = m * w;
+    label(`v̂ ${val < 0.001 ? "≈ 0" : `= ${val >= 1000 ? val.toFixed(0) : fmt(val, val >= 0.1 ? 2 : 4)}`}`, c[0], c[1] - r - 12, theme.accent, true, 11.5, p.CENTER);
+  });
+  p.noStroke();
+  p.fill(...theme.soft, 70);
+  p.rect(end[0] - 22, end[1] - 11, 44, 22, 4);
+  label("end", end[0], end[1], theme.ink, false, 11, p.CENTER);
+  // w over updates, on a log scale; the other choice faint.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(PX0, PY0, PX0, PY1);
+  p.line(PX0, PY1, PX1, PY1);
+  [[4, "10⁴"], [0, "1"], [-4, "10⁻⁴"]].forEach(([e, s]) => label(s, PX0 - 5, PY(10 ** e), theme.soft, false, 10.5, p.RIGHT));
+  p.stroke(...theme.soft, 90);
+  p.line(PX0, PY(1), PX1, PY(1));
+  [0, 50, 100].forEach((i) => label(String(i), PX(i), PY1 + 9, theme.soft, false, 10.5, p.CENTER));
+  label("rounds", PX1, PY1 + 20, theme.soft, false, 11, p.RIGHT);
+  label("w (log scale)", PX0 + 6, PY0 - 6, theme.soft, false, 11);
+  [1 - choice, choice].forEach((c) => {
+    const now = c === choice, m = now ? n : 100;
+    if (!now && step < 3) return;
+    p.noFill();
+    p.stroke(...(now ? theme.accent : theme.soft), now ? 255 : 140);
+    p.strokeWeight(now ? 2 : 1.1);
+    p.beginShape();
+    for (let i = 0; i <= m; i++) p.vertex(PX(i), Math.max(PY0, Math.min(PY1, PY(PATHS[c][i]))));
+    p.endShape();
+  });
+};
+
+const TEXT = [
+  [
+    "Two states share one weight: v̂(s₁) = w and v̂(s₂) = 2w. Every reward is 0, so w = 0 is exact. Start from w = 1. A round: one update at s₁.",
+    "Update s₁: target γ · 2w = 1.8, estimate 1, so w becomes 1.08. But that raised v̂(s₂), the target, by twice as much.",
+    "Off-policy data repeat s₁ → s₂ and never show what follows s₂. Each update multiplies w by 1 + α(2γ − 1) = 1.08.",
+    "w grows without bound. Approximation, bootstrapping and off-policy data together: the deadly triad.",
+  ],
+  [
+    "The same two states, now learning from the policy's own episodes: s₁ → s₂ → end. A round: one episode, two updates.",
+    "Update s₁, as before: w becomes 1.08. Then update s₂: target 0, so w shrinks by 4αw, to 0.65.",
+    "Each episode multiplies w by 1.08 × 0.6 = 0.648.",
+    "w → 0, the true value. On-policy, the states that are updated are the ones whose errors the updates create.",
+  ],
+];
+const lesson = () => `${TEXT[choice][step]}`;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Two states sharing one weight, all rewards 0 (made up, after Sutton and Barto's example): off-policy, repeating one update makes $w$ grow without bound; on-policy, the next state's update pulls it back. Step through and switch.
+
+**In practice.** Q-learning with a neural network has all three ingredients: a function, a bootstrapped target, and a greedy target policy learned from exploratory data. Deep Q-learning works anyway because of engineering that weakens the triad, a frozen target network and a large replay buffer (Section 5.2), and the problem returns in full in **offline** reinforcement learning, where no new data can correct a runaway estimate ([Chapter 9](/reinforcement-learning/exploration-offline-imitation)). Gradient-TD methods (GTD, TDC) fix it at the root by following the true gradient of a different objective.
+
+[^cite-triad]: Sutton and Barto, 2018 [@sutton2018], ch. 11; Baird's counterexample is the classic divergent case, Baird, 1995 [@baird1995].
+
+[^fig-triad]: Left: the two states and their values. Right: $w$ on a log scale, 1 at the grey line, per round: off-policy one update at $s_1$, on-policy one episode (two updates).
