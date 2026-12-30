@@ -1,0 +1,663 @@
+---
+title: Actor–Critic Methods
+description: A learned critic in place of the Monte Carlo return; the advantage and the TD error, generalized advantage estimation, and parallel actors in A2C and A3C
+date: 2026-12-30
+tags: [Reinforcement Learning]
+order: 2
+---
+
+```notes
+Section 6.2: policy gradients with a learned critic.
+- Actor–critic: the critic's TD error stands in for the return. Online, lower variance, some bias.
+- GAE: a single knob, λ, between the one-step TD error and the Monte Carlo return.
+- A2C and A3C: many actors in parallel, for speed and for decorrelated data.
+```
+
+## Actor–Critic and the Advantage
+
+```notes
+Replace the return by a bootstrapped estimate, and REINFORCE becomes actor–critic.
+- The advantage: how much better this action was than the policy's average in this state. The baseline version of the gradient uses exactly this.
+- The TD error δ estimates the advantage, and is available after one step.
+- Two learners: the critic learns v̂ by TD; the actor follows δ times the score.
+- Diagram: point to δ, the one number that both use.
+```
+
+REINFORCE waits for the end of an episode and uses its noisy return. An **actor–critic** method learns a value function, the **critic**, and uses it to judge each action as soon as it is taken; the policy is the **actor**.[^cite-barto]
+
+> **Definition** (Advantage). $A_\pi(s, a) = q_\pi(s, a) - v_\pi(s)$: how much better action $a$ is than the policy's average in $s$. With $b = v_\pi$ the policy gradient becomes $\nabla J \propto \mathbb{E}_\pi\big[A_\pi(S_t, A_t)\, \nabla \ln \pi(A_t \mid S_t, \boldsymbol{\theta})\big]$.
+
+> **Proposition** (The TD error estimates the advantage). With the true $v_\pi$, the TD error $\delta_t = R_{t+1} + \gamma v_\pi(S_{t+1}) - v_\pi(S_t)$ satisfies $\mathbb{E}[\delta_t \mid S_t, A_t] = q_\pi(S_t, A_t) - v_\pi(S_t) = A_\pi(S_t, A_t)$. With a learned $\hat{v}$ it is biased, but it needs one step instead of an episode, and varies far less than $G_t$.
+
+> **Definition** (One-step actor–critic). After each step, with $\delta = R + \gamma \hat{v}(S', \mathbf{w}) - \hat{v}(S, \mathbf{w})$: the critic moves $\mathbf{w} \leftarrow \mathbf{w} + \alpha_{\mathbf{w}}\, \delta\, \nabla \hat{v}(S, \mathbf{w})$ (semi-gradient TD, [Section 5.1](/reinforcement-learning/value-approximation#section-function-approximation)), and the actor $\boldsymbol{\theta} \leftarrow \boldsymbol{\theta} + \alpha_{\boldsymbol{\theta}}\, \delta\, \nabla \ln \pi(A \mid S, \boldsymbol{\theta})$.[^cite-konda]
+
+```python
+v, v2 = value(s), value(s2)
+delta = r + gamma * (1 - done) * v2.detach() - v   # TD error
+loss_v = delta.pow(2)                              # critic: semi-gradient TD
+loss_pi = -delta.detach() * policy(s).log_prob(a)  # actor: δ times the score
+```
+
+```mermaid
+flowchart LR
+  E["Environment"] -->|"state S"| P["Actor: π(a | s, θ)"]
+  P -->|"action A"| E
+  E -->|"reward R, next state S′"| C["Critic: v̂(s, w)"]
+  C -->|"TD error δ = R + γ v̂(S′) − v̂(S)"| P
+```
+
+Figure: The actor acts; the critic turns each reward into a TD error, which updates both: the critic toward better predictions, the actor toward actions that did better than predicted.
+
+**In practice.** Nearly every modern policy-gradient method is an actor–critic: A2C below, PPO ([Chapter 7](/reinforcement-learning/policy-optimization)), and SAC and TD3 for continuous control, which learn a $\hat{q}$ instead of a $\hat{v}$. In deep versions the actor and critic often share a network body with two heads. In training language models, the critic is sometimes dropped again to save memory, and REINFORCE-style group baselines take its place ([Section 6.1](/reinforcement-learning/policy-gradients#section-reinforce)).
+
+[^cite-barto]: The first actor–critic balanced a pole on a cart: Barto et al., 1983 [@barto1983].
+
+[^cite-konda]: Konda and Tsitsiklis, 2000 [@konda2000]; Sutton and Barto, 2018 [@sutton2018], §13.5.
+
+## Generalized Advantage Estimation
+
+```notes
+One knob between bias and variance.
+- The one-step TD error leans fully on the critic: low variance, biased where v̂ is wrong. The Monte Carlo advantage ignores the critic: unbiased, noisy.
+- GAE: a geometrically weighted sum of TD errors, weight (γλ)^l. λ = 0 is one-step; λ = 1 is Monte Carlo.
+- Computed backwards in one pass: Â_t = δ_t + γλ Â_{t+1}.
+- Figure: choose λ and step; watch the window of TD errors widen.
+```
+
+Between the one-step TD error and the full return lie the $n$-step estimates ([Chapter 4](/reinforcement-learning/model-free)); **generalized advantage estimation** (GAE) averages all of them, just as TD($\lambda$) averages $n$-step returns.[^cite-gae]
+
+> **Definition** (GAE). With TD errors $\delta_t = R_{t+1} + \gamma \hat{v}(S_{t+1}) - \hat{v}(S_t)$, $\hat{A}_t^{\mathrm{GAE}(\gamma, \lambda)} = \sum_{l = 0}^{\infty} (\gamma\lambda)^l\, \delta_{t+l}$, computed backward as $\hat{A}_t = \delta_t + \gamma\lambda\, \hat{A}_{t+1}$. $\lambda = 0$ gives $\delta_t$ (low variance, biased by $\hat{v}$); $\lambda = 1$ gives $G_t - \hat{v}(S_t)$, since the sum telescopes (unbiased, high variance).
+
+> **Example** (Three steps). TD errors $(0.5, -0.3, 0.8)$, $\gamma = 1$ (made up). $\lambda = 0$: $\hat{A}_0 = 0.5$. $\lambda = 0.5$: $0.5 - 0.15 + 0.2 = 0.55$. $\lambda = 1$: $0.5 - 0.3 + 0.8 = 1.0$.
+
+```python
+def gae(rewards, values, gamma=0.99, lam=0.95):   # values has one extra entry, v̂(S_T)
+    adv, a = np.zeros(len(rewards)), 0.0
+    for t in reversed(range(len(rewards))):
+        delta = rewards[t] + gamma * values[t + 1] - values[t]
+        a = delta + gamma * lam * a
+        adv[t] = a
+    return adv
+```
+
+The figure weights the TD errors of one trajectory.[^fig-gae]
+
+```p5
+// GAE: the TD errors of one trajectory (made up), the weights (γλ)^l for the
+// chosen λ, the weighted errors, and their sum, the advantage estimate Â₀.
+// γ = 0.99.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d).replace("-", "−");
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 210, STEPS = ["TD errors δ", "Weights (γλ)ˡ", "Weighted errors", "Sum: the advantage"], CHOICES = ["λ = 0", "λ = 0.5", "λ = 0.95", "λ = 1"], STEP_MS = 2600;
+const DELTA = [0.5, -0.3, 0.8, 0.2, -0.6, 0.4, 0.1, -0.2, 0.7, 0.3], L = DELTA.length, GAMMA = 0.99, LAMS = [0, 0.5, 0.95, 1];
+const weights = (lam) => DELTA.map((_, l) => (GAMMA * lam) ** l);
+const ADV = LAMS.map((lam) => weights(lam).reduce((s, w, l) => s + w * DELTA[l], 0));
+
+const LX = 70, CX1 = W * 0.84, CW = (CX1 - LX) / L, CX = (l) => LX + (l + 0.5) * CW, SX = (CX1 + W) / 2;
+const ROWS = [[8, 60], [76, 118], [134, 186]];
+const zeroY = (r) => (r === 1 ? ROWS[1][1] : (ROWS[r][0] + ROWS[r][1]) / 2);
+const scale = (r) => (r === 1 ? ROWS[1][1] - ROWS[1][0] : (ROWS[r][1] - ROWS[r][0]) / 2 / 0.85);
+const bar = (r, x, v, col, a, w = CW * 0.5) => {
+  const y0 = zeroY(r), y = y0 - v * scale(r);
+  p.noStroke();
+  p.fill(...col, 230 * a);
+  p.rect(x - w / 2, Math.min(y, y0), w, Math.abs(y - y0), 2);
+};
+
+const drawFigure = () => {
+  const lam = LAMS[choice], w = weights(lam), t = progress(900), fade = (s) => (step > s ? 1 : step === s ? t : 0);
+  const names = ["δₜ₊ₗ", "(γλ)ˡ", "(γλ)ˡ δₜ₊ₗ"];
+  ROWS.forEach((_, r) => {
+    const a = r === 0 ? 1 : fade(r);
+    p.stroke(...theme.soft, 150 * Math.max(a, 0.3));
+    p.strokeWeight(1);
+    p.line(LX, zeroY(r), CX1, zeroY(r));
+    label(names[r], LX - 8, (ROWS[r][0] + ROWS[r][1]) / 2, r === 0 ? theme.ink : theme.accent, true, 12, p.RIGHT);
+  });
+  for (let l = 0; l < L; l++) {
+    bar(0, CX(l), DELTA[l], DELTA[l] >= 0 ? theme.ink : amber(), 1);
+    if (step >= 1) bar(1, CX(l), w[l], theme.accent, fade(1));
+    if (step >= 2) bar(2, CX(l), w[l] * DELTA[l], w[l] * DELTA[l] >= 0 ? theme.accent : amber(), fade(2));
+    label(`l = ${l}`, CX(l), H - 10, theme.soft, false, 10.5, p.CENTER);
+  }
+  if (step >= 1) label(`λ = ${lam}, γ = ${GAMMA}`, CX1 - 4, ROWS[1][0] - 7, theme.accent, true, 11.5, p.RIGHT);
+  if (step >= 3) {
+    p.stroke(...theme.soft, 150);
+    p.strokeWeight(1);
+    p.line(CX1 + 6, zeroY(2), W - 6, zeroY(2));
+    bar(2, SX, ADV[choice] * 0.6 * fade(3), ADV[choice] >= 0 ? theme.accent : amber(), 1, CW * 0.8);
+    label(`Â₀ = ${fmt(ADV[choice])}`, SX, ROWS[1][0] + 24, theme.accent, true, 12, p.CENTER);
+    label("(scale × 0.6)", SX, H - 10, theme.soft, false, 10.5, p.CENTER);
+  }
+};
+
+const lesson = () => {
+  const lam = LAMS[choice];
+  const what = [
+    "λ = 0: all weight on δₜ, the one-step TD advantage. Least variance, but only as good as the critic.",
+    "λ = 0.5: the weights halve at every step; only the next few errors count.",
+    "λ = 0.95: a long, slowly fading window, PPO's usual setting: mostly unbiased, much less noisy than λ = 1.",
+    "λ = 1: weights γˡ ≈ 1. The errors telescope to Gₜ − v̂(Sₜ), the Monte Carlo advantage: unbiased, noisiest.",
+  ][choice];
+  return [
+    "TD errors along one trajectory (made up). Each, δ = R + γv̂(S′) − v̂(S), is a one-step guess at how much better things went than the critic expected.",
+    what,
+    "Multiply: each error counts with its weight; later errors, further from the action, count less.",
+    `Sum: Â₀ = ${fmt(ADV[choice])} for λ = ${lam}. Every Âₜ comes from one backward pass, Âₜ = δₜ + γλ Âₜ₊₁.`,
+  ][step];
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Generalized advantage estimation on ten made-up TD errors: the weights $(\gamma\lambda)^l$, the weighted errors and their sum for four values of $\lambda$; choose $\lambda$ and step through.
+
+**In practice.** GAE with $\gamma = 0.99$ and $\lambda = 0.95$ is the default advantage estimator of PPO, both for robots and for language models with a critic. Smaller $\lambda$ helps when the critic is good and the returns are noisy; larger when the critic is poor.
+
+[^cite-gae]: Schulman et al., 2016 [@schulman2016].
+
+[^fig-gae]: Rows: the TD errors (amber when negative), the weights, and their products; at right, their sum $\hat{A}_0$, drawn at 0.6 of the scale.
+
+## Parallel Actors: A2C and A3C
+
+```notes
+Scale by running many copies of the environment at once.
+- A3C: each worker acts, computes a gradient on its own n steps, and applies it to the shared weights at once. No replay buffer: parallel environments already decorrelate the data.
+- A2C: the synchronous version. Wait for all workers, average, one batched update. As good, simpler, better on GPUs.
+- Figure: switch the two; note the idle time in A2C and the stale weights in A3C.
+- Today: IMPALA-style learners with V-trace correction, and thousands of parallel rollouts for LLM training.
+```
+
+On-policy methods cannot reuse old data from a replay buffer, so their data come from the current policy, step after correlated step. Running several copies of the environment in parallel gives decorrelated data at once, and uses many processors.
+
+> **Definition** (A3C and A2C). **Asynchronous advantage actor–critic** (A3C) runs several workers, each with its own environment, that collect $n$ steps, compute an actor–critic gradient with $n$-step advantages and an entropy bonus $\beta\, \mathcal{H}\big(\pi(\cdot \mid s)\big)$ that keeps the policy exploring, and apply it to shared weights without waiting for the others.[^cite-a3c] **A2C**, its synchronous variant, waits for all workers and makes one update from their combined batch.
+
+The figure lays the two side by side in time.[^fig-a3c]
+
+```p5
+// A3C and A2C over time: four workers collect rollouts (bars) of made-up,
+// varying durations. A3C applies each worker's gradient to the shared
+// weights when it is ready (ticks on the top row); A2C waits for the slowest
+// worker (grey: idle) and makes one batched update per round.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d).replace("-", "−");
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 200, STEPS = ["Workers and shared weights", "First rollouts", "First updates", "Over time"], CHOICES = ["A3C: asynchronous", "A2C: synchronous"], STEP_MS = 2600;
+const NW = 4, T_END = 8, UPD = 0.25;
+const DUR = (() => {
+  const r = rng(8);
+  return Array.from({ length: NW }, () => Array.from({ length: 12 }, () => 0.7 + 0.8 * r()));
+})();
+// A3C: each worker loops on its own. A2C: rounds that end with the slowest.
+const A3C = DUR.map((d) => {
+  const segs = [];
+  let t = 0;
+  for (let k = 0; t < T_END; k++) {
+    segs.push([t, t + d[k]]);
+    t += d[k] + UPD * 0.4;
+  }
+  return segs;
+});
+const A2C = (() => {
+  const rounds = [];
+  let t = 0;
+  for (let k = 0; t < T_END; k++) {
+    const end = t + Math.max(...DUR.map((d) => d[k]));
+    rounds.push({ start: t, ends: DUR.map((d) => t + d[k]), end });
+    t = end + UPD;
+  }
+  return rounds;
+})();
+const updates = [A3C.flat().map((s) => s[1]).filter((x) => x <= T_END).sort((a, b) => a - b), A2C.map((r) => r.end).filter((x) => x <= T_END)];
+const SHOWN = () => [0, choice === 0 ? Math.max(...A3C.map((s) => s[0][1])) : A2C[0].end - 0.01, choice === 0 ? Math.max(...A3C.map((s) => s[0][1])) + 0.15 : A2C[0].end + UPD + 0.05, T_END];
+let prevStep = 0, lastStep = 0;
+onStep = () => {
+  prevStep = lastStep;
+  lastStep = step;
+};
+onChoice = () => {
+  prevStep = lastStep = step;
+};
+const LX = 92, X = (t) => LX + (t / T_END) * (W - 8 - LX), TOP = 22, RY = (i) => 62 + i * 30;
+
+const drawFigure = () => {
+  const t = progress(1300), now = lerp(SHOWN()[prevStep], SHOWN()[step], t);
+  const seg = (y, a, b, col, alpha, h = 14) => {
+    if (a >= now) return;
+    p.noStroke();
+    p.fill(...col, alpha);
+    p.rect(X(a), y - h / 2, X(Math.min(b, now)) - X(a), h, 3);
+  };
+  label("shared θ", LX - 10, TOP, theme.accent, true, 12, p.RIGHT);
+  p.stroke(...theme.accent, 120);
+  p.strokeWeight(1);
+  p.line(LX, TOP, W - 8, TOP);
+  for (let i = 0; i < NW; i++) {
+    label(`worker ${i + 1}`, LX - 10, RY(i), theme.ink, false, 12, p.RIGHT);
+    p.stroke(...theme.soft, 80);
+    p.line(LX, RY(i), W - 8, RY(i));
+  }
+  if (choice === 0)
+    A3C.forEach((segs, i) =>
+      segs.forEach(([a, b], k2) => {
+        if (step === 1 && k2 > 0) return;
+        seg(RY(i), a, b, theme.ink, 170);
+        if (step >= 2 && b <= now && b <= T_END) {
+          p.stroke(...theme.accent, 160);
+          p.strokeWeight(1);
+          p.line(X(b), RY(i) - 7, X(b), TOP + 6);
+          p.noStroke();
+          p.fill(...theme.accent);
+          p.rect(X(b) - 2, TOP - 7, 4, 14, 1);
+        }
+      }),
+    );
+  else
+    A2C.forEach((r) => {
+      r.ends.forEach((e, i) => {
+        seg(RY(i), r.start, e, theme.ink, 170);
+        seg(RY(i), e, r.end, theme.soft, 70);
+      });
+      if (r.end <= now && r.end <= T_END) {
+        p.stroke(...theme.accent, 160);
+        p.strokeWeight(1);
+        p.line(X(r.end), RY(NW - 1) + 7, X(r.end), TOP + 6);
+        p.noStroke();
+        p.fill(...theme.accent);
+        p.rect(X(r.end), TOP - 7, X(r.end + UPD) - X(r.end), 14, 2);
+      }
+    });
+  // Time axis and the cursor.
+  const ay = RY(NW - 1) + 24;
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(LX, ay, W - 8, ay);
+  [0, 2, 4, 6, 8].forEach((s) => label(String(s), X(s), ay + 9, theme.soft, false, 10.5, p.CENTER));
+  label("time", W - 8, ay + 20, theme.soft, false, 11, p.RIGHT);
+  if (step > 0 && now < T_END) {
+    p.stroke(...theme.accent, 140);
+    p.line(X(now), TOP - 10, X(now), ay);
+  }
+};
+
+const lesson = () => {
+  const n = updates[choice].length;
+  return [
+    [
+      "Four workers, each with its own copy of the environment, and one set of shared weights θ (top).",
+      "Each worker runs the policy for n steps (dark bars). Environments differ, so rollouts end at different times.",
+      "A worker that finishes computes its gradient and applies it to θ at once (ticks), then copies θ and goes on. Others are still acting with an older θ.",
+      `By t = ${T_END}: ${n} updates, each from one worker's n steps. No one waits; gradients may be slightly stale.`,
+    ],
+    [
+      "Four workers, each with its own copy of the environment, and one set of shared weights θ (top).",
+      "All workers start together from the same θ and run n steps.",
+      "The update waits for the slowest worker (grey: idle), then averages the four gradients into one update.",
+      `By t = ${T_END}: ${n} updates, each from all four rollouts. Deterministic and simple, and a GPU can batch the four environments.`,
+    ],
+  ][choice][step];
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A3C and A2C on a made-up timeline: four workers' rollouts and the updates to the shared weights; switch the two and step through.
+
+**In practice.** A2C turned out as good as A3C and simpler, and synchronous batched rollouts became the norm (PPO uses them). At larger scale, actors and learner are split: IMPALA's actors only generate data, and its **V-trace** correction accounts for their slightly stale policies.[^cite-impala] Training language models with reinforcement learning follows the same pattern, thousands of parallel rollouts feeding one learner ([Parallel Programming](/parallel-programming)).
+
+[^cite-a3c]: Mnih et al., 2016 [@mnih2016].
+
+[^fig-a3c]: Rows: four workers in time; dark bars are rollouts, grey bars idle waiting. Top row: updates to the shared weights.
+
+[^cite-impala]: Espeholt et al., 2018 [@espeholt2018].

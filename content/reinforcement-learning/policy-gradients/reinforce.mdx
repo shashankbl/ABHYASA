@@ -1,0 +1,958 @@
+---
+title: REINFORCE and the Policy Gradient Theorem
+description: Softmax and Gaussian policies, the policy gradient theorem and the log-derivative trick behind it, and REINFORCE with a baseline
+date: 2026-12-30
+tags: [Reinforcement Learning]
+order: 1
+---
+
+```notes
+Section 6.1: optimize the policy directly.
+- Policies as differentiable functions: softmax for discrete actions, Gaussian for continuous ones.
+- The policy gradient theorem: a gradient we can estimate from samples, without a model.
+- REINFORCE, the simplest such estimator, and baselines, which make it practical.
+```
+
+## Parameterized Policies
+
+```notes
+Two families cover almost everything.
+- Softmax over preferences for discrete actions: every action keeps some probability, and probabilities change smoothly with θ.
+- Gaussian for continuous actions: a network outputs μ and σ; sample a ~ N(μ, σ²).
+- Why stochastic: exploration is built in, the optimum can be stochastic, and small changes in θ give small changes in behaviour.
+- Figure: switch softmax and Gaussian, step through: probabilities, shift, sharpen.
+```
+
+A **parameterized policy** $\pi(a \mid s, \boldsymbol{\theta})$ is a probability distribution over actions, differentiable in its parameters $\boldsymbol{\theta} \in \mathbb{R}^{d'}$. Two forms cover most uses.
+
+> **Definition** (Softmax policy). For discrete actions, score each with a **preference** $h(s, a, \boldsymbol{\theta})$ (a linear $\boldsymbol{\theta}^\top \mathbf{x}(s, a)$ or a network) and take $\pi(a \mid s, \boldsymbol{\theta}) = e^{h(s, a, \boldsymbol{\theta})} / \sum_b e^{h(s, b, \boldsymbol{\theta})}$. For linear preferences, $\nabla \ln \pi(a \mid s, \boldsymbol{\theta}) = \mathbf{x}(s, a) - \sum_b \pi(b \mid s, \boldsymbol{\theta})\, \mathbf{x}(s, b)$.
+
+> **Definition** (Gaussian policy). For a continuous action, output a mean $\mu(s, \boldsymbol{\theta})$ and a standard deviation $\sigma(s, \boldsymbol{\theta}) = e^{\boldsymbol{\theta}_\sigma^\top \mathbf{x}(s)} \gt 0$, and take $\pi(a \mid s, \boldsymbol{\theta}) = \mathcal{N}\big(a; \mu, \sigma^2\big)$. Then $\nabla_\mu \ln \pi(a \mid s) = (a - \mu)/\sigma^2$.
+
+> **Example** (Four preferences). Preferences $(1, 0.5, -0.5, 0)$ (made up) give $e^h \approx (2.72, 1.65, 0.61, 1)$, sum $5.97$, so $\pi \approx (0.46, 0.28, 0.10, 0.17)$. Tripling every preference gives $(0.78, 0.17, 0.01, 0.04)$: closer to greedy, never quite there.
+
+> **Remark** (Why stochastic). A greedy policy flips when two values cross; a softmax changes smoothly. Stochastic policies explore by themselves, and can be optimal when states look alike: in Sutton and Barto's short corridor, where one state reverses the actions, the best policy goes right with probability 0.59.[^cite-corridor]
+
+```p5
+// Two parameterized policies. Softmax: four preferences h(s, a, θ) become
+// probabilities; raising one shifts the probabilities, scaling all of them
+// up sharpens the policy. Gaussian: a mean and a standard deviation define a
+// density over a continuous action. Made-up parameters.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d).replace("-", "−");
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 200, STEPS = ["Parameters", "Probabilities", "Shift", "Sharpen"], CHOICES = ["Softmax (discrete)", "Gaussian (continuous)"], STEP_MS = 2600;
+const PREFS = [[1, 0.5, -0.5, 0], [1, 0.5, -0.5, 0], [1, 0.5, 1.5, 0], [3, 1.5, 4.5, 0]];
+const GAUSS = [[0, 1.5], [0, 1.5], [1.2, 1.5], [1.2, 0.5]];
+const softmax = (h) => {
+  const e = h.map((x) => Math.exp(x)), s = e.reduce((a, b) => a + b, 0);
+  return e.map((x) => x / s);
+};
+let prevStep = 0, lastStep = 0;
+onStep = () => {
+  prevStep = lastStep;
+  lastStep = step;
+};
+onChoice = () => {
+  prevStep = lastStep = step;
+};
+const params = (t) => (choice === 0 ? PREFS : GAUSS)[prevStep].map((x, i) => lerp(x, (choice === 0 ? PREFS : GAUSS)[step][i], t));
+const dens = (a, m, s) => Math.exp(-((a - m) ** 2) / (2 * s * s)) / (s * Math.sqrt(2 * Math.PI));
+
+const drawFigure = () => {
+  const t = progress(1000), q = params(t), Y0 = 22, Y1 = H - 30;
+  if (choice === 0) {
+    // Left: preferences on a shared zero line. Right: probabilities.
+    const panels = [[30, W * 0.46], [W * 0.56, W - 8]];
+    const hY = (h) => Y1 - ((h + 1) / 6) * (Y1 - Y0), pY = (x) => Y1 - x * (Y1 - Y0);
+    const pi = softmax(q);
+    panels.forEach(([x0, x1], k2) => {
+      const cw = (x1 - x0) / 4;
+      p.stroke(...theme.soft, 150);
+      p.strokeWeight(1);
+      p.line(x0, k2 === 0 ? hY(0) : Y1, x1, k2 === 0 ? hY(0) : Y1);
+      label(k2 === 0 ? "preference h(s, a, θ)" : "probability π(a | s, θ)", x0, Y0 - 12, k2 === 0 ? theme.ink : theme.accent, true, 11.5);
+      for (let i = 0; i < 4; i++) {
+        const cx = x0 + (i + 0.5) * cw, bw = cw * 0.5;
+        label(`a${i + 1}`, cx, Y1 + 12, theme.soft, false, 11, p.CENTER);
+        if (k2 === 0) {
+          const y = hY(q[i]), y0 = hY(0);
+          p.noStroke();
+          p.fill(...theme.ink, 200);
+          p.rect(cx - bw / 2, Math.min(y, y0), bw, Math.abs(y - y0), 2);
+          label(fmt(q[i], 1), cx, Math.min(y, y0) - 8, theme.soft, false, 10.5, p.CENTER);
+        } else {
+          const a = step === 0 ? 0 : step === 1 && prevStep === 0 ? t : 1;
+          p.noFill();
+          p.stroke(...theme.accent, 90);
+          p.strokeWeight(1);
+          p.rect(cx - bw / 2, Y0, bw, Y1 - Y0, 2);
+          p.noStroke();
+          p.fill(...theme.accent, 220 * a);
+          p.rect(cx - bw / 2, pY(pi[i]), bw, Y1 - pY(pi[i]), 2);
+          if (a > 0) label(fmt(pi[i]), cx, pY(pi[i]) - 8, theme.accent, true, 10.5, p.CENTER);
+        }
+      }
+    });
+    p.stroke(...theme.soft, 120);
+    p.strokeWeight(1);
+    p.line(W * 0.49, H / 2, W * 0.53, H / 2);
+    p.line(W * 0.53, H / 2, W * 0.53 - 5, H / 2 - 4);
+    p.line(W * 0.53, H / 2, W * 0.53 - 5, H / 2 + 4);
+    return;
+  }
+  // Gaussian: density over the action.
+  const [m, s] = q, X0 = 20, X1 = W - 8, X = (a) => X0 + ((a + 4) / 8) * (X1 - X0), Y = (d) => Y1 - (d / 0.85) * (Y1 - Y0);
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(X0, Y1, X1, Y1);
+  [-4, -2, 0, 2, 4].forEach((a) => label(a < 0 ? `−${-a}` : String(a), X(a), Y1 + 10, theme.soft, false, 10.5, p.CENTER));
+  label("action a", X1, Y1 + 22, theme.soft, false, 11, p.RIGHT);
+  const a = step === 0 ? 0.25 : step === 1 && prevStep === 0 ? 0.25 + 0.75 * t : 1;
+  p.noStroke();
+  p.fill(...theme.accent, 45 * a);
+  p.beginShape();
+  p.vertex(X(-4), Y1);
+  for (let x = -4; x <= 4.001; x += 0.05) p.vertex(X(x), Y(dens(x, m, s)));
+  p.vertex(X(4), Y1);
+  p.endShape(p.CLOSE);
+  p.noFill();
+  p.stroke(...theme.accent, 255 * a);
+  p.strokeWeight(2);
+  p.beginShape();
+  for (let x = -4; x <= 4.001; x += 0.05) p.vertex(X(x), Y(dens(x, m, s)));
+  p.endShape();
+  // μ and ±σ.
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.4);
+  p.line(X(m), Y1, X(m), Y(dens(m, m, s)) - 4);
+  label(`μ = ${fmt(m, 1)}`, X(m) + 6, Y(dens(m, m, s)) - 8, theme.ink, true, 11.5);
+  const yb = Y1 - 14;
+  p.stroke(...amber());
+  p.line(X(m - s), yb, X(m + s), yb);
+  p.line(X(m - s), yb - 4, X(m - s), yb + 4);
+  p.line(X(m + s), yb - 4, X(m + s), yb + 4);
+  label(`±σ, σ = ${fmt(s, 1)}`, X(m + s) + 6, yb, amber(), true, 11.5);
+};
+
+const TEXT = [
+  [
+    "Four actions. The policy scores each with a preference h(s, a, θ), for example a linear θᵀx(s, a); here 1, 0.5, −0.5 and 0 (made up).",
+    "Softmax: π(a | s) = eʰ / Σ eʰ. Every action keeps some probability, so the policy explores by itself.",
+    "A gradient step raises a₃'s preference to 1.5: it becomes the most likely, and the others give up probability smoothly.",
+    "Tripling every preference sharpens the policy toward greedy. Learning can make it as deterministic as the task needs.",
+  ],
+  [
+    "A continuous action, such as a torque. The network outputs a mean μ(s, θ) and a standard deviation σ(s, θ) > 0.",
+    "The policy is the normal density N(μ, σ²): actions near μ are most likely, and σ sets how widely it explores.",
+    "Changing μ to 1.2 moves the whole distribution.",
+    "Shrinking σ to 0.5 commits to actions near μ: less exploration, more precision.",
+  ],
+];
+const lesson = () => {
+  const q = params(1);
+  const tail = choice === 0 ? (step === 0 ? "" : `π = (${softmax(q).map((x) => fmt(x)).join(", ")})`) : `μ = ${fmt(q[0], 1)}, σ = ${fmt(q[1], 1)}`;
+  return `${TEXT[choice][step]}${tail ? `\n\n${tail}` : ""}`;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A softmax policy over four actions and a Gaussian policy over a continuous one, with made-up parameters: switch the two and step through; probabilities shift and sharpen smoothly as the parameters change.
+
+**In practice.** A language model is a softmax policy over its vocabulary, one token per action, which is why policy gradients are the tool for fine-tuning it with rewards ([Chapter 10](/reinforcement-learning/rl-in-practice)). Robot and control policies are Gaussian, usually squashed by $\tanh$ to respect the actuators' limits, with $\sigma$ either learned per state or a separate learned vector ([Chapter 7](/reinforcement-learning/policy-optimization)).
+
+[^cite-corridor]: Sutton and Barto, 2018 [@sutton2018], Example 13.1. With the same features in every state, a deterministic policy never reaches the goal.
+
+## The Policy Gradient Theorem
+
+```notes
+The key result: the gradient of performance needs no derivative of the environment.
+- J(θ) is the expected return from the start. Changing θ changes the actions and the states visited; the second looks hopeless.
+- The theorem: the state distribution's derivative drops out. Only ∇π appears.
+- The log-derivative trick turns ∇π into π ∇ln π, an expectation we can sample.
+- Figure: a one-step task; each sample's push is reward times score; their average is the gradient.
+```
+
+Take as objective the expected return from the start state, $J(\boldsymbol{\theta}) = v_{\pi_{\boldsymbol{\theta}}}(s_0)$. Changing $\boldsymbol{\theta}$ changes which actions are taken, which we can differentiate, and which states are visited, which depends on the unknown environment. The theorem says the second effect needs no derivative.
+
+> **Theorem** (Policy gradient). For episodic tasks, with $\mu$ the on-policy state distribution, $\nabla J(\boldsymbol{\theta}) \propto \sum_s \mu(s) \sum_a q_\pi(s, a)\, \nabla \pi(a \mid s, \boldsymbol{\theta}) = \mathbb{E}_\pi\big[q_\pi(S_t, A_t)\, \nabla \ln \pi(A_t \mid S_t, \boldsymbol{\theta})\big]$.[^cite-pgt]
+
+> **Proposition** (Log-derivative trick). For any $f$, $\nabla_{\boldsymbol{\theta}} \mathbb{E}_{a \sim \pi_{\boldsymbol{\theta}}}[f(a)] = \mathbb{E}_{a \sim \pi_{\boldsymbol{\theta}}}\big[f(a)\, \nabla_{\boldsymbol{\theta}} \ln \pi_{\boldsymbol{\theta}}(a)\big]$.
+
+> **Proof.** $\nabla \sum_a \pi(a) f(a) = \sum_a f(a) \nabla \pi(a) = \sum_a \pi(a) f(a) \frac{\nabla \pi(a)}{\pi(a)}$, and $\frac{\nabla \pi}{\pi} = \nabla \ln \pi$ by the chain rule ([Gradients](/calculus/multivariable#section-gradients)). $f$ is never differentiated, so it can be a black box: the environment.
+
+The vector $\nabla \ln \pi(a)$, the **score**, points in the direction that makes $a$ more likely; the gradient is the score weighted by how good $a$ turned out to be. The figure estimates it for a one-step task.[^fig-score]
+
+```p5
+// The log-derivative trick on a one-step task: actions a ~ N(μ, 1) with
+// μ = −1, reward R(a) (made up, peak at a = 2). Each sample pushes μ by
+// R(a)·(a − μ); the average estimates ∇μ E[R]. Then one step of ascent.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d).replace("-", "−");
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 230, STEPS = ["Policy and reward", "Sample actions", "Reward × score", "Average: the gradient", "Step the mean"], CHOICES = [], STEP_MS = 2600;
+const MU = -1, ALPHA = 2, R = (a) => 3 * Math.exp(-((a - 2) ** 2) / 2);
+const r0 = rng(10), SAMPLES = Array.from({ length: 10 }, () => MU + normal(r0));
+const PUSH = SAMPLES.map((a) => R(a) * (a - MU)), G = PUSH.reduce((s, x) => s + x, 0) / SAMPLES.length;
+const TRUE_G = (3 / Math.SQRT2) * Math.exp(-((MU - 2) ** 2) / 4) * ((2 - MU) / 2), MU2 = MU + ALPHA * G;
+const X0 = 20, X1 = W - 8, X = (a) => X0 + ((a + 4) / 9) * (X1 - X0);
+const T0 = 14, T1 = H * 0.5, Yr = (v) => T1 - (v / 3.2) * (T1 - T0), Yd = (d) => T1 - (d / 0.42) * (T1 - T0);
+const A0 = T1 + 16, ROW = (H - 26 - A0) / SAMPLES.length;
+const dens = (a, m) => Math.exp(-((a - m) ** 2) / 2) / Math.sqrt(2 * Math.PI);
+
+const drawFigure = () => {
+  const t = progress(1000), fade = (s) => (step > s ? 1 : step === s ? t : 0), m = step === 4 ? lerp(MU, MU2, t) : MU;
+  // Top: reward (green) and policy density (blue).
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(X0, T1, X1, T1);
+  [-4, -2, 0, 2, 4].forEach((a) => label(a < 0 ? `−${-a}` : String(a), X(a), H - 12, theme.soft, false, 10.5, p.CENTER));
+  label("action a", X1, H - 12, theme.soft, false, 11, p.RIGHT);
+  p.noFill();
+  p.stroke(...green());
+  p.strokeWeight(2);
+  p.beginShape();
+  for (let a = -4; a <= 5.001; a += 0.05) p.vertex(X(a), Yr(R(a)));
+  p.endShape();
+  label("reward R(a)", X(3.1), Yr(2.3), green(), true, 11.5);
+  p.noFill();
+  if (step === 4) {
+    p.stroke(...theme.accent, 90);
+    p.strokeWeight(1.2);
+    p.beginShape();
+    for (let a = -4; a <= 5.001; a += 0.05) p.vertex(X(a), Yd(dens(a, MU)));
+    p.endShape();
+  }
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.beginShape();
+  for (let a = -4; a <= 5.001; a += 0.05) p.vertex(X(a), Yd(dens(a, m)));
+  p.endShape();
+  label("policy π(a)", X(m) - 30, Yd(dens(m, m)) - 8, theme.accent, true, 11.5, p.RIGHT);
+  p.stroke(...theme.accent);
+  p.strokeWeight(1);
+  p.line(X(m), T1, X(m), H - 22);
+  label(`μ = ${fmt(m)}`, X(m) + 5, H - 24, theme.accent, true, 11);
+  // Samples on the axis, and their pushes in rows below.
+  SAMPLES.forEach((a, i) => {
+    const y = A0 + (i + 0.5) * ROW;
+    p.noStroke();
+    p.fill(...theme.ink, 255 * fade(1));
+    p.circle(X(a), T1, 6);
+    if (step >= 2) {
+      p.stroke(...theme.ink, 60 * fade(2));
+      p.strokeWeight(1);
+      p.line(X(a), T1, X(a), y);
+      p.stroke(...theme.ink, 230 * fade(2));
+      p.strokeWeight(1.4);
+      arrow(X(a), y, X(a + PUSH[i] * fade(2)), y, 5);
+    }
+  });
+  if (step >= 3) {
+    const y = Yd(0.2);
+    p.stroke(...amber(), 255 * fade(3));
+    p.strokeWeight(3);
+    arrow(X(MU), y, X(MU + G), y, 7);
+    label(`ĝ = ${fmt(G)}`, X(MU + G) + 8, y, amber(), true, 12);
+  }
+};
+
+const lesson = () =>
+  [
+    "A one-step task: choose a number a, receive R(a) (green, made up). The policy is Gaussian, μ = −1, σ = 1 (blue). We want the gradient of the expected reward with respect to μ.",
+    "Sample 10 actions and observe their rewards. R is a black box: we only see its values, never its derivative.",
+    "Each sample's push: R(a) · ∂ ln π(a)/∂μ = R(a)(a − μ). The score (a − μ) points away from μ; the reward sets the length. Samples to the right earn more and push harder.",
+    `Their average estimates the gradient: ĝ = ${fmt(G)} (exact value ${fmt(TRUE_G)}). Unbiased, but ten samples make it noisy.`,
+    `Step: μ ← μ + α ĝ with α = 2, so μ = ${fmt(MU2)}. The policy moves toward higher reward. Repeat with fresh samples.`,
+  ][step];
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The log-derivative trick on a made-up one-step task: ten sampled actions, each pushing the mean by reward times score, and their average, an estimate of the gradient; step through.
+
+**In practice.** The same estimator, known as the **score-function** or likelihood-ratio estimator, is used wherever a gradient must pass through sampling of discrete choices: hard attention, discrete latent variables, black-box optimization. Its rival, the reparameterization trick, needs a differentiable $f$, which an environment is not.
+
+[^cite-pgt]: Sutton et al., 2000 [@sutton2000]; the proof is in Sutton and Barto, 2018 [@sutton2018], §13.2. In the continuing case $J$ is the average reward and the proportionality is an equality.
+
+[^fig-score]: The plot. Green: reward; blue: policy. Dots: sampled actions; each arrow below is one sample's push on $\mu$; amber: their average.
+
+## REINFORCE and Baselines
+
+```notes
+The theorem, sampled: REINFORCE.
+- Replace q by the return G_t, which has the right expectation. Monte Carlo: wait until the episode ends.
+- Unbiased, but very noisy: the return's level adds noise that is not information.
+- Baseline: subtract b(S_t). Unbiased for any b that does not depend on the action, because Σ_a ∇π = ∇1 = 0.
+- Figure: add 5 to every reward. Same gradient, spread from 5.6 to 0.9; learning goes from a random walk to a straight run.
+```
+
+Sampling the theorem gives an algorithm: $q_\pi(S_t, A_t)$ is the expected return, so the observed return $G_t$ can stand in for it.
+
+> **Definition** (REINFORCE). After each episode, for $t = 0, \dots, T - 1$: $\boldsymbol{\theta} \leftarrow \boldsymbol{\theta} + \alpha\, \gamma^t\, G_t\, \nabla \ln \pi(A_t \mid S_t, \boldsymbol{\theta})$. It follows the gradient in expectation; its variance is high, because $G_t$ sums a whole episode of noise.[^cite-williams]
+
+> **Proposition** (Baselines). For any $b(s)$ that does not depend on the action, $\mathbb{E}_\pi\big[b(S_t)\, \nabla \ln \pi(A_t \mid S_t)\big] = 0$, since $\sum_a \pi(a \mid s) \nabla \ln \pi(a \mid s) = \nabla \sum_a \pi(a \mid s) = \nabla 1 = 0$. So $G_t - b(S_t)$ in place of $G_t$ keeps the gradient unbiased and can greatly reduce its variance; the usual choice is a learned $\hat{v}(S_t, \mathbf{w})$.[^cite-greensmith]
+
+> **Example** (A constant in the reward). Add 5 to every reward of the one-step task above. The gradient is unchanged, but one sample's estimate $R(a)(a - \mu)$ now has a standard deviation of about 5.6, against under 1 with the baseline $b = \mathbb{E}[R]$ (simulated, made-up task): every action looks good, and only the noise says which is better.
+
+```python
+logp = policy(states).log_prob(actions)        # ln π(A_t | S_t, θ), shape (T,)
+adv = returns - value(states).detach()         # G_t − v̂(S_t): baseline, no gradient
+loss_pi = -(logp * adv).mean()                 # ascend on J
+loss_v = (returns - value(states)).pow(2).mean()
+```
+
+The figure compares the two on that task.[^fig-base]
+
+```p5
+// Baselines: the one-step task with 5 added to every reward, a ~ N(μ, 1).
+// Left: 4000 single-sample gradient estimates at μ = −1, with and without
+// subtracting b = E[R]. Right: μ during 300 updates (α = 0.02), three seeded
+// runs, the baseline a running average of rewards. Made-up task.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d).replace("-", "−");
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 220, STEPS = ["Gradient estimates", "Learning the mean", "300 updates"], CHOICES = ["No baseline", "With baseline"], STEP_MS = 2600;
+const R = (a) => 5 + 3 * Math.exp(-((a - 2) ** 2) / 2), J = (m) => 5 + (3 / Math.SQRT2) * Math.exp(-((m - 2) ** 2) / 4);
+const MU0 = -1, TRUE_G = (3 / Math.SQRT2) * Math.exp(-((MU0 - 2) ** 2) / 4) * ((2 - MU0) / 2);
+const HIST = [0, 1].map((base) => {
+  const r = rng(3), bins = new Array(60).fill(0);
+  let s = 0, s2 = 0;
+  for (let i = 0; i < 4000; i++) {
+    const a = MU0 + normal(r), g = (R(a) - (base ? J(MU0) : 0)) * (a - MU0);
+    s += g;
+    s2 += g * g;
+    const b = Math.floor((g + 15) / 0.5);
+    if (b >= 0 && b < 60) bins[b]++;
+  }
+  const mean = s / 4000;
+  return { bins, mean, sd: Math.sqrt(s2 / 4000 - mean * mean) };
+});
+const binMax = Math.max(...HIST[1].bins);
+const RUNS = [0, 1].map((base) =>
+  [11, 12, 13].map((seed) => {
+    const r = rng(seed), path = [MU0];
+    let mu = MU0, b = 0;
+    for (let i = 0; i < 300; i++) {
+      const a = mu + normal(r), ret = R(a), d = base ? ret - b : ret;
+      if (base) b += 0.1 * (ret - b);
+      mu += 0.02 * d * (a - mu);
+      path.push(mu);
+    }
+    return path;
+  }),
+);
+let prevStep = 0, lastStep = 0;
+onStep = () => {
+  prevStep = lastStep;
+  lastStep = step;
+};
+onChoice = () => {
+  prevStep = lastStep = step;
+};
+const HX0 = 12, HX1 = W * 0.44, HY0 = 20, HY1 = H - 30, HX = (g) => HX0 + ((g + 15) / 30) * (HX1 - HX0);
+const LX0 = W * 0.54, LX1 = W - 8, LY0 = 20, LY1 = H - 30, LX = (i) => LX0 + (i / 300) * (LX1 - LX0), LY = (m) => LY1 - ((m + 4) / 7) * (LY1 - LY0);
+const UPTO = [0, 50, 300];
+
+const drawFigure = () => {
+  const t = progress(1200), hist = HIST[choice];
+  // Left: histogram of the estimates.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(HX0, HY1, HX1, HY1);
+  [-15, 0, 15].forEach((g) => label(g < 0 ? `−${-g}` : String(g), HX(g), HY1 + 9, theme.soft, false, 10.5, p.CENTER));
+  label("one-sample estimate of the gradient", HX0, HY0 - 12, theme.soft, false, 11);
+  p.noStroke();
+  p.fill(...theme.accent, 200);
+  const bw = (HX1 - HX0) / 60;
+  hist.bins.forEach((c, i) => {
+    const h = (c / binMax) * (HY1 - HY0);
+    p.rect(HX0 + i * bw + 0.5, HY1 - h, bw - 1, h);
+  });
+  p.stroke(...amber());
+  p.strokeWeight(1.6);
+  p.line(HX(TRUE_G), HY0, HX(TRUE_G), HY1);
+  label(`true ${fmt(TRUE_G)}`, HX(TRUE_G) + 5, HY0 + 4, amber(), true, 11);
+  // Right: the mean during learning, three runs; the target μ* = 2 dashed.
+  if (step === 0) return;
+  const n = Math.round(lerp(UPTO[prevStep], UPTO[step], t));
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(LX0, LY0, LX0, LY1);
+  p.line(LX0, LY1, LX1, LY1);
+  [-4, -1, 2].forEach((m) => label(m < 0 ? `−${-m}` : String(m), LX0 - 5, LY(m), theme.soft, false, 10.5, p.RIGHT));
+  [0, 150, 300].forEach((i) => label(String(i), LX(i), LY1 + 9, theme.soft, false, 10.5, p.CENTER));
+  label("updates", LX1, LY1 + 20, theme.soft, false, 11, p.RIGHT);
+  label("mean μ of the policy", LX0 + 4, LY0 - 12, theme.soft, false, 11);
+  p.stroke(...green());
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(LX0, LY(2), LX1, LY(2));
+  p.drawingContext.setLineDash([]);
+  label("best μ = 2", LX1, LY(2) - 9, green(), true, 11, p.RIGHT);
+  RUNS[choice].forEach((path) => {
+    p.noFill();
+    p.stroke(...theme.accent, 220);
+    p.strokeWeight(1.5);
+    p.beginShape();
+    for (let i = 0; i <= n; i++) p.vertex(LX(i), LY(Math.max(-4, Math.min(3, path[i]))));
+    p.endShape();
+  });
+};
+
+const lesson = () => {
+  const h = HIST[choice];
+  return [
+    [
+      `Rewards are 5 plus the bump, so every action looks good. One sample's estimate R(a)(a − μ) is right on average (${fmt(h.mean)}) but spread widely: standard deviation ${fmt(h.sd, 1)}.`,
+      "REINFORCE with α = 0.02, three runs. Each step is mostly noise: μ wanders.",
+      "After 300 updates the runs are scattered, some further from the best μ than where they began.",
+    ],
+    [
+      `Subtract the baseline b = E[R]: same average (${fmt(h.mean)}), standard deviation ${fmt(h.sd, 1)}. Only how much better than usual an action was remains.`,
+      "With a running average of rewards as the baseline, the same step size now moves μ steadily toward the reward.",
+      "After 300 updates two runs have reached the best μ = 2 and the third is on its way. Same gradient, far less noise.",
+    ],
+  ][choice][step];
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: REINFORCE with and without a baseline on the made-up one-step task with 5 added to every reward: the spread of the gradient estimates, and the policy's mean in three seeded runs; switch and step through.
+
+**In practice.** REINFORCE with a baseline is how many language models are now trained to reason: sample several answers to a question, score them, and use the group's mean score as the baseline, as in GRPO ([RLVR and Reasoning](/large-language-models/preference-and-rlvr#section-rlvr-and-reasoning)).[^cite-grpo] Elsewhere the baseline is a learned critic, which turns REINFORCE into an actor–critic method (Section 6.2).
+
+[^cite-williams]: Williams, 1992 [@williams1992], who also introduced baselines.
+
+[^cite-greensmith]: The variance-optimal baseline is analysed by Greensmith et al., 2004 [@greensmith2004].
+
+[^fig-base]: Left: histogram of 4000 one-sample estimates at $\mu = -1$; amber: the true gradient. Right: $\mu$ in three seeded runs; dashed green: the best $\mu$.
+
+[^cite-grpo]: Shao et al., 2024 [@shao2024].

@@ -1,0 +1,963 @@
+---
+title: Deep Q-Networks
+description: Q-learning with a convolutional network, stabilized by experience replay and a target network; double, dueling and prioritized variants, Rainbow, and learning the distribution of returns
+date: 2026-12-30
+tags: [Reinforcement Learning]
+order: 2
+---
+
+```notes
+Section 5.2: Q-learning with a deep network, and what it takes to make it work.
+- DQN: replay buffer and target network, the two tricks that tamed the triad enough for Atari.
+- Overestimation, and the one-line fix of Double DQN.
+- Dueling, prioritized replay, and Rainbow, which combines six improvements.
+- Distributional RL: learn the whole distribution of the return, not only its mean.
+```
+
+## DQN: Experience Replay and Target Networks
+
+```notes
+DQN in one picture: Q-learning, with a CNN as q̂, plus two stabilizers.
+- The network reads the last four frames and outputs one value per action, so the greedy action is one forward pass.
+- Naive deep Q-learning fails: consecutive samples are correlated, and the target moves with every step.
+- Replay buffer: store transitions, train on random minibatches. Decorrelates, and reuses each sample many times.
+- Target network: a frozen copy w⁻ computes the targets; copy w into it every C steps. For C steps the problem is plain regression.
+- Point to the dashed arrow in the diagram: the only path from the learner to the targets.
+```
+
+**Deep Q-Networks** (DQN) are Q-learning ([Chapter 4](/reinforcement-learning/model-free)) with a convolutional network as $\hat{q}(s, a, \mathbf{w})$ ([Convolutional Networks](/deep-learning/convolutional-networks)): it reads the last four frames of an Atari game and outputs one value per action, and learned 49 games from pixels and scores with one architecture and one set of hyperparameters, at human level on many of them.[^cite-dqn] Done naively, this is the deadly triad with correlated data; two changes make it stable.
+
+> **Definition** (DQN). Minimize $\big(y - \hat{q}(S, A, \mathbf{w})\big)^2$ (a Huber loss in practice) with target $y = R + \gamma \max_{a'} \hat{q}(S', a', \mathbf{w}^-)$. **Experience replay**: store transitions $(S, A, R, S')$ in a buffer (the last million) and train on random minibatches from it, which breaks the correlation of consecutive steps and reuses each one many times.[^cite-lin] **Target network**: the target uses a copy $\mathbf{w}^-$ of the weights, refreshed every $C$ updates (10,000), so between copies each update is regression toward fixed targets.
+
+```python
+def dqn_loss(q_net, target_net, s, a, r, s2, done, gamma=0.99):
+    q = q_net(s).gather(1, a.unsqueeze(1)).squeeze(1)     # q̂(S, A, w)
+    with torch.no_grad():                                 # the target is a constant
+        y = r + gamma * (1 - done) * target_net(s2).max(1).values
+    return F.smooth_l1_loss(q, y)                         # Huber loss
+```
+
+```mermaid
+flowchart LR
+  E["Environment"] -->|"state, reward"| A["Act ε-greedily on q̂(s, ·, w)"]
+  A -->|"action"| E
+  A -->|"store (s, a, r, s′)"| B[("Replay buffer")]
+  B -->|"random minibatch"| L["Loss: (y − q̂(s, a, w))²"]
+  T["Target network w⁻"] -->|"y = r + γ max q̂(s′, a′, w⁻)"| L
+  L -->|"gradient step on w"| A
+  A -.->|"copy w to w⁻ every C updates"| T
+```
+
+Figure: The DQN loop: act, store, sample a random minibatch, and regress toward targets from a frozen copy of the network.
+
+**In practice.** Replay buffers and target networks are now standard in every off-policy deep RL method, including the continuous-control ones of [Chapter 7](/reinforcement-learning/policy-optimization) (DDPG, TD3, SAC), which often replace the hard copy by a slow average, $\mathbf{w}^- \leftarrow \tau \mathbf{w} + (1 - \tau)\mathbf{w}^-$. DQN's real cost is data: tens of millions of frames per game, which is why sample efficiency drives much later work ([Chapter 8](/reinforcement-learning/model-based)).
+
+[^cite-dqn]: Mnih et al., 2015 [@mnih2015]; an earlier version learned seven games, Mnih et al., 2013 [@mnih2013].
+
+[^cite-lin]: Replay was introduced for reinforcement learning by Lin, 1992 [@lin1992].
+
+## Overestimation and Double DQN
+
+```notes
+A quiet bias in every max.
+- The max of noisy estimates is biased upward, even when every estimate is unbiased: E[max] ≥ max E.
+- Q-learning bootstraps from that max, so the bias propagates and accumulates.
+- Double Q-learning decouples selecting the action from evaluating it; Double DQN reuses the target network as the second estimator.
+- Figure: 6 actions, all truly worth 0; single max gives about +1.3, the double estimator about 0. Switch the two.
+```
+
+Q-learning's target takes a maximum over estimates, and the maximum of noisy estimates is biased upward: even if each $\hat{q}(s, a)$ is unbiased, $\mathbb{E}\big[\max_a \hat{q}(s, a)\big] \ge \max_a \mathbb{E}\big[\hat{q}(s, a)\big]$ (Jensen's inequality, since max is convex). Bootstrapping passes the bias backward from state to state.[^cite-thrun]
+
+> **Definition** (Double Q-learning and Double DQN). Use one estimate to **select** the action and an independent one to **evaluate** it. **Double DQN** uses the online network to select and the target network to evaluate: $y = R + \gamma\, \hat{q}\big(S', \arg\max_{a'} \hat{q}(S', a', \mathbf{w}), \mathbf{w}^-\big)$.[^cite-double]
+
+> **Example** (Six equal actions). Six actions all worth 0, each estimated with noise $\mathcal{N}(0, 1)$ (made up). The largest of six such estimates is about $+1.27$ on average: Q-learning's target is too high by more than one standard deviation. Selecting with one set of estimates and reading the value from an independent set gives 0 on average.
+
+The figure draws the estimates and averages over many draws.[^fig-over]
+
+```p5
+// Overestimation: K actions all truly worth 0, estimated with N(0, 1) noise.
+// The max of the estimates is biased upward; the double estimator (select
+// with set A, evaluate with an independent set B) is not. Right: the average
+// over 4000 draws against K. Made-up numbers.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d).replace("-", "−");
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 220, STEPS = ["True values: all 0", "Noisy estimates", "Take the max", "Average over draws"], CHOICES = ["Max (Q-learning)", "Double estimator"], STEP_MS = 2600;
+const K = 6, rA = rng(1), rB = rng(101);
+const A = Array.from({ length: K }, () => normal(rA)), B = Array.from({ length: K }, () => normal(rB));
+const pick = A.indexOf(Math.max(...A));
+// Average bias against the number of actions, by simulation.
+const BIAS = [[], []];
+{
+  const r = rng(21);
+  for (let n = 1; n <= 10; n++) {
+    let s = 0, d = 0;
+    for (let i = 0; i < 4000; i++) {
+      const a = Array.from({ length: n }, () => normal(r)), b = Array.from({ length: n }, () => normal(r));
+      const j = a.indexOf(Math.max(...a));
+      s += a[j];
+      d += b[j];
+    }
+    BIAS[0].push(s / 4000);
+    BIAS[1].push(d / 4000);
+  }
+}
+const X0 = 34, X1 = W * 0.5, Y0 = 14, Y1 = H - 28;
+const CX = (i) => X0 + ((i + 0.5) / K) * (X1 - X0), Y = (y) => Y0 + ((2.6 - y) / 5.2) * (Y1 - Y0);
+const RX0 = W * 0.6, RX1 = W - 8, RY0 = 22, RY1 = H - 28;
+const RX = (n) => RX0 + ((n - 1) / 9) * (RX1 - RX0), RY = (b) => RY1 - (b / 1.8) * (RY1 - RY0);
+const hue = (c) => (c === 0 ? theme.accent : green());
+
+const drawFigure = () => {
+  const t = progress(900), fade = (s) => (step > s ? 1 : step === s ? t : 0);
+  // Left: the estimates of each action.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(X0, Y0, X0, Y1);
+  [-2, 0, 2].forEach((y) => label(y < 0 ? "−2" : String(y), X0 - 6, Y(y), theme.soft, false, 10.5, p.RIGHT));
+  p.stroke(...theme.ink, 160);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(X0, Y(0), X1, Y(0));
+  p.drawingContext.setLineDash([]);
+  label("true value 0", X1, Y(0) + 10, theme.ink, false, 11, p.RIGHT);
+  for (let i = 0; i < K; i++) {
+    label(`a${i + 1}`, CX(i), Y1 + 12, theme.soft, false, 11, p.CENTER);
+    const sets = choice === 0 ? [[A, 0, theme.accent]] : [[A, -7, theme.accent], [B, 7, green()]];
+    sets.forEach(([E, dx, col]) => {
+      const y = lerp(0, E[i], fade(1));
+      p.stroke(...col, 90);
+      p.strokeWeight(1);
+      p.line(CX(i) + dx, Y(0), CX(i) + dx, Y(y));
+      p.noStroke();
+      p.fill(...col);
+      p.circle(CX(i) + dx, Y(y), 7);
+    });
+  }
+  if (choice === 1 && step >= 1) {
+    label("A", X0 + 8, Y0 + 2, theme.accent, true, 11.5);
+    label("B", X0 + 22, Y0 + 2, green(), true, 11.5);
+  }
+  if (step >= 2) {
+    const a = fade(2), x = CX(pick) + (choice === 0 ? 0 : -7);
+    p.noFill();
+    p.stroke(...theme.accent, 255 * a);
+    p.strokeWeight(2);
+    p.circle(x, Y(A[pick]), 15);
+    if (choice === 0) label(`target: max = ${fmt(A[pick])}`, X1, Y0 + 2, theme.accent, true, 12, p.RIGHT);
+    else {
+      p.stroke(...green(), 255 * a);
+      p.circle(CX(pick) + 7, Y(B[pick]), 15);
+      label(`A picks a${pick + 1}`, X1, Y0 + 2, theme.accent, true, 12, p.RIGHT);
+      label(`target: B's value = ${fmt(B[pick])}`, X1, Y0 + 18, green(), true, 12, p.RIGHT);
+    }
+  }
+  // Right: average over draws against the number of actions.
+  if (step < 3) return;
+  const a = fade(3);
+  p.stroke(...theme.soft, 150 * a);
+  p.strokeWeight(1);
+  p.line(RX0, RY0, RX0, RY1);
+  p.line(RX0, RY1, RX1, RY1);
+  [0, 1].forEach((b) => label(String(b), RX0 - 5, RY(b), theme.soft, false, 10.5, p.RIGHT));
+  [1, 5, 10].forEach((n) => label(String(n), RX(n), RY1 + 9, theme.soft, false, 10.5, p.CENTER));
+  label("number of actions", RX1, RY1 + 20, theme.soft, false, 11, p.RIGHT);
+  label("average target − true value", RX0, RY0 - 12, theme.soft, false, 11);
+  [1 - choice, choice].forEach((c) => {
+    p.noFill();
+    p.stroke(...hue(c), (c === choice ? 255 : 110) * a);
+    p.strokeWeight(c === choice ? 2.2 : 1.2);
+    p.beginShape();
+    BIAS[c].forEach((b, i) => p.vertex(RX(i + 1), RY(b)));
+    p.endShape();
+  });
+  p.noStroke();
+  p.fill(...hue(choice), 255 * a);
+  p.circle(RX(K), RY(BIAS[choice][K - 1]), 7);
+  label(fmt(BIAS[choice][K - 1]), RX(K) + 6, RY(BIAS[choice][K - 1]) - 10, hue(choice), true, 11.5);
+};
+
+const TEXT = [
+  [
+    "Six actions, all truly worth 0. The agent only has estimates of them.",
+    "Each estimate is unbiased but noisy: the true value plus N(0, 1) noise. Some land high, some low.",
+    `Q-learning's target takes the max: ${fmt(A[pick])}, though every action is worth 0. The luckiest estimate wins.`,
+    `On average, over 4000 draws, the max of six such estimates is ${fmt(BIAS[0][K - 1])}, and it grows with the number of actions.`,
+  ],
+  [
+    "Six actions, all truly worth 0. Now keep two independent sets of estimates, A and B.",
+    "Both are noisy. Their errors are independent.",
+    `Select with A (a${pick + 1}, its largest), evaluate with B: ${fmt(B[pick])}. B's noise does not know which action A picked.`,
+    `On average the double estimate is ${fmt(BIAS[1][K - 1])}: unbiased for any number of actions (it can underestimate when values differ).`,
+  ],
+];
+const lesson = () => TEXT[choice][step];
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Six actions all worth 0 with made-up noisy estimates: the maximum overestimates, selecting with one set and evaluating with another does not; step through and switch, the last step averages 4000 draws.
+
+```python
+a2 = q_net(s2).argmax(1, keepdim=True)                    # select with w
+y = r + gamma * (1 - done) * target_net(s2).gather(1, a2).squeeze(1)  # evaluate with w⁻
+```
+
+**In practice.** Double DQN is a one-line change and the default in DQN implementations. The same worry, maximizing over a learned critic, drives TD3's clipped double-Q in continuous control ([Chapter 7](/reinforcement-learning/policy-optimization)), and becomes severe offline, where actions never tried can have arbitrarily wrong values ([Chapter 9](/reinforcement-learning/exploration-offline-imitation)).
+
+[^cite-thrun]: The bias was analysed by Thrun and Schwartz, 1993 [@thrun1993].
+
+[^cite-double]: Double Q-learning: van Hasselt, 2010 [@vanhasselt2010]; Double DQN: van Hasselt et al., 2016 [@vanhasselt2016].
+
+[^fig-over]: Left: one draw of the estimates (blue: set A; green: set B) and the target each method takes. Right: the average error of the target against the number of actions.
+
+## Dueling Networks, Prioritized Replay and Rainbow
+
+```notes
+Three more improvements, then all of them together.
+- Dueling: split the head into V(s) and advantages A(s, a). Many states are good or bad whatever you do; V learns that once.
+- Prioritized replay: replay surprising transitions (large |δ|) more often; correct the bias with importance weights.
+- Figure: switch α from 0 (uniform) to 1 (proportional); watch the weights undo the bias.
+- Rainbow: six components in one agent; the table says what each fixes.
+```
+
+> **Definition** (Dueling network). Split the head into a state value $V(s)$ and advantages $A(s, a)$: $\hat{q}(s, a) = V(s) + A(s, a) - \frac{1}{\lvert\mathcal{A}\rvert}\sum_{a'} A(s, a')$, the mean making the split unique. $V$ learns from every action's update.[^cite-duel]
+
+> **Definition** (Prioritized replay). Sample transition $i$ with probability $P(i) = p_i^\alpha / \sum_k p_k^\alpha$, priority $p_i = \lvert\delta_i\rvert + \epsilon$ from its last TD error, and scale its loss by the **importance weight** $w_i = \big(N P(i)\big)^{-\beta}$ over the largest; $\alpha = 0$ is uniform, and $\beta$ rises to 1.[^cite-per]
+
+**Rainbow** combines six improvements in one agent, better on Atari than any of them alone.[^cite-rainbow]
+
+Table: The six components of Rainbow, each added to DQN.
+
+| Component | What it fixes |
+| :-- | :-- |
+| Double Q-learning | overestimated targets |
+| Prioritized replay | updates wasted on known transitions |
+| Dueling network | values learned action by action |
+| Multi-step returns | one-step targets propagate reward slowly |
+| Distributional (C51) | only the mean of the return is learned |
+| Noisy networks | ε-greedy exploration is undirected |
+
+The figure turns TD errors into sampling probabilities and weights.
+
+```p5
+// Prioritized replay: eight stored transitions with made-up TD errors |δ|,
+// their sampling probabilities P(i) ∝ (|δ| + ε)^α, the importance weights
+// (N·P(i))^−β (β = 1) that correct the bias, and a minibatch of four.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d).replace("-", "−");
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 220, STEPS = ["TD errors", "Sampling probabilities", "Importance weights", "A minibatch of 4"], CHOICES = ["α = 0", "α = 0.6", "α = 1"], STEP_MS = 2600;
+const DELTA = [0.1, 2.0, 0.4, 0.05, 1.2, 0.3, 0.8, 0.15], N = DELTA.length, EPS = 0.01, ALPHAS = [0, 0.6, 1];
+const U = (() => {
+  const r = rng(4);
+  return [r(), r(), r(), r()];
+})();
+const TABLES = ALPHAS.map((al) => {
+  const pr = DELTA.map((d) => (d + EPS) ** al), sum = pr.reduce((a, b) => a + b, 0), P = pr.map((x) => x / sum);
+  const raw = P.map((x) => (N * x) ** -1), mx = Math.max(...raw), w = raw.map((x) => x / mx);
+  // Inverse-CDF sampling with the same four random numbers for every α.
+  const picks = U.map((u) => {
+    let c = 0;
+    for (let i = 0; i < N; i++) {
+      c += P[i];
+      if (u < c) return i;
+    }
+    return N - 1;
+  });
+  return { P, w, picks };
+});
+const LX = 92, CW = (W - LX - 8) / N, CX = (i) => LX + (i + 0.5) * CW;
+const ROWS = [[4, 62], [70, 128], [136, 194]];
+const bar = (row, i, frac, col, a, txt) => {
+  const [y0, y1] = ROWS[row], h = frac * (y1 - y0 - 14);
+  p.noStroke();
+  p.fill(...col, 230 * a);
+  p.rect(CX(i) - CW * 0.28, y1 - h, CW * 0.56, h, 2, 2, 0, 0);
+  label(txt, CX(i), y1 - h - 7, theme.soft, false, 10.5, p.CENTER);
+};
+
+const drawFigure = () => {
+  const T = TABLES[choice], t = progress(900), fade = (s) => (step > s ? 1 : step === s ? t : 0);
+  const names = ["|δ|", "P(i)", "weight"];
+  ROWS.forEach(([y0, y1], r) => {
+    const a = r === 0 ? 1 : fade(r);
+    p.stroke(...theme.soft, 150 * Math.max(a, 0.3));
+    p.strokeWeight(1);
+    p.line(LX, y1, W - 8, y1);
+    label(names[r], LX - 10, (y0 + y1) / 2, r === 0 ? theme.ink : r === 1 ? theme.accent : green(), true, 12.5, p.RIGHT);
+  });
+  for (let i = 0; i < N; i++) {
+    bar(0, i, DELTA[i] / 2.0, theme.ink, 1, fmt(DELTA[i]));
+    if (step >= 1) bar(1, i, T.P[i] / 0.42, theme.accent, fade(1), fmt(T.P[i]));
+    if (step >= 2) bar(2, i, T.w[i], green(), fade(2), fmt(T.w[i]));
+    label(String(i + 1), CX(i), H - 12, theme.soft, false, 11, p.CENTER);
+  }
+  if (step >= 1) {
+    p.stroke(...theme.accent, 120 * fade(1));
+    p.drawingContext.setLineDash([4, 3]);
+    p.line(LX, ROWS[1][1] - ((1 / N) / 0.42) * (ROWS[1][1] - ROWS[1][0] - 14), W - 8, ROWS[1][1] - ((1 / N) / 0.42) * (ROWS[1][1] - ROWS[1][0] - 14));
+    p.drawingContext.setLineDash([]);
+  }
+  label("transition", LX - 10, H - 12, theme.soft, false, 11, p.RIGHT);
+  if (step === 3) {
+    const count = new Array(N).fill(0);
+    T.picks.forEach((i) => count[i]++);
+    count.forEach((c, i) => {
+      if (!c) return;
+      p.noFill();
+      p.stroke(...theme.accent, 255 * t);
+      p.strokeWeight(2);
+      p.rect(CX(i) - CW * 0.42, 2, CW * 0.84, H - 6, 6);
+      if (c > 1) label(`×${c}`, CX(i) + CW * 0.36, H - 22, theme.accent, true, 11, p.CENTER);
+    });
+  }
+};
+
+const lesson = () => {
+  const T = TABLES[choice], al = ALPHAS[choice];
+  const picks = T.picks.map((i) => i + 1).join(", ");
+  return [
+    "Eight stored transitions and their last TD errors |δ| (made up). Transition 2 surprised the network most, transition 4 hardly at all.",
+    `P(i) ∝ (|δ| + ε)^α. ${al === 0 ? "α = 0: uniform, as in DQN (dashed line, 1/8)." : al === 1 ? "α = 1: proportional to |δ|." : "α = 0.6: in between, a common choice."} Transition 2 is drawn with probability ${fmt(T.P[1])}, transition 4 with ${fmt(T.P[3])}.`,
+    "Over-sampling changes the expected update. Weights (N·P(i))^−β, divided by the largest, undo it (β = 1): frequent transitions count less each time.",
+    `Four draws: transitions ${picks}. Each loss is scaled by its weight, and each priority is reset to the new |δ|.`,
+  ][step];
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Prioritized replay on eight transitions with made-up TD errors: the sampling probabilities and importance weights for $\alpha = 0$, 0.6 and 1 ($\beta = 1$), and a minibatch of four; switch $\alpha$ and step through.
+
+**In practice.** Rainbow-style agents remain strong baselines for discrete actions; its ablations found prioritized replay and multi-step returns the most important parts. Prioritized sampling by loss reappears well outside reinforcement learning, for example in choosing hard examples for training.
+
+[^cite-duel]: Wang et al., 2016 [@wang2016].
+
+[^cite-per]: Schaul et al., 2016 [@schaul2016].
+
+[^cite-rainbow]: Hessel et al., 2018 [@hessel2018]; noisy networks: Fortunato et al., 2018 [@fortunato2018].
+
+## Distributional RL
+
+```notes
+Brief: learn the distribution of the return, not only its mean.
+- The distributional Bellman equation: Z(s, a) has the same distribution as R + γ Z(S′, A′).
+- C51: 51 fixed atoms; the network outputs a probability for each. The target is shifted and shrunk, then projected back onto the atoms.
+- Figure: four steps of the target: scale, shift, project. The mean is kept by the projection.
+- Train with cross-entropy between the projected target and the prediction. Act greedily on the mean.
+```
+
+A value is the mean of the return; **distributional RL** learns the whole distribution $Z(s, a)$ of the return, which obeys a Bellman equation of its own: $Z(s, a) \overset{D}{=} R + \gamma Z(S', A')$, equality in distribution.
+
+> **Definition** (C51). Fix $51$ **atoms** $z_1 \lt \dots \lt z_{51}$ evenly spaced on $[V_{\min}, V_{\max}]$; the network outputs a probability $p_j(s, a)$ for each. The target distribution moves each atom of $Z(S', a^*)$, with $a^*$ greedy on the means, to $R + \gamma z_j$ and splits its probability between the two nearest atoms; the loss is the cross-entropy between this target and the prediction ([Cross-Entropy and KL](/information-theory/divergences#section-cross-entropy-and-kl)). Actions are chosen by the mean, $\sum_j z_j p_j(s, a)$.[^cite-c51]
+
+The figure builds one target distribution.
+
+```p5
+// The distributional Bellman target on 11 atoms (0, 1, …, 10): the next
+// state's return distribution, scaled by γ = 0.8, shifted by r = 1.3, and
+// projected back onto the atoms. The triangle marks the mean. Made-up numbers.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d).replace("-", "−");
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 200, STEPS = ["Next state's distribution", "Discount: scale by γ", "Add the reward r", "Project onto the atoms"], CHOICES = [], STEP_MS = 2600;
+const Z = Array.from({ length: 11 }, (_, j) => j), PR = [0, 0.02, 0.05, 0.1, 0.08, 0.05, 0.1, 0.25, 0.2, 0.1, 0.05];
+const GAMMA = 0.8, R = 1.3;
+const POS = [Z, Z.map((z) => GAMMA * z), Z.map((z) => R + GAMMA * z), Z.map((z) => R + GAMMA * z)];
+const PROJ = new Array(11).fill(0);
+POS[2].forEach((x, j) => {
+  const lo = Math.floor(x), hi = Math.min(10, lo + 1), f = x - lo;
+  PROJ[lo] += PR[j] * (1 - f);
+  PROJ[hi] += PR[j] * f;
+});
+const mean = (pos, pr) => pos.reduce((a, x, j) => a + x * pr[j], 0);
+const MEANS = [mean(Z, PR), mean(POS[1], PR), mean(POS[2], PR), mean(Z, PROJ)];
+let prevStep = 0, lastStep = 0;
+onStep = () => {
+  prevStep = lastStep;
+  lastStep = step;
+};
+const X0 = 30, X1 = W - 12, Y0 = 16, Y1 = H - 40;
+const X = (z) => X0 + (z / 10) * (X1 - X0), Y = (q) => Y1 - (q / 0.34) * (Y1 - Y0), BW = Math.min(22, (X1 - X0) / 22);
+
+const drawFigure = () => {
+  const t = progress(1100);
+  // Axis and atoms.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(X0, Y1, X1, Y1);
+  Z.forEach((z) => {
+    p.line(X(z), Y1, X(z), Y1 + 4);
+    label(String(z), X(z), Y1 + 12, theme.soft, false, 10.5, p.CENTER);
+  });
+  label("return", X1, Y1 + 26, theme.soft, false, 11, p.RIGHT);
+  // Bars: moving (steps 0–2), then split onto the atoms (step 3).
+  const from = Math.min(prevStep, 2);
+  p.noStroke();
+  if (step < 3)
+    PR.forEach((q, j) => {
+      p.fill(...theme.accent, 200);
+      p.rect(X(lerp(POS[from][j], POS[step][j], t)) - BW / 2, Y(q), BW, Y1 - Y(q), 2, 2, 0, 0);
+    });
+  else {
+    PR.forEach((q, j) => {
+      p.fill(...theme.soft, 110 * (1 - t) + 40);
+      p.rect(X(POS[2][j]) - BW / 2, Y(q), BW, Y1 - Y(q), 2, 2, 0, 0);
+    });
+    PROJ.forEach((q, j) => {
+      const h = lerp(0, q, t);
+      p.fill(...theme.accent, 210);
+      p.rect(X(j) - BW / 2, Y(h), BW, Y1 - Y(h), 2, 2, 0, 0);
+    });
+  }
+  // The mean.
+  const m = step === 3 ? MEANS[3] : lerp(MEANS[from], MEANS[step], t);
+  p.fill(...amber());
+  p.triangle(X(m), Y1 + 18, X(m) - 6, Y1 + 28, X(m) + 6, Y1 + 28);
+  label(`mean ${fmt(m)}`, X(m) + 9, Y1 + 23, amber(), true, 11.5);
+  label("probability", X0, Y0 - 6, theme.soft, false, 11);
+};
+
+const lesson = () =>
+  [
+    `The return from the next state, as probabilities on 11 atoms, 0 to 10 (made up). A DQN would keep only its mean, ${fmt(MEANS[0])}.`,
+    `Discount: each outcome z becomes γz (γ = 0.8). The bars move left and closer together; the mean becomes ${fmt(MEANS[1])}.`,
+    `Add the reward r = 1.3: every outcome shifts right. This is the distribution of R + γZ, mean ${fmt(MEANS[2])}, but its outcomes now fall between the atoms.`,
+    `Project: each bar is split between its two nearest atoms, more to the nearer. The mean stays ${fmt(MEANS[3])}. The network is trained to predict this, by cross-entropy.`,
+  ][step];
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Building a C51 target on 11 made-up atoms: discount, add the reward, project back onto the atoms; the amber triangle is the mean. Step through.
+
+**In practice.** Learning distributions mostly helps by giving the network a richer training signal; quantile regression (QR-DQN) replaces fixed atoms by learned quantiles.[^cite-qr] The distribution also allows **risk-sensitive** decisions, preferring a reliable return to a gamble with the same mean, which matters for robots, finance and safety.
+
+[^cite-c51]: Bellemare et al., 2017 [@bellemare2017].
+
+[^cite-qr]: Dabney et al., 2018 [@dabney2018].
