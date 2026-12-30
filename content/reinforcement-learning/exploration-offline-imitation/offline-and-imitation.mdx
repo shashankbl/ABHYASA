@@ -1,0 +1,778 @@
+---
+title: Offline RL and Imitation Learning
+description: "Learning from data someone else gathered: copying an expert and why its errors compound, recovering the expert's reward, learning values from a fixed log without trusting actions it never tried, and treating RL as sequence modelling"
+date: 2026-12-30
+tags: [RL, Imitation, Offline RL]
+order: 2
+---
+
+```notes
+Section 9.2: the agent may not explore. It gets data, and learns from that alone.
+- Imitation: the data is an expert's. Copy the actions (BC, DAgger), or recover the goal (IRL, GAIL).
+- Offline RL: the data is anyone's, with rewards. Do better than the data without trusting actions it never shows (CQL, IQL).
+- Decision Transformers: skip value functions, predict actions from a desired return.
+```
+
+## Behaviour Cloning and Compounding Errors
+
+```notes
+The simplest imitation: supervised learning on the expert's (state, action) pairs. ALVINN drove a van this way in 1989.
+- The catch: the learner's own small errors take it to states the expert never visited, where it has no data.
+- Errors compound: cost grows like T²ε instead of Tε.
+- On the figure: step 2, the cloned driver drifts off the band of demonstrated states and leaves the road. Step 3 asks the expert to label those states. Step 4, after one DAgger round, it stays on.
+- LLM link: supervised fine-tuning is behaviour cloning on human answers.
+```
+
+To teach a car to drive, record a person driving and train a network to map each camera image to the steering angle the person chose. This is **behaviour cloning** (BC), imitation as plain [supervised learning](/machine-learning/foundations); a network called ALVINN steered a van this way in 1989.[^il-alvinn]
+
+> **Definition** (Behaviour cloning). Given demonstrations $\mathcal{D} = \{(s_i, a_i)\}$ from an expert policy $\pi_E$, behaviour cloning fits $\pi_\theta$ by maximum likelihood: $\min_\theta \, \mathbb{E}_{(s, a) \sim \mathcal{D}}\big[-\log \pi_\theta(a \mid s)\big]$.
+
+The training data are the expert's states, but at test time the learner meets *its own*. A small error moves it slightly off the expert's path, to a state with no data nearby, where its next error is likely larger. This is **distribution shift**, and its cost compounds.
+
+> **Proposition** (Compounding errors). If $\pi_\theta$ errs with probability $\varepsilon$ on the expert's state distribution, its expected cost over a horizon of $T$ steps can exceed the expert's by order $T^2 \varepsilon$, and this is tight. A learner trained on its own state distribution pays only order $T \varepsilon$.[^il-ross]
+
+> **Proof** (idea). A first mistake comes after about $1/\varepsilon$ steps, at time $t$ say. From there the learner may be lost for the remaining $T - t$ steps. Summing the probability of a first mistake at each $t$ times the steps left gives order $\varepsilon T^2$.
+
+> **Example** (made up). Over $T = 100$ steps with $\varepsilon = 0.01$, the bound for cloning is of order $T^2 \varepsilon = 100$ steps of cost, as bad as being lost the whole way; for DAgger, $T \varepsilon = 1$: about one mistake per drive.
+
+**DAgger** (dataset aggregation) fixes the cause: run the learner, ask the expert what *it* would have done in the states the learner reached, add those labels to the data, and retrain.[^il-dagger]
+
+[^il-alvinn]: Pomerleau, 1989 [@pomerleau1989].
+
+[^il-ross]: Ross and Bagnell, 2010 [@ross2010]; the $T \varepsilon$ rate needs an expert who can recover from the learner's mistakes.
+
+[^il-dagger]: Ross et al., 2011 [@ross2011].
+
+[^il-try1]: **Try it:** step through. Six drives, each with the same seeded gusts of wind; the shaded band is where the expert has labelled states. All numbers made up.
+
+```p5
+// Behaviour cloning on a road: the car's sideways position y changes by the
+// steering action plus a gust of wind (the same six seeded gust sequences in
+// every step). The expert steers back to the centre (a = −0.25 y). The cloned
+// policy copies the expert, with a small bias, inside the band of states it
+// has labels for; outside it, with no data, it steers the wrong way. Steps:
+// expert demos, cloned drives, expert labels on the cloned drives' states,
+// one round of DAgger. Back/Next/Reset, or click a step. All made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 186;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const STEPS = ["Expert drives", "Behaviour cloning", "Expert labels", "DAgger round"];
+const LESSONS = [
+  "Six drives by the expert, who always steers back to the centre. The shaded band holds every state it visited: the only states with labels.",
+  "The cloned policy copies the expert with a small bias. A gust pushes it out of the band, where it has never seen data and steers wrongly: 5 of 6 drives leave the road.",
+  "DAgger asks the expert to label the states the cloned policy reached. The band of labelled states now covers where the learner actually goes.",
+  "Retrained on both datasets, the learner knows how to recover: all six drives stay on the road, though its small bias remains.",
+];
+const T = 60, RUNS = 6, SIGMA = 0.04, BIAS = 0.03, WRONG = 0.06;
+const X0 = 26, X1 = W - 6, RY0 = 22, RY1 = H - 38;
+const seeded = (seed) => () => {
+  seed |= 0;
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gaussOf = (rand) => () => Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand());
+const GUSTS = Array.from({ length: RUNS }, (_, i) => Array.from({ length: T }, gaussOf(seeded(100 + i))));
+// Drive six times with a policy; stop a drive when it leaves the road (|y| ≥ 1).
+const drive = (policy) =>
+  GUSTS.map((gust) => {
+    let y = 0;
+    const ys = [0];
+    for (let t = 0; t < T && Math.abs(y) < 1; t++) ys.push((y = y + policy(y) + SIGMA * gust[t]));
+    return ys;
+  });
+const widen = (band, runs) => runs.flat().reduce(([lo, hi], y) => [Math.max(-1, Math.min(lo, y)), Math.min(1, Math.max(hi, y))], band);
+const learner = ([lo, hi]) => (y) => (y >= lo && y <= hi ? -0.25 * y + BIAS : WRONG * Math.sign(y));
+const EXPERT = drive((y) => -0.25 * y);
+const BAND0 = widen([0, 0], EXPERT);
+const BC = drive(learner(BAND0));
+const BAND1 = widen(BAND0, BC);
+const DAGGER = drive(learner(BAND1));
+const crashes = (runs) => runs.filter((ys) => Math.abs(ys[ys.length - 1]) >= 1).length;
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const sx = (t) => X0 + (t / T) * (X1 - X0), sy = (y) => (RY0 + RY1) / 2 - (y * (RY1 - RY0)) / 2;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, 32), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The road: edges at y = ±1, the centre line dashed.
+  const band = step >= 2 ? BAND1 : BAND0;
+  p.noStroke();
+  p.fill(...GREEN, step === 2 ? 60 : 34);
+  p.rect(X0, sy(band[1]), X1 - X0, sy(band[0]) - sy(band[1]));
+  if (step >= 2) {
+    p.fill(...GREEN, 34);
+    p.rect(X0, sy(BAND0[1]), X1 - X0, sy(BAND0[0]) - sy(BAND0[1]));
+  }
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.6);
+  p.line(X0, sy(1), X1, sy(1));
+  p.line(X0, sy(-1), X1, sy(-1));
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([6, 6]);
+  p.line(X0, sy(0), X1, sy(0));
+  p.drawingContext.setLineDash([]);
+  setFont(10 * k, false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("edge", X0 - 3, sy(1));
+  p.text("edge", X0 - 3, sy(-1));
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("time →", (X0 + X1) / 2, RY1 + 3);
+
+  // The drives of this step; a cross where one leaves the road.
+  const runs = step === 0 ? EXPERT : step === 3 ? DAGGER : BC;
+  const hue = step === 0 ? GREEN : theme.accent;
+  runs.forEach((ys) => {
+    p.noFill();
+    p.stroke(...hue, step === 2 ? 110 : 220);
+    p.strokeWeight(1.5);
+    p.beginShape();
+    ys.forEach((y, t) => p.vertex(sx(t), sy(Math.max(-1.08, Math.min(1.08, y)))));
+    p.endShape();
+    if (step === 2) {
+      p.noStroke();
+      p.fill(...GREEN);
+      ys.forEach((y, t) => t % 3 === 0 && Math.abs(y) < 1 && p.circle(sx(t), sy(y), 4));
+    }
+    const last = ys[ys.length - 1];
+    if (Math.abs(last) >= 1) {
+      const x = sx(ys.length - 1), y = sy(Math.sign(last));
+      p.stroke(...AMBER);
+      p.strokeWeight(2.2);
+      p.line(x - 5, y - 5, x + 5, y + 5);
+      p.line(x - 5, y + 5, x + 5, y - 5);
+    }
+  });
+  setFont(11 * k, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  const who = step === 0 ? "expert" : step === 3 ? "after one DAgger round" : "cloned policy";
+  p.text(`${who}: ${RUNS - crashes(runs)} of ${RUNS} drives stay on the road`, X0, 9);
+  setFont(10.5 * k, false);
+  p.fill(...GREEN);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text(step >= 2 ? "band: labelled states, grown" : "band: labelled states", X1, 9);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("error grows like T²ε for cloning, Tε for DAgger", X0, H - 10);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A cloned driver leaves the band of demonstrated states, then the road; one DAgger round of expert labels keeps it on (made up, seeded); step through.[^il-try1]
+
+**In practice.** Behaviour cloning is the workhorse of robot learning, on thousands of teleoperated demonstrations, and DAgger-style corrections (a person taking over when the robot drifts) grow those datasets. [Supervised fine-tuning](/large-language-models/fine-tuning#section-instruction-tuning) of a language model is behaviour cloning on human answers; its *exposure bias* is the same compounding error.
+
+## Inverse RL and Adversarial Imitation
+
+```notes
+Copy the goal, not the moves: recover a reward that explains the expert, then optimize it.
+- Ill-posed: zero reward explains everything. Max-entropy IRL picks the least committal explanation.
+- GAIL: a discriminator tells expert pairs from policy pairs; its output is the policy's reward. A GAN over trajectories.
+- Point at the loop in the diagram: policy rollouts, discriminator, reward, RL update.
+- RLHF's reward model is the same idea, from comparisons instead of demonstrations.
+```
+
+An expert's actions are tied to its situation; its *goal* transfers to new ones. **Inverse reinforcement learning** (IRL) infers a reward function under which the expert's behaviour is optimal, then trains a policy on that reward with ordinary RL.[^il-irl]
+
+> **Definition** (Inverse RL). Given demonstrations from $\pi_E$ in an MDP without rewards, find a reward $r(s, a)$ such that $\pi_E$ is optimal, or nearly so, for $r$; then find $\pi$ by RL on $r$.
+
+The problem is **ill-posed**: $r = 0$ makes every policy optimal, and many rewards explain the same behaviour. **Maximum-entropy IRL** resolves the ambiguity by modelling the expert as noisily optimal, $P(\tau) \propto \exp\big(\sum_t r(S_t, A_t)\big)$, and fitting $r$ by maximum likelihood.[^il-maxent]
+
+> **Remark** (Rewards are not unique). Adding $F(s, s') = \gamma \Phi(s') - \Phi(s)$ to any reward leaves the optimal policies unchanged, for any function $\Phi$. So IRL can at best recover a reward up to such shaping terms.[^il-shaping]
+
+IRL runs RL inside every step of its own fitting loop, which is slow. **Generative adversarial imitation learning** (GAIL) skips the explicit reward: a **discriminator** $D_\psi(s, a)$ learns to tell the expert's state–action pairs from the policy's, and the policy is trained by RL to fool it, as a generator in a GAN.[^il-gail]
+
+[^il-irl]: Ng and Russell, 2000 [@ng2000]; apprenticeship learning by matching feature expectations: Abbeel and Ng, 2004 [@abbeel2004].
+
+[^il-maxent]: Ziebart et al., 2008 [@ziebart2008].
+
+[^il-shaping]: Potential-based shaping: Ng et al., 1999 [@ng1999].
+
+[^il-gail]: Ho and Ermon, 2016 [@ho2016]. GAIL matches the policy's state–action occupancy to the expert's, in a Jensen–Shannon sense.
+
+```mermaid
+flowchart LR
+  E["Expert demonstrations (s, a)"] --> D["Discriminator D(s, a): expert or policy?"]
+  P["Policy π"] -->|"rollouts (s, a)"| D
+  D -->|"reward r = −log(1 − D(s, a))"| U["RL update (TRPO or PPO)"]
+  U --> P
+```
+
+Figure: The GAIL loop: the discriminator learns to tell expert pairs from the policy's, and its output becomes the reward the policy maximizes with RL (one common form of the reward shown).
+
+> **Example** (made up). If the discriminator gives a policy's pair $D = 0.2$ (it looks like the policy's own), the reward is $-\log 0.8 \approx 0.22$; a pair it rates $D = 0.9$ (expert-like) earns $-\log 0.1 \approx 2.3$. The policy moves toward pairs that look expert-like, and the discriminator moves the line again.
+
+**In practice.** Learned cost functions from human driving are used in planners for automated driving, and adversarial imitation produces natural motion for simulated characters and legged robots. The closest relative in daily use is the [reward model of RLHF](/large-language-models/preference-and-rlvr#section-preference-alignment): inverse RL from *comparisons* rather than demonstrations, followed by RL on the learned reward ([Chapter 10](/reinforcement-learning/rl-in-practice)).
+
+## Offline RL and Distribution Shift
+
+```notes
+Offline RL: a fixed log with rewards, no more interaction, and the hope of beating the policy that wrote the log.
+- Why naive Q-learning fails: the max in the target evaluates actions the log never tried; errors there are never corrected and bootstrapping spreads them.
+- On the figure: one state, a continuous action. Step 2: the fitted Q's best action is far outside the data. Step 3: the truth there is poor.
+- CQL pushes Q down where the data is thin. IQL never asks about unseen actions.
+- Both end up choosing among actions the data supports, but the better ones.
+```
+
+Hospitals, warehouses and recommender systems have years of logged decisions with outcomes, but trying new policies on patients or customers is costly or unsafe. **Offline RL** learns from such a log alone, and, unlike imitation, aims to *improve* on the behaviour that produced it.[^off-tut]
+
+> **Definition** (Offline RL). The agent receives a fixed dataset $\mathcal{D} = \{(s, a, r, s')\}$, collected by some **behaviour policy** $\pi_\beta$, and must return a policy without any further interaction with the environment.
+
+Off-policy methods such as [Q-learning](/reinforcement-learning/model-free) seem to fit, but they fail in practice, and the reason is the max in their target.
+
+> **Remark** (Extrapolation error). The target $r + \gamma \max_{a'} Q(s', a')$ evaluates $Q$ at actions $a'$ the log may never show at $s'$. The network's values there are unconstrained guesses; the max selects the guesses that happen to be too high, and bootstrapping copies the overestimate back to earlier states. Online, the agent would try such an action and be corrected; offline, it never is.[^off-bcq]
+
+[^off-tut]: Further reading: a tutorial and review, Levine et al., 2020 [@levine2020].
+
+[^off-bcq]: Fujimoto et al., 2019 [@fujimoto2019], who named it extrapolation error.
+
+[^off-try]: **Try it:** step through. One state, a continuous action $a$; dots are logged actions and their returns; the hump at the bottom is the behaviour policy. The CQL curve is a schematic of its effect, $Q - \alpha(\mu / \pi_\beta - 1)$ with $\mu$ uniform. All made up.
+
+```p5
+// Offline RL in one state with a continuous action a in [−1, 1]. The log holds
+// 24 actions from a behaviour policy (the hump at the bottom) and their
+// returns. A fitted Q matches the data where there is data and is an arbitrary
+// guess elsewhere; its argmax lies outside the data, where the truth is poor.
+// CQL (schematic, α = 0.05): Q − α(μ/π_β − 1), with μ uniform, sinks where the
+// data is thin. IQL: weights on logged actions only, exp(10 (Q − V)), with V an
+// upper expectile; the policy is their weighted mean. All numbers made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const STEPS = ["Logged data", "Fit Q", "The truth", "CQL", "IQL"];
+const PX0 = 34, PX1 = W - 8, PY0 = 16, PY1 = H - 34, YMIN = -0.9, YMAX = 1.3;
+const BW = 0.08, LAM = 0.6, ALPHA = 0.05, GRID = 200;
+const truth = (a) => 0.6 - 0.8 * (a - 0.35) ** 2;
+const guess = (a) => 0.35 + 0.85 * a * a; // what an untrained network might say
+const seeded = (seed) => () => {
+  seed |= 0;
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gauss = ((rand) => () => Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand()))(seeded(3));
+const DATA = Array.from({ length: 24 }, () => {
+  const a = Math.max(-1, Math.min(1, -0.15 + 0.22 * gauss()));
+  return { a, r: truth(a) + 0.08 * gauss() };
+});
+const kern = (a, b) => Math.exp(-((a - b) ** 2) / (2 * BW * BW));
+const mass = (a) => DATA.reduce((s, d) => s + kern(a, d.a), 0);
+const density = (a) => mass(a) / (DATA.length * Math.sqrt(2 * Math.PI) * BW); // π_β, estimated
+const fitQ = (a) => {
+  const m = mass(a), mean = DATA.reduce((s, d) => s + d.r * kern(a, d.a), 0) / Math.max(1e-9, m), c = m / (m + LAM);
+  return c * mean + (1 - c) * guess(a);
+};
+const cqlQ = (a) => fitQ(a) - ALPHA * (0.5 / (density(a) + 0.01) - 1);
+const AS = Array.from({ length: GRID + 1 }, (_, i) => -1 + (2 * i) / GRID);
+const argmax = (f) => AS.reduce((b, a) => (f(a) > f(b) ? a : b), AS[0]);
+const A_FIT = argmax(fitQ), A_CQL = argmax(cqlQ);
+// IQL: an upper expectile of the in-sample values, then advantage weights.
+const QD = DATA.map((d) => fitQ(d.a));
+let V = QD.reduce((a, b) => a + b) / QD.length;
+for (let it = 0; it < 200; it++) {
+  let num = 0, den = 0;
+  QD.forEach((q) => {
+    const w = q > V ? 0.9 : 0.1;
+    num += w * q;
+    den += w;
+  });
+  V = num / den;
+}
+const WTS = QD.map((q) => Math.exp(10 * (q - V)));
+const A_IQL = DATA.reduce((s, d, i) => s + WTS[i] * d.a, 0) / WTS.reduce((a, b) => a + b);
+const WMAX = Math.max(...WTS);
+const LESSONS = [
+  "A log of 24 actions from one state, with the returns they earned. The behaviour policy (the hump) only tried actions between −0.7 and 0.2.",
+  `A fitted Q matches the data near the data. Elsewhere its values are guesses, and the max picks the highest guess: a = ${A_FIT.toFixed(2)}, worth ${fitQ(A_FIT).toFixed(2)}.`,
+  `The truth at a = ${A_FIT.toFixed(2)} is ${truth(A_FIT).toFixed(2)}, worse than the data's average action. Offline, nothing ever corrects the guess.`,
+  `CQL adds a penalty that pushes Q down where actions are rare in the data and up where they are common. Its best action, a = ${A_CQL.toFixed(2)}, is supported by data; truth ${truth(A_CQL).toFixed(2)}.`,
+  `IQL never evaluates an unseen action. It weights logged actions by how much they beat V, an upper expectile (${V.toFixed(2)}): the policy's action is ${A_IQL.toFixed(2)}, truth ${truth(A_IQL).toFixed(2)}.`,
+];
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const sx = (a) => PX0 + ((a + 1) / 2) * (PX1 - PX0);
+const sy = (v) => PY1 - ((Math.max(YMIN, Math.min(YMAX, v)) - YMIN) / (YMAX - YMIN)) * (PY1 - PY0);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, 32), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+const curve = (f, col, weight, dashed) => {
+  p.noFill();
+  p.stroke(...col);
+  p.strokeWeight(weight);
+  if (dashed) p.drawingContext.setLineDash([5, 4]);
+  p.beginShape();
+  AS.forEach((a) => p.vertex(sx(a), sy(f(a))));
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+};
+const marker = (a, v, col, text, dy) => {
+  p.stroke(...col);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([2, 3]);
+  p.line(sx(a), sy(v), sx(a), PY1);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...col);
+  p.circle(sx(a), sy(v), 8);
+  setFont(10.5 * k, true);
+  p.textAlign(a > 0.6 ? p.RIGHT : p.LEFT, p.CENTER);
+  p.text(text, sx(a) + (a > 0.6 ? -8 : 8), sy(v) + dy);
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes and the behaviour policy's hump.
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(PX0, PY1, PX1, PY1);
+  p.line(PX0, PY0, PX0, PY1);
+  p.noStroke();
+  p.fill(...GREEN, 50);
+  p.beginShape();
+  p.vertex(sx(-1), PY1);
+  AS.forEach((a) => p.vertex(sx(a), PY1 - 26 * (density(a) / 2.2)));
+  p.vertex(sx(1), PY1);
+  p.endShape(p.CLOSE);
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  [-1, -0.5, 0, 0.5, 1].forEach((v) => p.text(v, sx(v), PY1 + 3));
+  p.text("action a", (PX0 + PX1) / 2, PY1 + 15);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 1].forEach((v) => p.text(v, PX0 - 4, sy(v)));
+  p.push();
+  p.translate(10, (PY0 + PY1) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("value", 0, 0);
+  p.pop();
+  p.fill(...GREEN);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("behaviour policy π_β", sx(-0.98), PY1 - 3);
+
+  // The curves of this step.
+  if (step >= 2) curve(truth, [...theme.ink, 170], 1.4, true);
+  if (step >= 1) curve(fitQ, [...theme.accent, step >= 3 ? 90 : 255], step >= 3 ? 1.2 : 2.2);
+  if (step === 3) curve(cqlQ, AMBER, 2.2);
+
+  // The logged actions and returns; under IQL sized by their weight.
+  p.noStroke();
+  DATA.forEach((d, i) => {
+    p.fill(...theme.ink, step === 4 ? 120 + 135 * (WTS[i] / WMAX) : 220);
+    p.circle(sx(d.a), sy(d.r), step === 4 ? 3 + 9 * Math.sqrt(WTS[i] / WMAX) : 5);
+  });
+
+  if (step === 1) marker(A_FIT, fitQ(A_FIT), theme.accent, `max of fitted Q: ${fitQ(A_FIT).toFixed(2)}`, 14);
+  if (step === 2) {
+    marker(A_FIT, fitQ(A_FIT), theme.accent, `fitted ${fitQ(A_FIT).toFixed(2)}`, 14);
+    marker(A_FIT, truth(A_FIT), theme.ink, `true ${truth(A_FIT).toFixed(2)}`, -12);
+  }
+  if (step === 3) marker(A_CQL, cqlQ(A_CQL), AMBER, `CQL's choice: a = ${A_CQL.toFixed(2)}`, -14);
+  if (step === 4) marker(A_IQL, truth(A_IQL), theme.accent, `IQL's action: a = ${A_IQL.toFixed(2)}`, -30);
+  setFont(10.5 * k, false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  const legend = ["dots: logged returns", "blue: fitted Q", "dashed: true Q", "amber: CQL's Q", "dot size: IQL weight"];
+  p.text(legend.slice(0, step === 0 ? 1 : step === 4 ? 1 : step + 1).join("   ·   ") + (step === 4 ? `   ·   ${legend[4]}` : ""), PX0 + 6, PY0 - 12);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Offline RL in one state: a fitted Q's best action lies outside the logged data and is overestimated; CQL and IQL keep the choice where the data supports it (made up); step through, or click a step.[^off-try]
+
+Two families of fixes keep the policy near the data. **Policy constraints** keep $\pi$ close to $\pi_\beta$ directly; **conservative values** make unseen actions look bad. CQL and IQL are the most used examples of the second.
+
+> **Definition** (Conservative Q-learning). **CQL** adds to the TD loss a term that lowers $Q$ on all actions and raises it on the logged ones:
+> $$
+> \alpha \, \mathbb{E}_{s \sim \mathcal{D}}\Big[\log \textstyle\sum_a \exp Q(s, a) - \mathbb{E}_{a \sim \mathcal{D}(\cdot \mid s)} Q(s, a)\Big].
+> $$
+>
+> The learned values then bound the policy's true value from below, in expectation, so actions the data does not support are not chosen for their imagined value.[^off-cql]
+
+> **Definition** (Implicit Q-learning). **IQL** never queries an action outside the data. It fits $V(s)$ to an upper **expectile** $\tau$ of $Q(s, a)$ over logged actions, with loss $\lvert \tau - \mathbf{1}[u \lt 0] \rvert\, u^2$ on $u = Q(s, a) - V(s)$; fits $Q(s, a)$ to $r + \gamma V(s')$; and extracts the policy by **advantage-weighted regression**, maximizing $\mathbb{E}_{\mathcal{D}}\big[e^{\beta (Q(s, a) - V(s))} \log \pi(a \mid s)\big]$.[^off-iql]
+
+[^off-cql]: Kumar et al., 2020 [@kumar2020]. The bound holds for the right choice of $\alpha$ and under the paper's assumptions.
+
+[^off-iql]: Kostrikov et al., 2022 [@kostrikov2022]. As $\tau \to 1$, $V(s)$ approaches the best value among actions in the data.
+
+> **Example** (made up). At a next state $s'$ the log shows actions $a_1, a_2$ with $Q = 1.0, 1.2$; the network also says $Q(s', a_3) = 3.0$ for an action never logged there. Q-learning's target uses $3.0$. CQL lowers $Q(s', a_3)$ until it no longer wins; IQL, with $\tau = 0.9$, sets $V(s')$ close to $1.2$ without ever looking at $a_3$.
+
+**In practice.** Offline RL is used where interaction is costly: robot skills learned from logs of earlier robots, recommendation and ads from logged impressions, and, with great care, treatment policies from clinical records, where **off-policy evaluation** must estimate a new policy's value before anyone deploys it. A common recipe is offline pre-training followed by online fine-tuning. Benchmarks such as D4RL standardize the logs.[^off-d4rl] Language models meet the same divide between learning from fixed preference pairs and from their own samples ([online versus offline alignment](/large-language-models/preference-and-rlvr#section-preference-alignment)).
+
+[^off-d4rl]: Fu et al., 2020 [@fu2020].
+
+## Decision Transformers
+
+```notes
+RL as sequence modelling: a trajectory is a sentence, and a causal Transformer learns to continue it.
+- The trick: condition on the return-to-go, the reward still to come. Ask for a high return, get the actions that led to it.
+- On the figure: step through. Rewards, then returns-to-go summed from the right, then the interleaved tokens, then the causal prediction, then test time with a target return.
+- Plain supervised learning: no Bellman backups, no value function.
+- Limits: luck in stochastic worlds, and no stitching of good pieces from different trajectories.
+```
+
+The [Transformer](/large-language-models/introduction#section-attention) predicts the next token of a sequence. A trajectory is a sequence too. A **Decision Transformer** treats offline RL as next-token prediction, with one extra token per step that says how much reward the policy should aim for.[^dt-cite]
+
+> **Definition** (Return-to-go, Decision Transformer). The **return-to-go** at time $t$ is the reward still to come, $\hat R_t = \sum_{k = t+1}^{T} R_k$. A Decision Transformer is a causal Transformer over the sequence $(\hat R_1, S_1, A_1, \hat R_2, S_2, A_2, \dots)$, trained on logged trajectories to predict each $A_t$ from the tokens up to $S_t$. At test time, $\hat R_1$ is set to the return wanted, and after each reward $\hat R_{t+1} = \hat R_t - R_{t+1}$.
+
+Training is plain [supervised learning](/machine-learning/foundations): no Bellman backups, no value function, no max over actions, so no extrapolation error. Conditioning on a high return asks the model to behave as the high-return trajectories in the log did.
+
+[^dt-cite]: Chen et al., 2021 [@chen2021]; the Trajectory Transformer, which also models states and rewards and plans with beam search: Janner et al., 2021 [@janner2021].
+
+[^dt-try]: **Try it:** step through, and at the last step choose a target return. The rewards are made up.
+
+```p5
+// A Decision Transformer's input. A trajectory of six steps with made-up
+// rewards; the return-to-go at each step is the sum of the rewards still to
+// come; the tokens interleave return-to-go, state and action; the action at
+// step 3 is predicted from the tokens up to its state (causal mask); at test
+// time a target return is asked for and each reward is subtracted from it.
+// Back/Next/Reset or click a step; choose a target at the last step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const STEPS = ["Trajectory", "Returns-to-go", "Tokens", "Predict an action", "Ask for a return"];
+const R = [0, 1, 0, 0, 2, 1]; // R_2 … R_7, the reward after each action
+const T = R.length, TARGETS = [4, 6], PICK = 2; // the action predicted at step 4 shows t = 3
+const RTG = R.map((_, t) => R.slice(t).reduce((a, b) => a + b, 0));
+const CX0 = 92, CW = (W - CX0 - 4) / T, ROW = [42, 64, 86, 108]; // the table
+const TOK = 18, TW = (W - 8) / (3 * T), TY = 142; // the token row
+let canvas, step = 0, target = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const PILLW = (SIDE - 24) / 2;
+const pills = TARGETS.map((v, i) => ({ i, x: W + 16 + i * (PILLW + 6), y: 82, w: PILLW, label: `Target ${v}` }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (step !== 4 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const asked = () => {
+  const out = [TARGETS[target]];
+  for (let t = 1; t < T; t++) out.push(out[t - 1] - R[t - 1]);
+  return out;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, 32), c = controlAt(mx, my), pill = pillAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (pill) target = pill.i;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+const cell = (x, y, w, h, col, fill, text, faded) => {
+  p.stroke(...col, faded ? 60 : 220);
+  p.strokeWeight(1.2);
+  p.fill(...col, faded ? 10 : fill);
+  p.rect(x, y, w, h, 3);
+  p.noStroke();
+  p.fill(...(fill > 140 && !faded ? theme.paper : theme.ink), faded ? 90 : 255);
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(text, x + w / 2, y + h / 2);
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const [mx, my] = mouse(), hit = controlAt(mx, my), pill = pillAt(mx, my);
+  p.cursor(usable(hit) || pill || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const rtg = step === 4 ? asked() : RTG;
+
+  // The table: one column per time step.
+  setFont(10.5 * k, true);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (let t = 0; t < T; t++) p.text(`t = ${t + 1}`, CX0 + (t + 0.5) * CW, 22);
+  const labels = ["state", "action", "reward", step === 4 ? "asked for" : "return-to-go"];
+  const hues = [GREEN, theme.accent, theme.ink, AMBER];
+  labels.forEach((l, r) => {
+    if (r === 3 && step === 0) return;
+    setFont(10.5 * k, true);
+    p.fill(...hues[r]);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(l, 0, ROW[r]);
+  });
+  for (let t = 0; t < T; t++) {
+    const x = CX0 + t * CW + 3, w = CW - 6;
+    cell(x, ROW[0] - 9, w, 18, GREEN, 40, `s${t + 1}`);
+    cell(x, ROW[1] - 9, w, 18, theme.accent, 40, `a${t + 1}`);
+    setFont(12 * k, true);
+    p.fill(...theme.ink);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(R[t], x + w / 2, ROW[2]);
+    if (step >= 1) cell(x, ROW[3] - 9, w, 18, AMBER, step === 1 || step === 4 ? 200 : 60, rtg[t]);
+  }
+  if (step === 1) {
+    setFont(10 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`R̂_1 = ${R.join(" + ")} = ${RTG[0]}; each R̂_t sums the rewards from t on`, CX0, ROW[3] + 18);
+  }
+
+  // The token row: R̂, s, a for each step, in order.
+  if (step >= 2) {
+    for (let t = 0; t < T; t++)
+      [AMBER, GREEN, theme.accent].forEach((col, j) => {
+        const i = 3 * t + j, x = 4 + i * TW;
+        const ctx = step === 3 && i <= 3 * PICK + 1, target3 = step === 3 && i === 3 * PICK + 2, later = step === 3 && i > 3 * PICK + 2;
+        const text = target3 ? "?" : j === 0 ? `${rtg[t]}` : j === 1 ? `s${t + 1}` : `a${t + 1}`;
+        cell(x + 1, TY, TW - 3, TOK, col, ctx || target3 ? 200 : 60, text, later);
+        if (target3) {
+          p.noFill();
+          p.stroke(...theme.ink);
+          p.strokeWeight(1.6);
+          p.rect(x, TY - 1, TW - 1, TOK + 2, 3);
+        }
+      });
+    setFont(10 * k, false);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.LEFT, p.TOP);
+    const note = step === 3
+      ? "predict a3 from the tokens up to s3 (bold); later tokens are masked"
+      : step === 4
+        ? "at test time the first token asks for the target; each reward is subtracted"
+        : "the input sequence: (R̂_1, s1, a1, R̂_2, s2, a2, …), one embedding per token";
+    p.text(note, 4, TY + TOK + 5);
+    if (step === 3) {
+      p.stroke(...theme.ink, 160);
+      p.strokeWeight(1);
+      const xa = 4 + 0 * TW, xb = 4 + (3 * PICK + 2) * TW - 2;
+      p.line(xa, TY - 6, xb, TY - 6);
+      p.line(xa, TY - 6, xa, TY - 2);
+      p.line(xb, TY - 6, xb, TY - 2);
+    }
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  let ly = 32 + perCol * 15 + 8;
+  if (step === 4) {
+    p.textAlign(p.CENTER, p.CENTER);
+    for (const c of pills) {
+      const on = c.i === target;
+      p.fill(...theme.accent, on ? 230 : c === pill ? 70 : 30);
+      p.rect(c.x, c.y, c.w, 22, 4);
+      p.fill(...(on ? theme.paper : theme.ink));
+      setFont(12 * Math.max(k, 0.85), true);
+      p.text(c.label, c.x + c.w / 2, c.y + 11);
+    }
+    ly = 114;
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  const LESSONS = [
+    "One logged trajectory: a state, an action, then a reward, six times. Its return is 4.",
+    "The return-to-go is the reward still to come, summed from the right: 4, 4, 3, 3, 3, 1.",
+    "Interleave return-to-go, state and action into one sequence of 18 tokens, as words in a sentence.",
+    "A causal Transformer predicts each action from everything before it, including how much return was still to come.",
+    target === 0
+      ? "Ask for 4: the model is told 4, 4, 3, 3, 3, 1, as in the log, and acts as that trajectory did."
+      : "Ask for 6, more than this log earned: the model is told 6, 6, 5, … It helps only if the data holds trajectories that earned that much.",
+  ];
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: How a Decision Transformer reads a trajectory: rewards, returns-to-go, interleaved tokens, the causal prediction of an action, and a target return at test time (made-up rewards); step through, and choose a target at the end.[^dt-try]
+
+> **Remark** (When return conditioning fails). In a stochastic environment a high return in the log may have come from luck, and asking for it does not make the luck happen again.[^dt-luck] And a sequence model imitates whole trajectories: unlike value-based methods, it cannot **stitch** the good first half of one trajectory to the good second half of another.[^dt-when]
+
+[^dt-luck]: Paster et al., 2022 [@paster2022].
+
+[^dt-when]: Brandfonbrener et al., 2022 [@brandfonbrener2022], who give conditions under which return-conditioned learning works.
+
+> **Example** (made up). Two logged trajectories pass through the same state $s$. One starts well (reward 5 before $s$) and ends badly (0 after); the other starts badly (0) and ends well (5). The best path, 10, takes the first half of one and the second half of the other. Q-learning can find it, since values propagate through $s$; a model conditioned on a return of 10 has never seen one.
+
+**In practice.** Return-conditioned sequence models are simple, stable baselines on offline benchmarks, and the idea of one large sequence model trained on many tasks' trajectories runs through generalist agents and robot foundation models, most of which are trained by behaviour cloning at scale. Where data must be stitched, value-based offline methods such as IQL remain the stronger choice. The same view of generation as acting returns in [RL for language models](/reinforcement-learning/rl-in-practice#section-rl-for-language-models).
