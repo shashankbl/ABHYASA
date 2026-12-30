@@ -1,0 +1,450 @@
+---
+title: Efficient Architectures and Training
+description: Cheaper layers, cheaper numbers and less memory in training, and the scaling laws that say how to spend compute
+date: 2026-12-29
+tags: [Deep Learning, Efficiency]
+order: 2
+---
+
+```notes
+Section 9.2: efficiency designed in from the start.
+- A cheaper convolution; training with fewer bits and less memory; and how to split a compute budget between model size and data.
+```
+
+## Depthwise-Separable Convolutions and MobileNets
+
+```notes
+A standard convolution filters space and mixes channels in one step; splitting the two saves almost all the cost.
+- The committee analogy: each member reads their own page (depthwise), then they meet once (pointwise).
+- The cost ratio 1/C_out + 1/k²: about 8–9 times cheaper for 3×3.
+- Worked example with the table: 462M vs 55M multiply-adds.
+- The MobileNetV2 block in the diagram: expand, depthwise, project, add.
+```
+
+A standard convolution ([Chapter 3](/deep-learning/convolutional-networks)) does two jobs at once: each output channel filters space ($k \times k$) and mixes all the input channels. A **depthwise-separable convolution** does them one after the other.[^cite-xception] Think of a committee: instead of every member reading every page, each member first summarizes their own page (depthwise), then the committee meets once to combine the summaries (pointwise).
+
+> **Definition** (Depthwise-separable convolution). A **depthwise** convolution applies one $k \times k$ filter to each input channel separately; a **pointwise** convolution, $1 \times 1$, then mixes the $C_{\text{in}}$ channels into $C_{\text{out}}$. On an $H \times W$ map they cost $k^2 C_{\text{in}} HW$ and $C_{\text{in}} C_{\text{out}} HW$ multiply-adds, against $k^2 C_{\text{in}} C_{\text{out}} HW$ for a standard convolution.
+
+> **Proposition** (Savings). The separable version costs $\frac{1}{C_{\text{out}}} + \frac{1}{k^2}$ of the standard one. With $3 \times 3$ filters and many channels, that is about one ninth.
+
+> **Proof**. Divide the sum of the two costs by $k^2 C_{\text{in}} C_{\text{out}} HW$.
+
+Table: Multiply-adds of one $3 \times 3$ layer, 128 channels in and out, on a $56 \times 56$ map, worked out from the formulas.
+
+| Layer | Formula | Multiply-adds |
+| --- | --- | --- |
+| Standard $3 \times 3$ | $k^2 C_{\text{in}} C_{\text{out}} HW$ | 462.4 M |
+| Depthwise $3 \times 3$ | $k^2 C_{\text{in}} HW$ | 3.6 M |
+| Pointwise $1 \times 1$ | $C_{\text{in}} C_{\text{out}} HW$ | 51.4 M |
+| Separable, total | | 55.0 M (8.4× fewer) |
+
+**MobileNets** are built from these layers, with a width multiplier that thins every layer to fit a budget.[^cite-mobilenet] MobileNetV2 wraps them in an **inverted residual** block: expand the channels with a cheap $1 \times 1$, filter in the wide space with a depthwise $3 \times 3$, project back down with a $1 \times 1$ and no activation (a **linear bottleneck**, since ReLU in a narrow space would destroy information), and add the input.[^cite-mobilenetv2]
+
+[^cite-xception]: Chollet, 2017 [@chollet2017], building on Inception's factorized convolutions.
+[^cite-mobilenet]: Howard et al., 2017 [@howard2017].
+[^cite-mobilenetv2]: Sandler et al., 2018 [@sandler2018].
+
+```mermaid
+flowchart LR
+  A["Input<br/>C channels"] --> B["1×1 conv: expand<br/>to 6C, ReLU6"]
+  B --> C["3×3 depthwise<br/>conv, ReLU6"]
+  C --> D["1×1 conv: project<br/>to C, linear"]
+  D --> E(("+"))
+  A -->|"skip"| E
+  E --> F["Output<br/>C channels"]
+```
+
+Figure: The MobileNetV2 inverted residual block: narrow, then wide for the cheap depthwise filtering, then narrow again, with a skip connection between the narrow ends.
+
+**In practice.** Depthwise-separable convolutions run the vision models on phones and cameras, and EfficientNet scales such networks in depth, width and input resolution together, by one compound factor.[^cite-efficientnet] The idea outlived the mobile setting: ConvNeXt, a modern convolutional network, uses large $7 \times 7$ depthwise filters,[^cite-convnext] and the Transformer's feed-forward layer is, in effect, a pointwise convolution over the tokens. Fewer multiply-adds do not always mean faster: depthwise layers do little arithmetic per byte moved, so on GPUs they are often limited by memory.
+
+[^cite-efficientnet]: Tan and Le, 2019 [@tan2019].
+[^cite-convnext]: Liu et al., 2022 [@liu2022].
+
+## Mixed Precision and Memory-Saving Training
+
+```notes
+Training memory: weights, gradients, optimizer state, activations. Which tricks shrink which.
+- The formats table: BF16 keeps FP32's range with fewer mantissa bits; FP16 needs loss scaling.
+- Mixed precision: compute in 16 bits, keep an FP32 master copy. It does not shrink the 16 bytes per parameter of Adam; it halves activations and doubles speed.
+- On the figure: FP32 → mixed → + checkpointing, against a 24 GB GPU line.
+- Checkpointing trades one extra forward pass for √n memory.
+```
+
+Training needs memory for four things: the **weights**, their **gradients**, the **optimizer state** (Adam keeps two numbers per weight), and the **activations** saved in the forward pass for the backward pass. Each has its own remedy.
+
+Table: Floating-point formats used in training (bits for sign, exponent and mantissa).
+
+| Format | Sign, exponent, mantissa | Largest value | Use |
+| --- | --- | --- | --- |
+| FP32 | 1, 8, 23 | $3.4 \times 10^{38}$ | Master weights, optimizer state |
+| FP16 | 1, 5, 10 | 65,504 | Compute, with loss scaling |
+| BF16 | 1, 8, 7 | $3.4 \times 10^{38}$ | Compute, no loss scaling needed |
+| FP8 (E4M3) | 1, 4, 3 | 448 | Matrix multiplies on recent GPUs |
+
+**Mixed-precision training** runs the forward and backward passes in 16 bits, on the GPU's fast matrix units, and keeps an FP32 **master copy** of the weights for the update, where small steps would otherwise round away. FP16's narrow range lets small gradients underflow to zero, so the loss is multiplied by a **loss scale** before the backward pass and the gradients divided by it after; BF16 has FP32's range and needs no scaling.[^cite-mixed] In PyTorch, `torch.autocast` picks each operation's precision and `torch.amp.GradScaler` scales the loss. The details for large models are in [LLM training stability](/large-language-models/optimization-and-scaling#section-training-stability).
+
+> **Example** (Bytes per parameter). With Adam in mixed precision: 2 (BF16 weights) + 2 (gradients) + 4 (FP32 master) + 8 (two FP32 moments) = 16 bytes, the same as in plain FP32 (4 + 4 + 8). A model of 1 billion parameters needs 16 GB before a single activation.[^cite-zero]
+
+So mixed precision saves on activations and time, not on the optimizer. **Activation checkpointing** saves activations: keep only every $\sqrt{n}$-th layer's in an $n$-layer network, and recompute the rest during the backward pass, for $O(\sqrt{n})$ memory at the cost of one extra forward pass.[^cite-ckpt] **Gradient accumulation** sums the gradients of several small batches before one step, so the batch size no longer sets the activation memory.[^fig-mem]
+
+[^cite-mixed]: Micikevicius et al., 2018 [@micikevicius2018].
+[^cite-zero]: The 16-byte count: Rajbhandari et al., 2020 [@rajbhandari2020].
+[^cite-ckpt]: Chen et al., 2016 [@chen2016].
+[^fig-mem]: Try it: step through the three set-ups for a made-up model of 1 billion parameters, against the memory of a 24 GB GPU.
+
+```p5
+// Training memory of a made-up model of 1 billion parameters, as stacked
+// bars: weights, gradients, the FP32 master copy, Adam's two moments, and
+// the activations of one made-up batch. Steps: FP32, mixed precision (BF16),
+// mixed precision with activation checkpointing. The dashed line is a 24 GB
+// GPU. Back, Next, Reset, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 180;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const PARTS = [
+  { name: "weights", hue: () => theme.accent, a: 255 },
+  { name: "gradients", hue: () => theme.accent, a: 150 },
+  { name: "FP32 master", hue: () => theme.accent, a: 70 },
+  { name: "Adam moments", hue: () => AMBER, a: 220 },
+  { name: "activations", hue: () => GREEN, a: 220 },
+];
+const SETUPS = [
+  { name: "FP32", gb: [4, 4, 0, 8, 24] },
+  { name: "Mixed", gb: [2, 2, 4, 8, 12] },
+  { name: "+ ckpt", gb: [2, 2, 4, 8, 2.5] },
+];
+const STEPS = ["FP32", "Mixed precision", "+ Checkpointing"];
+const GPU = 24, GBMAX = 44;
+const LABEL = 54 * k, BX0 = 4 + LABEL, BX1 = W - 12, BH = 24, ROW = 34, BY0 = 14;
+const gx = (gb) => BX0 + (gb / GBMAX) * (BX1 - BX0);
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const STEPY = 32;
+const stepAt = (mx, my) => (mx < W + 16 || mx > W + SIDE || my < STEPY - 2 || my > STEPY + STEPS.length * 15 - 2 ? -1 : Math.floor((my - STEPY + 2) / 15));
+const rowAt = (mx, my) => (mx < 0 || mx > W ? -1 : SETUPS.findIndex((_, i) => my >= BY0 + i * ROW && my <= BY0 + i * ROW + BH));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my), row = rowAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (row >= 0) step = row;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 || rowAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // One stacked bar per set-up; those to come are outlines.
+  SETUPS.forEach((s, i) => {
+    const y = BY0 + i * ROW, total = s.gb.reduce((a, b) => a + b, 0), shown = i <= step;
+    p.noStroke();
+    setFont(11.5 * k, i === step);
+    p.fill(...(i === step ? theme.accent : shown ? theme.ink : theme.soft));
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(s.name, BX0 - 6, y + BH / 2);
+    if (!shown) {
+      p.noFill();
+      p.stroke(...theme.soft, 120);
+      p.strokeWeight(1);
+      p.rect(BX0, y, gx(total) - BX0, BH, 2);
+      return;
+    }
+    let x = BX0;
+    s.gb.forEach((gb, j) => {
+      if (!gb) return;
+      const w = gx(gb) - BX0;
+      p.noStroke();
+      p.fill(...PARTS[j].hue(), i === step ? PARTS[j].a : PARTS[j].a * 0.45);
+      p.rect(x, y, w, BH);
+      if (w > 24 && i === step) {
+        setFont(10 * Math.max(k, 0.85), false);
+        p.fill(...(PARTS[j].a > 160 ? theme.paper : theme.ink));
+        p.textAlign(p.CENTER, p.CENTER);
+        p.text(gb, x + w / 2, y + BH / 2);
+      }
+      x += w;
+    });
+    p.noStroke();
+    setFont(11 * k, true);
+    p.fill(...(total > GPU ? AMBER : GREEN));
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${total} GB`, x + 5, y + BH / 2);
+  });
+  // The GPU's memory.
+  const ay = BY0 + SETUPS.length * ROW;
+  p.stroke(...theme.ink, 170);
+  p.strokeWeight(1.2);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(gx(GPU), BY0 - 8, gx(GPU), ay);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("24 GB GPU", gx(GPU), BY0 - 2);
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(BX0, ay, BX1, ay);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  [0, 8, 16, 24, 32, 40].forEach((gb) => p.text(gb, gx(gb), ay + 3));
+  p.text("GB", gx(GBMAX) - 4, ay + 3);
+  // The legend.
+  let lx = BX0;
+  const ly = ay + 22;
+  PARTS.forEach((part) => {
+    setFont(10.5 * k, false);
+    p.fill(...part.hue(), part.a);
+    p.rect(lx, ly, 10, 10);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(part.name, lx + 14, ly);
+    lx += 14 + p.textWidth(part.name) + 14 * k;
+  });
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, STEPY + i * 15);
+  });
+  const ly2 = STEPY + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly2 - 5, W + SIDE - 4, ly2 - 5);
+  p.noStroke();
+  const lessons = [
+    "Everything in FP32: 16 bytes per parameter for weights, gradients and Adam, plus the activations. 40 GB: too big.",
+    "16-bit compute halves the activations, but the FP32 master copy cancels the savings on the weights. 28 GB: still too big.",
+    "Checkpointing keeps a few layers' activations and recomputes the rest: one extra forward pass, and it fits.",
+  ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly2, SIDE - 18);
+};
+```
+
+Figure: Training memory of a made-up model of 1 billion parameters in FP32, in mixed precision, and with activation checkpointing, against a 24 GB GPU; press Next, or click a bar.
+
+**In practice.** BF16 mixed precision is the default for training on current accelerators, and FP8 is used for the matrix multiplies of the largest runs. Checkpointing, sharding the optimizer state across GPUs, and fused kernels that never write large intermediates to memory are how models larger than one GPU's memory are trained ([hardware-aware kernels](/large-language-models/distributed-training#section-hardware-aware-kernels); and, for the hardware itself, [Computer Architecture](/computer-architecture)).
+
+## Scaling Laws for Deep Learning
+
+```notes
+Loss falls as a power law in model size, data and compute: a straight line on log-log axes.
+- That makes big runs predictable from small ones.
+- The Chinchilla form: E + A/N^α + B/D^β, with C ≈ 6ND.
+- On the figure: isoFLOP curves. Too small a model is under-powered; too large is under-trained; the minimum moves right as C grows.
+- Compute-optimal: N and D grow about together. Then link to the LLM chapter for the details and overtraining.
+```
+
+Across many tasks, the test loss of a well-tuned network falls as a **power law** in the size of the model, of the data and of the compute, over many orders of magnitude.[^cite-hestness] On log-log axes that is a straight line, so a large run can be predicted, and planned, from a series of small ones, as an engineer extrapolates the strength of a bridge from scale models.
+
+> **Definition** (Scaling law). A fit of the loss to a power law plus a floor, such as $L(N, D) = E + \dfrac{A}{N^{\alpha}} + \dfrac{B}{D^{\beta}}$ for $N$ parameters trained on $D$ examples or tokens. $E$ is the irreducible loss, the noise in the data; the other terms vanish as the model and data grow. Training a Transformer costs about $C \approx 6ND$ floating-point operations.[^cite-kaplan]
+
+> **Proposition** (Compute-optimal allocation). Minimizing $L$ subject to $6ND = C$ gives $N^\star \propto C^{\beta / (\alpha + \beta)}$ and $D^\star \propto C^{\alpha / (\alpha + \beta)}$.
+
+> **Proof**. Substitute $D = C / (6N)$ and set $dL/dN = 0$: $\alpha A N^{-\alpha} = \beta B D^{-\beta}$. With $D = C/(6N)$ this is a power of $N$ equal to a power of $C$; solve for $N$.
+
+> **Example** (Constants of the size published for language models). With $\alpha = 0.34$ and $\beta = 0.28$, $N^\star \propto C^{0.45}$ and $D^\star \propto C^{0.55}$: ten times the compute buys about 2.8 times the parameters and 3.5 times the data. Both grow, at nearly the same rate.[^cite-chinchilla]
+
+[^cite-hestness]: Hestness et al., 2017 [@hestness2017], across translation, language, images and speech.
+[^cite-kaplan]: Kaplan et al., 2020 [@kaplan2020].
+[^cite-chinchilla]: Hoffmann et al., 2022 [@hoffmann2022], whose rule of thumb is about 20 tokens per parameter; their fitted law, drawn below, gives somewhat more.
+
+The figure draws the loss of every model size that a fixed budget can train: an **isoFLOP** curve.[^fig-iso]
+
+[^fig-iso]: Try it: choose a budget. Left of the minimum the model is too small to use its data; right of it, too large to be trained on enough data.
+
+```p5
+// IsoFLOP curves of a scaling law L(N, D) = E + A/N^α + B/D^β with
+// constants of the size published for language models (E = 1.69,
+// A = 406.4, B = 410.7, α = 0.34, β = 0.28): for each compute budget C,
+// the loss of every model size N trained on D = C / (6N) tokens. The
+// minimum of each curve is marked; the dashed line joins them. Pills
+// choose the budget.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 190;
+const k = Math.min(1, W / 680);
+const E = 1.69, A = 406.4, B = 410.7, AL = 0.34, BE = 0.28;
+const loss = (N, D) => E + A / N ** AL + B / D ** BE;
+const EXPS = [18, 19, 20, 21, 22], SUP = ["¹⁸", "¹⁹", "²⁰", "²¹", "²²"];
+const best = (C) => {
+  let top = [Infinity, 0];
+  for (let ln = 6; ln <= 12; ln += 0.005) {
+    const N = 10 ** ln, l = loss(N, C / (6 * N));
+    if (l < top[0]) top = [l, N];
+  }
+  return { L: top[0], N: top[1], D: C / (6 * top[1]) };
+};
+const OPT = EXPS.map((e) => best(10 ** e));
+const LX0 = 7, LX1 = 11, LY0 = 2.0, LY1 = 4.2;
+const X0 = 40 * k + 6, X1 = W - 8, Y0 = 8, Y1 = H - 30;
+const sx = (lnN) => X0 + ((lnN - LX0) / (LX1 - LX0)) * (X1 - X0);
+const sy = (l) => Y1 - ((l - LY0) / (LY1 - LY0)) * (Y1 - Y0);
+const human = (v) => (v >= 1e12 ? `${(v / 1e12).toFixed(1)}T` : v >= 1e9 ? `${(v / 1e9).toFixed(1)}B` : `${Math.round(v / 1e6)}M`);
+let canvas, ci = 2;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 18 - 4 * 5) / 5;
+const pillX = (i) => W + 16 + i * (PILL + 5);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : EXPS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  if (hit >= 0) ci = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The axes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(X0, Y1, X1, Y1);
+  p.line(X0, Y0, X0, Y1);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  ["10M", "100M", "1B", "10B", "100B"].forEach((s, i) => p.text(s, sx(7 + i), Y1 + 3));
+  p.text("parameters N (log scale)", (X0 + X1) / 2, Y1 + 15);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [2.5, 3.0, 3.5, 4.0].forEach((l) => p.text(l.toFixed(1), X0 - 4, sy(l)));
+  p.push();
+  p.translate(10, (Y0 + Y1) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("loss", 0, 0);
+  p.pop();
+
+  // One curve per budget, clipped to the plot.
+  p.drawingContext.save();
+  p.drawingContext.beginPath();
+  p.drawingContext.rect(X0, Y0, X1 - X0, Y1 - Y0);
+  p.drawingContext.clip();
+  EXPS.forEach((e, i) => {
+    const C = 10 ** e, on = i === ci;
+    p.noFill();
+    p.stroke(...(on ? theme.accent : theme.soft), on ? 255 : 150);
+    p.strokeWeight(on ? 2.2 : 1.1);
+    p.beginShape();
+    for (let ln = LX0; ln <= LX1 + 1e-9; ln += 0.02) p.vertex(sx(ln), sy(loss(10 ** ln, C / (6 * 10 ** ln))));
+    p.endShape();
+  });
+  // The frontier through the minima.
+  p.stroke(...theme.ink, 150);
+  p.strokeWeight(1.2);
+  p.drawingContext.setLineDash([4, 3]);
+  p.noFill();
+  p.beginShape();
+  OPT.forEach((o) => p.vertex(sx(Math.log10(o.N)), sy(o.L)));
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+  p.drawingContext.restore();
+  OPT.forEach((o, i) => {
+    p.stroke(...theme.paper);
+    p.strokeWeight(1.2);
+    p.fill(...(i === ci ? theme.accent : theme.soft));
+    p.circle(sx(Math.log10(o.N)), sy(o.L), i === ci ? 10 : 6);
+  });
+  // Each curve's budget, over its minimum.
+  p.noStroke();
+  OPT.forEach((o, i) => {
+    setFont(10.5 * k, i === ci);
+    p.fill(...(i === ci ? theme.accent : theme.soft));
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(`10${SUP[i]}`, sx(Math.log10(o.N)), sy(o.L) - 7);
+  });
+
+  // The explanation column: the budgets, then the best model for this one.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  EXPS.forEach((e, i) => {
+    const on = i === ci;
+    p.fill(...theme.accent, on ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(`10${SUP[i]}`, pillX(i) + PILL / 2, 12);
+  });
+  const o = OPT[ci];
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`C = 10${SUP[ci]} FLOPs`, W + 16, 34);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `Best: N ≈ ${human(o.N)} parameters on D ≈ ${human(o.D)} tokens (${Math.round(o.D / o.N)} per parameter), loss ${o.L.toFixed(2)}. Each tenfold budget moves the minimum right and down, and the dashed line through the minima is the compute-optimal frontier.`,
+    W + 16,
+    54,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: IsoFLOP curves of a scaling law with constants of the published size: each curve spends one budget on models of every size; choose a budget to read its best model.
+
+**In practice.** Scaling laws are how large training runs are planned: fit the law on small models, then choose the size and the data for the big one. They hold for vision and speech too, with their own exponents. Deployment changes the sum: a model that will serve billions of requests is better trained smaller on more data than compute-optimal, since inference cost grows with its size ([LLM scaling laws](/large-language-models/optimization-and-scaling#section-scaling-laws)).
