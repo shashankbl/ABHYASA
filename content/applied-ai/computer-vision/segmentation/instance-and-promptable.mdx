@@ -1,0 +1,609 @@
+---
+title: Instance and Promptable Segmentation
+description: A mask for every object, a label for every pixel, and a model that segments whatever it is pointed at
+date: 2026-12-29
+tags: [Computer Vision]
+order: 2
+---
+
+```notes
+Section 6.2: from classes of pixels to individual objects.
+- Instance: a mask per object. Panoptic: every pixel a class, and an object id where it has one. Promptable: a mask for whatever you point at.
+```
+
+## Instance Segmentation: Mask R-CNN
+
+```notes
+Instance segmentation: detect each object, then give it a pixel mask; two touching cars become two masks.
+- Mask R-CNN = Faster R-CNN + a small FCN per region predicting a 28 × 28 mask per class.
+- The detail that mattered: RoIAlign. Rounding the box to the feature grid moves it by up to half a cell, 8 pixels at stride 16.
+- Figure: compare RoIPool (rounded box and bins, max) with RoIAlign (exact bins, 4 bilinear samples each, average).
+```
+
+**Instance segmentation** gives each object its own mask: two touching cars are two masks, not one *car* region. **Mask R-CNN** adds a branch to Faster R-CNN (see [Object Detection](/computer-vision/detection#section-detectors)): a small fully convolutional network on each region's features predicts a $28 \times 28$ mask for every class, and only the mask of the detected class is trained and used.[^i-mask]
+
+[^i-mask]: He et al., 2017 [@he2017]; RoI pooling, which it replaces: Girshick, 2015 [@girshick2015].
+
+> **Definition** (RoIAlign). Divide a region of interest, in feature-map coordinates, into $m \times m$ equal bins without rounding. In each bin, sample a few regular points (typically $2 \times 2$), read the feature map at each by **bilinear interpolation**, and average them (or take the maximum).
+
+The rounding it removes matters more for masks than for boxes: at stride 16, half a cell is 8 pixels, a small error for a box score but a visible shift of a mask's edge.
+
+```p5
+// RoIPool and RoIAlign on a made-up 8 × 8 feature map, for one region of
+// interest (accent) cut into 2 × 2 bins. RoIPool rounds the region and its
+// bins to whole cells (dashed) and takes each bin's maximum; RoIAlign keeps
+// them exact, samples 2 × 2 points per bin bilinearly and averages them.
+// Choose the method; point at a bin of the output.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206, N = 8, M = 2;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const V = Array.from({ length: N }, (_, i) =>
+  Array.from({ length: N }, (_, j) => Math.round(10 * (0.1 + 0.9 * Math.exp(-((j + 0.5 - 4.6) ** 2 + (i + 0.5 - 3.4) ** 2) / 5))) / 10),
+);
+const ROI = { x1: 1.6, y1: 1.3, x2: 5.4, y2: 5.9 };
+// RoIPool: round the region to cells, split the cells into bins, take the maximum.
+const q = { x1: Math.round(ROI.x1), y1: Math.round(ROI.y1), x2: Math.round(ROI.x2), y2: Math.round(ROI.y2) };
+const qw = q.x2 - q.x1 + 1, qh = q.y2 - q.y1 + 1;
+const poolBins = [];
+for (let by = 0; by < M; by++)
+  for (let bx = 0; bx < M; bx++) {
+    const r0 = q.y1 + Math.floor((by * qh) / M), r1 = q.y1 + Math.ceil(((by + 1) * qh) / M) - 1;
+    const c0 = q.x1 + Math.floor((bx * qw) / M), c1 = q.x1 + Math.ceil(((bx + 1) * qw) / M) - 1;
+    let best = -1, at = null;
+    for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) if (V[r][c] > best) [best, at] = [V[r][c], [r, c]];
+    poolBins.push({ r0, r1, c0, c1, v: best, at });
+  }
+// RoIAlign: exact bins, 2 × 2 bilinear samples each, averaged. Values sit at cell centres.
+const bilinear = (x, y) => {
+  const u = Math.min(N - 1, Math.max(0, x - 0.5)), v = Math.min(N - 1, Math.max(0, y - 0.5));
+  const j = Math.min(N - 2, Math.floor(u)), i = Math.min(N - 2, Math.floor(v)), fx = u - j, fy = v - i;
+  return (V[i][j] * (1 - fx) + V[i][j + 1] * fx) * (1 - fy) + (V[i + 1][j] * (1 - fx) + V[i + 1][j + 1] * fx) * fy;
+};
+const bw = (ROI.x2 - ROI.x1) / M, bh = (ROI.y2 - ROI.y1) / M;
+const alignBins = [];
+for (let by = 0; by < M; by++)
+  for (let bx = 0; bx < M; bx++) {
+    const pts = [];
+    for (let sy = 0; sy < 2; sy++)
+      for (let sx = 0; sx < 2; sx++) {
+        const x = ROI.x1 + bx * bw + ((sx + 0.5) * bw) / 2, y = ROI.y1 + by * bh + ((sy + 0.5) * bh) / 2;
+        pts.push({ x, y, v: bilinear(x, y) });
+      }
+    alignBins.push({ pts, v: pts.reduce((s, t) => s + t.v, 0) / pts.length });
+  }
+const METHODS = ["RoIPool", "RoIAlign"];
+const C = Math.min(23, (H - 12) / N), GX = 0, GY = 6, OX = N * C + 44 * k, OC = 46 * k, OR = 30;
+let canvas, method = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 24) / 2;
+const pill = (i) => ({ x: W + 16 + i * (PW + 6), y: 1 });
+const pillAt = (mx, my) => METHODS.findIndex((_, i) => mx >= pill(i).x && mx <= pill(i).x + PW && my >= 1 && my <= 22);
+const OY = (m) => 26 + m * (2 * OR + 40); // the two output blocks, one under the other
+const binAt = (mx, my) => {
+  const bx = Math.floor((mx - OX) / OC), by = Math.floor((my - OY(method)) / OR);
+  return bx >= 0 && bx < M && by >= 0 && by < M && mx >= OX && my >= OY(method) ? by * M + bx : -1;
+};
+const G = (v) => v * C;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const hit = pillAt(...mouse());
+  if (hit >= 0) method = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), over = binAt(mx, my);
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+
+  // The feature map, one square per value.
+  V.forEach((row, i) =>
+    row.forEach((v, j) => {
+      const inBin = method === 0 && poolBins.findIndex((b) => i >= b.r0 && i <= b.r1 && j >= b.c0 && j <= b.c1);
+      const isMax = method === 0 && poolBins.some((b, n) => b.at[0] === i && b.at[1] === j && (over < 0 || over === n));
+      p.stroke(...(isMax ? theme.ink : theme.soft), isMax ? 255 : 90);
+      p.strokeWeight(isMax ? 1.8 : 0.6);
+      const t = v;
+      p.fill(...theme.accent.map((c, n) => theme.paper[n] + (c - theme.paper[n]) * (0.06 + 0.6 * t)));
+      p.rect(GX + G(j), GY + G(i), C, C);
+      if (method === 0 && inBin >= 0 && inBin % 2 === (inBin >> 1) % 2) {
+        p.noStroke();
+        p.fill(...AMBER, over === inBin ? 90 : 45);
+        p.rect(GX + G(j), GY + G(i), C, C);
+      }
+      p.noStroke();
+      p.fill(...theme.ink, 200);
+      setFont(8.5, false);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(v.toFixed(1), GX + G(j) + C / 2, GY + G(i) + C / 2 + 0.5);
+    }),
+  );
+  // The region: exact (accent), and for RoIPool its rounded cells (dashed).
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2.2);
+  p.rect(GX + G(ROI.x1), GY + G(ROI.y1), G(ROI.x2 - ROI.x1), G(ROI.y2 - ROI.y1));
+  if (method === 0) {
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.6);
+    p.drawingContext.setLineDash([5, 3]);
+    p.rect(GX + G(q.x1), GY + G(q.y1), G(qw), G(qh));
+    p.drawingContext.setLineDash([]);
+  } else {
+    p.stroke(...theme.accent, 160);
+    p.strokeWeight(1);
+    p.line(GX + G(ROI.x1 + bw), GY + G(ROI.y1), GX + G(ROI.x1 + bw), GY + G(ROI.y2));
+    p.line(GX + G(ROI.x1), GY + G(ROI.y1 + bh), GX + G(ROI.x2), GY + G(ROI.y1 + bh));
+    alignBins.forEach(({ pts }, n) =>
+      pts.forEach(({ x, y }) => {
+        p.noStroke();
+        p.fill(...(over === n ? theme.ink : theme.accent));
+        p.circle(GX + G(x), GY + G(y), over === n ? 8 : 6);
+      }),
+    );
+  }
+
+  // The two outputs, the chosen one in full.
+  [poolBins, alignBins].forEach((bins, m) => {
+    const on = m === method;
+    p.noStroke();
+    setFont(11 * k, true);
+    p.fill(...(on ? theme.accent : theme.soft));
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${METHODS[m]} output, 2 × 2`, OX, OY(m) - 11);
+    bins.forEach(({ v }, n) => {
+      const x = OX + (n % M) * OC, y = OY(m) + (n >> 1) * OR, edge = on && over === n;
+      p.stroke(...(edge ? theme.ink : theme.soft), edge ? 255 : 90);
+      p.strokeWeight(edge ? 1.8 : 0.8);
+      p.fill(...theme.accent.map((c, i) => theme.paper[i] + (c - theme.paper[i]) * (0.1 + 0.9 * v)), on ? 255 : 110);
+      p.rect(x + 1, y + 1, OC - 2, OR - 2, 2);
+      p.noStroke();
+      p.fill(...(v > 0.55 ? theme.paper : theme.ink), on ? 255 : 140);
+      setFont(10.5 * k, on);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(v.toFixed(2), x + OC / 2, y + OR / 2);
+    });
+  });
+
+  // The explanation column: the methods, then what the chosen one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  METHODS.forEach((name, i) => {
+    const { x, y } = pill(i);
+    p.fill(...theme.accent, i === method ? 255 : i === hit ? 70 : 28);
+    p.rect(x, y, PW, 21, 4);
+    p.fill(...(i === method ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(name, x + PW / 2, y + 11);
+  });
+  let lesson =
+    method === 0
+      ? `The region (${ROI.x1}, ${ROI.y1}) to (${ROI.x2}, ${ROI.y2}) is rounded to whole cells (dashed), split into bins of whole cells (shaded), and each bin keeps its largest value. The bins are uneven and shifted.`
+      : "The region stays exact. Each of its four equal bins is read at 2 × 2 points by bilinear interpolation between the four nearest cell centres, and the readings are averaged. Nothing is rounded.";
+  if (over >= 0)
+    lesson =
+      method === 0
+        ? `Bin ${over + 1}: rows ${poolBins[over].r0}–${poolBins[over].r1}, columns ${poolBins[over].c0}–${poolBins[over].c1} after rounding; the largest value, ${poolBins[over].v.toFixed(1)}, is kept.`
+        : `Bin ${over + 1}: the samples read ${alignBins[over].pts.map((t) => t.v.toFixed(2)).join(", ")}; their mean is ${alignBins[over].v.toFixed(2)}.`;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, 32, SIDE - 18);
+};
+```
+
+Figure: RoIPool and RoIAlign on a made-up feature map: rounding shifts the region and unevens its bins, while bilinear sampling keeps them exact; choose a method, and point at an output bin.
+
+**In practice.** Mask R-CNN, with RoIAlign, is the reference for instance segmentation and ships in torchvision and Detectron2; real-time methods predict masks without a second stage, and query-based models in the style of DETR now lead the benchmarks.[^i-fast]
+
+[^i-fast]: YOLACT: Bolya et al., 2019 [@bolya2019]; Mask2Former: Cheng et al., 2022 [@cheng2022].
+
+## Panoptic Segmentation
+
+```notes
+Panoptic: semantic and instance segmentation together, with no overlaps.
+- **Stuff** (sky, road, grass): amorphous, counted by area. **Things** (cars, people): countable objects with ids.
+- Figure: switch between the views; in Semantic the touching cars merge, in Instance the stuff is blank, in Panoptic every pixel has a class, and things an id.
+- PQ: match segments at IoU > 0.5 (unique, by the proposition), then quality times recognition. Do the example: 0.75 × 0.67 = 0.5.
+```
+
+Scenes hold two kinds of region: **stuff**, amorphous and uncountable (sky, road, grass), and **things**, countable objects (cars, people). Semantic segmentation labels stuff and things by class; instance segmentation separates the things and ignores the stuff. **Panoptic segmentation** does both at once.[^i-pan]
+
+[^i-pan]: Kirillov et al., 2019 [@kirillov2019]; a single network for both: Kirillov et al., 2019 [@kirillov2019fpn].
+
+> **Definition** (Panoptic quality). Every pixel gets a class, and pixels of things also an instance id; segments do not overlap. A predicted and a true segment of the same class **match** if their IoU exceeds 0.5. With TP the matched pairs and FP, FN the unmatched predicted and true segments,
+> $$
+> \mathrm{PQ} = \frac{\sum_{(p, g) \in \mathrm{TP}} \mathrm{IoU}(p, g)}{\lvert \mathrm{TP} \rvert + \tfrac12 \lvert \mathrm{FP} \rvert + \tfrac12 \lvert \mathrm{FN} \rvert} = \underbrace{\frac{\sum_{\mathrm{TP}} \mathrm{IoU}}{\lvert \mathrm{TP} \rvert}}_{\text{segmentation quality}} \times \underbrace{\frac{\lvert \mathrm{TP} \rvert}{\lvert \mathrm{TP} \rvert + \tfrac12 \lvert \mathrm{FP} \rvert + \tfrac12 \lvert \mathrm{FN} \rvert}}_{\text{recognition quality}}.
+> $$
+
+> **Proposition**. A true segment matches at most one predicted segment. *Proof*: IoU above 0.5 means the overlap exceeds half of the union, so more than half of the true segment; two non-overlapping predictions cannot both cover more than half of it. ∎
+
+> **Example**. Made-up cars: two matched with IoU 0.8 and 0.7, one missed, one false: SQ $= 0.75$, RQ $= 2 / (2 + 0.5 + 0.5) = 0.67$, PQ $= 0.5$.
+
+```p5
+// One made-up street scene in four views: the image; semantic labels (a class
+// per pixel); instance masks (things only, each with an id); and panoptic
+// labels (both). Two cars touch, and so do two people. Choose a view; point
+// at a pixel for its label.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196, GW = 30, GH = 16;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const VIEWS = ["Image", "Semantic", "Instance", "Panoptic"];
+const STUFF = ["sky", "building", "grass", "road"], THINGS = ["car", "person"];
+const lessons = [
+  "A street scene, as a grid of pixels: sky, a building, grass and road, three cars and two people. Two cars touch, and so do the people.",
+  "Every pixel gets a class. The touching cars merge into one car-shaped region, and the people into one: semantic labels cannot count.",
+  "Every thing gets its own mask and id, even where two touch. Sky, building, grass and road, the stuff, get no label at all.",
+  "Every pixel gets a class, and things also an id, (car, 2): stuff and things together, with no overlaps and no gaps.",
+];
+// The label of every pixel: its class, and for things an instance id.
+const label = (r, c) => {
+  const box = (r0, r1, c0, c1) => r >= r0 && r <= r1 && c >= c0 && c <= c1;
+  if (box(10, 12, 1, 7) || box(9, 9, 3, 6)) return { cls: "car", id: 1 };
+  if (box(11, 13, 8, 14) || box(10, 10, 10, 13)) return { cls: "car", id: 2 };
+  if (box(12, 14, 22, 28) || box(11, 11, 23, 26)) return { cls: "car", id: 3 };
+  if (box(6, 12, 17, 18)) return { cls: "person", id: 1 };
+  if (box(7, 13, 19, 20)) return { cls: "person", id: 2 };
+  if (box(1, 8, 21, 29)) return { cls: "building", id: 0 };
+  return { cls: r <= 6 ? "sky" : r <= 9 ? "grass" : "road", id: 0 };
+};
+const grid = Array.from({ length: GH }, (_, r) => Array.from({ length: GW }, (_, c) => label(r, c)));
+const CS = Math.min((W * 0.58) / GW, (H - 8) / GH), LX = GW * CS + 24 * k;
+let canvas, view = 3;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 24) / 2;
+const pill = (i) => ({ x: W + 16 + (i % 2) * (PW + 6), y: 1 + Math.floor(i / 2) * 24 });
+const pillAt = (mx, my) => VIEWS.findIndex((_, i) => mx >= pill(i).x && mx <= pill(i).x + PW && my >= pill(i).y && my <= pill(i).y + 21);
+const cellAt = (mx, my) => {
+  const c = Math.floor(mx / CS), r = Math.floor((my - 4) / CS);
+  return c >= 0 && c < GW && r >= 0 && r < GH && mx >= 0 && my >= 4 ? [r, c] : null;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const hit = pillAt(...mouse());
+  if (hit >= 0) view = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), over = cellAt(mx, my);
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+  const stuffHue = { sky: mix(theme.paper, theme.accent, 0.18), building: mix(theme.paper, theme.ink, 0.3), grass: mix(theme.paper, GREEN, 0.45), road: mix(theme.paper, theme.ink, 0.55) };
+  const thingHue = (cls, id) => (cls === "car" ? mix(theme.paper, AMBER, [0, 0.45, 0.75, 1][id]) : mix(theme.paper, theme.accent, [0, 0.5, 1][id]));
+  const photo = { car: [AMBER, theme.accent, mix(theme.ink, theme.paper, 0.3)], person: [GREEN, mix(theme.accent, theme.ink, 0.4)] };
+  const colour = ({ cls, id }) => {
+    const thing = THINGS.includes(cls);
+    if (view === 0) return thing ? photo[cls][id - 1] : stuffHue[cls];
+    if (view === 1) return thing ? (cls === "car" ? AMBER : theme.accent) : stuffHue[cls];
+    if (view === 2) return thing ? thingHue(cls, id) : theme.paper;
+    return thing ? thingHue(cls, id) : stuffHue[cls];
+  };
+  const key = ({ cls, id }) => (view === 1 ? cls : view === 2 ? (THINGS.includes(cls) ? `${cls}${id}` : "") : `${cls}${id}`);
+
+  // The pixels, then the edges between differently labelled ones.
+  p.noStroke();
+  grid.forEach((row, r) =>
+    row.forEach((l, c) => {
+      p.fill(...colour(l));
+      p.rect(c * CS, 4 + r * CS, CS + 0.5, CS + 0.5);
+    }),
+  );
+  if (view > 0) {
+    p.stroke(...theme.ink, 200);
+    p.strokeWeight(1.2);
+    grid.forEach((row, r) =>
+      row.forEach((l, c) => {
+        if (c + 1 < GW && key(l) !== key(row[c + 1])) p.line((c + 1) * CS, 4 + r * CS, (c + 1) * CS, 4 + (r + 1) * CS);
+        if (r + 1 < GH && key(l) !== key(grid[r + 1][c])) p.line(c * CS, 4 + (r + 1) * CS, (c + 1) * CS, 4 + (r + 1) * CS);
+      }),
+    );
+  }
+  if (view >= 2) {
+    // The instance ids, on each thing.
+    const seen = {};
+    grid.forEach((row, r) => row.forEach((l, c) => {
+      if (!THINGS.includes(l.cls)) return;
+      const id = `${l.cls}${l.id}`;
+      if (!seen[id]) seen[id] = [r, c];
+    }));
+    p.noStroke();
+    setFont(10 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    Object.entries(seen).forEach(([id, [r, c]]) => {
+      p.fill(...theme.ink);
+      p.text(id.slice(-1), (c + 1) * CS, 4 + (r + 1.5) * CS);
+    });
+  }
+  if (over) {
+    p.noFill();
+    p.stroke(...theme.ink);
+    p.strokeWeight(2);
+    p.rect(over[1] * CS, 4 + over[0] * CS, CS, CS);
+  }
+
+  // The legend: what this view labels.
+  p.noStroke();
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(view === 0 ? "In the image" : "Labels", LX, 10);
+  const rows = [];
+  if (view === 0) rows.push(...STUFF.map((s) => [s, stuffHue[s]]), ["3 cars", AMBER], ["2 people", GREEN]);
+  if (view === 1) rows.push(...STUFF.map((s) => [s, stuffHue[s]]), ["car", AMBER], ["person", theme.accent]);
+  if (view >= 2) {
+    if (view === 3) rows.push(...STUFF.map((s) => [`${s} (stuff)`, stuffHue[s]]));
+    rows.push(["car 1", thingHue("car", 1)], ["car 2", thingHue("car", 2)], ["car 3", thingHue("car", 3)], ["person 1", thingHue("person", 1)], ["person 2", thingHue("person", 2)]);
+    if (view === 2) rows.push(["stuff: no label", theme.paper]);
+  }
+  setFont(11 * k, false);
+  rows.forEach(([name, hue], i) => {
+    const y = 28 + i * 18;
+    p.stroke(...theme.soft);
+    p.strokeWeight(0.8);
+    p.fill(...hue);
+    p.rect(LX, y - 6, 12, 12, 2);
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.text(name, LX + 18, y);
+  });
+
+  // The explanation column: the views, then what this one labels (or the pixel pointed at).
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  VIEWS.forEach((name, i) => {
+    const { x, y } = pill(i);
+    p.fill(...theme.accent, i === view ? 255 : i === hit ? 70 : 28);
+    p.rect(x, y, PW, 21, 4);
+    p.fill(...(i === view ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(name, x + PW / 2, y + 11);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  let y = 2 * 24 + 8;
+  if (over) {
+    const l = grid[over[0]][over[1]], thing = THINGS.includes(l.cls);
+    const said = view === 0 ? "A pixel of the image." : view === 1 ? `Class: ${l.cls}.` : view === 2 ? (thing ? `Instance: ${l.cls} ${l.id}.` : "No label: stuff is ignored.") : thing ? `(${l.cls}, ${l.id}): a thing.` : `(${l.cls}): stuff, no id.`;
+    setFont(13, true);
+    p.fill(...theme.accent);
+    p.text(said, W + 16, y, SIDE - 18);
+    y += 22;
+  }
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[view], W + 16, y, SIDE - 18);
+};
+```
+
+Figure: A made-up street scene as semantic, instance and panoptic labels: only the panoptic view both counts the touching cars and labels the road; choose a view, and point at a pixel.
+
+**In practice.** Street-scene benchmarks such as Cityscapes report PQ beside mIoU and AP, and one query-based architecture now handles semantic, instance and panoptic segmentation with the same weights.
+
+## Segment Anything: Promptable Segmentation
+
+```notes
+SAM changes the question: not "label these classes" but "segment whatever I point at".
+- Prompts: points (in or out), a box, a rough mask. The answer: a valid mask, even when the prompt is ambiguous.
+- Architecture: a heavy image encoder runs once per image; a light prompt encoder and mask decoder answer each prompt in milliseconds.
+- Ambiguity: three masks per point (subpart, part, whole), each with a predicted IoU. Figure: click the hubcap, the window, the road.
+- Data: 11 million images, 1.1 billion masks, mostly made by the model itself in the last stage of a data engine. Masks have no class names.
+```
+
+The **Segment Anything Model** (SAM) asks a different question: not "label these classes", but "segment whatever I point at".[^i-sam]
+
+[^i-sam]: Kirillov et al., 2023 [@kirillov2023]; its image encoder is a vision transformer: Dosovitskiy et al., 2021 [@dosovitskiy2021], pre-trained as a masked autoencoder: He et al., 2022 [@he2022].
+
+> **Definition** (Promptable segmentation). Given an image and a **prompt**, foreground or background points, a box, or a rough mask, return a valid mask: even when the prompt is ambiguous, at least one reasonable object it could mean.
+
+SAM splits the work by cost. A large **image encoder**, a vision transformer, runs once per image and gives a $64 \times 64$ grid of embeddings. A light **prompt encoder** embeds the points and boxes, and a two-layer transformer **mask decoder**, attending from prompt to image and back, returns masks in about 50 ms, so a person can click and see the result at once. A single point is ambiguous (the hubcap, the wheel or the car?), so SAM returns three masks, each with its own predicted IoU to rank them. The paper also tried text prompts, as an exploration only.
+
+It was trained on **SA-1B**: 11 million images and 1.1 billion masks, gathered with a data engine in three stages, annotators assisted by SAM, then semi-automatic, then fully automatic, which produced almost all of the masks. The masks carry no class names: SAM knows *where* an object is, not *what* it is.
+
+```p5
+// Promptable segmentation on a made-up picture of a car. One click is a
+// foreground point; the model (simulated here) returns three nested masks,
+// subpart, part and whole, each with a made-up predicted IoU, and shows the
+// best first. Click the picture to prompt; click a mask on the right to choose it.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206, SW = 300, SH = 200, CELL = 4;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const SC = Math.min(W / SW, (H - 6) / SH), X0 = (W - SW * SC) / 2;
+const WHEELS = [[90, 150], [210, 150]];
+const dist = (x, y, [cx, cy]) => Math.hypot(x - cx, y - cy);
+const cabin = (x, y) => y >= 60 && y < 100 && x >= 105 - (y - 60) * 0.5 && x <= 195 + (y - 60) * 0.5;
+const windows = [(x, y) => cabin(x, y) && y >= 68 && y <= 96 && x >= 100 && x <= 145, (x, y) => cabin(x, y) && y >= 68 && y <= 96 && x >= 155 && x <= 202];
+const body = (x, y) => x >= 40 && x <= 260 && y >= 100 && y <= 150 && !WHEELS.some((w) => dist(x, y, w) < 24);
+const door = (x, y) => body(x, y) && x >= 122 && x <= 178;
+const wheel = (i) => (x, y) => dist(x, y, WHEELS[i]) < 24;
+const hub = (i) => (x, y) => dist(x, y, WHEELS[i]) < 10;
+const car = (x, y) => cabin(x, y) || body(x, y) || WHEELS.some((w) => dist(x, y, w) < 24);
+const REGIONS = {
+  hubcap: { f: (x, y) => hub(0)(x, y) || hub(1)(x, y), s: 0.86 },
+  tyre: { f: (x, y) => (wheel(0)(x, y) || wheel(1)(x, y)) && !hub(0)(x, y) && !hub(1)(x, y), s: 0.71 },
+  wheel: { f: null, s: 0.93 },
+  window: { f: null, s: 0.92 },
+  roof: { f: (x, y) => cabin(x, y) && !windows[0](x, y) && !windows[1](x, y), s: 0.74 },
+  cabin: { f: cabin, s: 0.88 },
+  door: { f: door, s: 0.81 },
+  body: { f: body, s: 0.84 },
+  car: { f: car, s: 0.95 },
+  road: { f: (x, y) => y >= 172 && !car(x, y), s: 0.97 },
+  sky: { f: (x, y) => y < 172 && !car(x, y), s: 0.96 },
+};
+// The three masks a click returns, smallest first; a wheel and a window are the one under the click.
+const answer = (x, y) => {
+  const wi = WHEELS.findIndex((w) => dist(x, y, w) < 24), ni = windows.findIndex((f) => f(x, y));
+  const one = (name, f) => ({ name, f: f || REGIONS[name].f, s: REGIONS[name].s });
+  if (wi >= 0) return [dist(x, y, WHEELS[wi]) < 10 ? one("hubcap", hub(wi)) : one("tyre", (a, b) => wheel(wi)(a, b) && !hub(wi)(a, b)), one("wheel", wheel(wi)), one("car")];
+  if (ni >= 0) return [one("window", windows[ni]), one("cabin"), one("car")];
+  if (cabin(x, y)) return [one("roof"), one("cabin"), one("car")];
+  if (door(x, y)) return [one("door"), one("body"), one("car")];
+  if (body(x, y)) return [one("body"), one("car"), one("car")];
+  const bg = y >= 172 ? "road" : "sky";
+  return [one(bg), one(bg), one(bg)];
+};
+let canvas, click = [90, 150], masks = answer(...click), chosen = masks.reduce((b, m, i) => (m.s > masks[b].s ? i : b), 0);
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const TW = (SIDE - 18 - 12) / 3, TH = TW * (SH / SW);
+const thumb = (i) => ({ x: W + 16 + i * (TW + 6), y: 2 });
+const thumbAt = (mx, my) => [0, 1, 2].findIndex((i) => mx >= thumb(i).x && mx <= thumb(i).x + TW && my >= 2 && my <= 2 + TH + 16);
+const inPicture = (mx, my) => mx >= X0 && mx <= X0 + SW * SC && my >= 3 && my <= 3 + SH * SC;
+const toScene = (mx, my) => [(mx - X0) / SC, (my - 3) / SC];
+const drawMask = (f, x0, y0, sc, alpha) => {
+  p.noStroke();
+  p.fill(...theme.accent, alpha);
+  const e = (base, v) => Math.round(base + v * sc); // whole pixels, so the squares don't overlap
+  for (let y = CELL / 2; y < SH; y += CELL)
+    for (let x = CELL / 2; x < SW; x += CELL) {
+      if (!f(x, y)) continue;
+      const ax = e(x0, x - CELL / 2), ay = e(y0, y - CELL / 2);
+      p.rect(ax, ay, e(x0, x + CELL / 2) - ax, e(y0, y + CELL / 2) - ay);
+    }
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), t = thumbAt(mx, my);
+  if (t >= 0) chosen = t;
+  else if (inPicture(mx, my)) {
+    click = toScene(mx, my);
+    masks = answer(...click);
+    chosen = masks.reduce((b, m, i) => (m.s > masks[b].s ? i : b), 0);
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = thumbAt(mx, my);
+  p.cursor(hit >= 0 || inPicture(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+  const S = (v) => v * SC, X = (v) => X0 + v * SC, Y = (v) => 3 + v * SC;
+
+  // The picture: sky, road, and the car.
+  p.noStroke();
+  p.fill(...mix(theme.paper, theme.accent, 0.12));
+  p.rect(X(0), Y(0), S(SW), S(172));
+  p.fill(...mix(theme.paper, theme.ink, 0.4));
+  p.rect(X(0), Y(172), S(SW), S(SH - 172));
+  p.fill(...AMBER);
+  p.quad(X(105), Y(60), X(195), Y(60), X(215), Y(100), X(85), Y(100));
+  p.rect(X(40), Y(100), S(220), S(50), S(8));
+  p.fill(...mix(theme.paper, theme.accent, 0.45));
+  p.quad(X(104), Y(68), X(145), Y(68), X(145), Y(96), X(100), Y(96));
+  p.quad(X(155), Y(68), X(196), Y(68), X(202), Y(96), X(155), Y(96));
+  p.stroke(...mix(AMBER, theme.ink, 0.5));
+  p.strokeWeight(1);
+  p.line(X(122), Y(102), X(122), Y(146));
+  p.line(X(178), Y(102), X(178), Y(146));
+  p.noStroke();
+  WHEELS.forEach(([cx, cy]) => {
+    p.fill(...mix(theme.ink, theme.paper, 0.1));
+    p.circle(X(cx), Y(cy), S(48));
+    p.fill(...mix(theme.paper, theme.ink, 0.35));
+    p.circle(X(cx), Y(cy), S(20));
+  });
+
+  // The chosen mask over it, and the click.
+  drawMask(masks[chosen].f, X0, 3, SC, 140);
+  p.stroke(...theme.paper);
+  p.strokeWeight(2);
+  p.fill(...GREEN);
+  p.circle(X(click[0]), Y(click[1]), 12);
+  p.stroke(...theme.paper);
+  p.strokeWeight(1.6);
+  p.line(X(click[0]) - 3, Y(click[1]), X(click[0]) + 3, Y(click[1]));
+  p.line(X(click[0]), Y(click[1]) - 3, X(click[0]), Y(click[1]) + 3);
+
+  // The explanation column: the three masks, then what they mean.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  masks.forEach((m, i) => {
+    const { x, y } = thumb(i), on = i === chosen;
+    p.noStroke();
+    p.fill(...theme.soft, 30);
+    p.rect(x, y, TW, TH);
+    drawMask(m.f, x, y, TW / SW, on ? 230 : i === hit ? 170 : 120);
+    p.noFill();
+    p.stroke(...(on ? theme.accent : theme.soft));
+    p.strokeWeight(on ? 2.4 : 1);
+    p.rect(x, y, TW, TH, 2);
+    p.noStroke();
+    setFont(10.5 * Math.max(k, 0.85), on);
+    p.fill(...(on ? theme.accent : theme.ink));
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`${m.name} ${m.s.toFixed(2)}`, x + TW / 2, y + TH + 3);
+  });
+  const best = masks.reduce((b, m, i) => (m.s > masks[b].s ? i : b), 0);
+  const names = [...new Set(masks.map((m) => m.name))];
+  const about =
+    names.length === 1
+      ? `A click on the ${names[0]} is not ambiguous: all three masks agree. Click the car, at a hubcap, a window or the door.`
+      : `One click could mean the ${names.join(", the ")}. SAM returns all three with a predicted IoU each (made up here); the best, ${masks[best].name} at ${masks[best].s.toFixed(2)}, is shown first. Click a mask to choose, or the picture to prompt again.`;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(about, W + 16, TH + 26, SIDE - 18);
+};
+```
+
+Figure: Promptable segmentation, simulated on a made-up picture: one click returns three nested masks with predicted IoUs; click the picture to prompt, and a mask on the right to choose it.
+
+**In practice.** SAM is used for interactive annotation, often paired with a detector that supplies the boxes, and adapted to medical and satellite images; SAM 2 extends it to video with a memory of earlier frames, in [Video and Motion](/computer-vision/video-and-motion).[^i-sam2]
+
+[^i-sam2]: Ravi et al., 2024 [@ravi2024].
