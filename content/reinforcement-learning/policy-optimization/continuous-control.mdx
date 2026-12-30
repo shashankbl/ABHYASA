@@ -1,0 +1,944 @@
+---
+title: Off-Policy Continuous Control
+description: Actor–critic methods for continuous actions that learn from a replay buffer, from DDPG's deterministic actor to TD3's twin critics and Soft Actor–Critic's entropy bonus
+date: 2026-12-30
+tags: [Reinforcement Learning]
+order: 2
+---
+
+```notes
+Section 7.2: continuous actions, learned off-policy from a replay buffer.
+- DDPG: a deterministic actor climbs a learned critic.
+- TD3: three repairs for the critic's overestimates.
+- SAC: maximum-entropy RL, a stochastic actor that stays as random as it can.
+```
+
+## Deterministic Policy Gradients and DDPG
+
+```notes
+Q-learning needs the max over actions; with a torque on six joints that is an optimization at every step.
+- Train an actor μ to output the argmax, by climbing the critic: chain rule through Q.
+- Deterministic policy gradient theorem; no integral over actions, so it works off-policy from replay.
+- DDPG = DPG + DQN's tricks: replay buffer, target networks updated softly, noise for exploration.
+- Worked example of the chain rule with made-up numbers.
+- Figure: start right, and the actor climbs into a peak that exists only in the critic. That is TD3's motivation.
+```
+
+Q-learning acts by $\max_a Q(s, a)$ ([Chapter 5](/reinforcement-learning/value-approximation)). When the action is a vector of joint torques, that maximum is itself an optimization, at every step. Instead, train an **actor** $\mu_\theta(s)$ to output the maximizing action, by climbing the **critic** $Q_\phi(s, a)$: the critic says how the value changes with the action, and the chain rule carries that to $\theta$.
+
+> **Theorem** (Deterministic policy gradient).[^cite-dpg] For a deterministic policy $\mu_\theta$, under regularity conditions, $\;\nabla_\theta J(\mu_\theta) = \mathbb{E}_{s \sim \rho^{\mu}}\big[\nabla_\theta \mu_\theta(s)\, \nabla_a q_\mu(s, a)\big|_{a = \mu_\theta(s)}\big]$, where $\rho^\mu$ is the discounted state distribution of $\mu_\theta$.
+
+There is no expectation over actions, so the gradient can be estimated at states from any behaviour policy, from a replay buffer, without importance ratios.
+
+> **Definition** (DDPG).[^cite-ddpg] The critic is trained on replayed transitions toward $y = r + \gamma\, Q_{\phi'}\big(s', \mu_{\theta'}(s')\big)$; the actor by gradient ascent on $Q_\phi(s, \mu_\theta(s))$. The target networks follow slowly, $\phi' \leftarrow \tau \phi + (1 - \tau)\phi'$ with $\tau \ll 1$ (0.001 in the paper), and the agent explores by adding noise to $\mu_\theta(s)$.
+
+> **Example** (One actor step). Made up: at state $s$ the actor outputs $\mu_\theta(s) = 0.3$, the critic's slope there is $\partial Q / \partial a = 2.0$, and $\partial \mu / \partial \theta = 0.5$ for a single parameter. The gradient is $0.5 \times 2.0 = 1.0$; with learning rate 0.01, $\theta$ grows by 0.01 and the action by about 0.005.
+
+The actor trusts the critic completely: where the critic is wrong, the actor follows it.[^fig-ddpg-plot][^fig-ddpg-try]
+
+[^cite-dpg]: Silver et al., 2014 [@silver2014].
+
+[^cite-ddpg]: Lillicrap et al., 2016 [@lillicrap2016].
+
+[^fig-ddpg-plot]: **The plot.** One state; the action $a$ along the bottom. Solid: the critic's $Q(s, a)$; dashed: the true value, which the agent never sees. The dot is the actor's action; the ticks around it, actions tried with exploration noise.
+
+[^fig-ddpg-try]: **Try it:** start at 0.55 and step to the end: the actor settles on a peak that only the critic believes in.
+
+```p5
+// DDPG's actor climbing its critic, for one state and a one-dimensional
+// action. Solid: the critic's Q(s, a); dashed: the true value, with a narrow
+// peak near a = 0.72 that exists only in the critic. Steps: the critic, the
+// actor's action μ(s) with exploration noise, the slope ∂Q/∂a there, and the
+// actor's updates, gradient ascent on Q. Two starting actions; made-up curves.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 212, STEPS = ["The critic Q(s, ·)", "Actor's action μ(s)", "Slope ∂Q/∂a", "Actor updates"], CHOICES = ["Start at −0.7", "Start at 0.55"], STEP_MS = 2400;
+const TRUE = (a) => Math.exp(-((a + 0.1) ** 2) / 0.25) + 0.1;
+const CRITIC = (a) => TRUE(a) + 0.05 * Math.sin(5 * a + 1) + 0.7 * Math.exp(-((a - 0.72) ** 2) / 0.02);
+const slope = (a) => (CRITIC(a + 1e-4) - CRITIC(a - 1e-4)) / 2e-4;
+const STARTS = [-0.7, 0.55];
+const PATHS = STARTS.map((a0) => {
+  const path = [a0];
+  for (let i = 0; i < 40; i++) path.push(Math.max(-1, Math.min(1, path[i] + 0.02 * slope(path[i]))));
+  return path;
+});
+const NOISE = (() => {
+  const r = rng(7);
+  return Array.from({ length: 14 }, () => 0.12 * normal(r));
+})();
+const BX0 = 34, BX1 = W - 10, BY0 = 12, BY1 = H - 28;
+const X = (a) => BX0 + ((a + 1) / 2) * (BX1 - BX0), Y = (v) => BY1 - (v / 1.3) * (BY1 - BY0);
+let at = 0;
+
+const drawFigure = () => {
+  const path = PATHS[choice];
+  const i = step === 3 ? Math.round(40 * progress(2000)) : 0;
+  at = path[i];
+  // Axes.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(BX0, BY1, BX1, BY1);
+  p.line(BX0, BY0, BX0, BY1);
+  [-1, -0.5, 0, 0.5, 1].forEach((a) => label(String(a), X(a), BY1 + 10, theme.soft, false, 10, p.CENTER));
+  label("action a", BX1, BY1 + 22, theme.soft, false, 11, p.RIGHT);
+  label("Q", BX0 - 8, BY0 + 4, theme.soft, false, 11, p.RIGHT);
+  // The true value (dashed) and the critic (solid).
+  const curve = (f, col, w, dash) => {
+    p.noFill();
+    p.stroke(...col);
+    p.strokeWeight(w);
+    if (dash) p.drawingContext.setLineDash([5, 4]);
+    p.beginShape();
+    for (let a = -1; a <= 1.0001; a += 0.01) p.vertex(X(a), Y(f(a)));
+    p.endShape();
+    p.drawingContext.setLineDash([]);
+  };
+  curve(TRUE, theme.soft, 1.4, true);
+  curve(CRITIC, theme.ink, 2.2, false);
+  label("critic", X(-0.95), Y(CRITIC(-0.95)) - 12, theme.ink, true, 11.5);
+  label("true (unseen)", X(0.95), Y(TRUE(0.95)) - 12, theme.soft, false, 11, p.RIGHT);
+  label("critic's error", X(0.8), Y(CRITIC(0.72)) + 4, amber(), true, 11.5);
+  if (step === 0) return;
+  // Exploration: actions tried around μ(s).
+  if (step === 1) {
+    NOISE.forEach((e) => {
+      const a = Math.max(-1, Math.min(1, at + e));
+      p.stroke(...theme.accent, 120);
+      p.strokeWeight(1.5);
+      p.line(X(a), BY1 - 8, X(a), BY1);
+    });
+    label("μ(s) + noise", X(at), BY1 - 16, theme.accent, false, 10.5, p.CENTER);
+  }
+  // The slope at the action.
+  if (step >= 2) {
+    const s = slope(at), d = 0.18;
+    p.stroke(...theme.accent, 160);
+    p.strokeWeight(1.4);
+    p.line(X(at - d), Y(CRITIC(at) - s * d), X(at + d), Y(CRITIC(at) + s * d));
+    if (step === 2) {
+      p.strokeWeight(2);
+      arrow(X(at), BY1 - 12, X(at) + Math.sign(s) * 34, BY1 - 12, 6);
+    }
+  }
+  // The path of the updates, and the action now.
+  if (step === 3) {
+    for (let j = 0; j < i; j++) {
+      p.noStroke();
+      p.fill(...theme.accent, 70);
+      p.circle(X(path[j]), Y(CRITIC(path[j])), 5);
+    }
+    p.stroke(...theme.soft, 150);
+    p.drawingContext.setLineDash([2, 3]);
+    p.line(X(at), Y(CRITIC(at)), X(at), Y(TRUE(at)));
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.circle(X(at), Y(TRUE(at)), 7);
+  }
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(X(at), Y(CRITIC(at)), 11);
+  label("μ(s)", X(at) - 9, Y(CRITIC(at)) - 10, theme.accent, true, 12, p.RIGHT);
+};
+
+const lesson = () => {
+  const text = [
+    "The critic's estimate of Q(s, a) over the action. It is mostly right, but has a narrow peak near 0.72 that the true value lacks.",
+    "The actor outputs one action, μ(s). To explore, the agent acts with noise added (the ticks); the transitions go to the replay buffer.",
+    `The critic's slope at μ(s) is ${fmt(slope(at))}: the actor's gradient pushes the action ${slope(at) > 0 ? "right" : "left"}.`,
+    choice === 0
+      ? "The actor climbs to the real peak: the critic is right here."
+      : "The actor climbs into the critic's error: Q says high, the true value is low. TD3 is built to prevent this.",
+  ][step];
+  return step === 3 ? `${text}\n\na = ${fmt(at)}: critic ${fmt(CRITIC(at))}, true ${fmt(TRUE(at))}.` : text;
+};
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A DDPG actor climbing a made-up critic for one state: the action moves along the critic's slope to a local peak, which may be one the true value lacks; choose a starting action and step through.
+
+**In practice.** DDPG brought deep RL to continuous control from replayed experience, but it is brittle: sensitive to hyperparameters and prone to the critic's errors, as the figure shows. Its descendants, TD3 and SAC next, are what is used today; the actor–critic pattern itself is the one of [Chapter 6](/reinforcement-learning/policy-gradients).
+
+## TD3
+
+```notes
+Overestimation: the max over noisy estimates is biased upward; in actor–critic the actor is the max.
+- Proposition: E[max of noisy Q] ≥ max of true Q.
+- Three repairs: clipped double Q (min of two critics), target policy smoothing (noise on the target action), delayed actor updates.
+- Worked example of the target.
+- Figure: step through; switch draws to see the bias is systematic, not bad luck.
+```
+
+A critic trained by bootstrapping inherits noise from its own targets. Taking a maximum over noisy estimates picks the errors that happen to be high, so the estimate is biased upward, and bootstrapping passes the bias on to every state before it. In DQN this is the reason for double Q-learning ([Chapter 5](/reinforcement-learning/value-approximation)); in an actor–critic the actor *is* the maximum.
+
+> **Proposition** (Overestimation).[^cite-over] If $\hat Q(s, a) = Q(s, a) + e(a)$ with zero-mean errors $e$, then $\mathbb{E}\big[\max_a \hat Q(s, a)\big] \ge \max_a Q(s, a)$, since the maximum is convex (Jensen's inequality).
+
+> **Definition** (TD3).[^cite-td3] **Twin Delayed DDPG** changes DDPG in three ways. (a) *Clipped double Q*: two critics, and the target takes the smaller, $y = r + \gamma \min_{i = 1, 2} Q_{\phi_i'}(s', \tilde a)$. (b) *Target policy smoothing*: $\tilde a = \operatorname{clip}\big(\mu_{\theta'}(s') + \operatorname{clip}(\xi, -c, c),\, a_{\text{low}}, a_{\text{high}}\big)$ with $\xi \sim \mathcal{N}(0, \sigma^2)$, so a narrow peak can't be targeted. (c) *Delayed policy updates*: the actor and the targets are updated once per two critic updates.
+
+> **Example** (A target). Made up: $r = 1$, $\gamma = 0.99$, and at the smoothed target action the two target critics say 5.0 and 4.2. Then $y = 1 + 0.99 \times 4.2 = 5.158$. The smaller critic is used even if it is the wrong one: a slight underestimate is safer than an overestimate, because the actor does not seek it out.
+
+The paper's defaults are $\sigma = 0.2$, $c = 0.5$ and a delay of 2. See the bias, and the repairs, on made-up critics.[^fig-td3-plot]
+
+[^cite-over]: The effect was described by Thrun and Schwartz, 1993 [@thrun1993]; double Q-learning by van Hasselt, 2010 [@vanhasselt2010].
+
+[^cite-td3]: Fujimoto et al., 2018 [@fujimoto2018].
+
+[^fig-td3-plot]: **The plot.** Dashed: the true $Q(s', a)$. Thin: two critics, the truth plus independent made-up errors. The bars on the right compare each estimate of the target value with the true value of the chosen action.
+
+```p5
+// Overestimation and TD3's repairs, for one next state s' and a
+// one-dimensional action. Dashed: the true Q; thin: two critics, the truth
+// plus independent made-up errors. Steps: the critics; one critic's maximum
+// (biased up); the minimum of the two at the chosen action (clipped double Q);
+// that minimum averaged over clipped noise on the action (target smoothing).
+// Three draws of the errors.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 214, STEPS = ["True Q and two critics", "One critic's maximum", "Clipped double Q", "Target smoothing"], CHOICES = ["Draw 1", "Draw 2", "Draw 3"], STEP_MS = 2400;
+const N = 201, A = Array.from({ length: N }, (_, i) => -1 + (2 * i) / (N - 1));
+const TRUE = (a) => 0.75 * Math.exp(-((a - 0.15) ** 2) / 0.35) + 0.1;
+// Made-up errors: a sum of waves with random phases, about ±0.12.
+const errors = (seed) => {
+  const r = rng(seed), waves = Array.from({ length: 6 }, (_, i) => [3 + 4 * i + 2 * r(), 2 * Math.PI * r(), 0.07 * r() + 0.02]);
+  return A.map((a) => waves.reduce((s, [f, ph, amp]) => s + amp * Math.sin(f * a + ph), 0));
+};
+const DRAWS = [11, 23, 37].map((seed) => {
+  const q1 = A.map((a, i) => TRUE(a) + errors(seed)[i]), q2 = A.map((a, i) => TRUE(a) + errors(seed + 100)[i]);
+  const mn = q1.map((v, i) => Math.min(v, q2[i]));
+  // Smoothing: average over Gaussian noise σ = 0.2, clipped to ±0.5.
+  const sm = A.map((_, i) => {
+    let s = 0, w = 0;
+    for (let j = 0; j < N; j++) {
+      const d = A[j] - A[i];
+      if (Math.abs(d) > 0.5) continue;
+      const g = Math.exp(-(d * d) / (2 * 0.04));
+      s += g * mn[j];
+      w += g;
+    }
+    return s / w;
+  });
+  const best = q1.reduce((b, v, i) => (v > q1[b] ? i : b), 0);
+  return { q1, q2, mn, sm, best };
+});
+const BX0 = 34, BX1 = W * 0.72, BY0 = 12, BY1 = H - 28;
+const X = (a) => BX0 + ((a + 1) / 2) * (BX1 - BX0), Y = (v) => BY1 - ((v + 0.1) / 1.15) * (BY1 - BY0);
+
+const drawFigure = () => {
+  const d = DRAWS[choice], i = d.best, a = A[i], t = progress(900);
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(BX0, BY1, BX1, BY1);
+  p.line(BX0, BY0, BX0, BY1);
+  [-1, 0, 1].forEach((v) => label(String(v), X(v), BY1 + 10, theme.soft, false, 10, p.CENTER));
+  label("action a", BX1, BY1 + 22, theme.soft, false, 11, p.RIGHT);
+  const curve = (vals, col, w, dash) => {
+    p.noFill();
+    p.stroke(...col);
+    p.strokeWeight(w);
+    if (dash) p.drawingContext.setLineDash([5, 4]);
+    p.beginShape();
+    vals.forEach((v, j) => p.vertex(X(A[j]), Y(v)));
+    p.endShape();
+    p.drawingContext.setLineDash([]);
+  };
+  curve(A.map(TRUE), theme.ink, 1.6, true);
+  curve(d.q1, amber(), step === 1 ? 2 : 1.1, false);
+  curve(d.q2, green(), 1.1, false);
+  if (step >= 2) curve(d.mn, theme.accent, step === 2 ? 2.4 : 1.2, false);
+  if (step >= 3) curve(d.sm, theme.accent, 2.6, false);
+  label("critic 1", X(-0.6), Y(0.85), amber(), true, 11.5, p.CENTER);
+  label("critic 2", X(-0.6), Y(0.75), green(), true, 11.5, p.CENTER);
+  label("true Q", X(-0.6), Y(0.65), theme.ink, false, 11.5, p.CENTER);
+  // The chosen action: the maximum of critic 1.
+  if (step >= 1) {
+    p.stroke(...theme.soft, 140);
+    p.drawingContext.setLineDash([2, 3]);
+    p.line(X(a), BY0, X(a), BY1);
+    p.drawingContext.setLineDash([]);
+    label("chosen action", X(a), BY1 - 8, theme.soft, false, 10.5, p.CENTER);
+    p.noStroke();
+    p.fill(...amber());
+    p.circle(X(a), Y(d.q1[i]), 9);
+    p.fill(...theme.ink);
+    p.circle(X(a), Y(TRUE(a)), 7);
+    if (step >= 2) {
+      p.fill(...theme.accent);
+      p.circle(X(a), Y(step >= 3 ? d.sm[i] : d.mn[i]), 9);
+    }
+  }
+  // Bars: each estimate's error against the true value at the chosen action.
+  const RX = W * 0.77, RW = W - RX - 6, MID = RX + RW / 2;
+  label("error of the target", RX, 14, theme.soft, true, 11.5);
+  const rows = [
+    ["one critic, max", d.q1[i], amber(), step >= 1],
+    ["min of two", d.mn[i], theme.accent, step >= 2],
+    ["min, smoothed", d.sm[i], theme.accent, step >= 3],
+  ];
+  p.stroke(...theme.soft, 150);
+  p.line(MID, 30, MID, 150);
+  rows.forEach(([name, v, col, on], j) => {
+    if (!on) return;
+    const err = (v - TRUE(a)) * (j === step - 1 ? t : 1);
+    const y = 42 + j * 38;
+    label(name, RX, y, col, true, 11.5);
+    p.noStroke();
+    p.fill(...col, 200);
+    const w = (err / 0.25) * (RW / 2);
+    p.rect(Math.min(MID, MID + w), y + 10, Math.abs(w), 10, 2);
+    label(`${err >= 0 ? "+" : "−"}${fmt(Math.abs(err))}`, MID + (err >= 0 ? w + 4 : w - 4), y + 15, theme.ink, false, 11, err >= 0 ? p.LEFT : p.RIGHT);
+  });
+};
+
+const lesson = () => {
+  const d = DRAWS[choice], i = d.best;
+  return [
+    "Two critics: the true Q (dashed) plus independent errors. Neither is biased on average.",
+    `The actor picks the maximum of critic 1, where its error is high: it overestimates by ${fmt(d.q1[i] - TRUE(A[i]))}. Bootstrapping passes this on.`,
+    "Clipped double Q uses the smaller critic at that action. The other critic's error there is independent, so the minimum is rarely high.",
+    "Target smoothing averages the minimum over noise on the action, flattening narrow peaks the actor could exploit.",
+  ][step];
+};
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Overestimation on made-up critics: the maximum of one noisy critic overestimates the true value of the action it picks; the minimum of two, and smoothing over the action, remove most of the bias; step through and switch draws.
+
+**In practice.** TD3 is a strong, simple baseline for continuous control and a standard entry in libraries such as Stable-Baselines3. Taking the minimum of two critics is now routine: SAC, next, uses it, and so do many offline RL methods, where overestimating actions the data never tried is the main danger ([Chapter 9](/reinforcement-learning/exploration-offline-imitation)).
+
+## Soft Actor–Critic and Maximum-Entropy RL
+
+```notes
+Reward the agent for staying random: maximum-entropy RL.
+- Objective: reward plus α times the entropy of the policy at each state.
+- Soft Bellman equations; the optimal policy is a Boltzmann distribution over Q, exp(Q/α).
+- Worked example: two actions, Q = (1, 0), α = 1 and α = 0.25.
+- SAC: stochastic tanh-Gaussian actor, reparameterization, twin critics, automatic α.
+- Figure: step α down: the policy narrows from nearly uniform onto the best peak; in between it keeps both modes.
+```
+
+**Maximum-entropy RL** rewards the agent for keeping its options open: at every state it earns the reward plus a bonus for the entropy of its policy ([Entropy](/information-theory/entropy#section-entropy)), weighted by a **temperature** $\alpha$:
+
+$$
+J(\pi) = \sum_t \mathbb{E}_\pi\Big[R_{t+1} + \alpha\, \mathcal{H}\big(\pi(\cdot \mid S_t)\big)\Big].
+$$
+
+> **Proposition** (Soft optimality).[^cite-softq] With the soft Bellman equations $q(s, a) = r(s, a) + \gamma\, \mathbb{E}_{s'}[v(s')]$ and $v(s) = \mathbb{E}_{a \sim \pi}\big[q(s, a) - \alpha \log \pi(a \mid s)\big]$, the optimal policy is the **Boltzmann policy** $\pi_*(a \mid s) = \exp\big((q_*(s, a) - v_*(s)) / \alpha\big)$, with $v_*(s) = \alpha \log \int \exp\big(q_*(s, a) / \alpha\big)\, da$, a soft maximum.
+
+As $\alpha \to 0$ the soft maximum becomes the maximum and the policy deterministic. A positive $\alpha$ keeps several good actions alive, which explores better and makes the policy robust to small changes.
+
+> **Example** (Two actions). Made up: $q = (1, 0)$. With $\alpha = 1$, $\pi \propto (e^1, e^0)$, so $\pi = (0.73, 0.27)$ and its entropy is 0.58 nats. With $\alpha = 0.25$, $\pi \propto (e^4, 1)$, so $\pi = (0.982, 0.018)$ and its entropy is 0.09 nats.
+
+> **Definition** (Soft Actor–Critic).[^cite-sac] An off-policy actor–critic for this objective. Twin critics (the minimum, as in TD3) learn the soft $q$ from replay. The actor is a Gaussian squashed by $\tanh$, $a = \tanh\big(m_\theta(s) + \sigma_\theta(s)\, \xi\big)$ with $\xi \sim \mathcal{N}(0, I)$, trained by minimizing $\mathbb{E}\big[\alpha \log \pi_\theta(a \mid s) - Q(s, a)\big]$ through the noise (the reparameterization trick). The temperature is tuned automatically to hold the entropy near a target, $-\dim(\mathcal{A})$.
+
+Lower the temperature and watch the Boltzmann policy narrow.[^fig-sac-plot]
+
+[^cite-softq]: Haarnoja et al., 2017 [@haarnoja2017].
+
+[^cite-sac]: Haarnoja et al., 2018 [@haarnoja2018]; automatic temperature in Haarnoja et al., 2018 [@haarnoja2018b].
+
+[^fig-sac-plot]: **The plot.** Top: a made-up $Q(s, a)$ with two good actions, a narrow peak and a wider, slightly lower one. Bottom: the policy $\pi(a \mid s) \propto \exp(Q(s, a)/\alpha)$. The orange line marks the single action a deterministic actor would take. The entropy is differential entropy, which turns negative as the density narrows.
+
+```p5
+// Maximum-entropy RL for one state: a made-up Q(s, a) with two good actions
+// (a narrow peak at −0.5, a wider and slightly lower one at 0.45), and the
+// Boltzmann policy π(a | s) ∝ exp(Q / α) for four temperatures α, with its
+// entropy and the probability of each mode.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 214, STEPS = ["α = 1", "α = 0.3", "α = 0.1", "α = 0.02"], CHOICES = [], STEP_MS = 2200;
+const ALPHAS = [1, 0.3, 0.1, 0.02], N = 401;
+const A = Array.from({ length: N }, (_, i) => -1 + (2 * i) / (N - 1)), DA = 2 / (N - 1);
+const Q = (a) => Math.exp(-((a + 0.5) ** 2) / 0.02) + 0.85 * Math.exp(-((a - 0.45) ** 2) / 0.06);
+const POLICIES = ALPHAS.map((al) => {
+  const top = Math.max(...A.map(Q)), w = A.map((a) => Math.exp((Q(a) - top) / al)), z = w.reduce((s, x) => s + x, 0) * DA;
+  const pi = w.map((x) => x / z);
+  const ent = -pi.reduce((s, x) => s + (x > 0 ? x * Math.log(x) : 0), 0) * DA;
+  const right = pi.reduce((s, x, i) => s + (A[i] > 0 ? x : 0), 0) * DA;
+  return { pi, ent, right };
+});
+const BEST = A.reduce((b, a) => (Q(a) > Q(b) ? a : b), -1);
+const BX0 = 34, BX1 = W - 10, QY0 = 8, QY1 = 78, PY0 = 96, PY1 = H - 26;
+const X = (a) => BX0 + ((a + 1) / 2) * (BX1 - BX0);
+let from = 0, last = 0;
+onStep = () => {
+  from = last;
+  last = step;
+};
+
+const drawFigure = () => {
+  const t = progress(1000), P0 = POLICIES[from].pi, P1 = POLICIES[step].pi;
+  const pi = P0.map((x, i) => lerp(x, P1[i], t)), PMAX = 6;
+  // Q(s, a).
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(BX0, QY1, BX1, QY1);
+  label("Q(s, a)", BX0 + 4, QY0 + 2, theme.soft, false, 11);
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(2);
+  p.beginShape();
+  A.forEach((a) => p.vertex(X(a), QY1 - Q(a) * (QY1 - QY0)));
+  p.endShape();
+  // The policy, as a filled density.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(BX0, PY1, BX1, PY1);
+  label("π(a | s)", BX0 + 4, PY0 + 2, theme.soft, false, 11);
+  p.fill(...theme.accent, 60);
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.8);
+  p.beginShape();
+  p.vertex(X(-1), PY1);
+  A.forEach((a, i) => p.vertex(X(a), PY1 - (Math.min(pi[i], PMAX) / PMAX) * (PY1 - PY0)));
+  p.vertex(X(1), PY1);
+  p.endShape(p.CLOSE);
+  [-1, -0.5, 0, 0.5, 1].forEach((a) => label(String(a), X(a), PY1 + 10, theme.soft, false, 10, p.CENTER));
+  label("action a", BX1, PY1 + 22, theme.soft, false, 11, p.RIGHT);
+  // The deterministic choice.
+  p.stroke(...amber());
+  p.strokeWeight(2);
+  p.line(X(BEST), QY0, X(BEST), PY1);
+  label("argmax", X(BEST) + 5, PY0 + 18, amber(), true, 11);
+  // Readout.
+  const { ent, right } = POLICIES[step];
+  label(`α = ${ALPHAS[step]}   entropy ${fmt(ent)} nats   P(right mode) ${Math.round(100 * right)}%`, X(-0.05), PY0 - 4, theme.ink, true, 11.5, p.LEFT);
+};
+
+const lesson = () =>
+  [
+    "A high temperature: the policy is nearly uniform (entropy close to its maximum, ln 2 ≈ 0.69). It explores everything.",
+    "Both good actions get most of the probability, in proportion to how good and how wide they are.",
+    "The policy concentrates on the two peaks but keeps both: if one turns out worse than Q says, the other is still in use.",
+    "Near zero temperature the policy collapses onto the single best action, like a deterministic actor.",
+  ][step];
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The Boltzmann policy $\pi \propto \exp(Q/\alpha)$ over a made-up $Q$ with two good actions: a high temperature spreads the policy out, a low one concentrates it on the best action; step through the temperatures.
+
+**In practice.** SAC is the usual first choice for continuous control when samples are costly, as on real robots: it is sample-efficient, stable across hyperparameters, and its automatic temperature removes the most sensitive one. The same entropy bonus appears in PPO's loss, and the Boltzmann form $\exp(q/\alpha)$ is the one behind the KL-regularized objective used to fine-tune language models ([Chapter 10](/reinforcement-learning/rl-in-practice)).
