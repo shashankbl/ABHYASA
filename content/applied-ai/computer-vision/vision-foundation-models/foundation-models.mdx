@@ -1,0 +1,540 @@
+---
+title: Vision Foundation Models
+description: Encoders trained once on hundreds of millions of images, with captions or with none, and how to reuse them
+date: 2026-12-29
+tags: [Computer Vision, Deep Learning]
+order: 2
+---
+
+```notes
+Section 8.2: what large encoders learn when nobody labels the images, and how we use them.
+- Four parts: learning from captions (CLIP, SigLIP), learning from images alone (DINO, DINOv2), giving an LLM sight (LLaVA), and the menu of ways to reuse a foundation model.
+```
+
+## Contrastive Image–Text Models
+
+```notes
+The web is full of images with captions. CLIP learns from 400 million such pairs, no labelling.
+- Two encoders, one shared space. In a batch, the true pairs are the diagonal; everything else is a negative.
+- CLIP: softmax over rows and columns (which caption is mine?). SigLIP: one sigmoid per pair (is this pair real?).
+- Figure: switch CLIP and SigLIP; rows add to 1 only for CLIP. Then zero-shot: prompts become a classifier.
+- Worked numbers: cosines 0.31, 0.24, 0.12 at τ = 0.01 give 99.9% dog.
+```
+
+Images on the web come with captions, alt text and titles: weak labels, but hundreds of millions of them. **CLIP** (Contrastive Language–Image Pre-training) trains an image encoder (a ResNet or a ViT) and a text encoder (a Transformer) together, on 400 million image–caption pairs, to tell which caption in a batch goes with which image.[^cite-clip] Both map into one shared space of unit vectors, where a matching image and caption point the same way.
+
+[^cite-clip]: Radford et al., 2021 [@radford2021]. The batch loss is the InfoNCE loss of contrastive learning [@oord2018]; see [Deep Learning](/deep-learning) for the general idea.
+
+> **Definition** (Contrastive image–text losses). In a batch of $N$ pairs, let $\mathbf{u}_i$ and $\mathbf{v}_j$ be the unit-length embeddings of image $i$ and caption $j$, and $s_{ij} = \mathbf{u}_i^\top \mathbf{v}_j / \tau$ with a learned temperature $\tau$. CLIP averages two cross-entropies, choosing the caption for each image and the image for each caption:
+> $$\mathcal{L}_{\text{CLIP}} = -\frac{1}{2N} \sum_{i=1}^{N} \left[ \log \frac{e^{s_{ii}}}{\sum_{j} e^{s_{ij}}} + \log \frac{e^{s_{ii}}}{\sum_{j} e^{s_{ji}}} \right].$$
+> **SigLIP** asks of every pair separately whether it belongs together, with $y_{ij} = 1$ if $i = j$ and $-1$ otherwise, a learned scale $t$ and bias $b$:[^cite-siglip]
+> $$\mathcal{L}_{\text{SigLIP}} = -\frac{1}{N} \sum_{i=1}^{N} \sum_{j=1}^{N} \log \sigma\!\big( y_{ij} \, ( t \, \mathbf{u}_i^\top \mathbf{v}_j + b ) \big).$$
+
+[^cite-siglip]: Zhai et al., 2023 [@zhai2023]. With no softmax over the batch, no device needs every similarity of the batch, which makes very large batches cheaper.
+
+The trained pair gives a classifier for free. **Zero-shot classification** writes each class as a caption, "a photo of a \{class\}", embeds them, and picks the class whose caption is closest to the image. CLIP classified ImageNet this way about as well as a ResNet-50 trained on its 1.3 million labels.
+
+> **Example** (made-up numbers). A puppy's image has cosines 0.31, 0.24 and 0.12 with "a photo of a dog", "… cat" and "… car". At CLIP's $\tau = 0.01$ the logits are 31, 24 and 12, and softmax gives the dog $1 / (1 + e^{-7} + e^{-19}) \approx 99.9\%$.
+
+The figure shows one batch of four pairs.[^clip-try]
+
+[^clip-try]: **Try it.** Switch between CLIP and SigLIP, point at a row; then Zero-shot. Cosines are made up; the temperature is raised to $\tau = 0.05$ to make the softmax visible.
+
+```p5
+// One batch of four image–caption pairs: the cosine of every image with every
+// caption (made up), turned into probabilities two ways. CLIP: a softmax over
+// each row (which caption is this image's?), so rows add up to 1. SigLIP: a
+// sigmoid of each pair on its own (do these two belong together?), so rows
+// need not. Zero-shot: a new image against one caption per class. The pills
+// switch; point at a row to follow one image.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const IMAGES = ["dog on grass", "cat on a sofa", "red car", "pine tree"];
+const CAPS = ["“a dog on grass”", "“a cat on a sofa”", "“a red car”", "“a pine tree”"];
+const COS = [
+  [0.32, 0.24, 0.1, 0.14],
+  [0.22, 0.3, 0.11, 0.12],
+  [0.09, 0.1, 0.33, 0.13],
+  [0.15, 0.12, 0.12, 0.29],
+];
+const TAU = 0.05, T = 30, B = -7; // made up, for the figure
+const softmax = (row, tau) => {
+  const e = row.map((x) => Math.exp(x / tau)), s = e.reduce((a, b) => a + b, 0);
+  return e.map((x) => x / s);
+};
+const CLIP = COS.map((row) => softmax(row, TAU));
+const SIG = COS.map((row) => row.map((c) => 1 / (1 + Math.exp(-(T * c + B)))));
+const ZS = { image: "a puppy", prompts: ["dog", "cat", "car", "tree"], cos: [0.31, 0.24, 0.12, 0.13] };
+const ZP = softmax(ZS.cos, 0.01);
+const MODES = ["CLIP", "SigLIP", "Zero-shot"];
+let canvas, mode = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : MODES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const mix = (c, t) => theme.paper.map((v, i) => v + (c[i] - v) * t);
+
+// The matrix: a label column, four cells per row, and each row's sum.
+const LW = 96 * k, SUMW = 54 * k, MX = 4 + LW, CW = (W - 8 - LW - SUMW) / 4, CHT = 30, MY = 46;
+const rowAt = (mx, my) => (mode === 2 || mx < 0 || mx > W || my < MY || my >= MY + 4 * CHT ? -1 : Math.floor((my - MY) / CHT));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const hit = pillAt(...mouse());
+  if (hit >= 0) mode = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), row = rowAt(mx, my);
+  p.cursor(hit >= 0 || row >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+
+  if (mode < 2) {
+    const P = mode === 0 ? CLIP : SIG;
+    // Column heads: the captions.
+    p.noStroke();
+    setFont(10.5 * k, true);
+    p.fill(...theme.ink);
+    p.textAlign(p.CENTER, p.CENTER);
+    CAPS.forEach((c, j) => p.text(c, MX + j * CW + CW / 2, MY - 26));
+    setFont(10 * k, false);
+    p.fill(...theme.soft);
+    CAPS.forEach((_, j) => p.text(`text ${j + 1}`, MX + j * CW + CW / 2, MY - 11));
+    p.text(mode === 0 ? "row sum" : "row sum", MX + 4 * CW + SUMW / 2, MY - 11);
+    P.forEach((r, i) => {
+      const on = i === row;
+      p.noStroke();
+      setFont(10.5 * k, on);
+      p.fill(...(on ? theme.accent : theme.ink));
+      p.textAlign(p.RIGHT, p.CENTER);
+      p.text(`image: ${IMAGES[i]}`, MX - 6, MY + i * CHT + CHT / 2);
+      r.forEach((v, j) => {
+        const x = MX + j * CW, y = MY + i * CHT;
+        p.stroke(...(on ? theme.ink : theme.soft), on ? 255 : 80);
+        p.strokeWeight(on ? 1.5 : 0.7);
+        p.fill(...mix(i === j ? theme.accent : AMBER, 0.08 + 0.85 * v));
+        p.rect(x + 2, y + 2, CW - 4, CHT - 4, 3);
+        p.noStroke();
+        p.fill(...(v > 0.55 ? theme.paper : theme.ink));
+        setFont(10.5 * k, i === j);
+        p.textAlign(p.CENTER, p.CENTER);
+        p.text(`${(v * 100).toFixed(0)}%`, x + CW / 2, y + CHT / 2 - 5);
+        setFont(9 * k, false);
+        p.fill(...(v > 0.55 ? theme.paper : theme.soft));
+        p.text(`cos ${COS[i][j].toFixed(2)}`, x + CW / 2, y + CHT / 2 + 7);
+      });
+      const sum = r.reduce((a, b) => a + b, 0);
+      p.fill(...(on ? theme.accent : theme.ink));
+      setFont(11 * k, on);
+      p.text(`${(sum * 100).toFixed(0)}%`, MX + 4 * CW + SUMW / 2, MY + i * CHT + CHT / 2);
+    });
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(mode === 0 ? `softmax of cos / τ along each row, τ = ${TAU}; the columns get the same treatment` : `σ(t · cos + b) for each pair, t = ${T}, b = ${B}`, MX, MY + 4 * CHT + 6);
+  } else {
+    // Zero-shot: one image, one caption per class, a bar each.
+    const BX = 4 + 150 * k, BW = W - BX - 92 * k, RH = 30, RY = 40;
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.2);
+    p.fill(...theme.accent, 25);
+    p.rect(4, RY + 30, 116 * k, 56, 5);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text("new image:", 4 + 58 * k, RY + 48);
+    p.text(ZS.image, 4 + 58 * k, RY + 66);
+    ZS.prompts.forEach((c, i) => {
+      const y = RY + i * RH, best = i === 0;
+      p.stroke(...theme.soft);
+      p.strokeWeight(1);
+      p.line(4 + 120 * k, RY + 58, BX - 6, y + RH / 2);
+      p.noStroke();
+      setFont(10.5 * k, best);
+      p.fill(...(best ? theme.accent : theme.ink));
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(`“a photo of a ${c}”`, BX, y + 7);
+      p.fill(...theme.accent, best ? 255 : 120);
+      p.rect(BX, y + 15, Math.max(2, BW * ZP[i]), 9, 2);
+      p.fill(...theme.soft);
+      setFont(10 * k, false);
+      p.text(`cos ${ZS.cos[i].toFixed(2)}   ${ZP[i] < 0.001 ? "< 0.1" : (ZP[i] * 100).toFixed(1)}%`, BX + BW + 6, y + 19);
+    });
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("softmax of cos / τ over the class captions, τ = 0.01 (CLIP's)", BX, RY + 4 * RH + 6);
+  }
+
+  // The explanation column: the pills, then what the view shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  MODES.forEach((m, i) => {
+    p.fill(...theme.accent, i === mode ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === mode ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(m, pillX(i) + PILL / 2, 12);
+  });
+  const r = row >= 0 ? row : 0;
+  const lessons = [
+    `CLIP: each image picks its caption by a softmax over the row, so rows add up to 1. The “${IMAGES[r]}” row gives its own caption ${(CLIP[r][r] * 100).toFixed(0)}%; the rest goes mostly to the closest wrong caption (dog and cat confuse each other).`,
+    `SigLIP: each pair is a yes-or-no question on its own. Rows need not add up to 1: the “${IMAGES[r]}” row sums to ${(SIG[r].reduce((a, b) => a + b, 0) * 100).toFixed(0)}%. No cell needs the rest of the batch.`,
+    "Zero-shot: write each class as a caption and pick the closest. With no training on these classes, the puppy is a dog at 99.9%.",
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(lessons[mode], W + 16, 34, SIDE - 18);
+};
+```
+
+Figure: A batch of four made-up image–caption pairs scored by CLIP (a softmax per row) and SigLIP (a sigmoid per pair), and zero-shot classification of a new image with one caption per class; switch with the pills and point at a row.
+
+**In practice.** CLIP and SigLIP encoders are everywhere: as the eyes of vision–language models (sub-section c), to filter and search image collections by text, to score text-to-image models ([Chapter 9](/computer-vision/generative-vision)), and as the text-aligned backbone of open-vocabulary detectors ([Chapter 5](/computer-vision/detection)).
+
+## Self-Supervised Features (DINO, DINOv2)
+
+```notes
+No captions now: images alone. DINO is self-distillation: a student learns to match a teacher, and the teacher is an average of the student.
+- Multi-crop: the teacher sees big crops, the student also small ones, so a small patch must predict what the whole image says.
+- The danger is collapse: one constant answer satisfies the loss. Centering and sharpening, two opposite pushes, prevent it.
+- Step through the bars: raw output, centered, sharpened, student, EMA.
+- DINOv2: the same at scale, plus a patch-level masked loss, curated data; frozen features good for everything.
+```
+
+Captions name what is in a picture, but not where, or how it looks. **DINO** learns from images alone, by **self-distillation with no labels**.[^cite-dino] A **student** and a **teacher**, two networks of the same shape, see different crops of one image, and the student is trained to give the same answer as the teacher. The teacher is not trained by gradients; its weights are a slow moving average of the student's.
+
+[^cite-dino]: Caron et al., 2021 [@caron2021]. The moving-average teacher follows BYOL [@grill2020].
+
+> **Definition** (DINO). From each image take two **global** crops (over half the image) and several small **local** crops. Every crop goes through the student $g_s$, only the global ones through the teacher $g_t$, and each network ends in a softmax over $K$ outputs:
+> $$P_s(x) = \operatorname{softmax}\!\big(g_s(x) / \tau_s\big), \qquad P_t(x) = \operatorname{softmax}\!\big((g_t(x) - \mathbf{c}) / \tau_t\big).$$
+> The student minimizes the cross-entropy $-\sum_k P_t(x)_k \log P_s(x')_k$ over pairs of different crops $x \ne x'$, with $x$ global. The teacher's weights follow $\theta_t \leftarrow \lambda \theta_t + (1 - \lambda) \theta_s$ with $\lambda$ near 1, and the **center** $\mathbf{c}$ is a running mean of the teacher's outputs over batches.
+
+> **Remark** (Avoiding collapse). A network that gives every image the same answer satisfies the loss perfectly and has learned nothing. Two opposite pushes prevent it. **Centering**, subtracting $\mathbf{c}$, stops one output from winning for every image, but alone would flatten the answer to uniform. **Sharpening**, a low teacher temperature $\tau_t$ (0.04 to 0.07, against $\tau_s = 0.1$), makes the answer peaked again.
+
+Matching a small local crop to the whole image's answer forces the features to say what the image is, not what its pixels are.[^dino-try]
+
+[^dino-try]: **Try it.** Step through. The 8 outputs, the batch mean and the student's answer are made up.
+
+```p5
+// DINO's teacher and student on one image, with K = 8 outputs (made up).
+// The teacher's raw outputs, where output 4 is high for every image; the
+// center (a running mean over batches) subtracted; the result sharpened by a
+// low temperature; the student, shown a small local crop, matched to it by
+// cross-entropy; and the teacher updated as a moving average of the student.
+// On the left, the image with a global crop (teacher) and a local one (student).
+// Back, Next, Reset, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 212;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const STEPS = ["Teacher output", "Center", "Sharpen", "Student", "Moving average"];
+const G = [0.25, 0.42, 0.22, 0.95, 0.2, 0.33, 0.16, 0.25]; // the teacher's raw outputs
+const C = [0.2, 0.24, 0.2, 0.89, 0.21, 0.22, 0.2, 0.22]; // the running mean over batches
+const S = [0.08, 0.15, 0.03, 0.05, 0.0, 0.12, -0.02, 0.04]; // the student, on a local crop
+const TT = 0.04, TS = 0.1;
+const softmax = (v, tau) => {
+  const e = v.map((x) => Math.exp(x / tau)), s = e.reduce((a, b) => a + b, 0);
+  return e.map((x) => x / s);
+};
+const GC = G.map((g, i) => g - C[i]);
+const PT = softmax(GC, TT), PFLAT = softmax(GC, 1), PS = softmax(S, TS);
+const CE = -PT.reduce((a, pt, i) => a + pt * Math.log(PS[i]), 0);
+let canvas, step = 0, since = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const STEPY = 32, PER = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < STEPY - 2 || my > STEPY + PER * 15 - 2) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * PER + Math.floor((my - STEPY + 2) / 15);
+  return i < STEPS.length ? i : -1;
+};
+const go = (s) => {
+  step = s;
+  since = p.millis();
+};
+
+// The image and its crops on the left; the bars on the right.
+const IW = 120 * k, IX = 4, IY = 40, BX0 = IX + IW + 40 * k, BW = W - BX0 - 6, BASE = 168, BH = 104;
+const barX = (i) => BX0 + (i * BW) / 8;
+const SLOT = BW / 8;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepAt(mx, my), c = controlAt(mx, my);
+  if (listed >= 0) go(listed);
+  else if (usable(c)) go(c.go === 0 ? 0 : step + c.go);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  const t = ease((p.millis() - since) / 900);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+
+  // The image: a made-up bird on a branch, and two crops.
+  p.noStroke();
+  p.fill(...theme.accent, 30);
+  p.rect(IX, IY, IW, IW, 4);
+  p.fill(...GREEN, 160);
+  p.rect(IX + 6, IY + IW * 0.68, IW - 12, 6, 3);
+  p.fill(...AMBER);
+  p.ellipse(IX + IW * 0.5, IY + IW * 0.52, IW * 0.34, IW * 0.24);
+  p.ellipse(IX + IW * 0.66, IY + IW * 0.42, IW * 0.16, IW * 0.16);
+  p.fill(...theme.ink);
+  p.ellipse(IX + IW * 0.69, IY + IW * 0.41, 3.5, 3.5);
+  p.noFill();
+  p.strokeWeight(1.8);
+  p.stroke(...theme.accent);
+  p.rect(IX + IW * 0.1, IY + IW * 0.12, IW * 0.78, IW * 0.74, 2);
+  p.stroke(...AMBER);
+  p.drawingContext.setLineDash([3, 2]);
+  p.rect(IX + IW * 0.55, IY + IW * 0.3, IW * 0.28, IW * 0.28, 2);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  setFont(10 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.accent);
+  p.text("global crop → teacher", IX, IY + IW + 6);
+  p.fill(...AMBER);
+  p.text("local crop → student", IX, IY + IW + 20);
+
+  // The bars: what this step shows.
+  const series = [
+    { v: G, max: 1, label: (x) => x.toFixed(2), title: "teacher's raw outputs g_t (ticks: the center c)" },
+    { v: GC, max: 0.2, label: (x) => x.toFixed(2), title: "centered: g_t − c" },
+    { v: PT, max: 1, label: (x) => `${Math.round(x * 100)}%`, title: `teacher P_t, sharpened at τ_t = ${TT}` },
+    { v: PT, max: 1, label: (x) => `${Math.round(x * 100)}%`, title: `teacher P_t, and the student P_s at τ_s = ${TS}` },
+    { v: PT, max: 1, label: (x) => `${Math.round(x * 100)}%`, title: "after the step: the teacher moves a little toward the student" },
+  ][step];
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(series.title, BX0, IY - 8);
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(BX0, BASE, BX0 + BW, BASE);
+  const grow = step === 0 ? 1 : t;
+  const prev = step === 1 ? G : step === 2 ? GC.map((x) => x / 0.2) : null;
+  series.v.forEach((v, i) => {
+    const two = step >= 3;
+    const bw = two ? SLOT * 0.34 : SLOT * 0.56, x = barX(i) + (SLOT - (two ? 2 * bw + 3 : bw)) / 2;
+    let h = (v / series.max) * BH;
+    if (prev) h = prev[i] * BH * (1 - grow) + h * grow; // morph from the last step's bars
+    p.noStroke();
+    p.fill(...theme.accent, step === 2 || step >= 3 ? 230 : 170);
+    p.rect(x, h >= 0 ? BASE - h : BASE, bw, Math.abs(h), 2);
+    if (step === 2) {
+      // The same scores at temperature 1: nearly flat.
+      p.noFill();
+      p.stroke(...theme.soft);
+      p.drawingContext.setLineDash([2, 2]);
+      p.rect(x, BASE - PFLAT[i] * BH, bw, PFLAT[i] * BH, 2);
+      p.drawingContext.setLineDash([]);
+    }
+    if (step === 0) {
+      p.stroke(...AMBER);
+      p.strokeWeight(2);
+      p.line(x - 3, BASE - C[i] * BH, x + bw + 3, BASE - C[i] * BH);
+    }
+    if (two) {
+      const hs = PS[i] * BH * (step === 3 ? t : 1);
+      p.noStroke();
+      p.fill(...AMBER, 220);
+      p.rect(x + bw + 3, BASE - hs, bw, hs, 2);
+    }
+    p.noStroke();
+    p.fill(...(i === 1 && step >= 2 ? theme.accent : theme.ink));
+    setFont(9.5 * k, i === 1 && step >= 2);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    const top = two ? Math.max(h, PS[i] * BH * (step === 3 ? t : 1)) : Math.max(h, 0);
+    p.text(series.label(v), barX(i) + SLOT / 2, BASE - top - 2);
+    p.fill(...theme.soft);
+    setFont(9.5 * k, false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(i + 1, barX(i) + SLOT / 2, BASE + (h < 0 ? Math.abs(h) + 3 : 3));
+  });
+  if (step >= 3) {
+    p.noStroke();
+    setFont(10.5 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.fill(...theme.accent);
+    p.text("■ teacher", BX0, BASE + 18);
+    p.fill(...AMBER);
+    p.text("■ student", BX0 + 70 * k, BASE + 18);
+    p.fill(...theme.ink);
+    p.text(step === 3 ? `cross-entropy H(P_t, P_s) = ${CE.toFixed(2)} nats` : "θ_t ← 0.996 θ_t + 0.004 θ_s   (no gradient to the teacher)", BX0 + 150 * k, BASE + 18);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / PER) * colW, STEPY + (i % PER) * 15);
+  });
+  const ly = STEPY + PER * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    "The teacher's 8 outputs for the global crop. Output 4 is high for every image (the ticks are the batch mean): left alone, it would win always.",
+    "Subtract the center. Output 4 loses its head start; what is left is what is special about this image.",
+    `Divide by a low temperature, ${TT}, before the softmax: output 2 takes ${Math.round(PT[1] * 100)}%. At temperature 1 (dashed) it would be nearly flat.`,
+    `The student sees only the local crop, at ${TS}. The loss pulls its answer toward the teacher's: from ${Math.round(PS[1] * 100)}% on output 2 toward ${Math.round(PT[1] * 100)}%.`,
+    "Only the student gets gradients. The teacher becomes a slow average of past students: a steadier target.",
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: DINO on one made-up image with 8 outputs: the teacher's outputs, centered and sharpened, the student's answer for a small crop matched to them, and the teacher's moving average; step through.
+
+**DINOv2** scales the recipe up: a curated set of 142 million images, chosen by similarity to well-labelled collections; a ViT of a billion parameters, distilled into smaller ones; and a second, patch-level loss that predicts masked patches' outputs, in the spirit of MAE.[^cite-dinov2] Its frozen features work, with only a linear layer on top, for classification, segmentation and depth.
+
+[^cite-dinov2]: Oquab et al., 2024 [@oquab2024]. The patch-level loss comes from iBOT; the paper adds a regularizer that spreads features out (KoLeo).
+
+**In practice.** DINO's attention maps outline objects though it never saw a mask, and DINOv2 features are a common default where captions don't help: image retrieval, depth, dense correspondence ([Chapter 3](/computer-vision/multi-view-and-3d)), and as the frozen backbone of segmentation and robotics models.
+
+## Vision–Language Models
+
+```notes
+How a language model gets sight, the modular way: encoder + projector + LLM.
+- The encoder is a CLIP or SigLIP ViT; its patch features are mapped by a small MLP into the LLM's word-embedding space.
+- Visual tokens and text tokens form one sequence; the LLM answers with its next-token loss.
+- Training: stage 1 only the projector, on captions; stage 2 projector and LLM, on instructions.
+- Numbers: 336 pixels, patch 14: 576 visual tokens.
+- The other route (early fusion) is in the LLM notes; don't repeat.
+```
+
+A **vision–language model** (VLM) answers questions about images in text. The common recipe is modular, as in **LLaVA**: a pre-trained image encoder, a pre-trained language model, and a small **projector** between them.[^cite-llava] The encoder's patch features go through the projector into the LLM's word-embedding space, where they are read like words. The alternative, feeding patches to the LLM directly with no encoder, is compared with this one in the LLM notes on [native multimodality](/large-language-models/frontier-architectures#section-native-multimodality).
+
+[^cite-llava]: Liu et al., 2023 [@liu2023llava]. LLaVA-1.5 replaced the linear projector with a two-layer MLP [@liu2024llava].
+
+```mermaid
+flowchart LR
+  I["Image"] --> E["Vision encoder (CLIP or SigLIP ViT)"] --> P["Projector (MLP)"] --> V["Visual tokens"]
+  T["Question text"] --> X["Text tokens"]
+  V --> L["LLM (decoder)"]
+  X --> L
+  L --> A["Answer, token by token"]
+```
+
+Figure: The modular vision–language model: the encoder's patch features become visual tokens through a small projector, and the language model reads them beside the question's text tokens.
+
+> **Definition** (Projector). With the encoder's patch features $\mathbf{Z}_v \in \mathbb{R}^{N \times D_v}$, the visual tokens are $\mathbf{H}_v = \operatorname{MLP}(\mathbf{Z}_v) \in \mathbb{R}^{N \times D_{\text{LLM}}}$. The sequence $[\mathbf{H}_v; \text{text tokens}]$ is trained with the LLM's next-token loss on the answer's tokens only.
+
+LLaVA trains in two stages. First only the projector learns, on image–caption pairs, with encoder and LLM frozen: it aligns the two spaces. Then projector and LLM are tuned on visual instructions (questions, descriptions, reasoning about images), as in the LLM notes' [instruction tuning](/large-language-models/fine-tuning#section-instruction-tuning).
+
+> **Example**. LLaVA-1.5's encoder reads $336 \times 336$ pixels in patches of 14: $24 \times 24 = 576$ visual tokens, more than a paragraph of text. A higher resolution is often handled by cutting the image into tiles, each encoded separately, at a cost in tokens.
+
+Other designs differ in where the image enters: Flamingo adds cross-attention layers into a frozen LLM, and BLIP-2 compresses the image into 32 query tokens first.[^cite-vlm-other]
+
+[^cite-vlm-other]: Alayrac et al., 2022 [@alayrac2022]; Li et al., 2023 [@li2023blip2].
+
+**In practice.** Most open VLMs follow this recipe with a SigLIP encoder and an MLP projector; reading documents, charts and screens depends mostly on the resolution, and so on the number of visual tokens. The same pipeline, with actions as the output, drives vision–language–action models for robots.
+
+## Using Foundation Models
+
+```notes
+The menu, from cheapest to most expensive: prompt it, probe it, adapt it, fine-tune it.
+- Zero-shot (CLIP prompts, a VLM question): no labels.
+- Linear probe: freeze the encoder, compute features once, fit logistic regression. Thousands of parameters.
+- Parameter-efficient (LoRA): a few percent. Full fine-tuning: all of them; best in-distribution, can distort features.
+- Promptable models: SAM takes points and boxes.
+- Rule of thumb: start with a probe; fine-tune when the probe plateaus and you have the labels.
+```
+
+A foundation model is trained once and reused many ways. They differ in how much is trained, and so in how many labels and how much compute they need:
+
+Table: Ways to use a pre-trained vision encoder, from least to most training (ViT-B: about 86 million parameters).
+
+| Method | What is trained | Labels needed | Typical use |
+| --- | --- | --- | --- |
+| **Zero-shot** | Nothing: classes written as text prompts | None | CLIP classification, open-vocabulary search, asking a VLM |
+| **k-NN on features** | Nothing: compare to labelled examples | A few per class | Retrieval, quick baselines |
+| **Linear probe** | One linear layer on frozen features | Hundreds to thousands | Measuring feature quality; cheap classifiers |
+| **Parameter-efficient** | Adapters or low-rank updates, a few percent[^lora] | Thousands | Many tasks sharing one backbone |
+| **Full fine-tuning** | Every weight | Thousands and up | Best accuracy on one task and its data |
+| **Prompting a promptable model** | Nothing: points, boxes or text as input | None | Segment Anything ([Chapter 6](/computer-vision/segmentation)) |
+
+[^lora]: LoRA [@hu2022lora], covered in the LLM notes on [parameter-efficient fine-tuning](/large-language-models/fine-tuning#section-peft).
+
+A linear probe takes a few lines, because the features are computed once:
+
+```python
+from sklearn.linear_model import LogisticRegression
+f_train, f_test = encoder(x_train), encoder(x_test)   # frozen: (n, 768), computed once
+probe = LogisticRegression(max_iter=1000).fit(f_train, y_train)
+print(probe.score(f_test, y_test))                    # accuracy of the probe
+```
+
+> **Example** (made-up numbers). With 10 classes, a probe on 768 features trains $768 \cdot 10 + 10 = 7690$ parameters; full fine-tuning trains all 86 million. With 1,000 labelled images, the probe trains in seconds on a laptop and cannot overfit much; fine-tuning needs a GPU, care, and usually more data to pay off.
+
+> **Remark** (Fine-tuning can hurt). Fine-tuning everything from a random head distorts the pre-trained features while the head is still poor, which can lower accuracy on data unlike the training set. Training the linear probe first, then fine-tuning (LP-FT), avoids much of this.[^cite-lpft]
+
+[^cite-lpft]: Kumar et al., 2022 [@kumar2022]. Segment Anything: Kirillov et al., 2023 [@kirillov2023].
+
+**In practice.** Start with zero-shot or a linear probe on a strong frozen encoder: it is cheap, and it tells you how far the features go. Fine-tune (with LoRA if there are many tasks) only when the probe plateaus and you have the labels. Chapters [5](/computer-vision/detection) and [6](/computer-vision/segmentation) put such backbones under detection and segmentation heads.
