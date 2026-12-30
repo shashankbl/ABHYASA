@@ -1,0 +1,662 @@
+---
+title: Initialization, Normalization and Residuals
+description: Keeping signals and gradients in a workable range through many layers, so that deep networks train
+date: 2026-12-29
+tags: [deep learning]
+order: 2
+---
+
+```notes
+Section 2.2: why deep networks were hard to train, and the three fixes that made them easy.
+- Each layer multiplies the signal's size by some factor; over many layers that factor is raised to a power.
+- Initialization sets the factor to 1 at the start; normalization keeps it there; residual connections add a path that doesn't multiply at all.
+```
+
+## Initialization and Signal Propagation
+
+```notes
+Every layer multiplies the variance of its signal by n · Var(w), times ½ for ReLU.
+- Over L layers, that factor is raised to the L-th power: below 1 the signal dies, above 1 it explodes.
+- On the figure: 1/n (dies), 2/n (He, stays near 1), 3/n (explodes). Switch to Backward: gradients do the same.
+- He initialization: Var(w) = 2/n for ReLU; Xavier/Glorot for tanh.
+- Transformers: small init and residual branches scaled down with depth.
+```
+
+A layer multiplies its input by a matrix of random weights, so it changes the size of the signal by some factor. Over $L$ layers that factor is raised to the $L$-th power: a little below 1 and the signal fades to nothing, a little above 1 and it explodes. The gradients, passing back through the same matrices, do the same, so the first layers either learn nothing or blow up.[^cite-glorot] Initialization picks the scale of the random weights so that the factor is 1.[^fig11-read]
+
+[^cite-glorot]: Glorot and Bengio, 2010 [@glorot2010].
+
+[^fig11-read]: **The bars.** The spread (standard deviation) of each layer's pre-activations in a 20-layer ReLU network of width 64, simulated on 32 random inputs with seeded random weights, on a log scale; Backward shows the gradients' spread instead. Only the weights' variance $\sigma_w^2$ changes.
+
+```p5
+// Signal propagation through a 20-layer ReLU network of width 64, simulated
+// in the sketch: 32 random inputs, seeded Gaussian weights with variance v/n
+// (the same random matrices for every v, only scaled). Forward: the standard
+// deviation of each layer's pre-activations. Backward: of the gradients with
+// respect to them, from a random gradient at the last layer. Log scale.
+// Pills choose v (1, 2 or 3) and the direction.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196, k = Math.min(1, W / 680); // smaller type on narrow screens
+const n = 64, DEPTH = 20, BATCH = 32, VS = [1, 2, 3], LO = -4, HI = 3;
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const r = rng(7);
+const gauss = () => Math.sqrt(-2 * Math.log(r() || 1e-9)) * Math.cos(2 * Math.PI * r());
+const base = Array.from({ length: DEPTH }, () => Array.from({ length: n }, () => Array.from({ length: n }, () => gauss() / Math.sqrt(n))));
+const x0 = Array.from({ length: BATCH }, () => Array.from({ length: n }, gauss));
+const g0 = Array.from({ length: BATCH }, () => Array.from({ length: n }, gauss));
+const spread = (rows) => {
+  let s = 0, s2 = 0, m = 0;
+  for (const row of rows) for (const v of row) (s += v), (s2 += v * v), m++;
+  return Math.sqrt(Math.max(0, s2 / m - (s / m) ** 2));
+};
+// For each v: the forward spreads of z_1 … z_20 and the backward spreads of ∂L/∂z_l.
+const runs = VS.map((v) => {
+  const c = Math.sqrt(v), zs = [];
+  let h = x0;
+  for (let l = 0; l < DEPTH; l++) {
+    const Wl = base[l];
+    const z = h.map((row) => Wl.map((wr) => c * wr.reduce((s, w, i) => s + w * row[i], 0)));
+    zs.push(z);
+    h = z.map((row) => row.map((u) => Math.max(0, u)));
+  }
+  const fwd = zs.map(spread), bwd = Array(DEPTH);
+  let g = g0;
+  bwd[DEPTH - 1] = spread(g);
+  for (let l = DEPTH - 1; l > 0; l--) {
+    const Wl = base[l], zPrev = zs[l - 1];
+    g = g.map((row, b) => Array.from({ length: n }, (_, i) => (zPrev[b][i] > 0 ? c * row.reduce((s, gj, j) => s + gj * Wl[j][i], 0) : 0)));
+    bwd[l - 1] = spread(g);
+  }
+  return { fwd, bwd };
+});
+const L = 40, R = W - 8, T = 8, B = H - 26;
+const sy = (v) => B - ((Math.log10(Math.max(v, 10 ** LO)) - LO) / (HI - LO)) * (B - T);
+let canvas, choice = 0, backward = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const QW = (SIDE - 18 - 8) / 3;
+const pills = [
+  ...["σ² = 1/n", "σ² = 2/n", "σ² = 3/n"].map((label, i) => ({ row: 0, i, x: W + 16 + i * (QW + 4), y: 1, label })),
+  ...["Forward", "Backward"].map((label, i) => ({ row: 1, i, x: W + 16 + i * (QW + 4), y: 27, label })),
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + QW && my >= c.y && my <= c.y + 22);
+const short = (v) => (v >= 10 ? v.toFixed(0) : v >= 0.1 ? v.toFixed(2) : v.toExponential(0).replace("e-", "×10⁻").replace(/⁻(\d)/, (_, d) => "⁻" + "⁰¹²³⁴⁵⁶⁷⁸⁹"[d]));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c && c.row === 0) choice = c.i;
+  if (c && c.row === 1) backward = c.i === 1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hot = pillAt(mx, my);
+  p.cursor(hot ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const values = backward ? runs[choice].bwd : runs[choice].fwd;
+
+  // The log axis: a line per power of ten, 1 marked.
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let e = LO; e <= HI; e++) {
+    p.stroke(...theme.soft, e === 0 ? 160 : 50);
+    p.strokeWeight(1);
+    p.line(L, sy(10 ** e), R, sy(10 ** e));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(e === 0 ? "1" : `10${e < 0 ? "⁻" : ""}${"⁰¹²³⁴⁵⁶⁷⁸⁹"[Math.abs(e)]}`, L - 5, sy(10 ** e));
+  }
+  // The bars, from 1 up or down.
+  const bw = (R - L) / DEPTH;
+  values.forEach((v, l) => {
+    const y = sy(v), y1 = sy(1);
+    p.noStroke();
+    p.fill(...theme.accent, 200);
+    p.rect(L + l * bw + 2, Math.min(y, y1), bw - 4, Math.max(1.5, Math.abs(y - y1)));
+    if (l % 4 === 0 || l === DEPTH - 1) {
+      p.fill(...theme.soft);
+      p.textAlign(p.CENTER, p.TOP);
+      p.text(l + 1, L + (l + 0.5) * bw, B + 4);
+    }
+  });
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(backward ? "layer  (the gradient starts at layer 20 and flows left)" : "layer  (the signal starts at layer 1 and flows right)", L + bw * 1.6, B + 4);
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.row === 0 ? c.i === choice : c.i === (backward ? 1 : 0);
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hot ? 70 : 28);
+    p.rect(c.x, c.y, QW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11, true);
+    p.text(c.label, c.x + QW / 2, c.y + 11);
+  }
+
+  // What it shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const end = backward ? values[0] : values[DEPTH - 1];
+  const where = backward ? "back at layer 1" : "at layer 20";
+  const say = [
+    `Each ReLU layer halves the variance, so the spread ${where} is ${short(end)}: the ${backward ? "gradient" : "signal"} has all but died. This is Xavier's 1/n when fan-in equals fan-out.`,
+    `He initialization, 2/n, cancels ReLU's factor ½: the spread ${where} is ${short(end)}, about where it started.`,
+    `Each layer multiplies the variance by 1.5: the spread ${where} is ${short(end)}, and growing with every layer.`,
+  ][choice];
+  p.text(say, W + 16, 58, SIDE - 18);
+};
+```
+
+Figure: The spread of signals (forward) and gradients (backward) through a simulated 20-layer ReLU network for three weight variances (seeded random weights): only $\sigma_w^2 = 2/n$ keeps them near 1; choose a variance and a direction.
+
+> **Proposition** (Variance through a layer). Let $z = \sum_{j=1}^{n} w_j h_j$, where the $w_j$ are independent with mean 0 and variance $\sigma_w^2$, independent of the inputs $h_j$. Then $\operatorname{Var}(z) = n\, \sigma_w^2\, \mathbb{E}[h_j^2]$. If $h_j = \text{ReLU}(z'_j)$ for a pre-activation $z'_j$ symmetric about 0, then $\mathbb{E}[h_j^2] = \tfrac12 \operatorname{Var}(z'_j)$, so each layer multiplies the variance by $\tfrac12 n \sigma_w^2$.
+
+Setting the factor to 1 gives **He initialization**, $\sigma_w^2 = 2 / n_\text{in}$, for ReLU networks.[^cite-he-init] For tanh or linear units the factor $\tfrac12$ is absent, giving $1 / n_\text{in}$; **Xavier (Glorot) initialization**, $2 / (n_\text{in} + n_\text{out})$, compromises between keeping the forward signal and the backward gradient steady.
+
+> **Example**. Width $n = 64$, ReLU, $\sigma_w^2 = 1/64$: the factor is $\tfrac12$ per layer, so after 20 layers the variance is $2^{-20} \approx 10^{-6}$ of the input's and the spread about $0.001$, as in Figure 11.
+
+[^cite-he-init]: He et al., 2015 [@he2015].
+
+```python
+layer = nn.Linear(512, 512)
+nn.init.kaiming_normal_(layer.weight, nonlinearity="relu")   # He: variance 2 / fan_in
+nn.init.zeros_(layer.bias)
+```
+
+**In practice.** Biases start at zero; ReLU networks use He initialization, tanh and sigmoid networks Xavier. Transformers use a small normal initialization and scale down the branches that write into the residual stream, GPT-2 by $1/\sqrt{N}$ for $N$ residual layers, so the stream's variance doesn't grow with depth ([the residual stream](/large-language-models/transformer-mechanics#section-embeddings-and-residual-stream)).[^cite-gpt2]
+
+[^cite-gpt2]: Radford et al., 2019 [@radford2019].
+
+## Batch Normalization and Layer Normalization
+
+```notes
+Initialization sets the scales right at step 0; training moves the weights and the scales drift. So re-normalize at every layer.
+- Subtract the mean, divide by the standard deviation, then a learned γ and β.
+- The only question: over what. Step through with BatchNorm: per column, across the batch. Switch to LayerNorm: per row, across features.
+- BatchNorm needs running averages at test time and depends on batch size; LayerNorm doesn't, so Transformers use it.
+- Why it helps: smoother loss landscape, larger learning rates.
+```
+
+Initialization sets the scales right at the start, but training changes the weights and the scales drift. A **normalization layer** resets them at every layer and every step: it subtracts a mean, divides by a standard deviation, and then lets the network rescale with learned parameters. The methods differ only in which numbers share a mean and a deviation.[^cite-bn][^cite-ln][^fig12-read]
+
+[^cite-bn]: Batch normalization: Ioffe and Szegedy, 2015 [@ioffe2015].
+
+[^cite-ln]: Layer normalization: Ba et al., 2016 [@ba2016].
+
+[^fig12-read]: **The squares.** A made-up batch: one row per example, one column per feature; blue positive, amber negative, deeper for larger (each block on its own scale). Step through, and switch between BatchNorm and LayerNorm.
+
+```p5
+// BatchNorm against LayerNorm on a made-up batch of 4 examples (rows) and 6
+// features (columns), as coloured squares: blue positive, amber negative,
+// deeper for larger, each block on its own scale. Steps: the activations; the
+// statistics (BatchNorm: a mean and standard deviation per column, over the
+// batch; LayerNorm: per row, over the features); normalized; scaled by γ and
+// shifted by β. Back, Next, or click a step; pills choose the method.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 204, k = Math.min(1, W / 680); // smaller type on narrow screens
+const STEPS = ["Activations", "Statistics", "Normalize", "Scale and shift"];
+const A = [
+  [0.8, 12, -3.1, 0.2, 25, -0.4],
+  [1.6, 9, -2.2, -0.5, 18, 0.3],
+  [-0.3, 14, -4.0, 0.9, 30, -0.9],
+  [1.1, 7, -2.7, 0.1, 21, 0.5],
+];
+const GAMMA = [1.5, 1, 1, 0.5, 1, 2], BETA = [0, 0.5, 0, 0, -0.5, 0];
+const NR = 4, NC = 6, EPS = 1e-5;
+const stats = (xs) => {
+  const m = xs.reduce((a, b) => a + b, 0) / xs.length;
+  return [m, Math.sqrt(xs.reduce((a, b) => a + (b - m) ** 2, 0) / xs.length + EPS)];
+};
+const results = ["BatchNorm", "LayerNorm"].map((name, method) => {
+  const groups = method === 0 ? Array.from({ length: NC }, (_, c) => stats(A.map((row) => row[c]))) : A.map(stats);
+  const norm = A.map((row, i) => row.map((v, c) => {
+    const [m, s] = method === 0 ? groups[c] : groups[i];
+    return (v - m) / s;
+  }));
+  const out = norm.map((row) => row.map((v, c) => GAMMA[c] * v + BETA[c]));
+  return { name, groups, norm, out };
+});
+const CW = Math.min(44, (W - 40 - 30) / 14), CH = 21, X0 = 40, Y0 = 22;
+const X1 = X0 + (NC + 2) * CW + 26; // the second block, after room for LayerNorm's statistics
+let canvas, step = 0, method = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const num = (v) => {
+  const s = Math.abs(v) >= 10 ? v.toFixed(0) : v.toFixed(1);
+  return (s === "-0.0" || s === "-0" ? s.slice(1) : s).replace("-", "−");
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const QW = (SIDE - 18 - 4) / 2;
+const pills = ["BatchNorm", "LayerNorm"].map((label, i) => ({ i, x: W + 16 + i * (QW + 4), w: QW, label }));
+const hitIn = (list, mx, my, y0) => (my < y0 || my > y0 + 22 ? undefined : list.find((c) => mx >= c.x && mx <= c.x + c.w));
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+const LIST = 56;
+
+// One square: the number inside, coloured by its sign and size.
+const cell = (x, y, v, scale, on) => {
+  const t = Math.min(1, Math.abs(v) / scale), hue = v >= 0 ? theme.accent : amber();
+  p.stroke(...(on ? theme.ink : theme.soft), on ? 255 : 120);
+  p.strokeWeight(on ? 1.6 : 1);
+  p.fill(...theme.paper);
+  p.rect(x + 1, y + 1, CW - 2, CH - 2, 2);
+  p.noStroke();
+  p.fill(...hue, 255 * t);
+  p.rect(x + 1, y + 1, CW - 2, CH - 2, 2);
+  p.fill(...(t > 0.55 ? theme.paper : theme.ink));
+  setFont(9.5 * Math.max(k, 0.9), false);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(num(v), x + CW / 2, y + CH / 2 + 0.5);
+};
+const empty = (x, y) => {
+  p.noFill();
+  p.stroke(...theme.soft, 110);
+  p.strokeWeight(1);
+  p.rect(x + 1, y + 1, CW - 2, CH - 2, 2);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = hitIn(controls, mx, my, 1), q = hitIn(pills, mx, my, 27), listed = stepHit(mx, my, STEPS.length, W, LIST);
+  if (q) method = q.i;
+  else if (listed >= 0) step = listed;
+  else if (usable(c)) step += c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = hitIn(controls, mx, my, 1), hotPill = hitIn(pills, mx, my, 27);
+  p.cursor(usable(hit) || hotPill || stepHit(mx, my, STEPS.length, W, LIST) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const res = results[method], rawScale = 30, normScale = 2.5;
+
+  // Headings and labels.
+  setFont(11 * Math.max(k, 0.85), true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("activations", X0, Y0 - 4);
+  p.text(step === 3 ? "γ · normalized + β" : "normalized", X1, Y0 - 4);
+  setFont(10 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let i = 0; i < NR; i++) p.text(`ex ${i + 1}`, X0 - 5, Y0 + i * CH + CH / 2);
+
+  // The activations, with the groups that share statistics outlined.
+  for (let i = 0; i < NR; i++) for (let c = 0; c < NC; c++) cell(X0 + c * CW, Y0 + i * CH, A[i][c], rawScale, false);
+  if (step >= 1) {
+    p.noFill();
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.6);
+    if (method === 0) for (let c = 0; c < NC; c++) p.rect(X0 + c * CW + 0.5, Y0 - 1, CW - 1, NR * CH + 2, 4);
+    else for (let i = 0; i < NR; i++) p.rect(X0 - 1, Y0 + i * CH + 0.5, NC * CW + 2, CH - 1, 4);
+    // The statistics: two rows under the block (BatchNorm) or two columns beside it (LayerNorm).
+    setFont(10 * Math.max(k, 0.85), false);
+    p.noStroke();
+    p.textAlign(p.CENTER, p.CENTER);
+    res.groups.forEach(([m, s], g) => {
+      const x = method === 0 ? X0 + g * CW + CW / 2 : X0 + NC * CW + CW / 2 + 4;
+      const y = method === 0 ? Y0 + NR * CH + CH / 2 + 2 : Y0 + g * CH + CH / 2;
+      p.fill(...theme.accent);
+      p.text(num(m), x, y);
+      p.fill(...theme.ink);
+      p.text(num(s), x + (method === 0 ? 0 : CW), y + (method === 0 ? CH : 0));
+    });
+    p.fill(...theme.soft);
+    if (method === 0) {
+      p.textAlign(p.RIGHT, p.CENTER);
+      p.text("μ", X0 - 5, Y0 + NR * CH + CH / 2 + 2);
+      p.text("σ", X0 - 5, Y0 + (NR + 1) * CH + CH / 2 + 2);
+    } else {
+      p.textAlign(p.CENTER, p.BOTTOM);
+      p.text("μ", X0 + NC * CW + CW / 2 + 4, Y0 - 4);
+      p.text("σ", X0 + (NC + 1) * CW + CW / 2 + 4, Y0 - 4);
+    }
+  }
+  // The arrow, and the result block: empty outlines until normalized.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1.4);
+  const ay = Y0 + (NR * CH) / 2, ax = X1 - 20;
+  p.line(ax, ay, X1 - 6, ay);
+  p.line(X1 - 6, ay, X1 - 11, ay - 4);
+  p.line(X1 - 6, ay, X1 - 11, ay + 4);
+  const shown = step === 3 ? res.out : res.norm;
+  for (let i = 0; i < NR; i++)
+    for (let c = 0; c < NC; c++) {
+      if (step >= 2) cell(X1 + c * CW, Y0 + i * CH, shown[i][c], normScale, false);
+      else empty(X1 + c * CW, Y0 + i * CH);
+    }
+  if (step === 3) {
+    setFont(10 * Math.max(k, 0.85), false);
+    p.noStroke();
+    p.textAlign(p.CENTER, p.CENTER);
+    GAMMA.forEach((g, c) => {
+      p.fill(...theme.accent);
+      p.text(num(g), X1 + c * CW + CW / 2, Y0 + NR * CH + CH / 2 + 2);
+      p.fill(...theme.ink);
+      p.text(num(BETA[c]), X1 + c * CW + CW / 2, Y0 + (NR + 1) * CH + CH / 2 + 2);
+    });
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text("γ", X1 - 5, Y0 + NR * CH + CH / 2 + 2);
+    p.text("β", X1 - 5, Y0 + (NR + 1) * CH + CH / 2 + 2);
+  }
+
+  // The buttons and the methods.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  for (const q of pills) {
+    const on = q.i === method;
+    p.fill(...theme.accent, on ? 255 : q === hotPill ? 70 : 28);
+    p.rect(q.x, 27, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.text(q.label, q.x + q.w / 2, 38);
+  }
+
+  // The steps, then what the current one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const lessons = [
+    "A batch of 4 examples (rows) and 6 features (columns), made up. The features' scales differ wildly: feature 5 is in the tens.",
+    method === 0
+      ? "BatchNorm: each feature (column) gets a mean μ and deviation σ, over the 4 examples in the batch."
+      : "LayerNorm: each example (row) gets a mean μ and deviation σ, over its own 6 features; no other example is involved.",
+    method === 0
+      ? "Subtract the column's μ, divide by its σ: every feature now has mean 0 and spread 1 across the batch."
+      : "Subtract the row's μ, divide by its σ: every example now has mean 0 and spread 1 across its features.",
+    "Learned γ and β, one pair per feature, rescale and shift, so the network can undo the normalization where that helps.",
+  ];
+  const stepNames = STEPS, stepAt = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === stepAt);
+    p.fill(...(i === stepAt ? theme.accent : i < stepAt ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, LIST + (i % perCol) * 15);
+  });
+  const ly = LIST + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: BatchNorm and LayerNorm on a made-up batch: the same arithmetic over columns (one feature across the batch) or over rows (one example's features); step through, and switch methods.
+
+> **Definition** (Normalization layer). For a group of values $a_1, \dots, a_m$ with mean $\mu$ and variance $\sigma^2$, output $\hat{a}_i = \gamma\, \frac{a_i - \mu}{\sqrt{\sigma^2 + \epsilon}} + \beta$, with learned $\gamma$, $\beta$ per feature and a small $\epsilon$. **Batch normalization** takes as a group one feature across the examples of a minibatch; **layer normalization**, all the features of one example.
+
+> **Example**. One feature over a batch of four, $(2, 4, 6, 8)$: $\mu = 5$, $\sigma = \sqrt{5} \approx 2.24$, normalized $(-1.34, -0.45, 0.45, 1.34)$.
+
+> **Remark** (Training and test). BatchNorm depends on the other examples in the batch, so at test time it uses running averages of $\mu$ and $\sigma^2$ collected during training, and it misbehaves with very small batches. LayerNorm computes the same thing in training and at test time, one example at a time. Why normalization helps is still debated: the original motive, "internal covariate shift", is doubted, and one account is that it smooths the loss landscape, which allows larger learning rates.[^cite-santurkar]
+
+[^cite-santurkar]: Santurkar et al., 2018 [@santurkar2018].
+
+**In practice.** Convolutional networks for vision use BatchNorm after each convolution. Transformers use LayerNorm or its cheaper cousin RMSNorm, which skips the mean, placed at the start of each sub-layer ([normalization and feed-forward networks](/large-language-models/transformer-mechanics#section-normalization-and-ffn)): sequences vary in length, and generation runs on one example at a time, which suits a per-example statistic.
+
+## Residual Connections
+
+```notes
+Even with good init and normalization, very deep plain networks trained worse: a 56-layer plain net had higher training error than a 20-layer one.
+- Fix: learn the change, not the whole map: h + F(h). A layer with nothing to add learns F ≈ 0.
+- Gradients get an identity path: the product of Jacobians becomes a product of (I + small).
+- On the figure: Plain at depth 56, the gradient at layer 1 is ~10⁻⁵; Residual, about 1.
+- Every modern architecture uses them: ResNets, every Transformer block.
+```
+
+With good initialization and normalization, deeper networks should be at least as good as shallow ones: the extra layers could simply learn the identity. Yet in 2015 a plain 56-layer network trained to a *higher training error* on CIFAR-10 than a 20-layer one: not overfitting, but a failure of optimization. The fix was to let each block learn only a *change* to its input, added to an identity path, a **residual connection**.[^cite-resnet] A block with nothing useful to add just learns $F \approx 0$.[^fig13-read]
+
+[^cite-resnet]: He et al., 2016 [@he2016]; the gated highway networks came shortly before, Srivastava et al., 2015 [@srivastava2015].
+
+[^fig13-read]: **The bars.** The size of the gradient reaching each layer, from the loss at the last layer back to layer 1, log scale. Each block's Jacobian is a made-up factor: below 1 for a plain block, 1 plus a small term for a residual one.
+
+```p5
+// The gradient reaching each layer of a plain and a residual network, from 1
+// at the last layer back to layer 1, log scale. Each block's Jacobian is a
+// made-up factor from a seeded generator: a plain block multiplies by a number
+// between 0.62 and 1.02; a residual block by 1 + a number between −0.07 and
+// 0.09, because of its identity path. Pills: Plain or Residual, depth 20 or 56.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196, k = Math.min(1, W / 680); // smaller type on narrow screens
+const DEPTHS = [20, 56], LO = -6, HI = 1, MAXD = 56;
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const r = rng(21);
+const plainF = Array.from({ length: MAXD }, () => 0.62 + 0.4 * r());
+const resF = Array.from({ length: MAXD }, () => 1 + (r() - 0.4375) * 0.16);
+// The gradient at layer l of a network of depth D: the product of the factors above it.
+const grads = (factors, D) => {
+  const g = Array(D).fill(1);
+  for (let l = D - 2; l >= 0; l--) g[l] = g[l + 1] * factors[l + 1];
+  return g;
+};
+const L = 40, R = W - 8, T = 58, B = H - 24;
+const sy = (v) => B - ((Math.log10(Math.max(v, 10 ** LO)) - LO) / (HI - LO)) * (B - T);
+let canvas, residual = false, depth = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const QW = (SIDE - 18 - 4) / 2;
+const pills = [
+  ...["Plain", "Residual"].map((label, i) => ({ row: 0, i, x: W + 16 + i * (QW + 4), y: 1, label })),
+  ...DEPTHS.map((d, i) => ({ row: 1, i, x: W + 16 + i * (QW + 4), y: 27, label: `${d} layers` })),
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + QW && my >= c.y && my <= c.y + 22);
+const sup = (e) => [...String(e)].map((ch) => (ch === "-" ? "⁻" : "⁰¹²³⁴⁵⁶⁷⁸⁹"[ch])).join("");
+const show = (v) => (v >= 0.1 ? v.toFixed(2) : `${(v / 10 ** Math.floor(Math.log10(v))).toFixed(1)}×10${sup(Math.floor(Math.log10(v)))}`);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c && c.row === 0) residual = c.i === 1;
+  if (c && c.row === 1) depth = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hot = pillAt(mx, my);
+  p.cursor(hot ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const D = DEPTHS[depth], g = grads(residual ? resF : plainF, D);
+
+  // A sketch of three blocks: plain, or with the skip paths and their sums.
+  const bx = (i) => 60 + i * 120 * Math.max(k, 0.8), by = 22;
+  setFont(11 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.text("h", 24, by);
+  for (let i = 0; i < 3; i++) {
+    const x = bx(i);
+    p.stroke(...theme.soft);
+    p.strokeWeight(1.4);
+    p.line(x - 46, by, x - 20, by);
+    p.fill(...theme.paper);
+    p.stroke(...theme.accent);
+    p.rect(x - 20, by - 11, 40, 22, 4);
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.text("F", x, by);
+    if (residual) {
+      p.noFill();
+      p.stroke(...theme.accent, 160);
+      p.strokeWeight(1.4);
+      p.bezier(x - 36, by, x - 30, by - 22, x + 30, by - 22, x + 40, by - 2);
+      p.fill(...theme.paper);
+      p.stroke(...theme.accent);
+      p.circle(x + 44, by, 13);
+      p.noStroke();
+      p.fill(...theme.accent);
+      p.text("+", x + 44, by);
+      p.stroke(...theme.soft);
+      p.line(x + 20, by, x + 37, by);
+    } else {
+      p.stroke(...theme.soft);
+      p.line(x + 20, by, x + 50, by);
+    }
+  }
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(residual ? "…  each block adds F(h) to h" : "…  each block replaces h by F(h)", bx(2) + 58, by);
+
+  // The log axis and the bars.
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let e = LO; e <= HI; e++) {
+    p.stroke(...theme.soft, e === 0 ? 160 : 50);
+    p.strokeWeight(1);
+    p.line(L, sy(10 ** e), R, sy(10 ** e));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(e === 0 ? "1" : `10${sup(e)}`, L - 5, sy(10 ** e));
+  }
+  const bw = (R - L) / D;
+  g.forEach((v, l) => {
+    const y = sy(v), y1 = sy(1);
+    p.noStroke();
+    p.fill(...theme.accent, 200);
+    p.rect(L + l * bw + Math.min(2, bw * 0.15), Math.min(y, y1), bw - 2 * Math.min(2, bw * 0.15), Math.max(1.5, Math.abs(y - y1)));
+  });
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("layer 1", L, B + 4);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text(`layer ${D}, next to the loss`, R, B + 4);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("← the gradient flows back", (L + R) / 2, B + 4);
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.row === 0 ? c.i === (residual ? 1 : 0) : c.i === depth;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hot ? 70 : 28);
+    p.rect(c.x, c.y, QW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.text(c.label, c.x + QW / 2, c.y + 11);
+  }
+
+  // What it shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const say = residual
+    ? `With skip connections, each block's factor is 1 plus a small term, so the gradient reaching layer 1 of ${D} is ${show(g[0])}: every layer gets a usable signal.`
+    : `A plain network of ${D} layers: the gradient reaching layer 1 is a product of ${D - 1} factors below 1, here ${show(g[0])}. The first layers barely learn.`;
+  p.text(say, W + 16, 58, SIDE - 18);
+};
+```
+
+Figure: The gradient reaching each layer of a plain and a residual network (made-up per-block factors): it vanishes in the plain one and stays near 1 with skip connections; choose the network and its depth.
+
+> **Definition** (Residual block). A residual block computes $\mathbf{h}_{l+1} = \mathbf{h}_l + F_l(\mathbf{h}_l)$, where $F_l$ is a small network, such as two layers with normalization and an activation. When the shapes differ, the skip path applies a linear projection.
+
+> **Proposition** (Gradients through residual blocks). For a stack of residual blocks, $\dfrac{\partial \mathbf{h}_L}{\partial \mathbf{h}_l} = \prod_{j=l}^{L-1} \left( \mathbf{I} + \dfrac{\partial F_j}{\partial \mathbf{h}_j} \right)$. Expanded, the product contains the identity $\mathbf{I}$ itself: a path from the loss to layer $l$ that passes through no layer's weights. In a plain stack it is $\prod_j \partial F_j / \partial \mathbf{h}_j$, which can shrink or grow exponentially with depth.
+
+The expansion has $2^{L-l}$ terms, one per choice of skipping or passing through each block, so a residual network behaves partly like an ensemble of shallower networks.[^cite-veit]
+
+[^cite-veit]: Veit et al., 2016 [@veit2016].
+
+```python
+class Block(nn.Module):                       # a pre-norm block, as in Transformers
+    def __init__(self, d):
+        super().__init__()
+        self.f = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
+    def forward(self, h):
+        return h + self.f(h)                  # the skip connection
+```
+
+**In practice.** Residual connections are in nearly every deep architecture: ResNets in vision ([Convolutional Networks](/deep-learning/convolutional-networks)) and every Transformer, whose blocks read from and add to one running sum, the residual stream ([the residual stream](/large-language-models/transformer-mechanics#section-embeddings-and-residual-stream)). Together, careful initialization, normalization and residual connections are what let networks of a hundred layers and more train as easily as shallow ones.
