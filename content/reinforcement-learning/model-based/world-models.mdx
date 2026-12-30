@@ -1,0 +1,955 @@
+---
+title: World Models
+description: Learning a model of the environment's dynamics, why its errors compound, how latent world models such as Dreamer learn by imagining, and when model-based RL pays off
+date: 2026-12-30
+tags: [Reinforcement Learning]
+order: 2
+---
+
+```notes
+Section 8.2: models learned with neural networks.
+- Their errors compound over long rollouts, and planners exploit them; MPC and short rollouts contain the damage.
+- From pixels, learn a compact latent state and plan or learn in it: World Models, PlaNet, Dreamer.
+- Model-based RL pays off when real experience is expensive.
+```
+
+## Learned Dynamics and Model Errors
+
+```notes
+A neural network that predicts the next state; trained by regression on the agent's transitions.
+- Two problems: one-step errors compound over a rollout, and an optimizer seeks out the model's mistakes.
+- Proposition: error after H steps bounded by ε(L^H − 1)/(L − 1); worked numbers for H = 5 and 20.
+- MPC: plan, take only the first action, observe, plan again. Feedback corrects the drift.
+- Figure: open loop misses the goal by 1.6; MPC reaches it, with the same wrong model.
+```
+
+In continuous control a **learned dynamics model** $\hat f_\psi(s, a)$ is usually a neural network trained by regression on the agent's own transitions, often to predict the change $s' - s$; an ensemble of networks that each predict a Gaussian also says how uncertain it is.[^cite-pets] Two things go wrong when it is used to plan. Its small one-step errors **compound** over a rollout, since each step starts from the last one's mistake. And a planner that maximizes predicted return **exploits** the model: it seeks the actions for which the model is optimistically wrong.
+
+> **Proposition** (Compounding error). Let the true dynamics $f$ be $L$-Lipschitz in the state, and let the model's one-step error be at most $\epsilon$ everywhere. An $H$-step rollout of the model, with the same actions from the same start, is then within $\epsilon\,(1 + L + \dots + L^{H-1}) = \epsilon \frac{L^H - 1}{L - 1}$ of the true trajectory (for $L \ne 1$).
+
+> **Proof.** With $e_t = \lVert \hat s_t - s_t \rVert$: $e_{t+1} \le \lVert \hat f(\hat s_t) - f(\hat s_t) \rVert + \lVert f(\hat s_t) - f(s_t) \rVert \le \epsilon + L e_t$, and $e_0 = 0$.
+
+> **Example** (Short horizons). Made up: $\epsilon = 0.01$ and $L = 1.1$. After 5 steps the bound is 0.061; after 20 steps it is 0.57, nearly ten times as much for four times the horizon.
+
+> **Definition** (Model predictive control). At each step, search for the action sequence $a_t, \dots, a_{t+H-1}$ with the highest return predicted by the model (for example by **random shooting**: sample many sequences and keep the best, or by the cross-entropy method, which refits the sampling distribution to the best ones), execute only $a_t$, observe the real $S_{t+1}$, and plan again.[^cite-mpc]
+
+Replanning from each real state is **feedback**: a mistake in the model affects one step, not the rest of the plan. Plan with a model that underestimates a current.[^fig-mpc-plot]
+
+[^cite-pets]: Chua et al., 2018 [@chua2018]; an earlier data-efficient method with Gaussian processes: Deisenroth and Rasmussen, 2011 [@deisenroth2011].
+
+[^cite-mpc]: Model predictive control comes from process control, Garcia et al., 1989 [@garcia1989]; with neural network models, Nagabandi et al., 2018 [@nagabandi2018].
+
+[^fig-mpc-plot]: **The plot.** Left: the true current (grey arrows), which the model believes is 30% as strong. Dashed: the path the model predicts; solid: the real path. Right: how far the real state is from the model's prediction.
+
+```p5
+// Planning with a model that underestimates a current: the true dynamics
+// are s' = s + a + c(s), the model believes c is 30% as strong. Open loop:
+// plan once (a straight path to the goal in the model) and execute every
+// action blindly. MPC: after every step, plan again from the real state and
+// execute only the first action. 20 steps; the current is made up.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 206, STEPS = ["Plan in the model", "After 5 steps", "After 10 steps", "After 20 steps"], CHOICES = ["Open loop", "MPC: replan each step"], STEP_MS = 2200;
+const T = 20, S0 = [1, 1], GOAL = [9, 4.5], TIMES = [0, 5, 10, 20];
+const cur = (s) => [0.1 * Math.sin(0.9 * s[1]) + 0.04, 0.16 * Math.cos(0.55 * s[0])];
+const curHat = (s) => cur(s).map((v) => 0.3 * v);
+const plus = (...vs) => [vs.reduce((t, v) => t + v[0], 0), vs.reduce((t, v) => t + v[1], 0)];
+const act = (s, t) => {
+  const c = curHat(s);
+  return [(GOAL[0] - s[0]) / (T - t) - c[0], (GOAL[1] - s[1]) / (T - t) - c[1]];
+};
+const ROLL = [false, true].map((mpc) => {
+  const real = [S0], plans = [];
+  let model = S0;
+  const acts = [];
+  for (let t = 0; t < T; t++) {
+    acts.push(act(model, t));
+    model = plus(model, acts[t], curHat(model));
+  }
+  for (let t = 0; t < T; t++) {
+    const s = real[t], a = mpc ? act(s, t) : acts[t];
+    // The model's prediction of the rest, from where planning started.
+    const from = mpc ? s : S0, t0 = mpc ? t : 0;
+    const plan = [from];
+    for (let u = t0; u < T; u++) plan.push(plus(plan[plan.length - 1], act(plan[plan.length - 1], u), curHat(plan[plan.length - 1])));
+    plans.push(plan);
+    real.push(plus(s, a, cur(s)));
+  }
+  // The model's prediction of each state, for the error plot.
+  const predicted = mpc ? real.map((s, t) => (t === 0 ? s : plus(real[t - 1], act(real[t - 1], t - 1), curHat(real[t - 1])))) : plans[0];
+  return { real, plans, err: real.map((s, t) => Math.hypot(s[0] - predicted[t][0], s[1] - predicted[t][1])) };
+});
+const PX0 = 6, PX1 = W * 0.66, PY0 = 6, PY1 = H - 10, XR = 11, YR = 6;
+const X = (x) => PX0 + (x / XR) * (PX1 - PX0), Y = (y) => PY1 - (y / YR) * (PY1 - PY0);
+const EX0 = W * 0.74, EX1 = W - 8, EY0 = 26, EY1 = H - 30;
+const EX = (t) => EX0 + (t / T) * (EX1 - EX0), EY = (v) => EY1 - (Math.min(v, 1.6) / 1.6) * (EY1 - EY0);
+let from = 0, last = 0, now = 0;
+onStep = () => {
+  from = TIMES[last];
+  last = step;
+};
+onChoice = () => {
+  from = 0;
+};
+
+const drawFigure = () => {
+  const run = ROLL[choice];
+  now = lerp(from, TIMES[step], progress(1600));
+  const n = Math.floor(now), f = now - n;
+  // The current.
+  for (let x = 0.5; x < XR; x += 1) {
+    for (let y = 0.5; y < YR; y += 1) {
+      const c = cur([x, y]);
+      p.stroke(...theme.soft, 110);
+      p.strokeWeight(1);
+      arrow(X(x), Y(y), X(x + 4 * c[0]), Y(y + 4 * c[1]), 3);
+    }
+  }
+  // Start and goal.
+  label("start", X(S0[0]), Y(S0[1]) + 13, theme.ink, true, 11, p.CENTER);
+  p.noFill();
+  p.stroke(...green());
+  p.strokeWeight(2);
+  p.circle(X(GOAL[0]), Y(GOAL[1]), 16);
+  label("goal", X(GOAL[0]), Y(GOAL[1]) - 16, green(), true, 11, p.CENTER);
+  // The model's plan from where planning last started (dashed).
+  const plan = run.plans[Math.min(n, T - 1)];
+  p.stroke(...theme.accent, 170);
+  p.strokeWeight(1.6);
+  p.drawingContext.setLineDash([5, 4]);
+  p.noFill();
+  p.beginShape();
+  plan.forEach((s) => p.vertex(X(s[0]), Y(s[1])));
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+  // The real path so far (solid).
+  const head = n < T ? [lerp(run.real[n][0], run.real[n + 1][0], f), lerp(run.real[n][1], run.real[n + 1][1], f)] : run.real[T];
+  p.stroke(...theme.accent);
+  p.strokeWeight(2.6);
+  p.beginShape();
+  for (let t = 0; t <= n; t++) p.vertex(X(run.real[t][0]), Y(run.real[t][1]));
+  p.vertex(X(head[0]), Y(head[1]));
+  p.endShape();
+  for (let t = 0; t <= n; t++) {
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.circle(X(run.real[t][0]), Y(run.real[t][1]), 4);
+  }
+  p.fill(...theme.accent);
+  p.circle(X(head[0]), Y(head[1]), 10);
+  // The gap between prediction and reality.
+  label("real vs predicted", EX0 - 4, 10, theme.soft, false, 11.5);
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(EX0, EY0, EX0, EY1);
+  p.line(EX0, EY1, EX1, EY1);
+  [0, 10, 20].forEach((t) => label(String(t), EX(t), EY1 + 10, theme.soft, false, 10, p.CENTER));
+  label("step", EX1, EY1 + 22, theme.soft, false, 11, p.RIGHT);
+  ROLL.forEach((r, c) => {
+    p.noFill();
+    p.stroke(...(c === choice ? theme.accent : theme.soft), c === choice ? 255 : 110);
+    p.strokeWeight(c === choice ? 2.2 : 1.2);
+    p.beginShape();
+    for (let t = 0; t <= (c === choice ? n : T); t++) p.vertex(EX(t), EY(r.err[t]));
+    p.endShape();
+    label(c === 0 ? "open loop" : "MPC", EX(T) - 2, EY(r.err[T]) - 9, c === choice ? theme.accent : theme.soft, c === choice, 10.5, p.RIGHT);
+  });
+};
+
+const lesson = () => {
+  const run = ROLL[choice], end = run.real[T], miss = Math.hypot(end[0] - GOAL[0], end[1] - GOAL[1]);
+  const text = choice === 0
+    ? [
+        "The model plans a straight path to the goal (dashed). It believes the current is only 30% as strong as it is.",
+        "Executed blindly, the actions leave the real path (solid) at the current's mercy.",
+        "The gap grows: every step starts from the last one's error, which the plan never sees.",
+        `The plan ends ${fmt(miss, 1)} from the goal. A better model would help; so would feedback.`,
+      ]
+    : [
+        "The same wrong model, the same first plan: a straight path to the goal (dashed).",
+        "After each step the agent observes where it really is and plans again from there, using only the first action.",
+        "The plan is always fresh, so the model's error never accumulates: only one step's worth.",
+        `It reaches the goal within ${fmt(miss)}, with the same wrong model.`,
+      ];
+  return text[step];
+};
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Planning with a model that underestimates a made-up current: executing the whole plan open loop drifts far from the goal, while MPC, replanning from each real state, reaches it with the same wrong model; choose the controller and step through.
+
+**In practice.** MPC has run chemical plants and refineries since the 1980s, and in deep RL it is how PETS plans with an ensemble of learned models. MBPO takes the other way out: it trains a model-free SAC agent on many *short* model rollouts branched from real states, so the error never has time to compound.[^cite-mbpo]
+
+[^cite-mbpo]: Janner et al., 2019 [@janner2019].
+
+## Latent World Models
+
+```notes
+From pixels, predicting every pixel of the next frame is hard and mostly irrelevant; learn a small latent state and its dynamics.
+- World Models (Ha and Schmidhuber): VAE for each frame, an RNN for the dynamics, a tiny controller trained by evolution, even inside the dream.
+- RSSM: a deterministic recurrent path plus a stochastic latent; prior predicts, posterior corrects with the image.
+- Dreamer: actor and critic learn only from imagined latent trajectories, gradients through the model.
+- Figure: step through encode, predict, learn, imagine.
+- Careful with claims: these are results reported in the papers, on their benchmarks.
+```
+
+From pixels, predicting the next image exactly is hard and mostly irrelevant: the texture of a wall matters less than where the wall is. A **latent world model** encodes each observation into a small **latent state**, learns the dynamics there, and plans or learns a policy in that latent space. Ha and Schmidhuber's **World Models** made the idea concrete: a variational autoencoder compresses each frame ([Deep Learning](/deep-learning/representation-learning)), a recurrent network predicts the next latent ([Deep Learning](/deep-learning/sequence-models)), and a small linear controller is trained by evolution, in one task entirely inside the model's "dream".[^cite-ha]
+
+> **Definition** (Recurrent state-space model, RSSM).[^cite-planet] The state has a deterministic part $h_t = f_\psi(h_{t-1}, z_{t-1}, a_{t-1})$, a recurrent network, and a stochastic part $z_t$ with a **prior** $p_\psi(z_t \mid h_t)$ that predicts it without the observation and a **posterior** $q_\psi(z_t \mid h_t, o_t)$ that sees it. It is trained on replayed sequences to reconstruct $o_t$ and predict $r_t$ from $(h_t, z_t)$, while a KL term keeps the prior close to the posterior.
+
+PlaNet planned with this model by MPC in the latent space. **Dreamer** instead learns an actor and a critic from **imagined trajectories**: starting from latent states of real sequences, it rolls the prior forward for about 15 steps with the actor's actions, and improves the actor by backpropagating the imagined $\lambda$-returns through the model.[^cite-dreamer] Later versions used discrete latents to reach human-level scores on Atari, and a single set of hyperparameters across many domains, including collecting diamonds in Minecraft from scratch.[^cite-dreamer3] Step through one cycle.[^fig-rssm]
+
+[^cite-ha]: Ha and Schmidhuber, 2018 [@ha2018].
+
+[^cite-planet]: PlaNet, Hafner et al., 2019 [@hafner2019].
+
+[^cite-dreamer]: Hafner et al., 2020 [@hafner2020].
+
+[^cite-dreamer3]: Hafner et al., 2021 [@hafner2021]; Hafner et al., 2023 [@hafner2023].
+
+[^fig-rssm]: **The diagram.** Columns are time steps: three real ones with images (made-up pixels), then imagined ones with none. Each latent state is a deterministic part $h$ (ink squares) and a stochastic part $z$ (blue squares).
+
+```p5
+// A latent world model (RSSM) in four steps, over three real time steps and
+// four imagined ones. Real steps have an image o (a made-up 5 × 5 tile); each
+// latent state has a deterministic part h and a stochastic part z. Steps:
+// encode the images (posterior z); predict the next state with the recurrent
+// dynamics and the prior; learn by reconstructing images and rewards and
+// matching prior to posterior; imagine forward with the actor, without images,
+// predicting rewards and values for the actor and critic to learn from.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 214, STEPS = ["Encode", "Predict", "Learn", "Imagine"], CHOICES = [], STEP_MS = 2600;
+const REAL = 3, IMAG = 4, COLSN = REAL + IMAG, LABW = 58, CW = (W - LABW) / COLSN;
+const CX = (t) => LABW + CW * (t + 0.5);
+const OY = 30, LY = 112, RY = 176, TILE = 30;
+const r0 = rng(9);
+const TILES = Array.from({ length: REAL }, () => Array.from({ length: 25 }, () => r0()));
+const LAT = Array.from({ length: COLSN }, () => Array.from({ length: 6 }, () => r0()));
+const REW = [0.1, 0.2, 0.15, 0.3, 0.45, 0.6, 0.8];
+
+const tile = (t, x, y, alpha, ghost) => {
+  for (let i = 0; i < 25; i++) {
+    const v = TILES[t][(i * 7 + (ghost ? 3 : 0)) % 25];
+    p.noStroke();
+    p.fill(...theme.ink, alpha * (0.15 + 0.85 * v));
+    p.rect(x + (i % 5) * (TILE / 5), y + Math.floor(i / 5) * (TILE / 5), TILE / 5 - 0.5, TILE / 5 - 0.5);
+  }
+};
+const latent = (t, x, y, on, imagined) => {
+  // h: three ink squares; z: three accent squares.
+  for (let i = 0; i < 6; i++) {
+    const v = LAT[t][i], col = i < 3 ? theme.ink : theme.accent;
+    p.stroke(...col, on ? 200 : 60);
+    p.strokeWeight(1);
+    if (imagined) p.drawingContext.setLineDash([2, 2]);
+    p.fill(...col, on ? 40 + 160 * v : 15);
+    p.rect(x - 27 + (i % 3) * 18 + (i >= 3 ? 0 : 0), y - 16 + Math.floor(i / 3) * 17, 16, 15, 2);
+    p.drawingContext.setLineDash([]);
+  }
+};
+
+const drawFigure = () => {
+  const t = progress(1200);
+  // The divide between the real past and the imagined future.
+  p.stroke(...theme.soft, 120);
+  p.drawingContext.setLineDash([3, 4]);
+  p.line(LABW + CW * REAL, 0, LABW + CW * REAL, H);
+  p.drawingContext.setLineDash([]);
+  label("real experience", LABW + CW * REAL * 0.5, 8, theme.soft, true, 11.5, p.CENTER);
+  label(step === 3 ? "imagined: no images" : "future", LABW + CW * (REAL + IMAG / 2), 8, step === 3 ? theme.accent : theme.soft, true, 11.5, p.CENTER);
+  label("image o", 2, OY + TILE / 2, theme.soft, false, 10.5);
+  label("state h, z", 2, LY, theme.soft, false, 10.5);
+  label("reward", 2, RY, theme.soft, false, 10.5);
+  for (let c = 0; c < COLSN; c++) {
+    const x = CX(c), real = c < REAL;
+    if (real) {
+      tile(c, x - TILE - 2, OY, 255, false);
+      // The reconstruction beside it, when learning.
+      if (step === 2) {
+        tile(c, x + 2, OY, 255 * t, true);
+        label("decoded", x + 2 + TILE / 2, OY + TILE + 8, theme.soft, false, 9.5, p.CENTER);
+      }
+      // Encoder: the image into the posterior z.
+      p.stroke(...theme.accent, step === 0 ? 255 : 120);
+      p.strokeWeight(step === 0 ? 2 : 1.2);
+      arrow(x - TILE / 2 - 2, OY + TILE + 2, x + 10, LY - 20, 5);
+    }
+    const on = real ? true : step === 3 && t * IMAG > c - REAL;
+    latent(c, x, LY, on, !real);
+    // Dynamics: h and z to the next state.
+    if (c < COLSN - 1 && (step >= 1 || c < REAL - 1) && (c < REAL - 1 || step === 3)) {
+      p.stroke(...theme.ink, step === 1 && c < REAL - 1 ? 255 : 130);
+      p.strokeWeight(step === 1 && c < REAL - 1 ? 2 : 1.2);
+      arrow(x + 30, LY, CX(c + 1) - 30, LY, 5);
+      label(`a${c + 1}`, (x + CX(c + 1)) / 2, LY - 9, theme.soft, false, 10, p.CENTER);
+    }
+    // Rewards: predicted from the state.
+    if (step >= 2 && (real || on)) {
+      const v = REW[c];
+      p.noStroke();
+      p.fill(...(real ? theme.ink : theme.accent), 170);
+      p.rect(x - 12, RY + 12 - 40 * v, 24, 40 * v, 2);
+      p.stroke(...theme.soft, 100);
+      p.line(x - 16, RY + 12, x + 16, RY + 12);
+      p.stroke(...theme.soft, 140);
+      p.strokeWeight(1);
+      p.line(x, LY + 20, x, RY - 22);
+    }
+  }
+  // The prior's prediction against the posterior, for one step.
+  if (step === 1 || step === 2) {
+    const x = CX(1);
+    label(step === 1 ? "prior predicts z" : "KL(posterior ‖ prior)", x + 34, LY + 26, theme.accent, true, 10.5);
+  }
+  if (step === 3) {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.6);
+    const y = RY + 22;
+    arrow(CX(COLSN - 1), y, CX(REAL - 1), y, 6);
+    label("λ-return trains actor and critic", (CX(REAL - 1) + CX(COLSN - 1)) / 2, y + 2 - 10, theme.accent, true, 10.5, p.CENTER);
+  }
+};
+
+const lesson = () =>
+  [
+    "An encoder compresses each real image into the stochastic part z of the state: the posterior, which has seen the image.",
+    "The recurrent dynamics carry the state forward with the action; the prior predicts the next z before the image arrives.",
+    "The model learns from replayed sequences: decode the image and predict the reward from each state, and pull the prior toward the posterior (KL).",
+    "From the last real state, roll forward with the prior and the actor's actions, with no images. Predicted rewards and values train the actor and critic.",
+  ][step];
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A latent world model in four steps over made-up data: encode real images into latent states, predict forward with recurrent dynamics, learn by reconstruction and a KL between prior and posterior, then imagine without images to train the actor and critic; step through.
+
+**In practice.** Latent world models are the most general model-based agents today: the same Dreamer configuration works on robot control from pixels, Atari and Minecraft, and has trained real robots in hours of experience.[^cite-daydreamer] Video generators trained to respond to actions are now studied as world models for agents; how well their imagined physics supports learning is an open question.
+
+[^cite-daydreamer]: Wu et al., 2022 [@wu2022].
+
+## When Model-Based RL Pays Off
+
+```notes
+The main reason to learn a model is sample efficiency: each real transition is reused many times.
+- Costs: computation per real step, model bias that can cap final performance, and harder tuning.
+- The table: expensive data, simple or known dynamics, many tasks in one world favour models; cheap simulators and messy dynamics favour model-free.
+- Figure: the made-up curves cross; which method wins depends on the budget.
+- Rule of thumb: real robot, few samples, model-based; massively parallel simulator, model-free.
+```
+
+**Sample efficiency** is the return reached for a given number of real interactions. Model-based methods reuse each transition many times, through planning or imagined training, and often need an order of magnitude fewer samples than model-free ones on the same task.[^cite-bench] They pay for it in computation per real step, and the model's bias can cap their final performance below that of model-free methods given unlimited data.
+
+Table: When a model pays off.
+
+| Favours a model | Favours model-free |
+| --- | --- |
+| Real experience is slow, costly or risky (robots, patients) | A fast simulator gives millions of samples (games, simulated robots) |
+| The dynamics are simple, or given (board games) | The dynamics are hard to predict (contacts, many objects) |
+| One world, many tasks: the model is reused | One task: only the policy matters |
+| Planning at decision time helps (search) | Decisions must be instant and cheap |
+
+Compare made-up learning curves under two budgets.[^fig-sample-plot]
+
+[^cite-bench]: For example on Atari with 100,000 interactions, Kaiser et al., 2020 [@kaiser2020]; a benchmark of the trade-offs: Wang et al., 2019 [@wang2019]; a survey: Moerland et al., 2023 [@moerland2023].
+
+[^fig-sample-plot]: **The plot.** Return against real interactions, on a log scale; the curves are made up to show the usual shape, not measured. Point at the plot to read both curves.
+
+```p5
+// Made-up learning curves of the usual shape: a model-based agent rises an
+// order of magnitude sooner but levels off lower; a model-free agent needs
+// more samples and ends higher. Steps add each curve, then a small budget
+// (a real robot) and a large one (a simulator). Point to read both curves.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 196, STEPS = ["Model-free", "Model-based", "Budget: 10⁴ steps", "Budget: 10⁷ steps"], CHOICES = [], STEP_MS = 2200;
+const MF = (lx) => 1.0 / (1 + Math.exp(-2.6 * (lx - 5.9))), MB = (lx) => 0.82 / (1 + Math.exp(-3.2 * (lx - 4.2)));
+const BX0 = 34, BX1 = W - 10, BY0 = 12, BY1 = H - 28, L0 = 3, L1 = 7.5;
+const X = (lx) => BX0 + ((lx - L0) / (L1 - L0)) * (BX1 - BX0), Y = (v) => BY1 - v * (BY1 - BY0);
+let hover = null;
+
+const drawFigure = (mx, my) => {
+  const t = progress(1200);
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(BX0, BY1, BX1, BY1);
+  p.line(BX0, BY0, BX0, BY1);
+  [3, 4, 5, 6, 7].forEach((e) => label(`10^${e}`.replace("^3", "³").replace("^4", "⁴").replace("^5", "⁵").replace("^6", "⁶").replace("^7", "⁷"), X(e), BY1 + 10, theme.soft, false, 10.5, p.CENTER));
+  label("real interactions", BX1, BY1 + 22, theme.soft, false, 11, p.RIGHT);
+  label("return", BX0 + 6, BY0 + 2, theme.soft, false, 11);
+  // The budget.
+  if (step >= 2) {
+    const b = step === 2 ? 4 : 7;
+    p.noStroke();
+    p.fill(...theme.accent, 22);
+    p.rect(BX0, BY0, X(b) - BX0, BY1 - BY0);
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.4);
+    p.line(X(b), BY0, X(b), BY1);
+    label(step === 2 ? "a real robot" : "a simulator", X(b) - 6, Y(0.45), theme.accent, true, 11.5, p.RIGHT);
+    [[MF, theme.ink], [MB, theme.accent]].forEach(([f, col]) => {
+      p.noStroke();
+      p.fill(...col);
+      p.circle(X(b), Y(f(b)), 9);
+    });
+  }
+  const curve = (f, col, upTo) => {
+    p.noFill();
+    p.stroke(...col);
+    p.strokeWeight(2.4);
+    p.beginShape();
+    for (let lx = L0; lx <= upTo + 1e-9; lx += 0.02) p.vertex(X(lx), Y(f(lx)));
+    p.endShape();
+  };
+  curve(MF, theme.ink, step === 0 ? lerp(L0, L1, t) : L1);
+  if (step >= 1) curve(MB, theme.accent, step === 1 ? lerp(L0, L1, t) : L1);
+  label("model-free", X(7.3), Y(MF(7.3)) + 12, theme.ink, true, 11.5, p.RIGHT);
+  if (step >= 1) label("model-based", X(7.3), Y(MB(7.3)) + 12, theme.accent, true, 11.5, p.RIGHT);
+  hover = mx > BX0 && mx < BX1 && my > BY0 && my < BY1 ? L0 + ((mx - BX0) / (BX1 - BX0)) * (L1 - L0) : null;
+  if (hover !== null) {
+    p.stroke(...theme.ink, 80);
+    p.strokeWeight(1);
+    p.line(X(hover), BY0, X(hover), BY1);
+  }
+};
+
+const lesson = () => {
+  const text = [
+    "A model-free agent: slow to start, but with enough data it reaches a high return.",
+    "A model-based agent reuses each sample many times, rising about an order of magnitude sooner, but its model's errors cap it lower.",
+    `With 10⁴ real steps, a typical budget on a real robot, the model-based agent is far ahead: ${fmt(MB(4))} against ${fmt(MF(4))}.`,
+    `With 10⁷ steps from a fast simulator, model-free wins: ${fmt(MF(7))} against ${fmt(MB(7))}, and each step cost less computation.`,
+  ][step];
+  if (hover === null) return text;
+  return `${text}\n\nAt ${Math.round(10 ** hover).toLocaleString("en")} steps: model-free ${fmt(MF(hover))}, model-based ${fmt(MB(hover))}.`;
+};
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Made-up learning curves of the usual shape: model-based RL rises sooner but levels off lower, so it wins on a small budget of real interactions and model-free RL wins on a large one; step through, and point to read both curves.
+
+**In practice.** Use a model when real data is the bottleneck, as in robotics, healthcare or industrial control, and model-free methods when a fast simulator makes data nearly free, as in games and in training robot policies in massively parallel simulation before moving them to the real world ([Chapter 10](/reinforcement-learning/rl-in-practice)). Hybrids are common: MBPO and Dreamer both end in a model-free actor–critic.

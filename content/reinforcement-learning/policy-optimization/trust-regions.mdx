@@ -1,0 +1,950 @@
+---
+title: Trust-Region Policy Optimization
+description: Why a policy-gradient step must be small in behaviour, not in parameters, and how TRPO's KL constraint and PPO's clipped ratio keep it so
+date: 2026-12-30
+tags: [Reinforcement Learning]
+order: 1
+---
+
+```notes
+Section 7.1: how far to step along the policy gradient.
+- Too far, and the policy collapses: the data it learns from next come from a broken policy.
+- TRPO bounds each step by the KL divergence; PPO gets the same effect by clipping a ratio.
+```
+
+## Why Step Size Matters
+
+```notes
+The policy gradient gives a direction, not a distance.
+- In supervised learning a bad step is repaired by the next one: the data don't change.
+- In RL the policy collects its own data: a step that breaks it also breaks what it learns from next. That is performance collapse.
+- Two reasons the step is hard to choose: distance in θ is not distance in behaviour (the sigmoid example), and the gradient is trustworthy only near the old policy.
+- Performance difference lemma: the exact gain, but over the new policy's states; the surrogate swaps in the old policy's states.
+- Figure: pick the large α and step: it jumps off the cliff onto a plateau where the gradient is zero.
+```
+
+The policy gradient of [Chapter 6](/reinforcement-learning/policy-gradients) says which way to move the parameters $\theta$, not how far. In supervised learning a step too far costs one bad update: the data stay the same, and the next gradient points back. In reinforcement learning the policy collects its own data. A step that breaks the policy breaks the data it learns from next: a walking robot that has learned to fall over sees only falling, and the gradient estimated from that may never point back. This is **performance collapse**. Two facts make the step size hard to choose:
+a. Distance in parameters is not distance in behaviour. With two actions and $\pi(a_1) = \sigma(\theta)$, the step $\theta: 0 \to 1$ moves $\pi(a_1)$ from 0.50 to 0.73, while $\theta: 4 \to 5$ moves it from 0.982 to 0.993.
+b. The gradient is estimated from the old policy's experience, so it describes the return only near the old policy.
+
+> **Proposition** (Performance difference).[^cite-kl02] For any two policies, $J(\pi') - J(\pi) = \frac{1}{1 - \gamma}\, \mathbb{E}_{s \sim d^{\pi'},\, a \sim \pi'}\big[a_\pi(s, a)\big]$, where $a_\pi = q_\pi - v_\pi$ is the **advantage** under $\pi$ and $d^{\pi'}(s) = (1 - \gamma) \sum_t \gamma^t \Pr(S_t = s \mid \pi')$ is the discounted distribution of states that $\pi'$ visits.
+
+The exact gain is the new policy's average advantage, but over states the new policy visits, which we have not seen. Replacing $d^{\pi'}$ by $d^{\pi}$ gives the **surrogate** $L_\pi(\pi') = J(\pi) + \frac{1}{1 - \gamma}\, \mathbb{E}_{s \sim d^{\pi},\, a \sim \pi'}[a_\pi(s, a)]$, which can be estimated from the data in hand. It agrees with $J$ to first order at $\pi' = \pi$, so its gradient there is the policy gradient; far from $\pi$, it can be badly wrong.
+
+> **Example** (Same step, different change). In the two-action policy above, the KL divergence from old to new policy is 0.120 for $\theta: 0 \to 1$ and 0.0066 for $\theta: 4 \to 5$: the same step in $\theta$ changes the behaviour eighteen times more in the first case.
+
+Follow gradient ascent on a made-up return with three step sizes.[^fig-step-plot][^fig-step-try]
+
+[^cite-kl02]: Kakade and Langford, 2002 [@kakade2002]. We write the advantage $a_\pi$ in lower case, like $q_\pi$ and $v_\pi$, to keep $A_t$ for actions.
+
+[^fig-step-plot]: **The plot.** Left: the return $J(\theta)$ of a one-parameter policy, with the updates as dots. Past $\theta \approx 3$ the policy fails (it falls over), and the return is flat. Right: $J$ after each update.
+
+[^fig-step-try]: **Try it:** choose $\alpha = 4.8$ and step through: the third update leaps over the peak, and nothing brings it back.
+
+```p5
+// Gradient ascent on a made-up return J(θ) of a one-parameter policy: a hill
+// with a cliff past its peak, beyond which the policy fails and J is flat.
+// Three step sizes α; the updates after 0, 3, 6 and 20 steps, as dots on the
+// curve (left) and as a learning curve (right).
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 210, STEPS = ["Start", "3 updates", "6 updates", "20 updates"], CHOICES = ["α = 0.6", "α = 1.6", "α = 4.8"], STEP_MS = 2200;
+const ALPHAS = [0.6, 1.6, 4.8], UPD = [0, 3, 6, 20];
+const J = (t) => (0.9 * Math.exp(-((t - 2) ** 2) / 2)) / (1 + Math.exp(14 * (t - 3))) + 0.05;
+const dJ = (t) => (J(t + 1e-4) - J(t - 1e-4)) / 2e-4;
+const RUNS = ALPHAS.map((a) => {
+  const tr = [-0.5];
+  for (let i = 0; i < 20; i++) tr.push(Math.max(-1, Math.min(4.5, tr[i] + a * dJ(tr[i]))));
+  return tr;
+});
+let from = 0, last = 0, n = 0;
+onStep = () => {
+  from = UPD[last];
+  last = step;
+};
+onChoice = () => {
+  from = 0;
+};
+const BX0 = 30, BX1 = W * 0.6, BY0 = 18, BY1 = H - 28, T0 = -1, T1 = 4.5;
+const X = (t) => BX0 + ((t - T0) / (T1 - T0)) * (BX1 - BX0), Y = (v) => BY1 - v * (BY1 - BY0);
+const LX0 = W * 0.7, LX1 = W - 8;
+const LX = (i) => LX0 + (i / 20) * (LX1 - LX0);
+
+const drawFigure = () => {
+  n = Math.round(lerp(from, UPD[step], progress(1400)));
+  const run = RUNS[choice];
+  // The region where the policy fails.
+  p.noStroke();
+  p.fill(...amber(), 26);
+  p.rect(X(3.1), BY0, BX1 - X(3.1), BY1 - BY0);
+  label("policy fails", X(3.8), BY0 + 10, amber(), true, 11, p.CENTER);
+  label("flat: no gradient", X(3.8), Y(0.05) - 26, amber(), false, 10.5, p.CENTER);
+  // Axes.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(BX0, BY1, BX1, BY1);
+  p.line(BX0, BY0, BX0, BY1);
+  label("J", BX0 - 8, BY0 + 2, theme.soft, false, 11, p.RIGHT);
+  label("1", BX0 - 6, Y(1), theme.soft, false, 10.5, p.RIGHT);
+  label("0", BX0 - 6, Y(0), theme.soft, false, 10.5, p.RIGHT);
+  label("θ", BX1, BY1 + 12, theme.soft, false, 11, p.RIGHT);
+  [0, 2, 4].forEach((t) => label(String(t), X(t), BY1 + 10, theme.soft, false, 10, p.CENTER));
+  // The return.
+  p.noFill();
+  p.stroke(...theme.ink, 170);
+  p.strokeWeight(1.8);
+  p.beginShape();
+  for (let t = T0; t <= T1; t += 0.02) p.vertex(X(t), Y(J(t)));
+  p.endShape();
+  // The updates: an arrow from each to the next.
+  p.stroke(...theme.accent, 150);
+  p.strokeWeight(1.3);
+  for (let i = 0; i < n; i++) arrow(X(run[i]), Y(J(run[i])), X(run[i + 1]), Y(J(run[i + 1])), 5);
+  for (let i = 0; i <= n; i++) {
+    p.noStroke();
+    p.fill(...theme.accent, i === n ? 255 : 120);
+    p.circle(X(run[i]), Y(J(run[i])), i === n ? 10 : 6);
+  }
+  // The learning curve.
+  label("J after each update", LX0 - 4, 8, theme.soft, false, 11.5);
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(LX0, BY0, LX0, BY1);
+  p.line(LX0, BY1, LX1, BY1);
+  [0, 10, 20].forEach((i) => label(String(i), LX(i), BY1 + 10, theme.soft, false, 10, p.CENTER));
+  label("update", LX1, BY1 + 22, theme.soft, false, 11, p.RIGHT);
+  ALPHAS.forEach((_, c) => {
+    p.noFill();
+    p.stroke(...(c === choice ? theme.accent : theme.soft), c === choice ? 255 : 90);
+    p.strokeWeight(c === choice ? 2 : 1);
+    p.beginShape();
+    for (let i = 0; i <= (c === choice ? n : 20); i++) p.vertex(LX(i), Y(J(RUNS[c][i])));
+    p.endShape();
+  });
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(LX(n), Y(J(run[n])), 7);
+};
+
+const lesson = () => {
+  const run = RUNS[choice], t = run[n];
+  const text = [
+    ["The policy starts at θ = −0.5. The gradient is small here but points uphill.", "Small steps: safe, but slow.", "Still climbing.", "At the top, but it took about 15 updates, each a fresh batch of experience."],
+    ["The policy starts at θ = −0.5. The gradient is small here but points uphill.", "Larger steps climb quickly.", "After 6 updates it is just past the top; the next one steps back.", "At the top: the best of the three."],
+    ["The policy starts at θ = −0.5. The gradient is small here but points uphill.", "The third step leaps over the peak and off the cliff.", "On the plateau the gradient is zero: the policy now sees only failure.", "Collapse: nothing points back. Smaller steps would have been fine."],
+  ][choice][step];
+  return `${text}\n\nUpdate ${n}: θ = ${fmt(t)}, J = ${fmt(J(t))}.`;
+};
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Gradient ascent on a made-up return with a cliff past its peak: a small step size is slow, a large one leaps off the cliff onto a flat region where the policy collapses; choose $\alpha$ and step through.
+
+**In practice.** Every deep RL algorithm limits its steps somehow: small learning rates, gradient clipping, target networks, or the trust regions of this section. In fine-tuning a language model with RL, collapse shows as a policy that suddenly produces gibberish or one repeated answer; the KL penalty to a reference model is there to prevent it ([Chapter 10](/reinforcement-learning/rl-in-practice)).
+
+## TRPO and the KL Constraint
+
+```notes
+Bound the step by how much the behaviour changes, measured by KL.
+- Theorem: the true return is at least the surrogate minus a KL penalty, so maximizing the bound improves J every time.
+- The penalty constant is huge; TRPO uses a constraint instead: average KL at most δ, δ = 0.01.
+- Second-order view: KL is quadratic with the Fisher matrix; the answer is the natural gradient F⁻¹g.
+- Computed with conjugate gradient and Fisher-vector products, then a line search.
+- Figure: plain step outside the ellipse; natural step on its boundary gains more.
+```
+
+To keep the surrogate trustworthy, bound each step by how much the *behaviour* changes, measured by the KL divergence between the old and new action distributions ([Cross-Entropy and KL](/information-theory/divergences#section-cross-entropy-and-kl)).
+
+> **Theorem** (Monotonic improvement).[^cite-trpo] With $\epsilon = \max_{s, a} |a_\pi(s, a)|$ and $D^{\max}_{\mathrm{KL}}(\pi, \pi') = \max_s D_{\mathrm{KL}}\big(\pi(\cdot \mid s) \,\|\, \pi'(\cdot \mid s)\big)$, $\;J(\pi') \ge L_\pi(\pi') - \frac{4 \epsilon \gamma}{(1 - \gamma)^2} D^{\max}_{\mathrm{KL}}(\pi, \pi')$.
+
+The bound equals $J(\pi)$ at $\pi' = \pi$, so a policy that maximizes it is never worse: a minorize–maximize scheme. The penalty constant is so large that its steps are tiny, so **TRPO** replaces it with a constraint, and the maximum with an average over states.
+
+> **Definition** (TRPO update). $\max_\theta\; \mathbb{E}_{s, a \sim \pi_{\text{old}}}\Big[\frac{\pi_\theta(a \mid s)}{\pi_{\text{old}}(a \mid s)}\, \hat a(s, a)\Big]$ subject to $\mathbb{E}_{s \sim \pi_{\text{old}}}\big[D_{\mathrm{KL}}\big(\pi_{\text{old}}(\cdot \mid s) \,\|\, \pi_\theta(\cdot \mid s)\big)\big] \le \delta$, with an estimated advantage $\hat a$ and a small $\delta$ (0.01 in the paper: made up, a step from $(0.5, 0.5)$ to $(0.55, 0.45)$ in one state has KL 0.005 and is allowed; to $(0.6, 0.4)$, KL 0.020, it is not).
+
+The ratio is importance sampling: it reweights actions drawn from the old policy as if drawn from the new one. Expanding to second order around $\theta_{\text{old}}$, the objective is linear, $\mathbf{g}^\top \Delta\theta$, and the KL is quadratic, $\tfrac{1}{2}\Delta\theta^\top \mathbf{F}\, \Delta\theta$, where $\mathbf{F} = \mathbb{E}\big[\nabla_\theta \log \pi_\theta \nabla_\theta \log \pi_\theta^\top\big]$ is the **Fisher information matrix** ([Second-Order Methods](/optimization/constrained-and-second-order#section-second-order)). The solution is the **natural gradient** step[^cite-natural]
+
+$$
+\Delta\theta = \sqrt{\frac{2\delta}{\mathbf{g}^\top \mathbf{F}^{-1} \mathbf{g}}}\; \mathbf{F}^{-1} \mathbf{g}.
+$$
+
+TRPO never forms $\mathbf{F}$: it solves $\mathbf{F}\mathbf{x} = \mathbf{g}$ by conjugate gradient, which needs only products $\mathbf{F}\mathbf{v}$, then shrinks the step by a line search until the real KL is within $\delta$ and the surrogate improves.
+
+Compare a plain gradient step with the natural one, in a made-up two-parameter policy.[^fig-trpo-plane]
+
+[^cite-trpo]: Schulman et al., 2015 [@schulman2015]. This $\epsilon$ bounds the advantage; it is not the exploration rate $\varepsilon$.
+
+[^cite-natural]: Kakade, 2001 [@kakade2001]; the natural gradient is Amari's, 1998 [@amari1998].
+
+[^fig-trpo-plane]: **The plane.** Each point is a change $\Delta\theta$ from the old parameters (the centre). Dashed lines: levels of the linearized surrogate. The ellipse: changes with $\mathrm{KL} = \delta$, narrow along the direction where the policy is sensitive.
+
+```p5
+// Plain versus natural gradient in a made-up two-parameter policy. The plane
+// is the change Δθ from the old parameters; the surrogate is linear, g·Δθ
+// (dashed level lines); the KL is ½ Δθᵀ F Δθ with a made-up Fisher matrix F,
+// stiff along one direction. Steps: the gradient, a plain step along it,
+// the trust region KL ≤ δ (an ellipse), and the natural step F⁻¹g scaled to
+// its boundary, against the plain step shrunk to fit.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 196, STEPS = ["Gradient g", "Plain step", "Trust region", "Natural step"], CHOICES = [], STEP_MS = 2400;
+const PHI = (35 * Math.PI) / 180, U1 = [Math.cos(PHI), Math.sin(PHI)], U2 = [-Math.sin(PHI), Math.cos(PHI)];
+const L1 = 9, L2 = 0.6, DELTA = 0.5;
+const comb = (a, b) => [a * U1[0] + b * U2[0], a * U1[1] + b * U2[1]];
+const coords = (v) => [v[0] * U1[0] + v[1] * U1[1], v[0] * U2[0] + v[1] * U2[1]];
+const G = comb(0.9, 0.35);
+const kl = (v) => {
+  const [a, b] = coords(v);
+  return 0.5 * (L1 * a * a + L2 * b * b);
+};
+const dot = (u, v) => u[0] * v[0] + u[1] * v[1];
+const [ga, gb] = coords(G), NAT0 = comb(ga / L1, gb / L2);
+const NAT = NAT0.map((x) => x * Math.sqrt((2 * DELTA) / dot(G, NAT0)));
+const PLAIN = G.map((x) => (x * Math.hypot(...NAT)) / Math.hypot(...G));
+const FIT = PLAIN.map((x) => x * Math.sqrt(DELTA / kl(PLAIN)));
+const S = 60, CX = W * 0.3, CY = H * 0.52;
+const PX = (v) => CX + v[0] * S, PY = (v) => CY - v[1] * S;
+
+const drawFigure = () => {
+  const t = progress(900);
+  // Level lines of the linear surrogate g·Δθ, perpendicular to g.
+  const gn = G.map((x) => x / Math.hypot(...G)), perp = [-gn[1], gn[0]];
+  p.drawingContext.setLineDash([3, 4]);
+  for (let c = -1; c <= 1.5; c += 0.5) {
+    const base = gn.map((x) => (x * c) / Math.hypot(...G));
+    p.stroke(...theme.soft, 110);
+    p.strokeWeight(1);
+    const a = [base[0] - 4 * perp[0], base[1] - 4 * perp[1]], b = [base[0] + 4 * perp[0], base[1] + 4 * perp[1]];
+    p.line(PX(a), PY(a), PX(b), PY(b));
+  }
+  p.drawingContext.setLineDash([]);
+  // Keep the level lines inside the drawing.
+  p.noStroke();
+  p.fill(...theme.paper);
+  p.rect(W * 0.62, 0, W * 0.38 + 7, H);
+  p.rect(0, 0, W * 0.62, 6);
+  p.rect(0, H - 4, W * 0.62, 4);
+  label("surrogate higher →", PX(gn.map((x) => x * 1.9)) + 8, PY(gn.map((x) => x * 1.9)) + 18, theme.soft, false, 11, p.CENTER);
+  // The trust region: KL(Δθ) = δ.
+  if (step >= 2) {
+    p.push();
+    p.translate(CX, CY);
+    p.rotate(-PHI);
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.6);
+    p.fill(...theme.accent, 22 * Math.min(1, step === 2 ? t : 1));
+    p.ellipse(0, 0, 2 * S * Math.sqrt((2 * DELTA) / L1), 2 * S * Math.sqrt((2 * DELTA) / L2));
+    p.pop();
+    label("KL = δ", PX(comb(0, 1.3)) - 6, PY(comb(0, 1.3)) - 4, theme.accent, true, 11.5, p.RIGHT);
+  }
+  // The arrows.
+  const draw = (v, col, w, txt, dash) => {
+    p.stroke(...col);
+    p.strokeWeight(w);
+    if (dash) p.drawingContext.setLineDash([4, 3]);
+    arrow(CX, CY, PX(v), PY(v), 8);
+    p.drawingContext.setLineDash([]);
+    if (txt) label(txt, PX(v) + 8, PY(v) - 8, col, true, 12);
+  };
+  draw(G.map((x) => x * (step === 0 ? 0.6 + 0.4 * t : 1)), theme.ink, 1.6, step < 2 ? "g" : "");
+  if (step >= 1) draw(PLAIN.map((x) => x * (step === 1 ? t : 1)), amber(), 2.2, step >= 1 ? "plain" : "");
+  if (step === 3) {
+    draw(FIT, amber(), 1.6, "", true);
+    draw(NAT.map((x) => x * t), theme.accent, 2.6, "natural");
+  }
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.circle(CX, CY, 6);
+  label("θ_old", CX - 8, CY + 12, theme.soft, false, 11, p.RIGHT);
+  // The readout.
+  const RX = W * 0.66;
+  label("step", RX, 30, theme.soft, true, 11.5);
+  label("gain in L", RX + 92 * k, 30, theme.soft, true, 11.5);
+  label("KL", RX + 168 * k, 30, theme.soft, true, 11.5);
+  const rows = [
+    ["plain", PLAIN, amber(), step >= 1],
+    ["plain, shrunk", FIT, amber(), step >= 3],
+    ["natural", NAT, theme.accent, step >= 3],
+  ];
+  rows.forEach(([name, v, col, on], i) => {
+    if (!on) return;
+    const y = 54 + i * 22;
+    label(name, RX, y, col, true, 12);
+    label(fmt(dot(G, v)), RX + 92 * k, y, theme.ink, false, 12);
+    label(`${fmt(kl(v) / DELTA, 1)} δ`, RX + 168 * k, y, kl(v) > DELTA * 1.01 ? amber() : theme.ink, kl(v) > DELTA * 1.01, 12);
+  });
+};
+
+const lesson = () =>
+  [
+    "The gradient g points where the surrogate L rises fastest per unit of θ. Dashed lines are its levels.",
+    "A plain step along g raises L by 1.05 but changes the behaviour by KL = 9.4 δ: far outside where L can be trusted.",
+    "The trust region holds the steps with KL ≤ δ. It is narrow: the policy is sensitive along one direction (the Fisher matrix F), not the other.",
+    "The natural step F⁻¹g, scaled to the boundary, gains 0.54; the plain step shrunk to fit gains 0.34. Same change in behaviour, more gain.",
+  ][step];
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Plain versus natural gradient in a made-up two-parameter policy: the plain step leaves the trust region $\mathrm{KL} \le \delta$, while the natural step $\mathbf{F}^{-1}\mathbf{g}$ goes along the direction where behaviour changes slowly and gains more; step through.
+
+**In practice.** TRPO learned simulated walking, and Atari from pixels, reliably, but its conjugate gradient and line search are awkward with large or shared networks. Its ideas live on in PPO, next, and in the KL penalty of language-model fine-tuning.
+
+## PPO: the Clipped Objective
+
+```notes
+PPO keeps TRPO's caution but needs only plain SGD.
+- The probability ratio r; clip it to [1 − ϵ, 1 + ϵ], ϵ = 0.2, and take the minimum with the unclipped term.
+- The minimum makes it pessimistic: improvement stops counting past the clip, harm always counts.
+- Worked example with Â = 2 and Â = −1.
+- Several epochs of minibatch SGD on each batch; value loss and entropy bonus beside it.
+- Figure: switch the sign of the advantage, step to the flat regions.
+- Link: RLHF used PPO; GRPO drops the critic.
+```
+
+**Proximal Policy Optimization** (PPO) keeps TRPO's caution but needs only stochastic gradient ascent.[^cite-ppo] Instead of constraining the KL, it removes the incentive to move the probability ratio far from 1.
+
+> **Definition** (PPO-Clip). With the ratio $r_t(\theta) = \pi_\theta(A_t \mid S_t) / \pi_{\text{old}}(A_t \mid S_t)$ and a clip range $\epsilon$ (typically 0.2), $\;L^{\text{CLIP}}(\theta) = \hat{\mathbb{E}}_t\big[\min\big(r_t(\theta)\, \hat a_t,\; \operatorname{clip}(r_t(\theta), 1 - \epsilon, 1 + \epsilon)\, \hat a_t\big)\big]$.
+
+The minimum makes the objective pessimistic: a change that helps stops counting once the ratio leaves $[1 - \epsilon, 1 + \epsilon]$, while a change that hurts always counts in full.
+
+> **Example** (Four samples). Made up, $\epsilon = 0.2$. With $\hat a = 2$: at $r = 1.1$ the term is $\min(2.2, 2.2) = 2.2$; at $r = 1.5$ it is $\min(3.0, 2.4) = 2.4$, flat in $r$. With $\hat a = -1$: at $r = 0.5$, $\min(-0.5, -0.8) = -0.8$, flat; at $r = 1.5$, $\min(-1.5, -1.2) = -1.5$, still penalized.
+
+Each iteration collects a batch with the current policy, estimates advantages (usually with GAE[^cite-gae]), and runs several epochs of minibatch SGD on the loss, with a value-function loss and an entropy bonus beside it:
+
+```python
+ratio = torch.exp(logp - logp_old)                  # r_t(θ)
+clipped = torch.clamp(ratio, 1 - eps, 1 + eps)
+policy_loss = -torch.min(ratio * adv, clipped * adv).mean()
+value_loss = (values - returns).pow(2).mean()
+loss = policy_loss + 0.5 * value_loss - 0.01 * entropy.mean()
+```
+
+See how the clip shapes the objective for one sample.[^fig-ppo-plot]
+
+[^cite-ppo]: Schulman et al., 2017 [@schulman2017].
+
+[^cite-gae]: Generalized advantage estimation, Schulman et al., 2016 [@schulman2016]; see [Chapter 6](/reinforcement-learning/policy-gradients).
+
+[^fig-ppo-plot]: **The plot.** One sample's term against the ratio $r$; $r = 1$ is the old policy. Dashed: the unclipped $r \hat a$; amber: the clipped term; blue: their minimum, which PPO maximizes. Point anywhere to read the values.
+
+```p5
+// PPO's clipped objective for one sample, against the probability ratio r:
+// the unclipped term r·Â, the clipped term clip(r, 1−ϵ, 1+ϵ)·Â, and their
+// minimum; then the region where its gradient is zero. ϵ = 0.2; the
+// advantage Â is +1 or −1.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 206, STEPS = ["Unclipped r·Â", "Clipped term", "The minimum", "Zero gradient"], CHOICES = ["Â = +1 (good action)", "Â = −1 (bad action)"], STEP_MS = 2200;
+const EPS = 0.2, R0 = 0, R1 = 2, V0 = -2, V1 = 2;
+const BX0 = 34, BX1 = W - 10, BY0 = 10, BY1 = H - 26;
+const X = (r) => BX0 + ((r - R0) / (R1 - R0)) * (BX1 - BX0), Y = (v) => BY1 - ((v - V0) / (V1 - V0)) * (BY1 - BY0);
+const clip = (r) => Math.max(1 - EPS, Math.min(1 + EPS, r));
+let hoverR = null;
+
+const curve = (f, col, w, dash) => {
+  p.noFill();
+  p.stroke(...col);
+  p.strokeWeight(w);
+  if (dash) p.drawingContext.setLineDash([5, 4]);
+  p.beginShape();
+  for (let r = R0; r <= R1 + 1e-9; r += 0.01) p.vertex(X(r), Y(f(r)));
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+};
+
+const drawFigure = (mx, my) => {
+  const A = choice === 0 ? 1 : -1;
+  const un = (r) => r * A, cl = (r) => clip(r) * A, mn = (r) => Math.min(un(r), cl(r));
+  // The flat region, where the gradient is zero.
+  if (step >= 3) {
+    p.noStroke();
+    p.fill(...theme.accent, 30);
+    if (A > 0) p.rect(X(1 + EPS), BY0, BX1 - X(1 + EPS), BY1 - BY0);
+    else p.rect(BX0, BY0, X(1 - EPS) - BX0, BY1 - BY0);
+    label("gradient 0: this sample stops pushing", A > 0 ? X(1.6) : X(0.4), A > 0 ? Y(-1.4) : Y(1.4), theme.accent, true, 11.5, p.CENTER);
+  }
+  // Axes, the clip range and r = 1.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(BX0, Y(0), BX1, Y(0));
+  p.line(BX0, BY0, BX0, BY1);
+  [1 - EPS, 1, 1 + EPS].forEach((r) => {
+    p.stroke(...theme.soft, r === 1 ? 160 : 100);
+    p.drawingContext.setLineDash(r === 1 ? [] : [2, 3]);
+    p.line(X(r), BY0, X(r), BY1);
+    p.drawingContext.setLineDash([]);
+    label(r === 1 ? "1 (old policy)" : fmt(r, 1), X(r), BY1 + 10, theme.soft, r === 1, 10.5, p.CENTER);
+  });
+  label("r", BX1, BY1 + 10, theme.soft, false, 11, p.RIGHT);
+  [-2, -1, 0, 1, 2].forEach((v) => label(String(v), BX0 - 6, Y(v), theme.soft, false, 10, p.RIGHT));
+  // The terms.
+  curve(un, step >= 2 ? theme.soft : theme.ink, step >= 2 ? 1.2 : 2.2, step >= 2);
+  if (step >= 1) curve(cl, amber(), step >= 2 ? 1.2 : 2.2, false);
+  if (step >= 2) curve(mn, theme.accent, 3, false);
+  const lx = X(A > 0 ? 1.85 : 1.85);
+  label("r·Â", lx, Y(un(1.85)) + (A > 0 ? -10 : 10), theme.soft, true, 11.5, p.CENTER);
+  if (step >= 1) label("clipped", X(A > 0 ? 1.7 : 1.6), Y(cl(1.7)) + (A > 0 ? 12 : -12), amber(), true, 11.5, p.CENTER);
+  // The pointer.
+  hoverR = mx > BX0 && mx < BX1 && my > BY0 && my < BY1 ? R0 + ((mx - BX0) / (BX1 - BX0)) * (R1 - R0) : null;
+  if (hoverR !== null) {
+    p.stroke(...theme.ink, 90);
+    p.line(X(hoverR), BY0, X(hoverR), BY1);
+    p.noStroke();
+    p.fill(...theme.accent);
+    if (step >= 2) p.circle(X(hoverR), Y(mn(hoverR)), 8);
+  }
+};
+
+const lesson = () => {
+  const A = choice === 0 ? 1 : -1;
+  const text = (A > 0
+    ? [
+        "TRPO's surrogate r·Â: with a good action it grows without limit as the new policy makes the action likelier.",
+        "Clip r to [0.8, 1.2]: past 1.2 the clipped term stops growing.",
+        "Take the smaller: below 1.2 they agree; above it the clipped value wins, so the objective is flat.",
+        "Once the action is 20% likelier than before, this sample stops pushing. Making it less likely is never clipped.",
+      ]
+    : [
+        "With a bad action the surrogate rewards making it less likely, without limit as r falls to 0.",
+        "Clip r to [0.8, 1.2]: below 0.8 the clipped term stops changing.",
+        "Take the smaller: below 0.8 the clipped value wins and is flat; above 1.2 the unclipped one, lower, still penalizes.",
+        "Once the bad action is 20% less likely, this sample stops pushing.",
+      ])[step];
+  if (hoverR === null) return `${text}\n\nPoint at the plot to read the values.`;
+  const un = hoverR * A, cl = clip(hoverR) * A;
+  return `${text}\n\nr = ${fmt(hoverR)}: r·Â = ${fmt(un)}, clipped ${fmt(cl)}, min ${fmt(Math.min(un, cl))}.`;
+};
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: PPO's clipped objective for one sample against the probability ratio $r$, for a good and a bad action ($\epsilon = 0.2$): the minimum of the clipped and unclipped terms is flat where further change would only be rewarded; choose the sign of $\hat a$ and step through.
+
+**In practice.** PPO is the default on-policy algorithm: robots trained in massively parallel simulators, OpenAI Five for Dota 2,[^cite-five] and the RL stage of instruction-tuned language models, where a per-token KL penalty to the supervised model is added to the reward ([Preference Alignment](/large-language-models/preference-and-rlvr#section-preference-alignment)). Its results depend on details beyond the clip, such as advantage normalization and learning-rate schedules.[^cite-impl] GRPO, used for reasoning models, keeps the clipped ratio but replaces the critic with the average reward of a group of answers ([Chapter 10](/reinforcement-learning/rl-in-practice)).
+
+[^cite-five]: Berner et al., 2019 [@berner2019]; InstructGPT, Ouyang et al., 2022 [@ouyang2022].
+
+[^cite-impl]: Engstrom et al., 2020 [@engstrom2020].
