@@ -1,0 +1,476 @@
+---
+title: Dataflow and Mapping Models
+description: How a tensor computation is laid out over an array of processing elements, and the analytical tools that count its every access and its energy
+date: 2026-12-31
+tags: [AI Systems, Accelerators, Performance Modeling]
+order: 1
+---
+
+```notes
+Section 4.1: modeling a spatial accelerator.
+- Three parts: loop nests, tiling and the classic dataflows; Timeloop and Accelergy; MAESTRO and its account of reuse.
+- The thread: the same arithmetic costs very different amounts of data movement depending on the schedule.
+```
+
+## Loop Nests, Tiling and Dataflows
+
+```notes
+Every DNN layer is a loop nest; an accelerator is a grid of processing elements fed from buffers.
+- The schedule decides which operand stays put: weight-, output- or input-stationary.
+- A mapping adds concrete tile sizes to a dataflow.
+- Worked model: a 1024×1024 weight on a 128×128 array. With few tokens all dataflows move about the same; with many, output-stationary wins because partial sums never leave the PEs.
+- On the figure: drag the number of tokens, point at a segment.
+```
+
+A layer of a neural network is a **loop nest**. A matrix product $C = AB$, with $A$ of size $M \times K$ (activations, $M$ tokens), $B$ of size $K \times N$ (weights) and $C$ of size $M \times N$, is three loops around one multiply-accumulate (MAC):
+
+```python
+for m in range(M):            # tokens
+    for n in range(N):        # output features
+        for k in range(K):    # reduction
+            C[m][n] += A[m][k] * B[k][n]
+```
+
+A **spatial accelerator** runs it on an array of processing elements (PEs), each with a small register file, fed from a shared on-chip buffer and, behind it, DRAM. Moving data costs more than computing on it. Taking a fetch from the register file as 1, a fetch from a neighbouring PE costs about 2, from the global buffer 6 and from DRAM 200.[^cite-sze] So the schedule tries to fetch each number from far away once and reuse it nearby many times.
+
+> **Definition** (Dataflow and mapping). A **dataflow** is the order and partitioning of the loops over space (PEs) and time: which loops run in parallel across the array, which in sequence, and so which operand stays in a PE while the others move. A **mapping** is a dataflow with concrete tile sizes; two mappings that differ only in tile sizes are instances of the same dataflow.[^cite-maestro-def]
+
+Dataflows are named after the operand that changes least often.[^cite-sze-taxonomy] **Weight-stationary** (WS) keeps a weight in each PE and streams inputs past it, as in the TPU, whose $256 \times 256$ array is loaded with weights while activations flow in from the left.[^cite-tpu] **Output-stationary** (OS) keeps each partial sum in its PE until the output is complete. **Input-stationary** (IS) keeps the activations. Eyeriss's **row-stationary** dataflow mixes all three for convolutions, and was 1.4 to 2.5 times more energy-efficient than the others on AlexNet's convolutional layers.[^cite-eyeriss]
+
+[^cite-sze]: Sze et al., 2017 [@sze2017], normalized energy of data movement in a spatial accelerator.
+
+[^cite-maestro-def]: Kwon et al., 2019 [@kwon2019], following Chen et al.
+
+[^cite-sze-taxonomy]: Sze et al. (2017) classify WS, OS, no-local-reuse and RS; Kwon et al. (2019) name classes by the tensor scheduled to change least.
+
+[^cite-tpu]: Jouppi et al., 2017 [@jouppi2017].
+
+[^cite-eyeriss]: Chen et al., 2016 [@chen2016].
+
+> **Example** (A simple traffic model, ours). Tile $C = AB$ for a $P \times P$ array and count words moved between the buffer and the array. WS loads each weight once ($KN$), streams $A$ once per column tile ($MK \lceil N/P \rceil$) and sends partial sums out and back for every row tile of $B$ ($MN(2\lceil K/P \rceil - 1)$). OS streams $A$ the same way and $B$ once per row tile of $C$ ($KN \lceil M/P \rceil$), but writes each output once ($MN$). For $K = N = 1024$, $P = 128$ and $M = 4096$ tokens: WS moves 97.5 M words, OS 71.3 M.[^fig7-try]
+
+[^fig7-try]: **Try it:** drag the number of tokens $M$; point at a segment for its count. The model ignores pipeline fill and DRAM, and is for comparison only.
+
+```p5
+// Words moved between the global buffer and a 128 x 128 PE array for
+// C = A B, A: M x K activations, B: K x N weights, K = N = 1024, under three
+// dataflows (a simple model, ours):
+//   WS: A = M K ceil(N/P), B = K N, C = M N (2 ceil(K/P) - 1)
+//   OS: A = M K ceil(N/P), B = K N ceil(M/P), C = M N
+//   IS: A = M K, B = K N ceil(M/P), C = M N (2 ceil(K/P) - 1)
+// The slider sets M; point at a segment for its count.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196, K = 1024, N = 1024, P = 128;
+const k = Math.min(1, W / 680);
+const ROWS = [
+  { name: "Weight-stationary", short: "WS" },
+  { name: "Output-stationary", short: "OS" },
+  { name: "Input-stationary", short: "IS" },
+];
+const BL = 132 * k, BR = W - 60, BY = 24, BH = 34, GAP = 22;
+let canvas, e = 12, dragging = false; // M = 2^e
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const TX0 = W + 22, TX1 = W + SIDE - 12, TY = 22;
+const onTrack = (mx, my) => Math.abs(my - TY) < 10 && mx > TX0 - 10 && mx < TX1 + 10;
+const setE = (mx) => (e = Math.round(Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0))) * 12));
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const ce = (a, b) => Math.ceil(a / b);
+const traffic = (M) => [
+  [M * K * ce(N, P), K * N, M * N * (2 * ce(K, P) - 1)],
+  [M * K * ce(N, P), K * N * ce(M, P), M * N],
+  [M * K, K * N * ce(M, P), M * N * (2 * ce(K, P) - 1)],
+];
+const words = (x) => (x >= 1e6 ? `${(x / 1e6).toFixed(1)} M` : x >= 1e3 ? `${(x / 1e3).toFixed(1)} K` : `${x}`);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(24);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (onTrack(mx, my)) {
+    dragging = true;
+    setE(mx);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setE(mouse()[0]);
+};
+p.mouseReleased = () => (dragging = false);
+
+p.draw = () => {
+  const [mx, my] = mouse(), overT = onTrack(mx, my);
+  p.cursor(dragging ? "grabbing" : overT ? "grab" : p.ARROW);
+  p.background(...theme.paper);
+  const M = 2 ** e, T = traffic(M);
+  const totals = T.map((r) => r[0] + r[1] + r[2]), top = Math.max(...totals), best = totals.indexOf(Math.min(...totals));
+  const hues = [amber(), green(), theme.accent], names = ["A (activations)", "B (weights)", "C (partial sums)"];
+  let over;
+
+  // Legend.
+  p.noStroke();
+  setFont(10.5 * k, false);
+  let lx = BL;
+  names.forEach((n, j) => {
+    p.fill(...hues[j]);
+    p.rect(lx, 4, 10, 10, 2);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(n, lx + 14, 9);
+    lx += p.textWidth(n) + 32;
+  });
+
+  // One stacked bar per dataflow, scaled to the largest total.
+  ROWS.forEach((r, i) => {
+    const y = BY + i * (BH + GAP);
+    p.noStroke();
+    p.fill(...(i === best ? theme.accent : theme.ink));
+    setFont(12 * k, i === best);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(r.name, BL - 10, y + BH / 2);
+    let x = BL;
+    T[i].forEach((v, j) => {
+      const w = (v / top) * (BR - BL);
+      const hit = mx >= x && mx < x + w && my >= y && my <= y + BH;
+      if (hit) over = { i, j, v };
+      p.stroke(...theme.paper);
+      p.strokeWeight(1);
+      p.fill(...hues[j], hit ? 255 : 215);
+      p.rect(x, y, Math.max(w, 0.5), BH);
+      x += w;
+    });
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11 * k, i === best);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(words(totals[i]), x + 6, y + BH / 2);
+  });
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("words moved between buffer and array (bars scaled to the largest)", BL, BY + 3 * (BH + GAP) - 12);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("Tokens M", W + 16, TY - 6);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(M.toLocaleString("en"), TX1, TY - 6);
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(TX0, TY, TX1, TY);
+  const kx = TX0 + (e / 12) * (TX1 - TX0);
+  p.stroke(...theme.accent);
+  p.line(TX0, TY, kx, TY);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(kx, TY, dragging || overT ? 14 : 12);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  const say = over
+    ? `${ROWS[over.i].short}, ${names[over.j]}: ${words(over.v)} words. ` +
+      [
+        "Activations are re-streamed once per column tile of the weights.",
+        over.i === 0 ? "Each weight is loaded once and stays." : "Weights are re-read once per tile of 128 tokens.",
+        over.i === 1 ? "Outputs are written once: partial sums stay in the PEs." : "Partial sums leave the array and return once per row tile of B.",
+      ][over.j]
+    : (Math.max(...totals) - Math.min(...totals)) / Math.min(...totals) < 0.1
+      ? `With ${M} token${M > 1 ? "s" : ""} the weights dominate, and every dataflow must read them once: the totals are within ${Math.round((100 * (Math.max(...totals) - Math.min(...totals))) / Math.min(...totals))}%.`
+      : `With ${M.toLocaleString("en")} tokens, ${ROWS[best].name.toLowerCase()} moves least: ` +
+        ["each weight is loaded once.", `partial sums stay in the PEs, and K spans ${ce(K, P)} tiles.`, "each activation is loaded once."][best];
+  p.text(say, W + 16, 40, SIDE - 18);
+};
+```
+
+Figure: Words moved between the buffer and a $128 \times 128$ array for a $1024 \times 1024$ weight under three dataflows (a simple model of ours, not a measurement); drag the number of tokens and point at a segment.
+
+**In practice.** No dataflow wins for every layer: which one moves least depends on the layer's shape, and the shapes of an LLM change with the batch and the phase. That is why accelerators either fix one dataflow and tune tile sizes per layer, or make the dataflow configurable, and why the models in the next two parts search over mappings. The roofline of [Chapter 3](/ai-systems-modeling/performance-models) sees only the DRAM end of this hierarchy; these models see all of it.
+
+## Timeloop and Accelergy
+
+```notes
+Timeloop: describe the architecture, the workload and the constraints; its mapper searches the mapspace; its model counts accesses and cycles.
+- Accelergy: energy per action from component descriptions and plug-ins; 95% accurate on Eyeriss.
+- Read the flowchart left to right.
+- Worked: energy is a sum of action counts times energy per action. The made-up tally shows DRAM dominating even at a small fraction of accesses.
+- Their finding: dataflow and memory hierarchy must be co-designed; no single architecture wins everywhere.
+```
+
+**Timeloop** evaluates and explores the design space of DNN accelerators.[^cite-timeloop] Its inputs are three descriptions: the **architecture** (its storage levels, their sizes and bandwidths, the PE array), the **workload** (the loop bounds of the layer) and **mapping constraints** (which loop orders and tilings are allowed). A **mapper** searches the space of valid mappings, the **mapspace**, and a **model** evaluates each candidate analytically: it partitions every tensor into tiles held at each storage level, works out how much of each tile is new from one step to the next, and so counts the accesses at every level, the cycles under each level's bandwidth, and the actions that cost energy.[^cite-sparseloop]
+
+[^cite-timeloop]: Parashar et al., 2019 [@parashar2019].
+
+[^cite-sparseloop]: As described by Sparseloop, which reuses Timeloop's dataflow analysis and extends it to sparse tensors: Wu et al., 2022 [@wu2022].
+
+**Accelergy** turns those action counts into energy.[^cite-accelergy] A design is described as **compound components** (a buffer with its address generator, a PE) built from **primitive components** (an SRAM, a multiplier), whose energy per action comes from estimation plug-ins for a given technology. It estimated the energy of Eyeriss with 95% accuracy and its breakdown by component.
+
+[^cite-accelergy]: Wu et al., 2019 [@wu2019].
+
+```mermaid
+flowchart LR
+  A["Architecture<br/>storage levels, PE array"] --> MP["Mapper<br/>searches the mapspace"]
+  WL["Workload<br/>loop bounds of the layer"] --> MP
+  C["Mapping constraints<br/>orders, tilings"] --> MP
+  MP -- "candidate mapping" --> MO["Model<br/>tiles per level, accesses, cycles"]
+  MO -- "action counts" --> AC["Accelergy<br/>energy per action"]
+  MO --> R["Latency, utilization"]
+  AC --> E["Energy, by component"]
+  E -. "best so far" .-> MP
+```
+
+Figure: How Timeloop and Accelergy evaluate a design: the mapper proposes mappings, the model counts accesses and cycles, and Accelergy prices each action in energy.
+
+> **Example** (An energy tally, made-up counts). Energy is $E = \sum_\ell n_\ell e_\ell$, action counts times energy per action, summed over levels. Price the actions with the normalized costs above:
+
+Table: A made-up tally of data movement for one layer, priced with Sze et al.'s normalized energies (register file = 1).
+
+| Level | Accesses | Energy per access | Energy | Share |
+| --- | ---: | ---: | ---: | ---: |
+| Register files | 3,000 M | 1 | 3,000 M | 57% |
+| Neighbouring PEs | 500 M | 2 | 1,000 M | 19% |
+| Global buffer | 50 M | 6 | 300 M | 6% |
+| DRAM | 5 M | 200 | 1,000 M | 19% |
+
+The DRAM accesses, a seventh of a percent of the total, cost as much as all the traffic between PEs. Timeloop's case studies drew the lesson at scale: dataflow and memory hierarchy must be designed together for energy efficiency, and no single architecture was best on performance and energy across a diverse set of workloads.[^cite-timeloop-lesson]
+
+[^cite-timeloop-lesson]: Parashar et al., 2019 [@parashar2019], from the paper's abstract.
+
+**In practice.** Both tools are open source, and Sparseloop builds on them. They answer questions a datasheet cannot: how much a larger buffer saves, whether a dataflow suits attention as well as convolution. [Chapter 11](/ai-systems-modeling/design-space-exploration) wraps them in a search over designs.
+
+## MAESTRO and Data-Reuse Analysis
+
+```notes
+MAESTRO describes a dataflow by where data goes, not by loops: SpatialMap, TemporalMap, order, Cluster.
+- Reuse comes in four kinds: spatial and temporal multicast for inputs, spatial and temporal reduction for outputs.
+- On the figure: a 1-D convolution on 3 PEs. Step through both dataflows and compare the tallies.
+- Output-stationary: weights multicast, outputs reduced in time. Weight-stationary: weights read once, outputs reduced across PEs.
+- MAESTRO: within 3.9% of RTL on average, 1,000-4,000 times faster, 0.17 M designs per second.
+```
+
+Loop nests say *when* things happen; **MAESTRO** describes a dataflow by *where data goes*.[^cite-maestro] Four data-centric directives do it. $\text{SpatialMap}(\textit{size}, \textit{offset})\ \alpha$ spreads dimension $\alpha$ across PEs, $\textit{size}$ indices to each PE, shifted by $\textit{offset}$ from one PE to the next; $\text{TemporalMap}(\textit{size}, \textit{offset})\ \alpha$ spreads it across time steps, the same indices in every PE at once; the **order** of the directives sets the loop order; and **Cluster** groups PEs into levels.
+
+From the directives MAESTRO infers **reuse**, of two origins. Inputs are **multicast**: read once and delivered to many PEs in one step (spatial) or kept in a PE for many steps (temporal). Outputs are **reduced**: partial sums added across PEs in one step (spatial, by an adder tree) or accumulated in a PE over time (temporal). Each kind needs a hardware capability, a broadcast bus, a local buffer, an adder tree or an accumulator, and the model prices it.[^cite-maestro-reuse][^fig8-try]
+
+[^cite-maestro]: Kwon et al., 2019 [@kwon2019].
+
+[^cite-maestro-reuse]: The directives and the taxonomy of reuse are the paper's; the 1-D convolution follows its pedagogical example.
+
+[^fig8-try]: **Try it:** step through each dataflow and compare the tallies. A value used by several PEs in one step costs one read (multicast); a value a PE already holds costs none.
+
+```p5
+// A 1-D convolution y[i] = sum_s w[s] x[i + s] (6 outputs, 3 weights,
+// 8 inputs) on 3 PEs, under two dataflows written as MAESTRO directives:
+//   Output-stationary: SpatialMap(1,1) X'; TemporalMap(1,1) S
+//   Weight-stationary: SpatialMap(1,1) S;  TemporalMap(1,1) X'
+// Each cell is what a PE computes at a step. Reads are tallied with simple
+// rules: a value several PEs use in one step is one read (multicast); a value
+// a PE already holds costs nothing (stationary). Outputs reduced across PEs
+// are written once per step; outputs accumulated in a PE, once at the end.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232, PES = 3, STEPS = 6;
+const FLOWS = [
+  { name: "Output-stationary", dirs: "SpatialMap(1,1) X′  ·  TemporalMap(1,1) S" },
+  { name: "Weight-stationary", dirs: "SpatialMap(1,1) S  ·  TemporalMap(1,1) X′" },
+];
+const k = Math.min(1, W / 680);
+const GL = 70 * k, GT = 44, CW = (W - GL - 8) / STEPS, CH = 40;
+let canvas, flow = 0, step = 0, since = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PILL + 6);
+const flowAt = (mx, my) => (my < 29 || my > 51 ? -1 : FLOWS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS));
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+
+// What PE pe computes at step t: [output, weight, input].
+const work = (f, t, pe) => (f === 0 ? [3 * Math.floor(t / 3) + pe, t % 3, 3 * Math.floor(t / 3) + pe + (t % 3)] : [t, pe, t + pe]);
+// Reads and writes at step t, and what is new.
+const tally = (f, t) => {
+  const cells = [0, 1, 2].map((pe) => work(f, t, pe));
+  const prev = t > 0 ? [0, 1, 2].map((pe) => work(f, t - 1, pe)) : null;
+  const wNew = new Set(cells.filter((c, pe) => !prev || prev[pe][1] !== c[1]).map((c) => c[1]));
+  const xNew = new Set(cells.map((c) => c[2]));
+  const outs = f === 0 ? (t % 3 === 2 ? 3 : 0) : 1;
+  return { w: wNew.size, x: xNew.size, y: outs, wKept: f === 1 && t > 0, multicastW: f === 0 };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), f = flowAt(mx, my);
+  if (f >= 0) {
+    flow = f;
+    step = 0;
+    playing = false;
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      step += c.go;
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS - 1) step = 0;
+      since = p.millis();
+    }
+  } else if (my > GT && my < GT + PES * CH && mx > GL && mx < W) {
+    step = Math.max(0, Math.min(STEPS - 1, Math.floor((mx - GL) / CW)));
+    playing = false;
+  }
+};
+
+p.draw = () => {
+  if (playing && p.millis() - since > 1100) {
+    since = p.millis();
+    if (step < STEPS - 1) step++;
+    else playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my), overF = flowAt(mx, my);
+  const overGrid = my > GT && my < GT + PES * CH && mx > GL && mx < W;
+  p.cursor(usable(hit) || overF >= 0 || overGrid ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Column heads: steps; row heads: PEs.
+  p.noStroke();
+  setFont(11 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  for (let t = 0; t < STEPS; t++) {
+    p.fill(...(t === step ? theme.accent : theme.soft));
+    setFont(11 * k, t === step);
+    p.text(`step ${t + 1}`, GL + (t + 0.5) * CW, GT - 4);
+  }
+  p.fill(...theme.ink);
+  setFont(11.5 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(FLOWS[flow].dirs, GL, 4);
+  for (let pe = 0; pe < PES; pe++) {
+    p.fill(...theme.ink);
+    setFont(11.5 * k, true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`PE ${pe}`, GL - 8, GT + (pe + 0.5) * CH);
+  }
+
+  // The cells: weight (green) × input (amber) → output (accent).
+  for (let t = 0; t < STEPS; t++)
+    for (let pe = 0; pe < PES; pe++) {
+      const [yo, w, x] = work(flow, t, pe), x0 = GL + t * CW, y0 = GT + pe * CH;
+      const done = t <= step;
+      p.stroke(...theme.soft, 70);
+      p.strokeWeight(1);
+      p.fill(...(t === step ? [...theme.accent, 26] : theme.paper));
+      p.rect(x0 + 2, y0 + 2, CW - 4, CH - 4, 3);
+      if (!done) continue;
+      p.noStroke();
+      setFont(12 * k, t === step);
+      p.textAlign(p.CENTER, p.CENTER);
+      const parts = [[`w${w}`, green()], [" · ", theme.ink], [`x${x}`, amber()], [" → ", theme.ink], [`y${yo}`, theme.accent]];
+      const total = parts.reduce((s, [txt]) => s + p.textWidth(txt), 0);
+      let cx = x0 + CW / 2 - total / 2;
+      p.textAlign(p.LEFT, p.CENTER);
+      parts.forEach(([txt, c]) => {
+        p.fill(...c, t === step ? 255 : 150);
+        p.text(txt, cx, y0 + CH / 2);
+        cx += p.textWidth(txt);
+      });
+    }
+
+  // Running totals under the grid.
+  let wr = 0, xr = 0, yw = 0;
+  for (let t = 0; t <= step; t++) {
+    const s = tally(flow, t);
+    wr += s.w;
+    xr += s.x;
+    yw += s.y;
+  }
+  const ty = GT + PES * CH + 14;
+  setFont(12 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  [[`weight reads ${wr}`, green()], [`input reads ${xr}`, amber()], [`output writes ${yw}`, theme.accent], [`MACs ${3 * (step + 1)}`, theme.ink]].forEach(([txt, c], i) => {
+    p.fill(...c);
+    p.text(txt, GL + i * ((W - GL) / 4), ty);
+  });
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.text("so far, from the global buffer", GL, ty + 17);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const on = usable(c), active = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, active ? 255 : on ? (c === hit ? 70 : 28) : 12);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(active ? theme.paper : theme.accent), on ? 255 : 90);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  FLOWS.forEach((f, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === flow ? 255 : i === overF ? 70 : 28);
+    p.rect(pillX(i), 29, PILL, 22, 4);
+    p.fill(...(i === flow ? theme.paper : theme.accent));
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(f.name, pillX(i) + PILL / 2, 40);
+  });
+  const s = tally(flow, step);
+  const say =
+    flow === 0
+      ? `Each PE owns an output (y${work(0, step, 0)[0]}–y${work(0, step, 2)[0]}). All three use the same weight w${step % 3}: one read, multicast across the PEs. Inputs differ: ${s.x} reads. Partial sums stay in the PEs (temporal reduction); ` +
+        (step % 3 === 2 ? "the outputs are done and written." : "nothing is written yet.")
+      : `Each PE keeps its own weight: ${step === 0 ? "three reads now, none after" : "no weight reads"} (stationary). The three products for y${step} are added across the PEs (spatial reduction) and written once. Inputs: ${s.x} reads, though x${step + 1} and x${step + 2} were read last step: a link between neighbours could pass them on.`;
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(say, W + 16, 60, SIDE - 18);
+};
+```
+
+Figure: A 1-D convolution (6 outputs, 3 weights) on 3 PEs under two dataflows written as MAESTRO directives; step through, or click a step, and compare where each kind of reuse comes from.
+
+The tool is fast because it is analytical: its runtime estimates were within 3.9% of cycle-accurate RTL simulation on average for two accelerators, while running 1,029 to 4,116 times faster than the RTL.[^cite-maestro-speed] In one exploration it searched 480 million designs, of which 2.5 million were valid, at 0.17 million designs per second.
+
+[^cite-maestro-speed]: Kwon et al., 2019 [@kwon2019]: MAERI running VGG16 and Eyeriss running AlexNet.
+
+**In practice.** MAESTRO and Timeloop differ in their view, data-centric against loop-centric, but answer the same questions, and either can compare dataflows for a new operator, attention for instance, before any hardware is built. Both stop at the accelerator's edge; [Chapter 8](/ai-systems-modeling/simulation) adds cycle-level simulation, and [Chapter 9](/ai-systems-modeling/power-energy-carbon) turns joules per layer into power and carbon.

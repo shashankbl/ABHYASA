@@ -1,0 +1,323 @@
+---
+title: Modeling GPU Kernels
+description: Occupancy, waves and tile quantization; predicting the time of matrix products and attention; and the learned cost models compilers use when formulas fall short
+date: 2026-12-31
+tags: [AI Systems, GPU, Performance Modeling]
+order: 2
+---
+
+```notes
+Section 4.2: the GPU as a machine of thread blocks and SMs.
+- Three parts: how work fills the GPU (occupancy, waves, tiles); predicting kernel time, from matmul to attention; and learning the model when formulas aren't enough.
+```
+
+## Occupancy, Waves and Tile Quantization
+
+```notes
+A kernel is a grid of thread blocks; the SMs run them in waves.
+- Occupancy: active warps over the maximum. Limited by registers, shared memory, block slots. Worked: 128 registers and 64 KB per block on an A100 gives 2 blocks, 25%.
+- High occupancy is not the goal in itself: GEMM kernels run well at low occupancy.
+- Tile quantization: a dimension not divisible by the tile wastes the edge tiles.
+- Wave quantization: a tile count just past a multiple of the SM count adds a nearly empty wave.
+- On the figure: drag N past 1,536 and watch the throughput halve.
+```
+
+A GPU kernel is launched as a grid of **thread blocks**, each of a few hundred threads grouped in **warps** of 32. A block runs on one **streaming multiprocessor** (SM) from start to end; an A100 has 108 SMs.[^cite-gpubg] How a kernel fills them is set by three quantities.
+
+> **Definition** (Occupancy). The **occupancy** of an SM is the number of active warps divided by the most it can hold. It is limited by whichever resource runs out first: registers, shared memory, or the slots for blocks and warps.[^cite-bp-occ]
+
+On an A100 an SM holds at most 64 warps and 32 blocks, has 65,536 32-bit registers and up to 164 KB of shared memory.[^cite-ampere] Registers are allocated in rounded-up chunks, so the count is not a simple division: on a Volta GPU, a kernel using 37 registers per thread reaches 75% occupancy with 128-thread blocks, but 63% with 320-thread blocks.[^cite-bp-occ-ex]
+
+> **Example** (A100, illustrative kernel). Blocks of 256 threads (8 warps), 128 registers per thread and 64 KB of shared memory each. Warps allow $64/8 = 8$ blocks per SM; registers, $65{,}536 / (256 \times 128) = 2$; shared memory, $\lfloor 164/64 \rfloor = 2$. Two blocks, 16 warps: **25% occupancy**. That is normal for a matrix-multiply kernel, which hides latency with many independent instructions per thread instead of many warps: low occupancy hurts latency hiding, but higher occupancy does not always run faster.[^cite-bp-more]
+
+[^cite-gpubg]: NVIDIA, 2023 [@nvidiagpubg].
+
+[^cite-bp-occ]: NVIDIA, 2026 [@nvidiabp].
+
+[^cite-ampere]: NVIDIA, 2026 [@nvidiaampere].
+
+[^cite-bp-occ-ex]: NVIDIA, 2026 [@nvidiabp]: registers are allocated in units of 256 per warp.
+
+[^cite-bp-more]: The guide notes that raising occupancy from 66% to 100% generally does not bring a similar gain.
+
+The blocks that run at once form a **wave**; a kernel with more blocks than the GPU holds runs in several. Two quantization effects follow, both visible in the NVIDIA guide's measurements of matrix products.[^cite-mm]
+
+> **Definition** (Tile and wave quantization). A matrix product is split into output **tiles**, one per block. **Tile quantization**: when a dimension is not a multiple of the tile, the edge tiles do as much arithmetic as full ones on mostly empty data. **Wave quantization**: when the number of tiles is just past a multiple of the tiles per wave, the last **tail wave** takes nearly a full wave's time while using few SMs.
+
+With $256 \times 128$ tiles and one tile per SM, an A100's wave is 108 tiles. A product with $M = 2304$, $K = 4096$ has 9 tiles down $M$. At $N = 1536$ it makes $9 \times 12 = 108$ tiles, exactly one wave; at $N = 1544$, $9 \times 13 = 117$: a full wave and a tail of 9 tiles on 8% of the SMs. Throughput roughly halves, and time doubles, for half a percent more work.[^fig9-try]
+
+[^cite-mm]: NVIDIA, 2023 [@nvidiamm]. Its tile-quantization example: a case that needs 0.39% more operations than a divisible one executes 1.5 times as many.
+
+[^fig9-try]: **Try it:** drag $N$. The predicted throughput is the useful share of the tiles' work, $MN$ over waves $\times$ 108 $\times$ tile area; it reproduces the shape of NVIDIA's measured curve, not its exact values.
+
+```p5
+// Tile and wave quantization for C = A B with M = 2304, K = 4096, 256 x 128
+// tiles, one tile per SM, 108 SMs (an A100), the example of NVIDIA's Matrix
+// Multiplication guide. Left: the output's tiles, coloured by wave; the last
+// column's useful part is filled, its padding left empty. Right: predicted
+// throughput (useful share = M N / (waves x 108 x 256 x 128)) against N.
+// The slider sets N in steps of 8.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, M = 2304, TM = 256, TN = 128, SMS = 108, NMIN = 128, NMAX = 4096;
+const k = Math.min(1, W / 680);
+const GW = W * 0.42, ROWS = M / TM, GT = 22;
+const PL = GW + 46 * k, PR = W - 8, PT = 14, PB = H - 34;
+let canvas, n = 1544, dragging = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const TX0 = W + 22, TX1 = W + SIDE - 12, TY = 22;
+const onTrack = (mx, my) => Math.abs(my - TY) < 10 && mx > TX0 - 10 && mx < TX1 + 10;
+const setN = (mx) => (n = NMIN + 8 * Math.round((Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0))) * (NMAX - NMIN)) / 8));
+const shape = (N) => {
+  const cols = Math.ceil(N / TN), tiles = ROWS * cols, waves = Math.ceil(tiles / SMS);
+  return { cols, tiles, waves, eff: (M * N) / (waves * SMS * TM * TN) };
+};
+const px = (N) => PL + ((N - NMIN) / (NMAX - NMIN)) * (PR - PL);
+const py = (e) => PB - e * (PB - PT);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(24);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (onTrack(mx, my)) {
+    dragging = true;
+    setN(mx);
+  } else if (mx > PL && mx < PR && my > PT && my < PB) {
+    n = NMIN + 8 * Math.round(((mx - PL) / (PR - PL)) * (NMAX - NMIN) / 8);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setN(mouse()[0]);
+};
+p.mouseReleased = () => (dragging = false);
+
+p.draw = () => {
+  const [mx, my] = mouse(), overT = onTrack(mx, my), inPlot = mx > PL && mx < PR && my > PT && my < PB;
+  p.cursor(dragging ? "grabbing" : overT ? "grab" : inPlot ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const s = shape(n);
+  const CELL = Math.min((H - GT - 34) / ROWS, (GW - 10) / s.cols); // the grid fills its area
+  const waveHue = (w) => [theme.accent, green(), amber()][w % 3];
+
+  // The output's tiles, wave by wave, in launch order (column-major here).
+  p.noStroke();
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`C: ${M.toLocaleString("en")} × ${n.toLocaleString("en")} in ${s.tiles} tiles`, 0, 2);
+  for (let c = 0; c < s.cols; c++)
+    for (let r = 0; r < ROWS; r++) {
+      const idx = c * ROWS + r, w = Math.floor(idx / SMS);
+      const x = c * CELL, y = GT + r * CELL;
+      const useful = c < s.cols - 1 ? 1 : (n - (s.cols - 1) * TN) / TN;
+      p.stroke(...theme.paper);
+      p.strokeWeight(0.6);
+      p.fill(...waveHue(w), 50);
+      p.rect(x, y, CELL, CELL);
+      p.noStroke();
+      p.fill(...waveHue(w), w === s.waves - 1 && s.waves > 1 ? 255 : 200);
+      p.rect(x + 0.5, y + 0.5, Math.max(0.5, CELL * useful - 1), CELL - 1);
+    }
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.text("colour: wave 1, 2, 3, …; empty: padding", 0, GT + ROWS * CELL + 6);
+
+  // Predicted throughput against N.
+  setFont(10 * k, false);
+  for (let e = 0; e <= 1.001; e += 0.25) {
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(PL, py(e), PR, py(e));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${Math.round(e * 100)}%`, PL - 4, py(e));
+  }
+  for (let N = 512; N <= NMAX; N += 512) {
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(N.toLocaleString("en"), px(N), PB + 4);
+  }
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("N →   (predicted share of peak)", (PL + PR) / 2, PB + 17);
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.5);
+  p.beginShape();
+  for (let N = NMIN; N <= NMAX; N += 8) p.vertex(px(N), py(shape(N).eff));
+  p.endShape();
+  p.stroke(...theme.ink, 120);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([2, 3]);
+  p.line(px(n), PT, px(n), PB);
+  p.drawingContext.setLineDash([]);
+  p.stroke(...theme.paper);
+  p.strokeWeight(1.5);
+  p.fill(...theme.accent);
+  p.circle(px(n), py(s.eff), 10);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("N", W + 16, TY - 6);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(n.toLocaleString("en"), TX1, TY - 6);
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(TX0, TY, TX1, TY);
+  const kx = TX0 + ((n - NMIN) / (NMAX - NMIN)) * (TX1 - TX0);
+  p.stroke(...theme.accent);
+  p.line(TX0, TY, kx, TY);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(kx, TY, dragging || overT ? 14 : 12);
+  const tail = s.tiles - (s.waves - 1) * SMS, edge = n % TN;
+  const say =
+    `${ROWS} × ${s.cols} = ${s.tiles} tiles in ${s.waves} wave${s.waves > 1 ? "s" : ""} of ${SMS}` +
+    (s.waves > 1 && tail < SMS ? `; the tail wave has ${tail} tiles, ${Math.round((100 * tail) / SMS)}% of the SMs` : "") +
+    (edge ? `; the last column of tiles is ${Math.round((100 * edge) / TN)}% useful` : "") +
+    `. Predicted: ${Math.round(s.eff * 100)}% of peak, time ∝ ${s.waves} wave${s.waves > 1 ? "s" : ""}.`;
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(say, W + 16, 38, SIDE - 18);
+};
+```
+
+Figure: Tile and wave quantization of a matrix product on an A100 (108 SMs, $256 \times 128$ tiles), NVIDIA's example: drag $N$ and watch a nearly empty tail wave halve the predicted throughput.
+
+**In practice.** This is why NVIDIA advises FP16 matrix dimensions that are multiples of 8, and of 64 on an A100, for tensor-core efficiency, and why libraries pick among several tile sizes per shape.[^cite-mm-tiles] The same counting appears in [Chapter 6](/ai-systems-modeling/training-modeling), where a batch size is chosen to fill whole waves.
+
+[^cite-mm-tiles]: NVIDIA, 2023 [@nvidiamm]: cuBLAS chooses among tiles from $256 \times 128$ (most efficient) to $64 \times 64$ by a heuristic.
+
+## Predicting Matmul and Attention Kernel Time
+
+```notes
+Put waves and the roofline together into a kernel-time predictor.
+- Matmul: time = max(waves × tile compute time, unique bytes / bandwidth). Python: 93 µs at N = 1,536, 186 µs at 1,544.
+- Hong and Kim's MWP-CWP model: memory-level and thread-level parallelism; 13% error on applications.
+- Attention: FlashAttention's IO analysis. Standard attention reads and writes the N×N matrix; FlashAttention does Θ(N²d²/M) accesses.
+- Table: the bound is 2 to 3.4 times below the measured time, but ranks the two right.
+- Habitat: scale a measured kernel to another GPU by waves, bandwidth and clock.
+```
+
+A first predictor combines the two models: the roofline's bound, and the waves that the arithmetic actually runs in. Each tile does its share of the arithmetic on one SM, a wave takes as long as one tile, and the whole kernel can go no faster than its unique bytes allow:
+
+$$
+T \approx \max\left(\left\lceil \frac{\text{tiles}}{\text{tiles per wave}} \right\rceil \frac{F_\text{tile}}{\pi / n_\text{SM}},\ \frac{Q}{\beta}\right).
+$$
+
+```python
+import math
+
+def gemm_time(M, N, K, sms=108, tile=(256, 128), peak=312e12, bw=2039e9, b=2):
+    """A100, FP16: waves of tiles for the arithmetic, unique bytes for memory."""
+    tiles = math.ceil(M / tile[0]) * math.ceil(N / tile[1])
+    waves = math.ceil(tiles / sms)                    # one tile per SM at a time
+    t_wave = 2 * tile[0] * tile[1] * K / (peak / sms) # one tile's FLOPs on one SM
+    t_mem = b * (M * K + K * N + M * N) / bw
+    return max(waves * t_wave, t_mem)
+
+for N in (1536, 1544):
+    print(N, round(gemm_time(2304, N, 4096) * 1e6), "µs")  # 93 µs, then 186 µs
+```
+
+With the A100's 312 TFLOP/s of dense FP16 and 2,039 GB/s,[^cite-gpubg2] this gives 93 µs for $N = 1536$ and 186 µs for $N = 1544$: the doubling NVIDIA measured.
+
+[^cite-gpubg2]: NVIDIA, 2023 [@nvidiagpubg], for the 80 GB A100.
+
+Finer models go further. Hong and Kim's estimates how many memory requests are in flight at once, the **memory warp parallelism**, and from it the cost of memory accesses (13.3% error on GPU applications).[^cite-hong] Habitat's **wave scaling** carries a measured kernel to another GPU by the ratio of waves, and of bandwidths and clocks weighted by how memory-bound the roofline says it is.[^cite-habitat-ws]
+
+[^cite-hong]: Hong and Kim, 2009 [@hong2009]: geometric-mean error, 5.4% on micro-benchmarks.
+
+[^cite-habitat-ws]: Yu et al., 2021 [@yu2021]. With $\gamma \in [0, 1]$ the kernel's memory-boundedness, the time scales by $(D_o W_d / D_d W_o)^\gamma (C_o / C_d)^{1-\gamma}$ per wave, for bandwidths $D$, clocks $C$ and wave sizes $W$.
+
+Attention is where IO counting pays most. Standard attention writes the $N \times N$ score matrix to HBM and reads it back, $\Theta(Nd + N^2)$ accesses for sequence length $N$ and head size $d$; FlashAttention computes it block by block in on-chip SRAM of size $M$, with $\Theta(N^2 d^2 / M)$ accesses, many times fewer when $d^2 \ll M$.[^cite-flash] Its paper gives FLOPs, HBM traffic and run time for both on an A100, which a roofline turns into a prediction:
+
+[^cite-flash]: Dao et al., 2022 [@dao2022], Theorem 2; typical $d$ is 64–128 and $M$ about 100 KB.
+
+Table: Attention for GPT-2 medium (sequence 1,024, batch 64) on an A100, forward and backward: measured by Dao et al. (2022); bounds ours (312 TFLOP/s, 2,039 GB/s assumed).
+
+| | GFLOPs | HBM traffic | Compute time | Memory time | Measured | Measured ÷ bound |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Standard | 66.6 | 40.3 GB | 0.21 ms | 19.8 ms | 41.7 ms | 2.1 |
+| FlashAttention | 75.2 | 4.4 GB | 0.24 ms | 2.2 ms | 7.3 ms | 3.4 |
+
+Both are memory-bound by the model, despite FlashAttention's 13% more FLOPs. The bounds rank them correctly but predict a 9.2-fold gain where 5.7-fold was measured: once HBM traffic shrinks, other costs take a larger share.
+
+**In practice.** Such per-operator predictors are the building blocks of [Chapters 6](/ai-systems-modeling/training-modeling) and [7](/ai-systems-modeling/inference-modeling). Errors of tens of percent are fine for planning, not for ranking a million variants of one kernel.
+
+## Learned Cost Models
+
+```notes
+When formulas aren't accurate enough to rank code variants, learn the model from measurements.
+- AutoTVM: gradient-boosted trees or a TreeGRU over program features, trained with a rank loss, because only the order matters.
+- Ansor: sample programs, evolve them under the cost model, measure the best few, retrain. Up to 3.8×, 2.6×, 1.7× faster on Intel, ARM and NVIDIA.
+- TPU learned model: 3.7% error vs 6.1% for XLA's analytical one, but worse on unfamiliar programs (6.3% vs 2.3%).
+- Habitat: MLPs for the operations whose kernels change between GPUs; 11.8% average error.
+- Lesson: learned models interpolate; analytical models extrapolate.
+```
+
+A compiler that generates a tensor kernel chooses among billions of variants: tile sizes, loop orders, unrolling, vectorization, thread binding.[^cite-autotvm] Measuring each is too slow, and analytical models miss what decides the ranking among close variants. A **learned cost model** is fitted to measurements instead, and used to rank candidates.
+
+> **Definition** (Learned cost model). A function $\hat f(x)$ from features of a program $x$ (its loop structure, or its computation graph) to a predicted cost, trained on measured run times. Since a search needs only the order of candidates, it may be trained with a **rank loss** $\sum_{i,j} \log\left(1 + e^{-\operatorname{sign}(c_i - c_j)(\hat f(x_i) - \hat f(x_j))}\right)$ rather than a squared error.[^cite-autotvm-loss]
+
+[^cite-autotvm]: Chen et al., 2018 [@chen2018autotvm].
+
+[^cite-autotvm-loss]: The loss is AutoTVM's, which used gradient-boosted trees (XGBoost) on loop features and a TreeGRU on the program's syntax tree, and transferred models across workloads. TVM builds this ML-based cost model into its compiler [@chen2018tvm].
+
+The model sits in a loop with search and measurement. **Ansor** samples complete programs from a hierarchical search space, refines them by evolutionary search ranked by its learned cost model, measures the most promising batch on the hardware, and retrains the model on the results; it improved on the state of the art by up to 3.8, 2.6 and 1.7 times on Intel CPU, ARM CPU and NVIDIA GPU.[^cite-ansor]
+
+[^cite-ansor]: Zheng et al., 2020 [@zheng2020].
+
+```mermaid
+flowchart LR
+  S["Search space<br/>tilings, orders, bindings"] --> C["Candidates<br/>sampled, then evolved"]
+  C --> R["Learned cost model<br/>ranks candidates"]
+  R -- "most promising few" --> HW["Measure on hardware"]
+  HW --> D["Training data<br/>program features, time"]
+  D -- "retrain" --> R
+  HW --> B["Best program so far"]
+```
+
+Figure: The loop of a search-based tensor compiler with a learned cost model, as in AutoTVM and Ansor: the model ranks, the hardware measures the few best, the measurements retrain the model.
+
+How good are they? On TPUs, a graph neural network trained on a corpus of programs predicted tile-size choices with 3.7% mean error, against 6.1% for XLA's mature analytical model. But on test programs chosen to be unlike its training set, it erred by 6.3%, against the analytical model's 2.3%.[^cite-kaufman] Habitat combines both kinds: wave scaling where a kernel stays the same across GPUs, and small neural networks (MLPs) for operations whose kernels change, such as convolutions and matrix products, for 11.8% average error on training iterations across six GPUs.[^cite-habitat]
+
+[^cite-kaufman]: Kaufman et al., 2021 [@kaufman2021].
+
+[^cite-habitat]: Yu et al., 2021 [@yu2021].
+
+Table: Reported errors of GPU and TPU performance models (each measured differently; compare within a row, not across).
+
+| Model | Kind | Reported error |
+| --- | --- | --- |
+| Hong and Kim (2009) | Analytical (GPU) | 5.4% micro-benchmarks, 13.3% applications |
+| XLA's model, per Kaufman et al. (2021) | Analytical (TPU) | 6.1% random split; 2.3% unfamiliar programs |
+| Kaufman et al. (2021) | Learned, graph network (TPU) | 3.7% random split; 6.3% unfamiliar programs |
+| Habitat (2021) | Wave scaling + MLPs (GPU) | 11.8% per training iteration |
+
+**In practice.** Learned models interpolate: they are most accurate near the programs they were trained on. Analytical models extrapolate: they are coarser, but hold for new shapes and new hardware, which is what a system designer most often needs. Tensor compilers such as TVM use the first; the planners of the coming chapters, and the design-space search of [Chapter 11](/ai-systems-modeling/design-space-exploration), mostly use the second.
