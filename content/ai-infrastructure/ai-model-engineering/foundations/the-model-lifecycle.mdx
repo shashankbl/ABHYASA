@@ -1,0 +1,261 @@
+---
+title: The Life of a Model
+description: How a model goes from an idea to an artifact, the technical debt that builds up around model code, and where model engineering sits between research and MLOps.
+date: 2026-12-31
+tags: [AI Model Engineering]
+order: 1
+---
+
+```notes
+Section 1.1: what a model's life looks like, and what the engineer actually hands over.
+- From idea to artifact: the routine tasks, the inner loop of experiments, and the artifact itself.
+- The debt that piles up around model code (Sculley et al.).
+- And the boundaries: research, model engineering, MLOps.
+```
+
+## From Idea to Artifact
+
+```notes
+The life of a model, from two field studies, and what the artifact is.
+- Shankar et al.: 18 ML engineers, four routine tasks: data collection, experimentation, evaluation and deployment, monitoring and response.
+- Amershi et al. at Microsoft: a nine-stage workflow, and three ways ML differs from ordinary software.
+- The artifact: code, configuration, parameters, plus the identity of data and environment.
+- Point at the checkpoint code: the optimizer state is part of it if training is to resume.
+```
+
+Two field studies describe the same arc. Shankar et al. interviewed 18 ML engineers and found four routine tasks: data collection, experimentation, evaluation and deployment, and monitoring and response.[^life-shankar] At Microsoft, Amershi et al. found teams folding a nine-stage ML workflow into their agile processes, and three ways ML differs from ordinary software: finding, managing and versioning data is harder; customizing and reusing models takes different skills; and models are hard to treat as separate modules, since they can be entangled and their errors behave non-monotonically.[^life-amershi]
+
+> **Definition** (Model artifact). The **model artifact** is everything needed to reproduce a model's behaviour: the code that defines and trains it, its configuration, its learned parameters, and the identity of the data and software environment that produced them.
+
+In PyTorch the parameters live in a `state_dict`, a dictionary from each layer to its tensors (registered buffers such as batch-norm statistics included). To resume training, a checkpoint must also hold the optimizer's `state_dict`, whose buffers change as the model trains; `torch.save` serializes all of it with Python's `pickle`.[^life-save]
+
+```python
+torch.save({"step": step, "config": cfg,               # what produced it
+            "model": model.state_dict(),               # parameters + buffers
+            "optimizer": opt.state_dict()}, "ckpt.pt") # needed to resume
+```
+
+[^life-shankar]: Shankar et al., 2022 [@shankar2022].
+[^life-amershi]: Amershi et al., 2019 [@amershi2019].
+[^life-save]: PyTorch, *Saving and Loading Models* [@pytorch-saving]. Saving a whole module with `pickle` instead ties the file to the class and directory layout it was saved from.
+
+Inside the experimentation task sits a loop the engineer runs many times. Karpathy's recipe for training a network is a good statement of it: become one with the data; set up the full training and evaluation skeleton with dumb baselines; overfit; regularize; tune; and squeeze out the last gains, adding complexity one verified step at a time.[^life-recipe]
+
+[^life-recipe]: Karpathy, 2019 [@karpathy2019]. Its stated reason: neural network training "fails silently", so unverified complexity hides bugs.
+
+```mermaid
+flowchart LR
+  D["Data collection"] --> E
+  subgraph E["Experimentation: the inner loop"]
+    direction LR
+    S["Skeleton, dumb baselines"] --> O["Overfit"] --> R["Regularize"] --> T["Tune"]
+  end
+  E --> A[("Artifact")] --> V["Evaluation, deployment"] --> M["Monitoring, response"]
+  M -.->|"new data"| D
+```
+
+Figure: The life of a model: the four routine tasks of Shankar et al., with Karpathy's recipe as the inner loop of experimentation, and the artifact handed on to evaluation and deployment.
+
+**In practice.** Every serious training codebase saves this bundle, not just weights: the config and the code version beside the checkpoint, so a run can be resumed or reproduced. How checkpoints are written safely and shipped is taken up in [Compression and Export](/ai-model-engineering/compression-and-export) and [Documentation, Security and Release](/ai-model-engineering/documentation-and-release); tracking them across many runs is [MLOps](/mlops) territory.
+
+## Hidden Technical Debt in ML Code
+
+```notes
+Sculley et al. 2015: ML systems have all the debt of normal code plus their own.
+- The headline: a mature system can be at most 5% ML code and at least 95% glue code.
+- Walk the list: entanglement (CACE), glue code, dead experimental codepaths, configuration debt, reproducibility debt.
+- Knight Capital: obsolete experimental codepaths, $465 million in 45 minutes (as the paper reports it).
+- Then the figure: CACE made concrete with a three-feature linear model.
+```
+
+**Technical debt** is the future cost of moving fast now. Sculley et al. argue that ML systems "have all of the maintenance problems of traditional code plus an additional set of ML-specific issues", and that a mature system might be at most 5% machine-learning code and at least 95% glue code.[^debt-main] The kinds that land on the model engineer:
+
+- **Entanglement.** Models mix their inputs, so "Changing Anything Changes Everything" (CACE): a change to one feature's distribution, a feature added or removed, or a changed hyperparameter can move every learned weight.
+- **Glue code and pipeline jungles.** Code written to push data into and out of general-purpose packages freezes a system to their quirks; the paper's fix is to wrap black boxes in common APIs.
+- **Dead experimental codepaths.** Experiments left as branches in production code multiply the paths to test; the paper cites Knight Capital losing \$465 million in 45 minutes, apparently from obsolete experimental code.
+- **Configuration debt.** Lines of configuration can outnumber lines of code; configs should be easy to diff, checked, reviewed and kept in version control.
+- **Reproducibility debt.** Randomized algorithms, parallel non-determinism and initial conditions make strict re-runs hard (Section 1.2).
+
+[^debt-main]: Sculley et al., 2015 [@sculley2015]: all five items and the quotations are theirs.
+
+Entanglement is easiest to see in the smallest model there is. The figure fits a linear model by least squares on made-up data where the second and third features are correlated with the first, then refits it after one upstream change at a time.[^debt-fig]
+
+[^debt-fig]: **The model.** 300 made-up samples. The target is $y = 1.0\,x_1 + 0.6\,s + 0.8\,x_3$ plus noise, where $x_2$ is a noisy measurement of a signal $s$, and $s$ and $x_3$ are correlated with $x_1$. Each change is followed by a full refit; outlines show the original weights.
+
+```p5
+// CACE (Changing Anything Changes Everything) in a three-feature linear model:
+// least squares on 300 made-up, seeded samples, refitted after one upstream
+// change at a time. Bars: the weights after the change; outlines: before.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 224;
+const k = Math.min(1, W / 680);
+const STEPS = ["Original model", "x₁ gets noisier", "x₃ is dropped", "x₄ ≈ x₂ is added"];
+const NAMES = ["x₁", "x₂", "x₃", "x₄"];
+let canvas, step = 0, playing = false, since = 0;
+
+// Seeded data: mulberry32 + Box-Muller, so the figure is the same every time.
+const rng = (() => { let a = 20151207; return () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; })();
+const gauss = () => Math.sqrt(-2 * Math.log(1 - rng())) * Math.cos(2 * Math.PI * rng());
+const N = 300, rows = [];
+for (let i = 0; i < N; i++) {
+  const z = [gauss(), gauss(), gauss(), gauss(), gauss(), gauss(), gauss()];
+  // s2 is a signal measured twice: by x2, and later by a second feed x4.
+  const x1 = z[0], s2 = 0.8 * x1 + 0.6 * z[1], x2 = s2 + 0.25 * z[6], x3 = 0.5 * x1 + 0.87 * z[2];
+  rows.push({ x1, x2, x3, x1n: x1 + 0.9 * z[3], x4: s2 + 0.25 * z[4], y: 1.0 * x1 + 0.6 * s2 + 0.8 * x3 + 0.5 * z[5] });
+}
+// Least squares by the normal equations, solved by Gaussian elimination.
+const fit = (cols) => {
+  const n = cols.length, A = cols.map(() => new Array(n + 1).fill(0));
+  for (const r of rows) {
+    const x = cols.map((c) => r[c]);
+    for (let i = 0; i < n; i++) { for (let j = 0; j < n; j++) A[i][j] += x[i] * x[j]; A[i][n] += x[i] * r.y; }
+  }
+  for (let i = 0; i < n; i++) {
+    for (let r = i + 1; r < n; r++) { const f = A[r][i] / A[i][i]; for (let c = i; c <= n; c++) A[r][c] -= f * A[i][c]; }
+  }
+  const w = new Array(n).fill(0);
+  for (let i = n - 1; i >= 0; i--) { let s = A[i][n]; for (let j = i + 1; j < n; j++) s -= A[i][j] * w[j]; w[i] = s / A[i][i]; }
+  return w;
+};
+// Each scenario: which columns feed slots x1..x4 (null: not in the model).
+const SCEN = [["x1", "x2", "x3", null], ["x1n", "x2", "x3", null], ["x1", "x2", null, null], ["x1", "x2", "x3", "x4"]];
+const WEIGHTS = SCEN.map((s) => {
+  const used = s.filter((c) => c), w = fit(used);
+  return s.map((c) => (c ? w[used.indexOf(c)] : null));
+});
+const TEXT = [
+  "Fitted on clean data, the weights come close to the truth (1.0, 0.6, 0.8); x₂'s is a little low because x₂ is a noisy measurement.",
+  "An upstream team changes how x₁ is measured and it gets noisier. Nothing else changed, but the refit moves weight from x₁ onto x₂ and x₃, which carry part of x₁'s information.",
+  "x₃ looked redundant and is removed. x₁, which x₃ was correlated with, absorbs its share: its weight jumps although its data did not change.",
+  "A second feed x₄ measures the same signal as x₂ and is added. The two share x₂'s old weight; predictions barely change, but anyone reading w₂ is now misled.",
+];
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 60, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) { step = listed; playing = false; }
+  else if (usable(c)) {
+    if (c.kind === "go") { step += c.go; playing = false; }
+    else { playing = !playing; if (playing && step === STEPS.length - 1) step = 0; since = p.millis(); }
+  }
+};
+
+p.draw = () => {
+  if (playing && p.millis() - since > 2200) { since = p.millis(); if (step < STEPS.length - 1) step++; else playing = false; }
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The weights as bars: one slot per feature, the original as an outline.
+  const L = 44 * k, R = W - 10, T = 26, B = H - 40, VMAX = 1.4;
+  const yOf = (v) => B - (v / VMAX) * (B - T);
+  p.stroke(...theme.soft); p.strokeWeight(1);
+  p.line(L, B, R, B); p.line(L, T - 6, L, B);
+  p.noStroke(); p.fill(...theme.soft); setFont(10 * k, false); p.textAlign(p.RIGHT, p.CENTER);
+  for (let v = 0; v <= 1.2001; v += 0.4) {
+    p.text(v.toFixed(1), L - 5, yOf(v));
+    p.stroke(...theme.soft, 50); p.line(L, yOf(v), R, yOf(v)); p.noStroke();
+  }
+  p.push(); p.translate(10, (T + B) / 2); p.rotate(-Math.PI / 2); p.textAlign(p.CENTER, p.CENTER); p.text("learned weight", 0, 0); p.pop();
+  const slotW = (R - L) / 4, bw = Math.min(58, slotW * 0.42);
+  for (let s = 0; s < 4; s++) {
+    const cx = L + slotW * (s + 0.5), now = WEIGHTS[step][s], was = WEIGHTS[0][s];
+    if (was !== null) {
+      p.noFill(); p.stroke(...theme.soft); p.drawingContext.setLineDash([3, 3]);
+      p.rect(cx - bw / 2, yOf(was), bw, B - yOf(was));
+      p.drawingContext.setLineDash([]);
+    }
+    if (now !== null) {
+      const moved = was === null || Math.abs(now - was) > 0.05;
+      p.noStroke(); p.fill(...theme.accent, moved && step > 0 ? 230 : 110);
+      p.rect(cx - bw / 2 + 4, yOf(Math.max(now, 0)), bw - 8, Math.abs(yOf(now) - B));
+      p.fill(...(moved && step > 0 ? theme.accent : theme.ink)); setFont(11 * k, moved && step > 0);
+      p.textAlign(p.CENTER, p.BOTTOM); p.text(now.toFixed(2), cx, Math.min(yOf(now), yOf(was ?? now)) - 3);
+    } else {
+      p.noStroke(); p.fill(...theme.soft); setFont(10.5 * k, false); p.textAlign(p.CENTER, p.BOTTOM);
+      p.text(s === 3 ? "not in the model" : "dropped", cx, B - 4);
+    }
+    p.noStroke(); p.fill(...theme.ink); setFont(12 * k, true); p.textAlign(p.CENTER, p.TOP);
+    p.text(NAMES[s] + (step === 1 && s === 0 ? " (noisier)" : ""), cx, B + 5);
+  }
+  p.fill(...theme.soft); setFont(10 * k, false); p.textAlign(p.LEFT, p.TOP);
+  p.text("least squares on 300 made-up samples; outlines: weights before the change", L, B + 22);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  p.noStroke(); p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent)); setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 120); p.line(W + 16, ly - 5, width - 4, ly - 5); p.noStroke();
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(TEXT[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Changing anything changes everything: a linear model refitted after one upstream change at a time (made-up data); step through the changes, or click one.
+
+**In practice.** The same coupling makes a model hard to change piecemeal: a "small" data fix or a removed input is a retraining with new weights everywhere, so it needs the same evaluation as any new model. Sculley et al.'s remedies (versioned copies of input signals, regular leave-one-feature-out checks, reviewed configs) are taken up across [MLOps](/mlops); in model code, the cheapest is a typed, versioned config for every run.
+
+## Model Engineering vs MLOps vs Research
+
+```notes
+Draw the boundaries, using the MLOps definition of Kreuzberger et al. and the three Vs of Shankar et al.
+- MLOps: a paradigm for productionizing ML, from ML, software engineering (DevOps) and data engineering.
+- The ML engineer / MLOps engineer role is cross-domain by their account.
+- Table: research asks whether an idea works; model engineering whether this model trains correctly and efficiently and ships; MLOps whether it keeps working.
+- Sculley: embed researchers and engineers together, or the boundary itself becomes debt.
+```
+
+The three activities overlap but ask different questions. Kreuzberger et al. define **MLOps** as "a paradigm, including aspects like best practices, sets of concepts, as well as a development culture" for the end-to-end conceptualization, implementation, monitoring, deployment and scalability of ML products, drawing on machine learning, software engineering (especially DevOps) and data engineering; in their account the ML or MLOps engineer is a cross-domain role that builds the infrastructure, manages the automated pipelines and deployment, and monitors model and infrastructure.[^roles-kreuz] Shankar et al. found three properties that decide whether production ML succeeds: **velocity**, **validation** and **versioning**.[^roles-shankar]
+
+[^roles-kreuz]: Kreuzberger et al., 2023 [@kreuzberger2023].
+[^roles-shankar]: Shankar et al., 2022 [@shankar2022].
+
+Table: Three activities around a model (this subject's division of labour).
+
+| | Research | Model engineering | MLOps |
+| --- | --- | --- | --- |
+| Question | Does the idea work? | Does *this* model train correctly, efficiently and reproducibly, and ship as an artifact? | Does it keep working in production? |
+| Output | A finding, a paper | Training code, configs, checkpoints, an exported model | Pipelines, deployments, monitors |
+| Measured by | Quality on benchmarks, ablations | Correctness, throughput and MFU, numerics, size and latency | Uptime, freshness, drift, cost |
+| In these notes | [Large Language Models](/large-language-models) | This subject | [MLOps](/mlops) |
+
+Sculley et al. trace glue code and pipeline jungles partly to "overly separated 'research' and 'engineering' roles", and recommend teams where researchers and engineers work together and are often the same people.[^roles-culture] The boundary in the table is a division of topics, not of people.
+
+[^roles-culture]: Sculley et al., 2015 [@sculley2015].
+
+**In practice.** One person often does all three in a week. The useful habit is to know which question is being asked: a research question tolerates a messy notebook; an engineering question needs tests, a fixed seed and a config in version control; an operations question needs monitoring. The rest of this subject is about the middle column.

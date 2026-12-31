@@ -1,0 +1,468 @@
+---
+title: Inside PyTorch
+description: "What a PyTorch tensor is (a view over storage, with strides), how the dispatcher and autograd turn one call into kernels and a backward graph, and what eager execution costs."
+date: 2026-12-31
+tags: [AI Model Engineering, PyTorch]
+order: 1
+---
+
+```notes
+Section 2.1: PyTorch from the inside, three layers deep.
+- Data: a tensor is a view, sizes and strides over a flat storage.
+- Calls: the dispatcher routes each operator through autograd to a device kernel; autograd records the graph as it goes.
+- Time: eager execution queues kernels asynchronously, and where that stops being enough.
+```
+
+## Tensors, Storage and Strides
+
+```notes
+A tensor is metadata over memory.
+- Storage: one flat buffer. The tensor: sizes, strides, and an offset into it.
+- Element (i, j) lives at offset + i·s0 + j·s1. Stride: the jump to the next element in that dimension.
+- Views (transpose, slicing, expand) only change the metadata: no copy. Expand uses stride 0.
+- Non-contiguous views are legal but some kernels need contiguous input, so a copy happens later, perhaps silently.
+- Figure: click through five views of the same twelve numbers; point at a cell to see its address.
+```
+
+> **Definition** (Storage, stride, view). A tensor's **storage** is a flat block of memory. The tensor itself is metadata over it: a **size** per dimension, a **storage offset**, and a **stride** per dimension, "the jump necessary to go from one element to the next one in the specified dimension." Element $(i, j)$ of a 2-D tensor lives at storage index $\text{offset} + i\,s_0 + j\,s_1$. A **view** is a tensor that shares its base's storage.[^str-stride]
+
+Because a view only changes metadata, "no data movement occurs when creating a view": `view`, `transpose`, `permute`, basic slicing and `expand` are all free, and writing through a view changes the base. Advanced indexing copies, and `reshape` may return a view or a copy, so code "shouldn't rely on whether it's view or not." A view can be **non-contiguous**, with elements not in row-major order in storage; `contiguous()` then copies, and "contiguity might have implicit performance impact."[^str-views] `expand` repeats a size-1 dimension without allocating, by giving it stride 0.[^str-expand] The same idea makes `torch.from_numpy` free: both libraries describe one memory region, so the exchange takes constant time whatever the array's size.[^str-numpy]
+
+[^str-stride]: PyTorch, *torch.Tensor.stride* [@pytorch-stride]; offsets and strides together are what `torch.as_strided` sets [@pytorch-as-strided].
+[^str-views]: PyTorch, *Tensor Views* [@pytorch-views].
+[^str-expand]: PyTorch, *torch.Tensor.expand* [@pytorch-expand].
+[^str-numpy]: Paszke et al., 2019 [@paszke2019]. **Try it:** step through the views of `t = torch.arange(12).view(3, 4)`, and point at a cell to see where it lives in storage.
+
+```p5
+// Five views of one storage: t = torch.arange(12).view(3, 4). Each view is
+// (size, stride, offset); element (i, j) reads storage[offset + i*s0 + j*s1].
+// Point at a cell to see its address; the storage cells a view reads are lit.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236;
+const k = Math.min(1, W / 680);
+const VIEWS = [
+  { code: "t", size: [3, 4], stride: [4, 1], off: 0, text: "The base tensor: 3 rows of 4. Moving one column steps 1 in storage, one row steps 4: stride (4, 1). Row-major and contiguous." },
+  { code: "t.T", size: [4, 3], stride: [1, 4], off: 0, text: "Transpose swaps the sizes and the strides; not one number moves. Rows now step 1 and columns 4, so the view is no longer contiguous." },
+  { code: "t[1:, ::2]", size: [2, 2], stride: [4, 2], off: 4, text: "Slicing moves the offset to row 1 (index 4) and doubles the column stride to skip every other element. Still the same storage." },
+  { code: "t[:, 1]", size: [3], stride: [4], off: 1, text: "Selecting column 1 drops a dimension: offset 1, stride 4. A 1-D view whose elements sit 4 apart." },
+  { code: "t[:1].expand(3, 4)", size: [3, 4], stride: [0, 1], off: 0, text: "Expand repeats the single row three times with stride 0: every row reads the same four numbers, and no memory is allocated." },
+];
+let canvas, step = 0;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < VIEWS.length;
+const stepHit = (mx, my) => {
+  const colW = (SIDE - 18) / 2;
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < 30 || my > 30 + 3 * 15) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * 3 + Math.floor((my - 30) / 15);
+  return i < VIEWS.length ? i : -1;
+};
+// The view as rows x cols (a 1-D view is one row), and where each cell reads.
+const shape = (v) => (v.size.length === 1 ? [1, v.size[0]] : v.size);
+const addr = (v, i, j) => (v.size.length === 1 ? v.off + j * v.stride[0] : v.off + i * v.stride[0] + j * v.stride[1]);
+const contiguous = (v) => {
+  let expect = 1;
+  for (let d = v.size.length - 1; d >= 0; d--) { if (v.size[d] !== 1 && v.stride[d] !== expect) return false; expect *= v.size[d]; }
+  return true;
+};
+const CW = () => 46 * k, CH = () => 26 * k, GX = 14, GY = 40;
+const cellAt = (mx, my) => {
+  const [r, c] = shape(VIEWS[step]), i = Math.floor((my - GY) / CH()), j = Math.floor((mx - GX) / CW());
+  return i >= 0 && i < r && j >= 0 && j < c && mx >= GX && my >= GY ? [i, j] : null;
+};
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), s = stepHit(mx, my);
+  if (s >= 0) step = s;
+  else if (usable(c)) step += c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), v = VIEWS[step], [R, C] = shape(v);
+  p.cursor(usable(hit) || stepHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const pick = cellAt(mx, my) ?? [R - 1, C - 1];
+
+  // The view: a grid of its elements, each showing the number it reads.
+  p.noStroke(); p.fill(...theme.ink); setFont(12.5 * k, true); p.textAlign(p.LEFT, p.CENTER);
+  p.textFont("monospace"); p.text(v.code, GX, 14);
+  setFont(11 * k, false); p.fill(...theme.soft);
+  p.text(`size (${v.size.join(", ")}${v.size.length === 1 ? "," : ""})   stride (${v.stride.join(", ")}${v.size.length === 1 ? "," : ""})   offset ${v.off}   ${contiguous(v) ? "contiguous" : "not contiguous"}`, GX, 30);
+  for (let i = 0; i < R; i++) for (let j = 0; j < C; j++) {
+    const x = GX + j * CW(), y = GY + i * CH(), on = pick[0] === i && pick[1] === j;
+    p.stroke(...theme.accent, on ? 255 : 120); p.strokeWeight(on ? 2 : 1);
+    p.fill(...theme.accent, on ? 60 : 18); p.rect(x + 1, y + 1, CW() - 2, CH() - 2, 3);
+    p.noStroke(); p.fill(...theme.ink); setFont(12 * k, on); p.textAlign(p.CENTER, p.CENTER);
+    p.text(addr(v, i, j), x + CW() / 2, y + CH() / 2);
+  }
+  // The address of the picked cell.
+  const a = addr(v, pick[0], pick[1]);
+  const formula = v.size.length === 1 ? `${v.off} + ${pick[1]}·${v.stride[0]}` : `${v.off} + ${pick[0]}·${v.stride[0]} + ${pick[1]}·${v.stride[1]}`;
+  const fx = GX + 4 * CW() + 24 * k;
+  p.fill(...theme.ink); setFont(11.5 * k, false); p.textAlign(p.LEFT, p.TOP);
+  p.text(`element (${v.size.length === 1 ? pick[1] : pick.join(", ")}) lives at`, fx, GY + 2);
+  setFont(13 * k, true); p.fill(...theme.accent);
+  p.text(`offset + i·s₀ + j·s₁ = ${formula} = ${a}`.replace(" + j·s₁", v.size.length === 1 ? "" : " + j·s₁").replace("i·s₀", v.size.length === 1 ? "j·s₀" : "i·s₀"), fx, GY + 20, W - fx - 6);
+  p.fill(...theme.soft); setFont(10.5 * k, false);
+  p.text("point at a cell to see its address", fx, GY + 64);
+
+  // The storage: twelve numbers in one flat row; lit if the view reads them.
+  const SY = H - 52, SW = (W - 2 * GX) / 12, used = {};
+  for (let i = 0; i < R; i++) for (let j = 0; j < C; j++) used[addr(v, i, j)] = (used[addr(v, i, j)] ?? 0) + 1;
+  p.fill(...theme.soft); setFont(10.5 * k, true); p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("storage (one flat buffer, shared by every view)", GX, SY - 4);
+  for (let s = 0; s < 12; s++) {
+    const x = GX + s * SW, n = used[s] ?? 0, on = s === a;
+    p.stroke(...(n ? theme.accent : theme.soft), n ? 220 : 90); p.strokeWeight(on ? 2 : 1);
+    p.fill(...theme.accent, on ? 90 : n ? 35 : 0); p.rect(x + 1, SY, SW - 2, 24, 3);
+    p.noStroke(); p.fill(...(n ? theme.ink : theme.soft)); setFont(12 * k, on); p.textAlign(p.CENTER, p.CENTER);
+    p.text(s, x + SW / 2, SY + 12);
+    if (n > 1) { p.fill(...theme.accent); setFont(9.5 * k, true); p.text(`×${n}`, x + SW / 2, SY + 33); }
+  }
+  // An arrow from the picked cell to its storage slot.
+  const cx = GX + pick[1] * CW() + CW() / 2, cy = GY + (pick[0] + 1) * CH(), sx = GX + a * SW + SW / 2;
+  p.stroke(...theme.accent, 160); p.strokeWeight(1.3); p.noFill();
+  p.bezier(cx, cy, cx, cy + 30, sx, SY - 34, sx, SY - 2);
+  p.line(sx, SY - 2, sx - 4, SY - 8); p.line(sx, SY - 2, sx + 4, SY - 8);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  p.noStroke(); p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200); p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent)); setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const colW = (SIDE - 18) / 2;
+  VIEWS.forEach((vw, i) => {
+    setFont(11 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    const label = vw.code.length > 12 ? vw.code.replace(".expand(3, 4)", ".expand") : vw.code;
+    p.text(`${i + 1}  ${label}`, W + 16 + Math.floor(i / 3) * colW, 32 + (i % 3) * 15);
+  });
+  const ly = 32 + 3 * 15 + 8;
+  p.stroke(...theme.soft, 120); p.line(W + 16, ly - 5, width - 4, ly - 5); p.noStroke();
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(v.text, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Five views of one storage, `t = torch.arange(12).view(3, 4)`: each is only a size, a stride and an offset; step through the views, and point at a cell to follow it to storage.
+
+[^str-practice]: PyTorch, *torch.Tensor.view* [@pytorch-tview]; kernels that need contiguous memory call `contiguous()` on their inputs, as the dispatcher tutorial's example kernel does [@pytorch-dispatcher].
+
+**In practice.** Strides explain two everyday surprises: `view(-1)` fails on a transposed tensor, because no strides over the existing storage give the new shape (`reshape` copies instead), and a kernel that needs contiguous input makes a hidden copy.[^str-practice] Layout matters to speed as much as to correctness; the memory hierarchy behind it is in [Computer Architecture](/computer-architecture), and fusing away copies is the compilers' job ([ML Compilers](/ai-model-engineering/compilers)).
+
+## The Dispatcher and Autograd
+
+```notes
+What happens in one call to torch.mul.
+- The dispatcher: an operator has one kernel per dispatch key (CPU, CUDA, Autograd, autocast, vmap batching, tracing...); it runs the highest-priority key, which redispatches down.
+- Autograd's kernel runs first: it records a node (MulBackward0) and saves what backward will need, then the device kernel computes.
+- The graph is rebuilt every iteration: what you run is what you differentiate.
+- Figure: step through forward (building the graph) and backward (walking it in reverse).
+```
+
+Calling `torch.mul(a, b)` does not jump straight to a multiply loop. The **dispatcher** decides "what code should actually get run": it switches between CPU and CUDA kernels by device, between autograd and backend kernels by whether gradients are needed, applies autocasting for mixed precision, batching rules under `vmap`, and tracing for export. An operator is split into kernels, one per **dispatch key**; the dispatcher picks the highest-priority key for the call, so "we first execute the Autograd kernel, and then we redispatch to the backend kernel." PyTorch/XLA plugs in this way, as kernels for the XLA key.[^disp-tut]
+
+[^disp-tut]: PyTorch, *Registering a Dispatched Operator in C++* [@pytorch-dispatcher]. The tutorial is marked deprecated since PyTorch 2.4 in favour of the custom-operator guides; its account of the dispatcher is the clearest one in the docs.
+
+The Autograd kernel is where the graph is built. PyTorch differentiates by **operator overloading**: it "builds up a representation of the computed function every time it is executed" and runs reverse mode over it.[^ad-paper] Each result's `.grad_fn` points into a graph of backward functions, and intermediate tensors the backward needs are saved, for $x \mapsto x^2$ the input $x$. The graph "is recreated from scratch at every iteration", which is why arbitrary Python control flow works: "what you run is what you differentiate."[^ad-mech] In-place updates are tracked by a versioning system on tensors; the cases it cannot handle raise an error rather than silently differentiating through changed data.[^ad-paper2]
+
+[^ad-paper]: Paszke et al., 2019 [@paszke2019].
+[^ad-mech]: PyTorch, *Autograd mechanics* [@pytorch-autograd]. **Try it:** step through the forward pass, which builds the graph, and the backward pass, which walks it in reverse; the values are $a = 2$, $b = 3$.
+[^ad-paper2]: Paszke et al., 2019 [@paszke2019].
+
+```p5
+// L = (a*b + a)^2 with a = 2, b = 3. Forward: each call goes through the
+// dispatcher (Autograd kernel records a node, then the CPU kernel computes);
+// backward walks the recorded nodes in reverse, accumulating gradients.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const STEPS = ["Leaves a, b", "c = a * b", "d = c + a", "L = d ** 2", "L.backward()", "AddBackward0", "MulBackward0"];
+const TEXT = [
+  "Two leaf tensors with requires_grad=True. Nothing is recorded yet.",
+  "torch.mul goes through the dispatcher. The Autograd kernel records MulBackward0 and saves a and b, which its backward needs; then the CPU kernel computes c = 6.",
+  "AddBackward0 is recorded; d = 8. a is used twice, so two paths will lead back to it.",
+  "PowBackward0 saves d. The forward pass is done, and so is the graph: L = 64.",
+  "Backward starts at L with gradient 1. PowBackward0 uses the saved d: dL/dd = 2d = 16.",
+  "AddBackward0 passes 16 to both inputs: c gets 16, and a.grad gets its first 16.",
+  "MulBackward0 uses the saved a and b: a.grad += 16·b = 48, so 64 in all; b.grad = 16·a = 32.",
+];
+// Tensors (value boxes) and the backward node that made each.
+const X = (f) => 12 + f * (W - 70);
+const T = { a: { x: X(0), y: 52, v: 2 }, b: { x: X(0), y: 138, v: 3 }, c: { x: X(0.3), y: 95, v: 6, fn: "MulBackward0", at: 1 }, d: { x: X(0.58), y: 70, v: 8, fn: "AddBackward0", at: 2 }, L: { x: X(0.86), y: 70, v: 64, fn: "PowBackward0", at: 3 } };
+const EDGES = [["a", "c", 1], ["b", "c", 1], ["c", "d", 2], ["a", "d", 2], ["d", "L", 3]];
+// Gradients known after each backward step.
+const GRADS = [{}, {}, {}, {}, { L: 1, d: 16 }, { L: 1, d: 16, c: 16, a: 16 }, { L: 1, d: 16, c: 16, a: 64, b: 32 }];
+const DISPATCH = { 1: ["torch.mul(a, b)", "Autograd kernel: record MulBackward0, save a, b", "CPU kernel: 2 × 3 = 6"], 2: ["torch.add(c, a)", "Autograd kernel: record AddBackward0", "CPU kernel: 6 + 2 = 8"], 3: ["torch.pow(d, 2)", "Autograd kernel: record PowBackward0, save d", "CPU kernel: 8² = 64"] };
+let canvas, step = 0, playing = false, since = 0;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 60, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) { step = listed; playing = false; }
+  else if (usable(c)) {
+    if (c.kind === "go") { step += c.go; playing = false; }
+    else { playing = !playing; if (playing && step === STEPS.length - 1) step = 0; since = p.millis(); }
+  }
+};
+
+p.draw = () => {
+  if (playing && p.millis() - since > 1800) { since = p.millis(); if (step < STEPS.length - 1) step++; else playing = false; }
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const bw = 58 * k, bh = 24, grads = GRADS[step];
+  const shown = (n) => n === "a" || n === "b" || T[n].at <= step;
+
+  // Forward edges (soft), and in backward the edges being walked (amber, reversed).
+  EDGES.forEach(([from, to, at]) => {
+    if (at > step) return;
+    const s = T[from], e = T[to];
+    const going = (step === 4 && to === "L") || (step === 5 && to === "d") || (step === 6 && to === "c");
+    p.stroke(...(going ? amber() : theme.soft)); p.strokeWeight(going ? 2.2 : 1.2); p.noFill();
+    const x1 = s.x + bw, y1 = s.y + bh / 2, x2 = e.x, y2 = e.y + bh / 2;
+    if (from === "a" && to === "d") p.bezier(x1, y1, x1 + 120 * k, y1 - 34, x2 - 120 * k, y2 - 34, x2, y2);
+    else p.line(x1, y1, x2, y2);
+    if (going) { const hx = from === "a" && to === "d" ? x1 + 8 : x1 + 2; p.line(hx, y1, hx + 7, y1 - 4); p.line(hx, y1, hx + 7, y1 + 4); }
+    else { p.line(x2, y2, x2 - 7, y2 - 4); p.line(x2, y2, x2 - 7, y2 + 4); }
+  });
+
+  // Tensors: value boxes, their grad_fn under them, and gradients in amber.
+  Object.entries(T).forEach(([name, t]) => {
+    if (!shown(name)) return;
+    const justMade = t.at === step;
+    p.stroke(...theme.ink, 160); p.strokeWeight(justMade ? 2 : 1); p.fill(...theme.paper);
+    p.rect(t.x, t.y, bw, bh, 4);
+    p.noStroke(); p.fill(...theme.ink); setFont(12 * k, true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${name} = ${t.v}`, t.x + bw / 2, t.y + bh / 2);
+    if (t.fn) {
+      const active = (step === 4 && name === "L") || (step === 5 && name === "d") || (step === 6 && name === "c") || justMade;
+      p.fill(...theme.accent, active ? 255 : 150); p.rect(t.x - 6, t.y + bh + 6, bw + 12, 18, 9);
+      p.fill(...theme.paper); setFont(9.5 * k, true); p.text(t.fn, t.x + bw / 2, t.y + bh + 15);
+    }
+    if (grads[name] !== undefined) {
+      p.fill(...amber()); setFont(11 * k, true); p.textAlign(p.CENTER, p.BOTTOM);
+      p.text(name === "L" ? "grad 1" : `${name === "a" || name === "b" ? name + ".grad" : "grad"} ${grads[name]}`, t.x + bw / 2, t.y - 3);
+    }
+  });
+  p.noStroke(); p.fill(...theme.soft); setFont(10 * k, false); p.textAlign(p.LEFT, p.TOP);
+  p.text("boxes: tensors · pills: their grad_fn (the recorded backward nodes) · amber: gradients", 12, 172);
+
+  // The dispatch of the current forward call, or the direction of backward.
+  const dy = H - 34;
+  if (DISPATCH[step]) {
+    const parts = DISPATCH[step];
+    let x = 12;
+    parts.forEach((s, i) => {
+      setFont(10.5 * k, i === 1);
+      const w = p.textWidth(s) + 16;
+      p.stroke(...(i === 1 ? theme.accent : theme.soft)); p.strokeWeight(1); p.fill(...theme.accent, i === 1 ? 30 : 0);
+      p.rect(x, dy, w, 22, 4);
+      p.noStroke(); p.fill(...theme.ink); p.textAlign(p.LEFT, p.CENTER); p.text(s, x + 8, dy + 11);
+      if (i < 2) { p.stroke(...theme.soft); p.line(x + w + 3, dy + 11, x + w + 13, dy + 11); p.line(x + w + 13, dy + 11, x + w + 9, dy + 7); p.line(x + w + 13, dy + 11, x + w + 9, dy + 15); }
+      x += w + 16;
+    });
+    p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k, false); p.textAlign(p.LEFT, p.BOTTOM); p.text("one call through the dispatcher", 12, dy - 3);
+  } else if (step >= 4) {
+    p.noStroke(); p.fill(...amber()); setFont(11 * k, true); p.textAlign(p.LEFT, p.CENTER);
+    p.text("backward: the engine runs the recorded nodes from L back to the leaves", 12, dy + 11);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  p.noStroke(); p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200); p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent)); setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? (i >= 4 ? amber() : theme.accent) : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120); p.line(W + 16, ly - 5, width - 4, ly - 5); p.noStroke();
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(TEXT[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Autograd on $L = (ab + a)^2$ with $a = 2$, $b = 3$: the forward pass sends each call through the dispatcher and records a backward node; the backward pass walks them in reverse to $\partial L / \partial a = 64$, $\partial L / \partial b = 32$. Step through, or Play.
+
+**In practice.** The dispatcher is how one Python API reaches CPUs, GPUs and other accelerators, and how features such as autocast and `vmap` layer on every operator at once; custom operators register into it. Saved tensors are why training needs far more memory than inference, and why activation checkpointing trades recomputation for memory ([Implementing Distributed Training](/ai-model-engineering/distributed-implementation)). The calculus of reverse mode is in [Calculus](/calculus/calculus-for-learning#section-backpropagation).
+
+## Eager Execution and Its Costs
+
+```notes
+Eager is fast when kernels are big, and loses when they are small.
+- PyTorch keeps control flow on the CPU and queues kernels asynchronously on CUDA streams; the CPU runs ahead.
+- ResNet-50: GPU work about three times the CPU's scheduling time, so the GPU stays busy.
+- When kernels are tiny, per-operator overhead dominates and the GPU waits. Figure.
+- Fixes: CUDA graphs (one launch replays everything), and compilation (fusion, chapter 3). JAX's docs: 5.86 ms op by op vs 711 µs jitted.
+```
+
+PyTorch keeps control flow (branches, loops) in Python and C++ on the CPU, and queues each tensor operation on a CUDA stream; the GPU runs them in order while the CPU moves on, so "the execution of Python code on CPU" overlaps "with tensor operators on GPU." For the first operators of ResNet-50, GPU execution takes about three times as long as the CPU's scheduling, so the CPU stays ahead and the GPU stays busy. A caching allocator avoids `cudaFree`, which can block until all queued work finishes.[^eager-paper]
+
+[^eager-paper]: Paszke et al., 2019 [@paszke2019]; asynchronous execution is also described in PyTorch, *CUDA semantics* [@pytorch-cuda].
+
+The arrangement fails when kernels are small. Every operator pays a fixed cost on the CPU (Python, the dispatcher, the launch); if its kernel is shorter than that cost, the GPU finishes and waits. Eager execution also sees one operator at a time, so it cannot fuse neighbours or plan memory across them. JAX's documentation shows the size of the gap: an elementwise function on a million numbers took 5.86 ms sent one operation at a time and 711 µs compiled as a whole.[^eager-jax] Two remedies exist. A **CUDA graph** records a stream's kernels once and replays them with a single `cudaGraphLaunch`, skipping "all layers of argument setup and kernel dispatch, including Python, C++, and CUDA driver overheads", if shapes and control flow are static.[^eager-graphs] **Compilation** captures the program as a graph and optimizes across operators: `torch.compile`'s TorchInductor reported geometric-mean speedups of 2.27× for inference and 1.41× for training over eager PyTorch on an A100 across 180+ models, and its `"reduce-overhead"` mode uses CUDA graphs.[^eager-pt2]
+
+[^eager-jax]: JAX documentation, *Just-in-time compilation* [@jax-jit]: SELU on `jnp.arange(1000000)`, as measured on the machine that built the docs.
+[^eager-graphs]: PyTorch, *CUDA semantics* [@pytorch-cuda]. **Try it:** choose the kernel size and the mode. Times are illustrative: 10 µs of CPU work per operator, 3 to 60 µs per kernel.
+[^eager-pt2]: Ansel et al., 2024 [@ansel2024].
+
+```p5
+// Twelve operators, eager vs CUDA-graph replay. Eager: the CPU spends DISPATCH
+// µs per operator, and kernel i starts when it is launched and kernel i-1 is
+// done. Graph: one launch, then the kernels back to back. Times illustrative.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 210;
+const k = Math.min(1, W / 680);
+const N = 12, DISPATCH = 10, LAUNCH = 10;
+const SIZES = [["tiny", 3], ["medium", 12], ["large", 60]], MODES = ["eager", "CUDA graph"];
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+let canvas, si = 0, mi = 0;
+
+const schedule = (kern, graph) => {
+  const cpu = [], gpu = [];
+  if (graph) {
+    cpu.push([0, LAUNCH]);
+    let t = LAUNCH;
+    for (let i = 0; i < N; i++) { gpu.push([t, t + kern]); t += kern; }
+  } else {
+    let c = 0, g = 0;
+    for (let i = 0; i < N; i++) {
+      cpu.push([c, c + DISPATCH]); c += DISPATCH;
+      const s = Math.max(c, g); gpu.push([s, s + kern]); g = s + kern;
+    }
+  }
+  const end = gpu[N - 1][1];
+  return { cpu, gpu, end, busy: (N * kern) / end };
+};
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const w3 = (SIDE - 26) / 3, w2 = (SIDE - 22) / 2;
+const pills = [
+  ...SIZES.map(([s], i) => ({ kind: "size", i, x: W + 16 + i * (w3 + 4), y: 16, w: w3, label: s })),
+  ...MODES.map((m, i) => ({ kind: "mode", i, x: W + 16 + i * (w2 + 4), y: 60, w: w2, label: m })),
+];
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) { if (q.kind === "size") si = q.i; else mi = q.i; }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hov = pillAt(mx, my);
+  p.cursor(hov ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const kern = SIZES[si][1], s = schedule(kern, mi === 1), other = schedule(kern, mi === 0);
+  const TMAX = Math.max(s.end, other.end) * 1.04, L = 52 * k, R = W - 10;
+  const xOf = (t) => L + (t / TMAX) * (R - L);
+
+  // Two lanes: CPU (dispatch) and GPU (kernels), with idle gaps hatched.
+  const lanes = [["CPU", 34, s.cpu, theme.accent], ["GPU", 94, s.gpu, amber()]];
+  lanes.forEach(([name, y, blocks, c]) => {
+    p.noStroke(); p.fill(...theme.ink); setFont(12 * k, true); p.textAlign(p.RIGHT, p.CENTER); p.text(name, L - 8, y + 14);
+    p.stroke(...theme.soft, 90); p.strokeWeight(1); p.line(L, y + 28, R, y + 28);
+    blocks.forEach(([a, b], i) => {
+      p.stroke(...theme.paper); p.strokeWeight(1); p.fill(...c, 200);
+      p.rect(xOf(a), y, Math.max(1, xOf(b) - xOf(a)), 28, 2);
+      if (xOf(b) - xOf(a) > 16 * k) { p.noStroke(); p.fill(...theme.paper); setFont(9.5 * k, true); p.textAlign(p.CENTER, p.CENTER); p.text(mi === 1 && name === "CPU" ? "launch" : i + 1, (xOf(a) + xOf(b)) / 2, y + 14); }
+    });
+  });
+  // The GPU's idle time between kernels.
+  p.stroke(...amber(), 120); p.strokeWeight(1);
+  let prev = 0;
+  s.gpu.forEach(([a, b]) => {
+    if (a - prev > 0.01) for (let x = xOf(prev) + 2; x < xOf(a) - 1; x += 5) p.line(x, 120, x + 4, 96);
+    prev = b;
+  });
+  // Time axis.
+  p.stroke(...theme.soft); p.line(L, 140, R, 140);
+  p.noStroke(); p.fill(...theme.soft); setFont(10 * k, false); p.textAlign(p.CENTER, p.TOP);
+  const tick = TMAX > 500 ? 100 : TMAX > 200 ? 50 : 20;
+  for (let t = 0; t <= TMAX; t += tick) { p.text(`${t}`, xOf(t), 144); }
+  p.text("time (µs, illustrative)", (L + R) / 2, 158);
+  p.textAlign(p.LEFT, p.TOP); p.fill(...theme.ink); setFont(11.5 * k, false);
+  p.text(`12 kernels of ${kern} µs:  done at ${Math.round(s.end)} µs,  GPU busy ${Math.round(100 * s.busy)}%`, L, 180);
+  p.fill(...theme.soft); setFont(10 * k, false);
+  p.text(`(${MODES[1 - mi]}: ${Math.round(other.end)} µs, ${Math.round(100 * other.busy)}%)`, L, 196);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  p.noStroke(); p.fill(...theme.ink); setFont(11 * Math.max(k, 0.85), true); p.textAlign(p.LEFT, p.TOP);
+  p.text("Kernel size", W + 16, 2); p.text("Execution", W + 16, 46);
+  pills.forEach((q) => {
+    const on = q.kind === "size" ? q.i === si : q.i === mi;
+    p.fill(...theme.accent, on ? 255 : q === hov ? 120 : 40); p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent)); setFont(11.5 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  const TEXT = mi === 0
+    ? kern < DISPATCH ? "Each kernel is shorter than the CPU's 10 µs per operator, so the GPU finishes and waits for the next launch: the run is CPU-bound."
+      : kern < 2 * DISPATCH ? "Kernels are about as long as dispatch: the CPU barely keeps ahead, and any extra Python work shows up as GPU idle time."
+      : "Kernels are long, as in ResNet-50: the CPU queues work far ahead and the GPU never waits. Eager costs almost nothing here."
+    : kern < DISPATCH ? "One launch replays all twelve kernels: the per-operator CPU cost is gone and the GPU runs back to back."
+      : "The graph still helps a little, but with long kernels the CPU was not the bottleneck.";
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink); p.textAlign(p.LEFT, p.TOP);
+  p.text(TEXT, W + 16, 94, SIDE - 18);
+};
+```
+
+Figure: Eager execution against CUDA-graph replay for twelve operators: with tiny kernels the GPU waits on the CPU's per-operator cost; with large ones it never does. Choose a kernel size and a mode (times illustrative).
+
+**In practice.** The symptom is low GPU utilization with a busy CPU thread, common in small models, decoding one token at a time, and optimizer steps over many small tensors; a profiler trace shows gaps between kernels ([Kernels and Profiling](/ai-model-engineering/kernels-and-profiling)). The fixes, in order of effort: larger batches or fused library calls, CUDA graphs, and `torch.compile` ([ML Compilers](/ai-model-engineering/compilers)).

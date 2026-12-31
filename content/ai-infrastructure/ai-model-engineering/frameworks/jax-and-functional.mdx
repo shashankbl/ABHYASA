@@ -1,0 +1,326 @@
+---
+title: JAX and Functional Transformations
+description: "JAX's model of computation: pure functions traced into jaxprs and transformed by jit, grad and vmap; arrays sharded over a mesh of devices with named axes; and how to choose between PyTorch, JAX and TensorFlow."
+date: 2026-12-31
+tags: [AI Model Engineering, JAX]
+order: 2
+---
+
+```notes
+Section 2.2: the other design, programs as transformable pure functions.
+- jit, grad, vmap: transformations of functions, made possible by tracing to a jaxpr.
+- Sharding: describe where data lives with a mesh and named axes; the compiler partitions the program.
+- Then a comparison and how to choose.
+```
+
+## jit, grad and vmap
+
+```notes
+JAX: NumPy-like arrays, but immutable, and programs are pure functions you transform.
+- Tracing: tracers stand in for arguments and record primitives into a jaxpr; side effects are not recorded.
+- jit compiles the jaxpr with XLA; static shapes; Python if on a traced value fails (use lax.cond or static args).
+- grad and vmap are transformations too, and they compose: vmap(grad(f)) gives per-example gradients.
+- Figure: the real jaxprs of one small loss under each transformation.
+```
+
+JAX offers a NumPy-like interface whose arrays are **immutable**, and **transformations** of functions: `jax.jit` compiles, `jax.grad` differentiates, `jax.vmap` vectorizes, and they "compose and can be mixed arbitrarily."[^jax-quick] They work by **tracing**: JAX calls the Python function with **tracers**, stand-ins that carry an array's shape and dtype but not its values, which record every primitive operation into a **jaxpr**. Side effects such as appending to a list or printing happen during the trace but are not in the jaxpr, so transformations are designed for pure functions; impure ones "might fail silently."[^jax-trace]
+
+[^jax-quick]: JAX documentation, *Quickstart: How to think in JAX* [@jax-quickstart].
+[^jax-trace]: JAX documentation, *Just-in-time compilation* [@jax-jit], and *Key concepts* [@jax-concepts].
+
+Tracing has rules. `jit` compiles the jaxpr with XLA and caches the result, so it needs static shapes: `x[x < 0]`, whose size depends on values, fails under `jit`. A Python `if` on a traced value raises an error; such code uses `jax.lax.cond`, or marks the argument static, which bakes its value in and recompiles for each new one.[^jax-rules] `vmap` traces the function the same way and adds a batch axis to its inputs.[^jax-vmap] Random numbers follow the same discipline: instead of a global state, JAX passes explicit **keys**, so that generation stays reproducible when the compiler reorders operations or runs them on many devices.[^jax-rng]
+
+[^jax-rules]: JAX documentation, *Just-in-time compilation* [@jax-jit] and *Quickstart* [@jax-quickstart].
+[^jax-vmap]: JAX documentation, *Automatic vectorization* [@jax-vmap]. **Try it:** pick a transformation; the jaxprs are printed by `jax.make_jaxpr` (JAX 0.12.2), with `out_sharding=None` attributes removed.
+[^jax-rng]: JAX documentation, *Pseudorandom numbers* [@jax-random].
+
+```p5
+// Real jaxprs (jax.make_jaxpr, JAX 0.12.2) of one small loss under each
+// transformation. Line colours: ink = the original computation, amber = the
+// backward pass added by grad, accent = what vmap or jit changed.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 250;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+// Each line: [text, kind] with kind "" (unchanged), "b" (backward), "v" (changed).
+const J = {
+  f: [["{ lambda ; a:f32[] b:f32[3]. let", ""], ["    c:f32[3] = mul b a", ""], ["    d:f32[3] = tanh c", ""], ["    e:f32[3] = integer_pow[y=2] d", ""], ["    f:f32[] = reduce_sum[axes=(0,)] e", ""], ["  in (f,) }", ""]],
+  grad: [["{ lambda ; a:f32[] b:f32[3]. let", ""], ["    c:f32[3] = mul b a", ""], ["    d:f32[3] = tanh c", ""], ["    e:f32[3] = one_minus_square d", "b"], ["    f:f32[3] = integer_pow[y=2] d", ""], ["    g:f32[3] = mul 2.0:f32[] d", "b"], ["    _:f32[] = reduce_sum[axes=(0,)] f", ""], ["    h:f32[3] = broadcast_in_dim 1.0:f32[]", "b"], ["    i:f32[3] = mul h g", "b"], ["    j:f32[3] = mul i e", "b"], ["    k:f32[3] = mul b j", "b"], ["    l:f32[] = reduce_sum[axes=(0,)] k", "b"], ["  in (l,) }", "b"]],
+  vmap: [["{ lambda ; a:f32[] b:f32[8,3]. let", "v"], ["    c:f32[8,3] = mul b a", "v"], ["    d:f32[8,3] = tanh c", "v"], ["    e:f32[8,3] = integer_pow[y=2] d", "v"], ["    f:f32[8] = reduce_sum[axes=(1,)] e", "v"], ["  in (f,) }", ""]],
+  vg: [["{ lambda ; a:f32[] b:f32[8,3]. let", "v"], ["    c:f32[8,3] = mul b a", "v"], ["    d:f32[8,3] = tanh c", "v"], ["    e:f32[8,3] = one_minus_square d", "b"], ["    f:f32[8,3] = integer_pow[y=2] d", "v"], ["    g:f32[8,3] = mul 2.0:f32[] d", "b"], ["    _:f32[8] = reduce_sum[axes=(1,)] f", "v"], ["    h:f32[3] = broadcast_in_dim 1.0:f32[]", "b"], ["    i:f32[1,3] = broadcast_in_dim[broadcast_dimensions=(1,)] h", "b"], ["    j:f32[8,3] = mul i g", "b"], ["    k:f32[8,3] = mul j e", "b"], ["    l:f32[8,3] = mul b k", "b"], ["    m:f32[8] = reduce_sum[axes=(1,)] l", "b"], ["  in (m,) }", "b"]],
+  jit: [["{ lambda ; a:f32[] b:f32[3]. let", ""], ["    c:f32[] = jit[", "v"], ["      name=loss", "v"], ["      jaxpr={ lambda ; a:f32[] b:f32[3]. let", "v"], ["          d:f32[3] = mul b a", ""], ["          e:f32[3] = tanh d", ""], ["          f:f32[3] = integer_pow[y=2] e", ""], ["          c:f32[] = reduce_sum[axes=(0,)] f", ""], ["        in (c,) }", "v"], ["    ] a b", "v"], ["  in (c,) }", ""]],
+};
+const STEPS = [
+  ["loss", "f", "loss(w, x)  # w: f32[], x: f32[3]", "Tracing replaces w and x by tracers and records each primitive: multiply, tanh, square, sum. This jaxpr is the function as JAX sees it."],
+  ["grad", "grad", "jax.grad(loss)(w, x)", "grad returns a new function whose jaxpr runs the forward primitives, then the chain rule as more primitives (amber), ending in one number: dloss/dw."],
+  ["vmap", "vmap", "jax.vmap(loss, in_axes=(None, 0))(w, xs)  # xs: f32[8,3]", "vmap adds a batch axis to x: the same primitives on f32[8,3], and the sum now runs over axis 1. No Python loop, eight losses."],
+  ["vmap(grad)", "vg", "jax.vmap(jax.grad(loss), in_axes=(None, 0))(w, xs)", "Composed: eight per-example gradients, f32[8], in one batched program. Awkward by hand; one line here."],
+  ["jit", "jit", "jax.jit(loss)(w, x)", "jit wraps the same jaxpr as one call. XLA compiles it for the device on the first call; later calls with the same shapes and dtypes reuse the compiled code."],
+];
+let canvas, step = 0;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mono = (size) => { p.textFont("monospace"); p.textStyle(p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+const stepHit = (mx, my) => {
+  const colW = (SIDE - 18) / 2;
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < 30 || my > 30 + 3 * 15) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * 3 + Math.floor((my - 30) / 15);
+  return i < STEPS.length ? i : -1;
+};
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), s = stepHit(mx, my);
+  if (s >= 0) step = s;
+  else if (usable(c)) step += c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), [, key, call, text] = STEPS[step];
+  p.cursor(usable(hit) || stepHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The Python source and the call being traced.
+  mono(11 * k); p.noStroke(); p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.soft); p.text("def loss(w, x): return jnp.sum(jnp.tanh(x * w) ** 2)", 8, 4);
+  p.fill(...theme.accent); p.text(call, 8, 20);
+  p.stroke(...theme.soft, 100); p.line(8, 38, W - 8, 38); p.noStroke();
+
+  // The jaxpr, line by line.
+  const lines = J[key], lh = Math.min(14.5, (H - 50) / lines.length);
+  mono(Math.min(11, lh - 2.5) * Math.max(k, 0.8));
+  lines.forEach(([t, kind], i) => {
+    const y = 46 + i * lh;
+    if (kind) { p.fill(...(kind === "b" ? amber() : theme.accent), 26); p.rect(4, y - 1, W - 12, lh, 2); }
+    p.fill(...(kind === "b" ? amber() : kind === "v" ? theme.accent : theme.ink));
+    p.text(t, 8, y);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  p.noStroke(); p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200); p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent)); setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const colW = (SIDE - 18) / 2;
+  STEPS.forEach(([name], i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / 3) * colW, 32 + (i % 3) * 15);
+  });
+  const ly = 32 + 3 * 15 + 8;
+  p.stroke(...theme.soft, 120); p.line(W + 16, ly - 5, width - 4, ly - 5); p.noStroke();
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(text, W + 16, ly, SIDE - 18);
+  setFont(10.5 * Math.max(k, 0.85), false); p.fill(...theme.soft);
+  p.text("amber: added by grad · blue: changed by vmap or jit", W + 16, H - 30, SIDE - 18);
+};
+```
+
+Figure: The jaxpr of one small loss under `grad`, `vmap`, their composition and `jit`, as JAX prints them (lightly trimmed): each transformation is a new program built from the trace. Step through, or click a transformation.
+
+**In practice.** Model code in JAX is written as pure functions of explicit parameters and keys, usually with a neural-network library on top for module structure; the loss is wrapped in `jax.value_and_grad` and the whole training step in `jax.jit`. How compilers such as XLA turn the jaxpr into fused kernels is the subject of [ML Compilers](/ai-model-engineering/compilers).
+
+## Sharding with Named Axes
+
+```notes
+From Mesh-TensorFlow to GSPMD to today's jax.jit.
+- Mesh-TF: split any tensor dimension over any mesh dimension; compiles to SPMD with collectives.
+- GSPMD: write for one giant device, annotate a few tensors (7 per Transformer layer, 0.7% of tensors), the compiler completes the rest; 50-62% utilization on up to 2,048 TPUv3 cores.
+- JAX today: Mesh with named axes, PartitionSpec, NamedSharding; pjit folded into jit; Shardy partitioner.
+- Figure: one 8 by 4 array on a 4 by 2 mesh under five specs.
+```
+
+Data parallelism splits tensors along one dimension, the batch. Mesh-TensorFlow generalized it: arrange processors in a multi-dimensional **mesh** and let the user "specify any tensor-dimensions to be split across any dimensions" of it; the program compiles into an SPMD program with collectives such as all-reduce.[^shard-mesh] GSPMD moved the work into the XLA compiler: users write as if for "a single giant device", annotate how a few tensors are distributed, and compiler passes complete the sharding of every operation. Annotating 7 tensors per Transformer layer, about 0.7% of the tensors in the graph, was enough, and it reached 50% to 62% compute utilization on up to 2,048 Cloud TPUv3 cores for models of up to a trillion parameters.[^shard-gspmd]
+
+[^shard-mesh]: Shazeer et al., 2018 [@shazeer2018].
+[^shard-gspmd]: Xu et al., 2021 [@xu2021].
+
+> **Definition** (Mesh, partition spec). A **mesh** is a grid of devices with named axes, such as `('X', 'Y')` of shape $4 \times 2$. A **partition spec** `P(...)` names, for each array dimension, the mesh axis it is split over, or `None`; mesh axes it does not mention hold **replicas**. Together they form a `NamedSharding`.[^shard-def]
+
+In JAX, computations on sharded arrays are partitioned by the compiler, which inserts the collectives: a sum over a sharded axis becomes an `all-reduce`. JAX can choose shardings itself (automatic mode), carry them in array types (explicit mode, which errors rather than guess when, say, a matrix product's output sharding is ambiguous), or let the user write per-device code with explicit collectives in `jax.shard_map` (manual mode).[^shard-jax] The API has moved fast: `jax.experimental.pjit` was deprecated in JAX 0.8.0 (October 2025) in favour of `jax.jit`, and JAX 0.12.1 (November 2026) removed the legacy GSPMD partitioner, so JAX now always uses its successor, Shardy.[^shard-log]
+
+[^shard-def]: JAX documentation, *Distributed arrays and automatic parallelization* [@jax-parallel].
+[^shard-jax]: The same documentation [@jax-parallel]. **Try it:** choose a partition spec, and point at a device to see what it holds; the array and mesh match the documentation's example.
+[^shard-log]: JAX, *Change log* [@jax-changelog].
+
+```p5
+// An 8 x 4 array on a 4 x 2 mesh ('X', 'Y') of eight devices, under five
+// partition specs, as in JAX's documentation. Each cell shows the device(s)
+// holding it; point at a device to light its shard.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const SPECS = [
+  ["P('X', 'Y')", "Rows split 4 ways over X, columns 2 ways over Y: each device holds one 2 × 2 block, an eighth of the array. Nothing is stored twice."],
+  ["P('X', None)", "Rows split over X; Y is not mentioned, so each block of 2 rows is replicated on the two devices of a mesh row: a quarter of the array each, twice over."],
+  ["P('Y', 'X')", "Rows over Y, columns over X: each device holds a 4 × 1 strip. Same devices, a different layout, and a different communication pattern."],
+  ["P(('X', 'Y'))", "One array axis split over both mesh axes: 8 row-blocks, one row per device, in X-major order."],
+  ["P()", "Nothing split: every device holds the whole array. This is plain data parallelism's layout for weights."],
+];
+// Which devices hold element (i, j) under spec s. Device id = x * 2 + y.
+const holders = (s, i, j) => {
+  const out = [];
+  for (let x = 0; x < 4; x++) for (let y = 0; y < 2; y++) {
+    const ok = s === 0 ? Math.floor(i / 2) === x && Math.floor(j / 2) === y
+      : s === 1 ? Math.floor(i / 2) === x
+      : s === 2 ? Math.floor(i / 4) === y && j === x
+      : s === 3 ? i === x * 2 + y : true;
+    if (ok) out.push(x * 2 + y);
+  }
+  return out;
+};
+let canvas, step = 0, hover = -1;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < SPECS.length;
+const stepHit = (mx, my) => {
+  const colW = (SIDE - 18) / 2;
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < 30 || my > 30 + 3 * 15) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * 3 + Math.floor((my - 30) / 15);
+  return i < SPECS.length ? i : -1;
+};
+const AX = 14, AY = 30, CW = () => 50 * k, CH = 21;
+const MX = () => AX + 4 * CW() + 60 * k, MY = 42, DW = () => Math.min(92 * k, (W - MX() - 10) / 2 - 6), DH = 34;
+const deviceAt = (mx, my) => {
+  const x = Math.floor((my - MY) / (DH + 6)), y = Math.floor((mx - MX()) / (DW() + 6));
+  return mx >= MX() && my >= MY && x >= 0 && x < 4 && y >= 0 && y < 2 ? x * 2 + y : -1;
+};
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), s = stepHit(mx, my);
+  if (s >= 0) step = s;
+  else if (usable(c)) step += c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  hover = deviceAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The array: 8 x 4, each cell labelled with the device(s) that hold it.
+  p.noStroke(); p.fill(...theme.ink); setFont(12 * k, true); p.textAlign(p.LEFT, p.CENTER);
+  p.text(`x = arange(32).reshape(8, 4), sharded ${SPECS[step][0]}`, AX, 12);
+  for (let i = 0; i < 8; i++) for (let j = 0; j < 4; j++) {
+    const hs = holders(step, i, j), lit = hover >= 0 && hs.includes(hover), xblk = Math.floor(hs[0] / 2);
+    const c = xblk % 2 === 0 ? theme.accent : amber();
+    p.stroke(...c, lit ? 255 : 110); p.strokeWeight(lit ? 2 : 1);
+    p.fill(...c, lit ? 90 : hs.length === 8 ? 14 : 18 + (hs[0] % 2) * 30);
+    p.rect(AX + j * CW() + 1, AY + i * CH + 1, CW() - 2, CH - 2, 3);
+    p.noStroke(); p.fill(...theme.ink); setFont(10 * k, lit);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(hs.length === 8 ? "all" : hs.join(","), AX + j * CW() + CW() / 2, AY + i * CH + CH / 2);
+  }
+  p.fill(...theme.soft); setFont(9.5 * k, false); p.textAlign(p.LEFT, p.TOP);
+  p.text("cells: the devices holding each element", AX, AY + 8 * CH + 4);
+
+  // The mesh: 4 x 2 devices, each with the shape of its shard.
+  p.fill(...theme.ink); setFont(12 * k, true); p.textAlign(p.LEFT, p.CENTER);
+  p.text("mesh 4 × 2:  X ↓   Y →", MX(), 26);
+  for (let x = 0; x < 4; x++) for (let y = 0; y < 2; y++) {
+    const d = x * 2 + y, bx = MX() + y * (DW() + 6), by = MY + x * (DH + 6), on = d === hover;
+    let rows = new Set(), cols = new Set();
+    for (let i = 0; i < 8; i++) for (let j = 0; j < 4; j++) if (holders(step, i, j).includes(d)) { rows.add(i); cols.add(j); }
+    p.stroke(...theme.ink, on ? 255 : 120); p.strokeWeight(on ? 2 : 1); p.fill(...theme.accent, on ? 50 : 10);
+    p.rect(bx, by, DW(), DH, 5);
+    p.noStroke(); p.fill(...theme.ink); setFont(11 * k, true); p.textAlign(p.CENTER, p.TOP);
+    p.text(`device ${d}`, bx + DW() / 2, by + 5);
+    setFont(10 * k, false); p.fill(...theme.soft);
+    p.text(`holds ${rows.size} × ${cols.size}`, bx + DW() / 2, by + 19);
+  }
+  const per = (() => { let n = 0; for (let i = 0; i < 8; i++) for (let j = 0; j < 4; j++) if (holders(step, i, j).includes(0)) n++; return n; })();
+  p.fill(...theme.ink); setFont(10.5 * k, false); p.textAlign(p.LEFT, p.TOP);
+  p.text(`per device: ${per} of 32 elements;  copies of each: ${holders(step, 0, 0).length}`, MX(), MY + 4 * (DH + 6) + 2);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  p.noStroke(); p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200); p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent)); setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const colW = (SIDE - 18) / 2;
+  SPECS.forEach(([name], i) => {
+    setFont(10.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / 3) * colW, 32 + (i % 3) * 15);
+  });
+  const ly = 32 + 3 * 15 + 8;
+  p.stroke(...theme.soft, 120); p.line(W + 16, ly - 5, width - 4, ly - 5); p.noStroke();
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(SPECS[step][1], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: One $8 \times 4$ array on a $4 \times 2$ mesh of devices under five partition specs, as in JAX's documentation: the spec alone decides which device holds what. Step through the specs, and point at a device.
+
+**In practice.** A JAX training step is written once for the global array; changing from data parallelism to a mix with tensor parallelism means changing partition specs, not model code. The strategies themselves (data, tensor, pipeline and expert parallelism) and how they are implemented in PyTorch are in [Implementing Distributed Training](/ai-model-engineering/distributed-implementation) and [Distributed Training](/large-language-models/distributed-training).
+
+## Choosing a Framework
+
+```notes
+A comparison, then a few honest rules of thumb.
+- Table: execution model, autodiff, compilation, randomness and parallelism; and who trains with what (Llama 3 with PyTorch, Gemini with JAX).
+- TensorFlow 2: eager by default, graphs through tf.function.
+- Hooker's hardware lottery: tools shape which ideas win.
+- Choose for the team, the hardware and the ecosystem; switching costs are glue code.
+```
+
+Table: Three frameworks compared on the points that shape model code.
+
+| | PyTorch | JAX | TensorFlow |
+| --- | --- | --- | --- |
+| Execution | Eager, operator by operator[^cmp-pt] | Operation by operation, or traced and compiled with `jit`[^cmp-jax] | Eager by default; `tf.function` builds graphs[^cmp-tf] |
+| Gradients | Graph recorded on every run | `grad` transforms functions; higher order by stacking | Gradient operations added to the dataflow graph[^cmp-tf16] |
+| Compilation | `torch.compile` (TorchDynamo, TorchInductor)[^cmp-pt2] | XLA, always under `jit` | Graphs; XLA as an option[^cmp-xla] |
+| State, randomness | Mutable tensors, global seeded RNG | Immutable arrays, explicit keys | Variables, mutable state in graphs |
+| Scaling out | Libraries over its collectives (Chapter 7) | Shardings on a mesh, compiler-partitioned | Dataflow graph mapped across machines |
+| Used to train | Llama 3[^cmp-llama] | Gemini[^cmp-gem] | Google services in production (2016) |
+
+[^cmp-pt]: Paszke et al., 2019 [@paszke2019].
+[^cmp-jax]: JAX documentation, *Quickstart* [@jax-quickstart].
+[^cmp-tf]: TensorFlow, *Introduction to graphs and tf.function* [@tf-graphs].
+[^cmp-tf16]: Abadi et al., 2016 [@abadi2016], which also describes shared mutable state in the graph, mapping it across machines, and production use.
+[^cmp-pt2]: Ansel et al., 2024 [@ansel2024].
+[^cmp-xla]: Xu et al., 2021 [@xu2021]: XLA serves TensorFlow, JAX, PyTorch and Julia.
+[^cmp-llama]: Grattafiori et al., 2024 [@grattafiori2024]: its collective library was co-designed with PyTorch.
+[^cmp-gem]: Gemini Team, 2023 [@gemini2023]: JAX and Pathways on TPUs.
+
+The frameworks have converged: PyTorch added compilation, TensorFlow now runs eagerly by default, and JAX runs operation by operation outside `jit`. What still differs is the model of a program (a stateful object graph, or pure functions of explicit parameters) and the path to many devices. Tools also shape research: Hooker's **hardware lottery** describes how "a research idea wins because it is suited to the available software and hardware and not because the idea is superior to alternative research directions."[^cmp-hooker]
+
+[^cmp-hooker]: Hooker, 2021 [@hooker2021].
+
+**In practice.** Choose by people, hardware and ecosystem, in that order: the framework the team and the reference implementations use; the one with the best path to the target accelerator (JAX and XLA on TPUs, either on GPUs); and the one whose libraries cover the model. Keep the model behind a thin interface, since glue code around a framework is the debt Sculley et al. warn of ([Section 1.1](/ai-model-engineering/foundations#section-the-model-lifecycle)). Exchange formats for moving a trained model between frameworks are in [Compression and Export](/ai-model-engineering/compression-and-export).
