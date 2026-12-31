@@ -1,0 +1,410 @@
+---
+title: Chip-to-Chip Links
+description: PCIe, the bus every accelerator has, and why it is not enough; NVLink and NVSwitch over six generations; and UALink, the open standard for the same job
+date: 2026-12-31
+tags: [Hardware for ML]
+order: 1
+---
+
+```notes
+Section 1: three kinds of link, from general to special.
+- PCIe: everyone has it, it joins the accelerator to the host, and it is an order of magnitude too slow for accelerator-to-accelerator traffic.
+- NVLink and NVSwitch: NVIDIA's own link and switch, doubling roughly every generation.
+- UALink: an open consortium standard for the same job, for everyone else.
+```
+
+## PCIe and Its Limits
+
+```notes
+Start with the bus every accelerator already has.
+- PCIe: serial lanes, x16 for a GPU, arranged as a tree under the CPU's root complex.
+- Table: the same GPU's PCIe and NVLink, three generations: NVLink is 7 to 12 times faster.
+- Figure: step through the DGX-1 tree after Li et al.; the last step shows the real limit, shared links.
+- Worked example: 1 GB over PCIe Gen5 vs NVLink 4.
+```
+
+> **Definition** (PCIe). **PCI Express** (PCIe) is the standard serial expansion bus that joins a CPU to its devices. A link is a bundle of **lanes**, 16 (x16) for an accelerator, and the links form a **tree**: the CPU's root complex at the top, PCIe switches below it, devices at the leaves.[^cite-li-pcie]
+
+An accelerator's PCIe link carries its traffic to the host: input data, checkpoints, the network card. Accelerators can also send data to each other over it, but compared with the path from a CPU to its own memory, PCIe is slow, and it has often been the bottleneck of GPU computing.[^cite-li-slow] Vendors therefore add a second, much faster link between accelerators, and the gap has stayed large across generations.
+
+Table: The same NVIDIA GPU's PCIe x16 link and its GPU-to-GPU NVLink, both directions together, according to NVIDIA.
+
+| GPU | PCIe x16 | NVLink | Ratio |
+| --- | --- | --- | --- |
+| A100 (2020) | 64 GB/s, Gen4[^t-a100] | 600 GB/s | 9× |
+| H100 (2022) | 128 GB/s, Gen5[^t-h100] | 900 GB/s | 7× |
+| Rubin (2026) | about 250 GB/s, Gen6[^t-rubin] | 3,000 GB/s | 12× |
+
+[^cite-li-pcie]: Li et al., 2020 [@li2020].
+[^cite-li-slow]: Li et al., 2020 [@li2020]; the paper measured PCIe, NVLink and NVSwitch on six servers and supercomputers.
+[^t-a100]: NVIDIA, 2026 [@nvidia-a100].
+[^t-h100]: NVIDIA, 2026 [@nvidia-h100]. NVIDIA describes NVLink 4 as over 7× PCIe Gen5.
+[^t-rubin]: NVIDIA states NVLink 6's 3 TB/s as 12× PCIe Gen6, which puts the Gen6 link near 250 GB/s: NVIDIA, 2026 [@nvidia-nvlink].
+
+The tree has a second cost. There is exactly one path between two devices, so transfers that cross the same switch uplink, or the link between two CPU sockets, divide its bandwidth among them. Li et al. traced these paths on NVIDIA's DGX-1, where pairs of GPUs share a PCIe switch, each pair of switches hangs off one CPU socket, and the two sockets are joined by Intel's QPI link.[^cite-li-tree] [^try-tree]
+
+[^cite-li-tree]: Li et al., 2020 [@li2020]. They found PCIe latency about the same for all three kinds of pair, and slightly lower bandwidth for pairs on one switch, a quirk of the chipset.
+[^try-tree]: Step through the transfers, or click a step. The tree follows Li et al.'s DGX-1; link speeds are left out.
+
+```p5
+// The PCIe tree of an eight-GPU DGX-1, after Li et al. (2020): two CPU
+// sockets joined by QPI, two PCIe switches under each socket, two GPUs under
+// each switch. Each step is a transfer (or four at once); the path lights up,
+// and each link is labelled with how many transfers share it.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196, k = Math.min(1, W / 680);
+const STEPS = ["Same switch", "Same socket", "Across QPI", "Four at once"];
+const FLOWS = [[[0, 1]], [[0, 2]], [[0, 6]], [[0, 4], [1, 5], [2, 6], [3, 7]]];
+const NOTES = [
+  "GPU 0 to GPU 1: up one link to the switch they share, and down the other. Two links, one switch.",
+  "GPU 0 to GPU 2: up through its switch to the CPU's root complex, and down another switch. Four links, two switches, and the CPU in the path.",
+  "GPU 0 to GPU 6 also crosses QPI, the link between the two CPU sockets. Li et al. measured about the same PCIe latency for all three kinds of pair.",
+  "Four transfers at once, each to the GPU across the machine. Each switch uplink carries two, and the one QPI link carries all four: a tree has one path per pair, so shared links split their bandwidth.",
+];
+const Y = { cpu: 30, sw: 96, gpu: 162 };
+const gx = (i) => (W * (2 * i + 1)) / 16, sx = (j) => (W * (2 * j + 1)) / 8, cx = (c) => (W * (2 * c + 1)) / 4;
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const stepHit = (mx, my, count, x0, top) => {
+  if (mx < x0 + 16 || mx > x0 + SIDE - 2 || my < top - 2 || my > top + count * 15 - 2) return -1;
+  return Math.floor((my - top + 2) / 15);
+};
+
+// The links of one transfer, as keys: "g3" is GPU 3's link to its switch,
+// "s1" switch 1's link to its CPU, "q" the QPI link.
+const pathOf = ([a, b]) => {
+  const keys = [`g${a}`, `g${b}`];
+  if (a >> 1 !== b >> 1) keys.push(`s${a >> 1}`, `s${b >> 1}`);
+  if (a >> 2 !== b >> 2) keys.push("q");
+  return keys;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, 32), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+const box = (x, y, w, h, label, on) => {
+  p.stroke(...(on ? theme.accent : theme.soft));
+  p.strokeWeight(on ? 1.6 : 1);
+  p.fill(...theme.accent, on ? 60 : 12);
+  p.rect(x - w / 2, y - h / 2, w, h, 3);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10.5 * k, on);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(label, x, y);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const flows = FLOWS[step], load = {};
+  flows.forEach((f) => pathOf(f).forEach((key) => (load[key] = (load[key] || 0) + 1)));
+  const ends = new Set(flows.flat());
+
+  // The links: thick and in the accent when a transfer uses them, with a count when shared.
+  const link = (x1, y1, x2, y2, key) => {
+    const n = load[key] || 0;
+    p.stroke(...(n ? theme.accent : theme.soft), n ? 255 : 120);
+    p.strokeWeight(n ? 1.5 + 1.2 * n : 1);
+    p.line(x1, y1, x2, y2);
+    if (n > 1) {
+      p.noStroke();
+      p.fill(...theme.paper);
+      p.ellipse((x1 + x2) / 2, (y1 + y2) / 2, 20 * k, 16 * k);
+      p.fill(...theme.accent);
+      setFont(10.5 * k, true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(`×${n}`, (x1 + x2) / 2, (y1 + y2) / 2);
+    }
+  };
+  for (let i = 0; i < 8; i++) link(gx(i), Y.gpu - 13, sx(i >> 1), Y.sw + 12, `g${i}`);
+  for (let j = 0; j < 4; j++) link(sx(j), Y.sw - 12, cx(j >> 1), Y.cpu + 13, `s${j}`);
+  link(cx(0) + 40 * k, Y.cpu, cx(1) - 40 * k, Y.cpu, "q");
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, true);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("QPI", W / 2, Y.cpu - 9);
+
+  // The nodes: CPUs (root complexes), PCIe switches, GPUs.
+  const swOn = (j) => flows.some(([a, b]) => a >> 1 === j || b >> 1 === j);
+  const cpuOn = (c) => flows.some((f) => pathOf(f).some((key) => key === "q" || (key[0] === "s" && Number(key[1]) >> 1 === c)));
+  for (let c = 0; c < 2; c++) box(cx(c), Y.cpu, 80 * k, 26, `CPU ${c}`, cpuOn(c));
+  for (let j = 0; j < 4; j++) box(sx(j), Y.sw, 70 * k, 24, "PCIe switch", swOn(j));
+  for (let i = 0; i < 8; i++) box(gx(i), Y.gpu, 44 * k, 26, `GPU ${i}`, ends.has(i));
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("root complex", cx(0) - 44 * k, Y.cpu);
+
+  // The explanation column: the buttons, the steps, and what this step shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(NOTES[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The PCIe tree of an eight-GPU DGX-1, after Li et al. Step through four transfers; links are labelled with how many transfers share them.
+
+> **Example** (1 GB between two GPUs). Each tensor-parallel layer exchanges activations twice forward and twice backward.[^cite-meg] Moving 1 GB takes $1/64 \approx 16$ ms over an H100's PCIe Gen5 link (64 GB/s each way), $1/450 \approx 2.2$ ms over its NVLink.
+
+[^cite-meg]: Narayanan et al., 2021 [@narayanan2021]. Their rule: use tensor parallelism only up to the size of a server's NVLink domain.
+
+**In practice.** PCIe remains the link to the host, storage and network cards (an MI300X joins its host over x16 PCIe Gen5[^cite-amd-pcie]), and CXL, a coherent memory protocol carried over it, reached 128 GT/s in CXL 4.0.[^cite-cxl] A server's whole bandwidth hierarchy is drawn in [Networks for Machine Learning](/networking/networks-for-ml/datacenter-networks#section-datacenter-networks).
+
+[^cite-amd-pcie]: AMD, 2025 [@amd-cdna3].
+[^cite-cxl]: CXL Consortium, 2025 [@cxl2025].
+
+## NVLink and NVSwitch Generations
+
+```notes
+NVLink is NVIDIA's answer: a direct GPU-to-GPU link, and NVSwitch connects many of them.
+- A link is two sublinks, one each way, of eight lanes; bandwidth per GPU = links × per-link rate.
+- Figure: point at each generation: 160 GB/s on P100 to 3 TB/s on Rubin, against PCIe.
+- Table: the switch: 16 GPUs on DGX-2, 8 on HGX, 72 in a rack, up to 576.
+- SHARP: the switch can add, so an all-reduce moves less data.
+```
+
+> **Definition** (NVLink, NVSwitch). **NVLink** is NVIDIA's point-to-point GPU link, in its first version two sublinks, one per direction, of eight differential lanes each, carrying reads, writes and atomics on a peer's memory.[^cite-li-nvlink] An **NVSwitch** is a switch chip with many NVLink ports, through which every attached GPU reaches every other at full NVLink speed.
+
+A GPU's NVLink bandwidth is its links times the rate of each, and both have grown: 4 links and 160 GB/s on the P100, 6 and 300 GB/s on the V100,[^cite-volta] 12 links of 25 GB/s each way on the A100,[^cite-ampere] 18 on Hopper and Blackwell, 36 on Rubin.[^cite-nvlink-gens] [^try-gens]
+
+[^cite-li-nvlink]: Li et al., 2020 [@li2020].
+[^cite-volta]: NVIDIA, 2017 [@nvidia-volta].
+[^cite-ampere]: NVIDIA, 2020 [@nvidia-ampere].
+[^cite-nvlink-gens]: NVIDIA, 2026 [@nvidia-nvlink]; NVLink 6 figures are marked preliminary.
+[^try-gens]: Point at a generation. Both directions per GPU; grey: the GPU's PCIe x16, where stated.
+
+```p5
+// NVLink bandwidth per GPU over six generations (both directions), from
+// NVIDIA's whitepapers and NVLink page, with the same GPU's PCIe x16 link
+// where NVIDIA states it. Point at or click a generation for its links,
+// the rate per link and the switch that went with it.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 190, k = Math.min(1, W / 680);
+const GENS = [
+  { gen: "NVLink 1", gpu: "P100", links: 4, bw: 160, pcie: 0, note: "Four links. On the DGX-1, eight P100s formed a hypercube mesh: pairs without a direct link had to be routed through a third GPU." },
+  { gen: "NVLink 2", gpu: "V100", links: 6, bw: 300, pcie: 0, note: "Six links. The first NVSwitch (DGX-2) joined 16 V100s at 300 GB/s each: one switch hop to the seven on the same board, two to the other board." },
+  { gen: "NVLink 3", gpu: "A100", links: 12, bw: 600, pcie: 64, note: "Twelve links of 25 GB/s each way. Six NVSwitches joined the eight A100s of a DGX A100, 4.8 TB/s in total." },
+  { gen: "NVLink 4", gpu: "H100", links: 18, bw: 900, pcie: 128, note: "Eighteen links; 8 GPUs per HGX board, and up to 256 with the NVLink Switch System of the DGX GH200." },
+  { gen: "NVLink 5", gpu: "Blackwell", links: 18, bw: 1800, pcie: 0, note: "Eighteen links at twice the rate. NVLink 5 switches join 72 GPUs in one rack (NVL72), 130 TB/s in all." },
+  { gen: "NVLink 6", gpu: "Rubin", links: 36, bw: 3000, pcie: 250, note: "Thirty-six links, 3 TB/s per GPU (preliminary); 216 TB/s across a Vera Rubin NVL72. Its PCIe Gen6 figure is NVIDIA's 12× ratio." },
+];
+const X0 = 64 * k, X1 = W - 8, Y0 = 18, Y1 = H - 40, MAX = 3200;
+const colW = (X1 - X0) / GENS.length;
+let canvas, pick = 4;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const genAt = (mx, my) => (mx < X0 || mx > X1 || my < Y0 || my > H ? -1 : Math.floor((mx - X0) / colW));
+const yOf = (v) => Y1 - ((Y1 - Y0) * v) / MAX;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const g = genAt(mx, my);
+  if (g >= 0) pick = g;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), over = genAt(mx, my);
+  if (over >= 0) pick = over;
+  p.cursor(over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The scale: GB/s per GPU, both directions.
+  setFont(10.5 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 1000, 2000, 3000].forEach((v) => {
+    p.stroke(...theme.soft, 60);
+    p.strokeWeight(1);
+    p.line(X0, yOf(v), X1, yOf(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(v.toLocaleString("en-US"), X0 - 6, yOf(v));
+  });
+  p.push();
+  p.translate(10, (Y0 + Y1) / 2);
+  p.rotate(-p.HALF_PI);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("GB/s per GPU", 0, 0);
+  p.pop();
+
+  GENS.forEach((g, i) => {
+    const x = X0 + i * colW, bw = colW * 0.46, on = i === pick;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : 120);
+    p.rect(x + colW * 0.12, yOf(g.bw), bw, Y1 - yOf(g.bw), 3, 3, 0, 0);
+    if (g.pcie) {
+      p.fill(...theme.soft, on ? 230 : 150);
+      p.rect(x + colW * 0.12 + bw + 4, yOf(g.pcie), colW * 0.18, Y1 - yOf(g.pcie), 2, 2, 0, 0);
+    }
+    p.fill(...theme.ink);
+    setFont(10.5 * k, on);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(g.bw.toLocaleString("en-US"), x + colW * 0.12 + bw / 2, yOf(g.bw) - 3);
+    p.textAlign(p.CENTER, p.TOP);
+    setFont(11 * k, on);
+    p.fill(...(on ? theme.accent : theme.ink));
+    p.text(g.gen, x + colW / 2, Y1 + 5);
+    setFont(10.5 * k, false);
+    p.fill(...theme.soft);
+    p.text(g.gpu, x + colW / 2, Y1 + 20);
+  });
+  // The key for the small bars.
+  p.fill(...theme.soft);
+  p.rect(X0 + 6, Y0 - 2, 9, 9, 1);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("PCIe x16 of the same GPU", X0 + 20, Y0 + 2);
+
+  // The explanation column: the chosen generation.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  const g = GENS[pick];
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.accent);
+  setFont(13 * Math.max(k, 0.85), true);
+  p.text(`${g.gen} on ${g.gpu}`, W + 16, 2);
+  p.fill(...theme.ink);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.text(`${g.links} links × ${parseFloat((g.bw / g.links).toFixed(1))} GB/s = ${g.bw.toLocaleString("en-US")} GB/s` + (g.pcie ? `, ${Math.round(g.bw / g.pcie)}× its PCIe` : ""), W + 16, 22, SIDE - 18);
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 58, W + SIDE - 4, 58);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(g.note, W + 16, 64, SIDE - 18);
+};
+```
+
+Figure: NVLink bandwidth per GPU over six generations, from NVIDIA's documents, beside the same GPU's PCIe x16 link. Point at a generation for its links and its switch.
+
+The switch turns links into a domain. On the DGX-1, pairs of GPUs without a direct link had to be routed through a third GPU, by hand;[^cite-li-mesh] with NVSwitch, every GPU sends one link to each switch chip, and any pair is one hop apart.
+
+Table: NVSwitch generations and the domain each built, according to NVIDIA[^t-nv] (DGX-2 from Li et al.[^t-dgx2]).
+
+| Switch | Domain | GPU-to-GPU | Total |
+| --- | --- | --- | --- |
+| NVSwitch, NVLink 2 (DGX-2) | 16 V100 | 300 GB/s | 2.4 TB/s between the two boards |
+| NVSwitch, NVLink 3 (DGX A100) | 8 A100 | 600 GB/s | 4.8 TB/s |
+| NVLink 4 Switch | 8, or 256 (DGX GH200) | 900 GB/s | 7.2 TB/s; 57.6 TB/s for 256 |
+| NVLink 5 Switch | 72 (NVL72), up to 576 | 1,800 GB/s | 130 TB/s per NVL72 |
+| NVLink 6 Switch (preliminary) | 72 | 3,000 GB/s | 216 TB/s per NVL72 |
+
+[^cite-li-mesh]: Li et al., 2020 [@li2020]: NVLink "is not self-routed" between GPUs that are not directly linked.
+[^t-dgx2]: Li et al., 2020 [@li2020].
+[^t-nv]: NVIDIA, 2020 [@nvidia-ampere]; NVIDIA, 2026 [@nvidia-nvlink]; NVIDIA, 2026 [@nvidia-hopper]; NVIDIA, 2026 [@nvidia-blackwell].
+
+The switches also compute: their engines for NVIDIA's SHARP protocol perform reductions and multicast in the network,[^cite-sharp] so an all-reduce can send each GPU's data into the switch once and get the sum back.
+
+[^cite-sharp]: NVIDIA, 2026 [@nvidia-nvlink].
+
+**In practice.** NVIDIA's DGX and HGX servers and NVL72 racks are built around NVSwitch; the domain it builds bounds tensor and expert parallelism ([next section](/hardware-for-ml/interconnects#section-scale-up-domains)). Collectives over these links: [Networks for Machine Learning](/networking/networks-for-ml/collective-communication#section-collective-communication).
+
+## UALink and Open Scale-Up Standards
+
+```notes
+NVLink is proprietary; everyone else needs a scale-up link too.
+- UALink: a consortium (AMD, Apple, AWS, Google, Intel, Meta, Microsoft and others), incorporated October 2024.
+- 1.0 in April 2025: 200G per lane, load/store memory semantics, up to 1,024 accelerators, Ethernet's physical layer.
+- 2.0 in April 2026: in-network compute and a chiplet specification on UCIe.
+- The alternative: Ethernet adapted for scale-up. Read the table; note the white paper is advocacy.
+```
+
+NVLink is proprietary: only NVIDIA's GPUs, and since May 2025 licensed partners through NVLink Fusion, can use it.[^cite-fusion] Other accelerator makers need the same kind of link, and in 2024 several of them formed a consortium to write one.
+
+> **Definition** (UALink). **Ultra Accelerator Link** (UALink) is an open standard for a scale-up interconnect: a switched fabric that lets accelerators read, write and perform atomic operations on each other's memory, specified by the UALink Consortium, whose board includes Alibaba, AMD, Apple, Astera Labs, AWS, Cisco, Google, HPE, Intel, Meta, Microsoft and Synopsys.[^cite-ua2-board]
+
+The **UALink 200G 1.0** specification, ratified on 8 April 2025, runs 200 Gb/s per lane and connects up to 1,024 accelerators in a pod. The consortium describes it as a load/store protocol with "the same raw speed as Ethernet with the latency of PCIe switches", designed to deliver 93% of its peak bandwidth as payload.[^cite-ua1] It reuses Ethernet's physical layer (IEEE 802.3 PAM4 signalling, cables, connectors and retimers) and replaces everything above it with four layers of its own, aiming at sub-microsecond round trips.[^cite-uawp] Version 2.0, ratified on 7 April 2026, added in-network compute (reductions in the switch, like SHARP) and a chiplet specification compliant with UCIe 3.0, so a UALink port can be a separate die in the package.[^cite-ua2]
+
+[^cite-fusion]: As described by TASK Consultancy, 2026 [@ualink-wp]; NVIDIA, 2026 [@nvidia-nvlink].
+[^cite-ua2-board]: UALink Consortium, 2026 [@ualink2].
+[^cite-ua1]: UALink Consortium, 2025 [@ualink1].
+[^cite-uawp]: TASK Consultancy, 2026 [@ualink-wp]. The white paper was written for the consortium and argues its case.
+[^cite-ua2]: UALink Consortium, 2026 [@ualink2].
+
+Table: Three ways to build a scale-up fabric, as compared in the consortium's white paper (2026); the claims are the consortium's.[^t-ua]
+
+| | NVLink 5 | UALink 200G 1.0 | Scale-up Ethernet |
+| --- | --- | --- | --- |
+| Owner | NVIDIA | open consortium | Ethernet vendors and the UEC |
+| Physical layer | NVIDIA's own SerDes and cables | Ethernet PAM4, 200G per lane | Ethernet |
+| Semantics | memory (load, store, atomics) | memory (64–256 B transactions) | packets, with added flow control |
+| Domain | 72 per rack, up to 576 | up to 1,024 per pod | varies |
+
+[^t-ua]: TASK Consultancy, 2026 [@ualink-wp]; the NVLink row uses NVIDIA, 2026 [@nvidia-blackwell]. The Ethernet variants include SUE and ESUN, and the Ultra Ethernet Consortium's credit-based flow control and link-level retry.
+
+> **Remark** (Memory semantics). The difference between UALink and an Ethernet network is not the wire, which is the same, but what travels on it. A NIC sends packets that software must assemble into messages; a memory-semantic link lets one accelerator's load or store instruction land in another's memory, as NVLink does. That is what makes a pod feel like one large accelerator to the program.
+
+**In practice.** Inside a server, other vendors already have their own scale-up links: AMD's MI300X and MI355X join eight GPUs, fully connected, over Infinity Fabric.[^cite-amd-8] UALink is meant to carry such links past the server into a switched pod; according to the consortium's white paper, early implementations reach up to 576 accelerators.[^cite-ua-early] The [scale-up domains](/hardware-for-ml/interconnects#section-scale-up-domains) of the next section show what such a fabric is for.
+
+[^cite-amd-8]: AMD, 2025 [@amd-cdna3]; AMD, 2026 [@amd-cdna4].
+[^cite-ua-early]: TASK Consultancy, 2026 [@ualink-wp].
