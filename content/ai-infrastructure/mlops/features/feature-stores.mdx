@@ -1,0 +1,542 @@
+---
+title: Feature Stores
+description: "Where features live in production: an offline store for building training sets, an online store for low-latency serving, the point-in-time join that keeps the future out of training rows, and the training–serving skew the design exists to prevent"
+date: 2026-12-31
+tags: [MLOps, Features]
+order: 1
+---
+
+```notes
+Section 3.1: the feature store, the shared system that computes, stores and serves features.
+- Two stores because two access patterns: bulk history for training, one key now for serving.
+- Then the hardest correctness rule in the chapter, the point-in-time join, and the bug class it prevents, training–serving skew.
+```
+
+## Offline and Online Stores
+
+```notes
+A model needs its features twice: as history, in bulk, to train; and for one entity, now, to predict.
+- Define feature store, entity, offline and online store.
+- Michelangelo is the classic design: Spark into Hive offline, copied into Cassandra online; Samza from Kafka for near-real-time features.
+- Its guarantees: under 12 hours old for batch features, under 5 minutes for streaming ones, 10 ms lookups.
+- Why two stores: a database is fast at point queries or at bulk scans, rarely both, and bulk scans slow the point queries.
+- Table, then the diagram on the next slide.
+```
+
+Features are needed twice: as history, in bulk, to train, and as current values, in milliseconds, to predict; one database rarely does both well.
+
+> **Definition** (Feature store). A **feature store** is a shared system that computes, stores and serves features. Each value is keyed by an **entity** (a driver, a customer, a restaurant) and a **timestamp**. Its **offline store** keeps the history of every feature for building training sets and batch predictions; its **online store** keeps the latest value of each feature per entity, for low-latency lookup at prediction time.[^fs-def]
+
+Uber's Michelangelo is the classic example.[^fs-mich] Spark jobs write batch features into Hive, one row per entity and time, then copy the newest rows to Cassandra in every datacenter; streaming jobs write features from Kafka straight to Cassandra. Most stores are fast at point queries or at bulk scans but not both, and bulk reads slow the point queries.[^fs-why]
+
+| | Offline store | Online store |
+|---|---|---|
+| Used for | Training sets, batch prediction | Real-time prediction |
+| Keyed by | Entity and time | Entity |
+| Holds | Every historical value | The latest value |
+| Michelangelo | Hive, filled by Spark | Cassandra, 10 ms queries[^fs-t-mich] |
+| Azure ML managed store | Azure Data Lake Storage | Redis[^fs-t-az] |
+
+Table: The two halves of a feature store, with the systems two platforms use for each.
+
+[^fs-def]: After Kreuzberger et al., 2022 [@kreuzberger2022], and Li et al., 2017 [@li2017].
+
+[^fs-mich]: Li et al., 2017 [@li2017], §§2.2 and 3.2.
+
+[^fs-why]: Li et al., 2017 [@li2017], §3.1.3.
+
+[^fs-t-mich]: Li et al., 2017 [@li2017], §3.1.1.
+
+[^fs-t-az]: Microsoft, 2025 [@azurefs].
+
+Michelangelo also states what the two paths promise. Batch features served online are less than 12 hours old and streaming features less than 5 minutes old, both answered in 10 ms.[^fs-fresh] The same names reach both stores, so a training job and the prediction service ask for a feature in the same way.[^fs-names]
+
+[^fs-fresh]: Li et al., 2017 [@li2017], §3.1.1.
+
+[^fs-names]: Li et al., 2017 [@li2017], §2.2.
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  L["Logs and databases"] --> S["Spark batch jobs"]
+  K["Kafka event streams"] --> Z["Samza streaming jobs"]
+  S --> HV[("Offline: Hive, keyed by id and time")]
+  HV -- "copy newest rows" --> C[("Online: Cassandra, keyed by id")]
+  Z --> C
+  HV --> T["Training and batch prediction"]
+  C --> P["Real-time prediction, 10 ms"]
+```
+
+Figure: Michelangelo's feature store: batch and streaming engines fill an offline and an online store, which serve training and prediction (after Li et al., 2017).
+
+**In practice.** Every large ML platform has this split, under different names: Kreuzberger et al.'s survey of MLOps lists the feature store, with an offline and an online database, among its core components.[^fs-prac] Managed offerings add the bookkeeping: Azure's materializes feature sets into either store on a schedule and records which models use them.[^fs-prac-az] The platforms that bundle a feature store with the rest of the lifecycle are compared in [Chapter 9](/mlops/platforms).
+
+[^fs-prac]: Kreuzberger et al., 2022 [@kreuzberger2022], component C4.
+
+[^fs-prac-az]: Microsoft, 2025 [@azurefs].
+
+## Point-in-Time Correctness
+
+```notes
+The one rule: a training row may only use what the model could have known at that row's time.
+- An observation is entity, time, label. The join must be "as of" the time, never "latest".
+- Define source delay and lookback: the window [t − lookback, t − delay].
+- Step through the figure: naive join leaks 6 into every row; PIT gives 5, 8, 9; delay gives 3, 4, 9; lookback makes L0 null.
+- Show the pandas version: merge_asof with a shifted timestamp and a tolerance.
+- Interviewed engineers say leakage is usually found only after deployment.
+```
+
+A training example is an **observation**: an entity, a time $t$ and a label, such as "customer c42, 21:00 on day 1, chargeback". Its features must be the values a model would have looked up *at* $t$. Joining on the entity alone takes today's values, computed after the label was known, and the model learns from the future. This is **data leakage**: offline metrics look better than the model will ever do in production.[^pit-leak] Engineers interviewed by Shankar et al. described leakage as common and usually discovered only after deployment, from wrong live predictions; one team had ignored the delay between a prediction and its label.[^pit-shankar]
+
+> **Definition** (Point-in-time join). For an observation at time $t$, a **point-in-time** (or temporal) **join** attaches, for each feature, the value with the latest timestamp in the window $[\,t - \ell,\; t - d\,]$. The **source delay** $d$ is how long data takes to land after the event it describes; the **lookback** $\ell$ is the oldest value still worth using. By default $d = 0$ and $\ell = \infty$.[^pit-def]
+
+> **Example** (One customer, three labels). Made-up numbers, the ones in Figure 2. The feature txn_7d of customer c42 is recomputed at hours 4, 20, 34, 47, 58 and 69, with values 3, 5, 4, 8, 9 and 6. Labels arrive at hours 21, 48 and 66. A join on the customer alone gives 6, 6, 6. A point-in-time join gives 5, 8, 9. With $d = 2$ h it gives 3, 4, 9; with $\ell = 16$ h as well, the first row has no value in $[5, 19]$ and gets null.
+
+[^pit-leak]: Microsoft, 2026 [@azurepit].
+
+[^pit-shankar]: Shankar et al., 2022 [@shankar2022], §5.1.1.
+
+[^pit-def]: The parameters of Azure's feature store, `source_delay` and `temporal_join_lookback`: Microsoft, 2026 [@azurepit].
+
+```p5
+// A point-in-time join, step by step. One feature (txn_7d for one customer)
+// is recomputed six times over three days; three labelled events L0–L2 need a
+// value each. A naive join on the customer id takes the newest value for every
+// row (leakage); a point-in-time join takes the newest value in the window
+// [t − lookback, t − source delay]. All numbers are made up.
+// Back and Next, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 212;
+const k = Math.min(1, W / 680);
+const FEAT = [[4, 3], [20, 5], [34, 4], [47, 8], [58, 9], [69, 6]]; // [hour, value]
+const LAB = [["L0", 21], ["L1", 48], ["L2", 66]]; // [name, hour]
+const STEPS = ["History", "Naive join", "Point in time", "Source delay", "Lookback"];
+const MODE = [0, 1, 2, 2, 2], DELAY = [0, 0, 0, 2, 2], BACK = [Infinity, Infinity, Infinity, Infinity, 16];
+const LESSONS = [
+  "One feature, txn_7d of customer c42, was recomputed six times in three days. Three labelled events, L0–L2, each need its value as of their own time.",
+  "Joined on the customer id alone, every row gets today's value, 6: computed after all three events. The model trains on the future and looks better offline than it will be.",
+  "Each row takes the newest value at or before its own time t: 5, 8 and 9. This is what a model serving at t could have looked up.",
+  "But values land 2 hours late upstream, so at t the newest one is not there yet. With source_delay = 2 h the rows get 3, 4 and 9.",
+  "Values older than 16 h are too stale to trust: the window is [t − 16 h, t − 2 h]. L0 now finds nothing and gets null, to be filled by a default.",
+];
+const X0 = 26, XW = W - 46, AY = 104, TMAX = 72;
+const tx = (t) => X0 + (t / TMAX) * XW;
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+// A cubic curve, drawn as a polyline.
+const curve3 = (x1, y1, x2, y2, x3, y3, x4, y4) => {
+  p.beginShape();
+  for (let i = 0; i <= 24; i++) {
+    const u = i / 24, v = 1 - u;
+    p.vertex(v * v * v * x1 + 3 * v * v * u * x2 + 3 * v * u * u * x3 + u * u * u * x4, v * v * v * y1 + 3 * v * v * u * y2 + 3 * v * u * u * y3 + u * u * u * y4);
+  }
+  p.endShape();
+};
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+// The feature row joined to an event at hour t, or -1 for none.
+const joined = (t, s) => {
+  if (MODE[s] === 1) return FEAT.length - 1;
+  let best = -1;
+  FEAT.forEach(([h], i) => {
+    if (h <= t - DELAY[s] && h >= t - BACK[s]) best = i;
+  });
+  return best;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step += c.go;
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const mode = MODE[step];
+
+  // The time axis, in hours.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(X0, AY, X0 + XW, AY);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let h = 0; h <= TMAX; h += 12) {
+    p.stroke(...theme.soft);
+    p.line(tx(h), AY - 3, tx(h), AY + 3);
+    p.noStroke();
+    p.text(h === 0 ? "0 h" : `${h}`, tx(h), AY + 6);
+  }
+
+  // The windows, one lane per event, above the axis.
+  LAB.forEach(([name, t], i) => {
+    const y = 30 + i * 18;
+    p.stroke(...theme.soft, 90);
+    p.drawingContext.setLineDash([2, 3]);
+    p.line(tx(t), y - 6, tx(t), AY);
+    p.drawingContext.setLineDash([]);
+    if (mode === 2) {
+      const a = Math.max(0, t - BACK[step]), b = t - DELAY[step];
+      p.noStroke();
+      p.fill(...theme.accent, 45);
+      p.rect(tx(a), y - 5, tx(b) - tx(a), 10, 3);
+      if (DELAY[step] > 0) {
+        p.fill(...theme.soft, 60);
+        p.rect(tx(b), y - 5, tx(t) - tx(b), 10, 2);
+      }
+    }
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.circle(tx(t), y, 7);
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, tx(t) + 6, y - 1);
+  });
+
+  // The feature values on the axis.
+  const used = new Set(mode ? LAB.map(([, t]) => joined(t, step)).filter((j) => j >= 0) : []);
+  FEAT.forEach(([h, v], i) => {
+    const on = used.has(i), leak = on && mode === 1;
+    p.noStroke();
+    p.fill(...(leak ? AMBER : on ? theme.accent : theme.ink));
+    p.circle(tx(h), AY, on ? 9 : 7);
+    setFont(11.5 * k, on);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(v, tx(h), AY - 6);
+  });
+  // Links from each event to the value it gets.
+  if (mode) {
+    LAB.forEach(([, t], i) => {
+      const j = joined(t, step);
+      if (j < 0) return;
+      const y = 30 + i * 18;
+      p.noFill();
+      p.stroke(...(mode === 1 ? AMBER : theme.accent), 170);
+      p.strokeWeight(1.4);
+      curve3(tx(FEAT[j][0]), AY - 18, tx(FEAT[j][0]), y + 8, tx(t), y + 10, tx(t), y + 4);
+    });
+  }
+
+  // The training rows.
+  const TY = AY + 26, cols = [X0, X0 + 70 * k, X0 + 140 * k, X0 + 230 * k];
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  ["Row", "Time t", "txn_7d", ""].forEach((h, c) => p.text(h, cols[c], TY));
+  p.stroke(...theme.soft, 110);
+  p.line(X0, TY + 15, X0 + 300 * k, TY + 15);
+  p.noStroke();
+  LAB.forEach(([name, t], i) => {
+    const y = TY + 19 + i * 15, j = mode ? joined(t, step) : -2;
+    setFont(11 * k, false);
+    p.fill(...theme.ink);
+    p.text(name, cols[0], y);
+    p.text(`${t} h`, cols[1], y);
+    if (j === -2) {
+      p.fill(...theme.soft);
+      p.text("?", cols[2], y);
+    } else if (j === -1) {
+      p.fill(...theme.soft);
+      p.text("null", cols[2], y);
+      p.text("too stale", cols[3], y);
+    } else {
+      p.fill(...(mode === 1 ? AMBER : theme.accent));
+      setFont(11 * k, true);
+      p.text(FEAT[j][1], cols[2], y);
+      setFont(11 * k, false);
+      p.text(mode === 1 ? `from ${FEAT[j][0]} h: after the event` : `from ${FEAT[j][0]} h`, cols[3], y);
+    }
+  });
+  // A legend for the window.
+  if (mode === 2) {
+    const lx = X0 + 330 * k, ly0 = TY + 2;
+    p.fill(...theme.accent, 45);
+    p.rect(lx, ly0, 18, 9, 2);
+    p.fill(...theme.ink);
+    setFont(10.5 * k, false);
+    p.text(`window [t − ${BACK[step] === Infinity ? "∞" : BACK[step] + " h"}, t − ${DELAY[step]} h]`, lx + 24, ly0 - 1);
+    if (DELAY[step] > 0) {
+      p.fill(...theme.soft, 60);
+      p.rect(lx, ly0 + 16, 18, 9, 2);
+      p.fill(...theme.ink);
+      p.text("not landed yet at t", lx + 24, ly0 + 15);
+    }
+  }
+
+  // The buttons.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+
+  // The explanation column: the steps, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const perCol = STEPS.length > 4 ? Math.ceil(STEPS.length / 2) : STEPS.length;
+  const colW = (SIDE - 18) / (STEPS.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A point-in-time join for one feature and three labelled events (made-up values); step through, or click a step.
+
+In code, a point-in-time join is an "as-of" join. With pandas, shift each feature's timestamp by the source delay, then take, per customer, the newest value at or before each label; the tolerance is the lookback minus the delay.
+
+```python
+import pandas as pd
+
+feats = feats.assign(ts=feats.ts + pd.Timedelta("2h"))  # when a value is usable
+rows = pd.merge_asof(
+    labels.sort_values("ts"), feats.sort_values("ts"),
+    on="ts", by="customer", direction="backward",
+    tolerance=pd.Timedelta("14h"),  # lookback 16 h, counted from t − 2 h
+)
+```
+
+**In practice.** Feature stores do this join for you: Azure's `get_offline_features()` takes the observations and their timestamp column and runs the point-in-time join in Spark, and the same feature list is packaged with the model so serving looks up the same features.[^pit-prac] The general leakage checklist is in [Machine Learning](/machine-learning/evaluation-and-practice#section-ml-workflow); testing for it in CI is [Chapter 6](/mlops/testing-and-cicd).
+
+[^pit-prac]: Microsoft, 2026 [@azureretr].
+
+## Training–Serving Skew
+
+```notes
+Training–serving skew: the model sees different inputs in production than it saw in training.
+- Three causes: two code paths for one feature, biased sampling of training data, and time (the leakage of the last slide).
+- Fixes: one definition (Michelangelo, TFX Transform); log features at serving time (Meta); measure the gap (TFDV).
+- Figure: pick a cause; the largest gap between training and serving shares is compared with 0.01.
+- Close: skew checks run in the training pipeline and in monitoring.
+```
+
+> **Definition** (Training–serving skew). **Training–serving skew** is a difference between the feature values or distributions a model was trained on and those it receives when serving. Unlike drift, it is present from the first request: the world has not changed, only the two paths disagree.
+
+Three causes recur.
+
+- **Two code paths.** A feature computed by a streaming job for serving and re-implemented as a batch job for training will differ in edge cases. Michelangelo requires each feature to be computed by one code path for both, and serving uses the same feature expressions as the Spark training job.[^sk-mich] TFX exports its preprocessing as part of the model, so the identical transforms run in training and inference.[^sk-tfx]
+- **Sampling.** A training set drawn from another corpus, or downsampled without upweighting, has a different distribution from live traffic.[^sk-tfdv]
+- **Time.** Values joined from after the event, or fresher than serving can see, as in the previous sub-section.
+
+Meta's recommendation systems avoid the time problem at the source: features and outcome events are logged when the model serves, to avoid leakage between serving and training, and later jobs join and label the logs into training samples.[^sk-meta] What cannot be prevented is measured. TensorFlow Data Validation compares training and serving statistics; for a categorical feature it uses the **L-infinity distance**, the largest absolute difference in the share of any value, $L_\infty = \max_v |p_{\text{train}}(v) - p_{\text{serve}}(v)|$, and its documentation uses a threshold of 0.01 as an example; a Jensen–Shannon divergence threshold covers numeric features too.[^sk-linf]
+
+[^sk-mich]: Li et al., 2017 [@li2017], §§3.2 and 3.2.3.
+
+[^sk-tfx]: Google, 2024 [@tfxguide], "Developing and Training Models".
+
+[^sk-tfdv]: Google, 2021 [@tfdvguide], "Training-Serving Skew Detection".
+
+[^sk-meta]: Zhao et al., 2022 [@zhao2022], §3.1.
+
+[^sk-linf]: Google, 2023 [@tfdvstart]. **Try it:** pick a cause; the shares are made up.
+
+```p5
+// Training–serving skew on one categorical feature, payment_type, measured the
+// way a skew comparator does: the L-infinity distance, the largest gap between
+// the share of a value in training data and in serving data, against a
+// threshold of 0.01. Pick a cause. All shares are made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const CATS = ["card", "cash", "wallet", "other"];
+const CASES = [
+  { pill: "One path", train: [0.55, 0.35, 0.1, 0], serve: [0.553, 0.344, 0.103, 0],
+    text: "Training rows and serving requests go through the same feature code. The shares differ only by noise: the largest gap is 0.006, under the 0.01 threshold, so no anomaly." },
+  { pill: "Sampling", train: [0.62, 0.26, 0.12, 0], serve: [0.55, 0.35, 0.1, 0],
+    text: "Cash payments were downsampled to balance the training set, without upweighting them. Training sees 26% cash, serving 35%: a gap of 0.09, a skew anomaly." },
+  { pill: "Two paths", train: [0.55, 0.35, 0.1, 0], serve: [0.55, 0.35, 0.04, 0.06],
+    text: "Serving computes the feature in a second code path, which maps a new wallet brand to 'other', a value training never saw. A gap of 0.06: a skew anomaly." },
+];
+const THRESH = 0.01;
+let canvas, pick = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : CASES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) pick = i;
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const [mx, my] = mouse(), over = pillAt(mx, my);
+  p.cursor(over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const c = CASES[pick];
+  const gaps = CATS.map((_, i) => Math.abs(c.train[i] - c.serve[i]));
+  const linf = Math.max(...gaps), worst = gaps.indexOf(linf), bad = linf > THRESH;
+
+  // Grouped bars: training (outline) and serving (filled), one group per value.
+  const X0 = 40 * k, BASE = 168, TOP = 30, SCALE = (BASE - TOP) / 0.7;
+  const GW = (W * 0.66 - X0) / CATS.length, BW = Math.min(34 * k, GW * 0.32);
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(X0, BASE, X0 + GW * CATS.length, BASE);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 0.2, 0.4, 0.6].forEach((v) => {
+    p.text(v.toFixed(1), X0 - 6, BASE - v * SCALE);
+    p.stroke(...theme.soft, 40);
+    p.line(X0, BASE - v * SCALE, X0 + GW * CATS.length, BASE - v * SCALE);
+    p.noStroke();
+  });
+  CATS.forEach((name, i) => {
+    const gx = X0 + i * GW + GW / 2, a = c.train[i], b = c.serve[i];
+    p.noFill();
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.3);
+    if (a > 0) p.rect(gx - BW - 2, BASE - a * SCALE, BW, a * SCALE, 2, 2, 0, 0);
+    p.noStroke();
+    p.fill(...theme.accent, 190);
+    if (b > 0) p.rect(gx + 2, BASE - b * SCALE, BW, b * SCALE, 2, 2, 0, 0);
+    // The gap, marked on the worst value.
+    if (i === worst && linf > 0.004) {
+      const y1 = BASE - a * SCALE, y2 = BASE - b * SCALE, xg = gx + BW + 8;
+      p.stroke(...(bad ? AMBER : theme.soft));
+      p.strokeWeight(2);
+      p.line(xg, y1, xg, y2);
+      p.line(xg - 3, y1, xg + 3, y1);
+      p.line(xg - 3, y2, xg + 3, y2);
+      p.noStroke();
+    }
+    p.fill(...theme.ink);
+    setFont(11.5 * k, i === worst && bad);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(name, gx, BASE + 6);
+    setFont(10 * k, false);
+    p.fill(...theme.soft);
+    p.text(`${Math.round(a * 1000) / 10}% → ${Math.round(b * 1000) / 10}%`, gx, BASE + 22);
+  });
+  // Legend.
+  setFont(11 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.3);
+  p.rect(X0, 6, 14, 10, 2);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.text("training data", X0 + 20, 11);
+  p.fill(...theme.accent, 190);
+  p.rect(X0 + 110 * k, 6, 14, 10, 2);
+  p.fill(...theme.ink);
+  p.text("serving data", X0 + 110 * k + 20, 11);
+
+  // The verdict.
+  const vx = X0 + GW * CATS.length + 26 * k;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * k, false);
+  p.fill(...theme.ink);
+  p.text("Largest gap (L∞)", vx, 50);
+  setFont(26 * k, true);
+  p.fill(...(bad ? AMBER : theme.accent));
+  p.text(linf.toFixed(3), vx, 68);
+  setFont(11.5 * k, false);
+  p.fill(...theme.ink);
+  p.text(`threshold ${THRESH}`, vx, 104);
+  setFont(12 * k, true);
+  p.fill(...(bad ? AMBER : theme.accent));
+  p.text(bad ? "skew anomaly" : "no anomaly", vx, 124);
+
+  // The choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  CASES.forEach((cs, i) => {
+    const on = i === pick;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === over ? 90 : 40);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(cs.pill, pillX(i) + PILL / 2, 12);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(["The same code path", "Biased sampling", "Two code paths"][pick], W + 16, 34);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(c.text, W + 16, 54, SIDE - 18);
+};
+```
+
+Figure: Training–serving skew on one categorical feature: training and serving shares of each value, and their largest gap against a threshold (made-up shares); pick a cause.
+
+**In practice.** Skew checks run twice: in the training pipeline, comparing new training data with logged serving data before a model is pushed ([Chapter 4](/mlops/pipelines)), and in production monitoring, beside drift ([Chapter 8](/mlops/monitoring)). Logging features at serving time and training on the logs, as Meta does, makes training see what serving saw, at the price of storing every served feature: in Meta's tables a training job reads only 9–11% of the features stored.[^sk-prac]
+
+[^sk-prac]: Zhao et al., 2022 [@zhao2022], §5.1.

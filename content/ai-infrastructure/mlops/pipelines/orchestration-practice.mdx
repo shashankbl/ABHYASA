@@ -1,0 +1,488 @@
+---
+title: Orchestration in Practice
+description: "Running pipelines for real: caching, idempotent tasks and backfills, the triggers that start retraining, and how failed pipelines are made cheap to find and fix"
+date: 2026-12-31
+tags: [MLOps, Pipelines]
+order: 2
+---
+
+```notes
+Section 4.2: what goes wrong once a pipeline runs every day for years, and the habits that keep it cheap.
+- Caching, idempotence, backfills: reruns must be safe and cheap.
+- Continuous training: when to start a run.
+- Failures: where pipelines break and how lineage finds the cause.
+```
+
+## Caching, Idempotence and Backfills
+
+```notes
+A pipeline is rerun constantly: retries, fixes, backfills. Make that safe and cheap.
+- Caching: a step with the same code and inputs need not run again. KFP and TFX do it by default from their metadata.
+- Xin et al.: consecutive runs share two thirds of their data on average; reuse is a large opportunity.
+- Idempotence: Airflow's rules: no INSERT on rerun, UPSERT; read a fixed partition, never now().
+- Step through the figure: retry duplicates, backfill reads the wrong day, rerun doubles. The right side never changes.
+```
+
+A production pipeline runs again and again on mostly the same data: retries after failures, reruns after code fixes, backfills of past periods. Three habits make that safe and cheap.
+
+> **Definition** (Caching, idempotence, backfill). A step's result is **cached** when the orchestrator stores its outputs and, given the same code, inputs and parameters again, reuses them instead of running it. A task is **idempotent** when running it twice has the same effect as running it once. A **backfill** runs a pipeline for past periods, for example after a new feature or a bug fix.
+
+Kubeflow Pipelines reuses a component's outputs when it runs again with the same inputs and parameters, and enables this for every component by default; ML Metadata gives TFX the same ability, recording enough to "determine if an execution has been run on the same inputs before".[^cache-kfp] The opportunity is large. In Google's 3,000 TFX pipelines, consecutive training runs of a pipeline shared, on average, about two thirds of their input data spans, and a pipeline whose training step fails could reuse its data transformations instead of recomputing them.[^cache-xin]
+
+[^cache-kfp]: The Kubeflow Authors, 2026 [@kfpcache]; Google, 2024 [@tfxmlmd].
+
+[^cache-xin]: Xin et al., 2021 [@xin2021], §§3 and 4.2.
+
+Caching assumes a step's output depends only on its inputs, and retries assume a step can run twice. Airflow's best practices make both explicit: treat a task like a database transaction that never leaves partial results; replace `INSERT` with `UPSERT`, since a retried insert duplicates rows; read and write a specific partition, keyed by the run's `data_interval_start`, never "the latest data"; and never compute with `now()`.[^idem-af] Kubernetes gives the same advice for a different reason: a CronJob may occasionally create two Jobs for one scheduled time, or none, so the Jobs should be idempotent.[^idem-k8s]
+
+[^idem-af]: Apache Software Foundation, 2026 [@airflowbest].
+
+[^idem-k8s]: The Kubernetes Authors, 2026 [@k8scron]. **Try it:** step through; the event counts are made up.
+
+```p5
+// Idempotent tasks and backfills. A daily task counts each day's events into
+// an output table. On the left it INSERTs and reads the latest partition; on
+// the right it UPSERTs (keyed by day) and reads its own day's partition. Step
+// through a run, a crash and retry, a backfill of three past days, and a rerun
+// of everything. Event counts are made up. Back, Next and Reset, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220;
+const k = Math.min(1, W / 680);
+const SRC = [120, 95, 140, 110]; // events per day; day 4 is today
+const STEPS = ["Today's run", "Crash, retry", "Backfill", "Rerun all"];
+const LESSONS = [
+  "The task for day 4, today, reads that day's 110 events and writes 110 rows. Both versions agree.",
+  "The task crashes after writing 55 rows, and the orchestrator retries it. INSERT adds all 110 again: 165 rows. UPSERT, keyed by day and row, leaves 110.",
+  "A backfill runs days 1–3 today. The left task reads the latest partition, so every past day gets today's 110 events. The right task reads its own day's partition.",
+  "After a code fix, every day is rerun. The left table doubles again; the right one is unchanged. Rerunning it is safe.",
+];
+// Rows in the output table per day (0 = no row yet), for [left, right] at each step.
+const ROWS = [
+  [[0, 0, 0, 110], [0, 0, 0, 110]],
+  [[0, 0, 0, 165], [0, 0, 0, 110]],
+  [[110, 110, 110, 165], [120, 95, 140, 110]],
+  [[220, 220, 220, 275], [120, 95, 140, 110]],
+];
+let canvas, step = 0, since = -1e9;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "reset", x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind === "reset" ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  since = p.millis();
+};
+const ease = (u) => (u < 0 ? 0 : u > 1 ? 1 : u * u * (3 - 2 * u));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) goTo(listed);
+  else if (usable(c)) goTo(c.kind === "reset" ? 0 : step + c.go);
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const u = ease((p.millis() - since) / 900);
+
+  // The source partitions: one box per day.
+  const PW = (W - 40) / 4, PY0 = 4;
+  setFont(11.5 * k, true);
+  p.fill(...theme.ink);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  SRC.forEach((n, d) => {
+    const x = 20 + d * PW;
+    p.fill(...theme.soft, 40);
+    p.rect(x + 4, PY0, PW - 8, 30, 4);
+    p.fill(...theme.ink);
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(d === 3 ? "day 4 (today)" : `day ${d + 1}`, x + PW / 2, PY0 + 2);
+    setFont(10.5 * k, false);
+    p.text(`${n} events`, x + PW / 2, PY0 + 16);
+  });
+
+  // Two output tables.
+  const panels = [
+    { x: 6, title: "INSERT, reads latest partition" },
+    { x: W / 2 + 6, title: "UPSERT, reads its own partition" },
+  ];
+  const BW = W / 2 - 112 * k, TY = 64, RH = 30;
+  panels.forEach((pn, side) => {
+    p.noStroke();
+    p.fill(...(side ? theme.accent : AMBER));
+    setFont(12 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(side ? "Idempotent" : "Not idempotent", pn.x, TY - 18);
+    setFont(10.5 * k, false);
+    p.fill(...theme.soft);
+    p.text(pn.title, pn.x + (side ? 74 : 96) * k, TY - 17);
+    for (let d = 0; d < 4; d++) {
+      const y = TY + d * RH, rows = ROWS[step][side][d], prev = step ? ROWS[step - 1][side][d] : 0;
+      const shown = prev + (rows - prev) * u, right = rows === SRC[d];
+      p.fill(...theme.ink);
+      setFont(11 * k, false);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(`day ${d + 1}`, pn.x, y + 10);
+      const x0 = pn.x + 42 * k, w = (shown / 280) * BW;
+      p.noFill();
+      p.stroke(...theme.soft, 80);
+      p.strokeWeight(1);
+      p.rect(x0, y + 2, BW, 16, 3);
+      p.noStroke();
+      if (rows > 0) {
+        p.fill(...(right ? theme.accent : AMBER), 190);
+        p.rect(x0, y + 2, w, 16, 3);
+        // The correct count, as a tick.
+        p.stroke(...theme.ink);
+        p.strokeWeight(1.5);
+        const tx = x0 + (SRC[d] / 280) * BW;
+        p.line(tx, y, tx, y + 20);
+        p.noStroke();
+        p.fill(...(right ? theme.ink : AMBER));
+        setFont(11 * k, true);
+        p.textAlign(p.LEFT, p.CENTER);
+        p.text(`${Math.round(shown)} rows`, x0 + BW + 6, y + 10);
+      } else {
+        p.fill(...theme.soft);
+        setFont(10.5 * k, false);
+        p.textAlign(p.LEFT, p.CENTER);
+        p.text("no rows", x0 + 6, y + 10);
+      }
+    }
+  });
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("| = the correct count, from that day's events", 6, TY + 4 * RH + 4);
+
+  // The buttons.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+
+  // The explanation column: the steps, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The same daily task written two ways, through a retry, a backfill and a full rerun: duplicates and wrong days on the left, identical results on the right (made-up counts); step through, or click a step.
+
+The task on the right, in Airflow 3's TaskFlow style: the partition comes from the run, not the clock, and the write replaces that day's rows.
+
+```python
+from airflow.sdk import dag, task
+import pendulum
+
+@dag(schedule="@daily", start_date=pendulum.datetime(2026, 1, 1, tz="UTC"),
+     catchup=False, default_args={"retries": 2})
+def daily_counts():
+    @task
+    def count(data_interval_start=None):
+        day = data_interval_start.date()       # this run's partition, not today
+        rows = read_events(day)                # hypothetical helpers
+        upsert("daily_counts", key=("day", "id"), rows=aggregate(rows, day))
+    count()
+
+daily_counts()
+```
+
+**In practice.** With idempotent, partition-keyed tasks a backfill is just more runs: `airflow backfill create` over a date range, or a feature store's backfill of a feature window ([Chapter 3](/mlops/features)).[^idem-bf] Without them, every retry or backfill is a data-quality incident waiting to happen.
+
+[^idem-bf]: Apache Software Foundation, 2026 [@airflowdagrun]; Microsoft, 2026 [@azuremat].
+
+## Continuous Training Triggers
+
+```notes
+When should a pipeline retrain? Three triggers: a schedule, new data, a monitor.
+- Kreuzberger et al.: all three; continuous training always includes an evaluation.
+- Practice: cadences from hourly to months; nobody had a scientific procedure (Shankar). Google: 7 updates a day on average, 1 in 4 deployed (Xin).
+- Figure: compare never, weekly, daily, on drift. The drift trigger matches weekly's cost and fixes the shift next day.
+- The push gate is what makes frequent retraining safe.
+```
+
+**Continuous training** (CT) retrains a deployed model automatically on new data, always followed by an evaluation that decides whether the new model replaces the old.[^ct-def] What starts a run is a **trigger**. Kreuzberger et al. list three: a periodic schedule, the arrival of new feature data, and a monitoring component that detects a drop in model quality or drift in the data distributions and notifies the scheduler.[^ct-trig]
+
+> **Definition** (Retraining triggers). A **scheduled** trigger retrains at a fixed cadence. A **data** trigger retrains when a new partition of data lands. A **performance** or **drift** trigger retrains when a monitored metric crosses a threshold: accuracy against fresh labels, or a distance between training and live feature distributions.
+
+How often is enough? Engineers interviewed by Shankar et al. retrained anywhere from hourly to every few months, and none had a principled way to choose: one team retrained daily so that a model could never be more than a day stale; another matched the cadence to its three-to-four-hour training time.[^ct-shankar] At Google, TFX pipelines updated their models seven times a day on average, and over 1% of pipelines more than 100 times a day; only about one retrained model in four was pushed, the rest stopped by failed validation, no improvement over the current model, or throttled pushes, and Xin et al. estimate that predicting and pruning these runs could cut the wasted computation by half.[^ct-xin][^ct-try]
+
+[^ct-def]: Kreuzberger et al., 2022 [@kreuzberger2022], principle P6.
+
+[^ct-trig]: Kreuzberger et al., 2022 [@kreuzberger2022], §5.
+
+[^ct-shankar]: Shankar et al., 2022 [@shankar2022], §4.5.1.
+
+[^ct-xin]: Xin et al., 2021 [@xin2021], §§1, 2 and 4.3.
+
+[^ct-try]: **Try it:** pick a policy. The model, its decay, the shift and the 3-point alert are made up.
+
+```p5
+// Continuous-training triggers on a made-up model over 60 days. Accuracy
+// starts at 0.92 and loses 0.4 points a day of age as the data drifts; on day
+// 38 a sudden shift costs another 8 points until the model is retrained on
+// data from after it. Pick a policy: never retrain, a weekly or a daily
+// schedule, or retrain when the measured drop reaches 3 points (acted on the
+// next day). Ticks mark retrains.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const DAYS = 60, SHIFT = 38, BASE = 0.92, DECAY = 0.004, HIT = 0.08, ALERT = 0.03;
+const POLICIES = ["Never", "Weekly", "Daily", "On drift"];
+// Simulate a policy: accuracy per day and the retrain days.
+const simulate = (pol) => {
+  let last = 0, flag = false;
+  const acc = [], retrains = [];
+  for (let t = 0; t < DAYS; t++) {
+    const due = pol === 1 ? t > 0 && t % 7 === 0 : pol === 2 ? t > 0 : pol === 3 ? flag : false;
+    if (due) {
+      last = t;
+      retrains.push(t);
+    }
+    const a = BASE - DECAY * (t - last) - (t >= SHIFT && last < SHIFT ? HIT : 0);
+    acc.push(a);
+    flag = BASE - a >= ALERT - 1e-9;
+  }
+  const mean = acc.reduce((s, a) => s + a, 0) / DAYS;
+  return { acc, retrains, mean };
+};
+const RUNS = POLICIES.map((_, i) => simulate(i));
+let canvas, pol = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 36) / 4, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : POLICIES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const X0 = 44, X1 = W - 12, Y0 = 170, YT = 30;
+const PX = (t) => X0 + (t / (DAYS - 1)) * (X1 - X0);
+const PY = (a) => Y0 - ((a - 0.56) / (0.95 - 0.56)) * (Y0 - YT);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) pol = i;
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const [mx, my] = mouse(), over = pillAt(mx, my);
+  p.cursor(over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const run = RUNS[pol];
+
+  // Axes and grid.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(X0, Y0, X1, Y0);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0.6, 0.7, 0.8, 0.9].forEach((a) => {
+    p.text(a.toFixed(1), X0 - 6, PY(a));
+    p.stroke(...theme.soft, 35);
+    p.line(X0, PY(a), X1, PY(a));
+    p.noStroke();
+  });
+  p.textAlign(p.CENTER, p.TOP);
+  [0, 10, 20, 30, 40, 50].forEach((t) => p.text(t === 0 ? "day 0" : t, PX(t), Y0 + 18));
+  p.push();
+  p.translate(8, PY(0.775));
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("accuracy", 0, 0);
+  p.pop();
+  // The shift.
+  p.stroke(...AMBER, 160);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(PX(SHIFT), YT - 6, PX(SHIFT), Y0);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...AMBER);
+  setFont(10.5 * k, true);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("sudden shift", PX(SHIFT), YT - 7);
+  // The other policies, faint, then this one.
+  RUNS.forEach((r, i) => {
+    if (i === pol) return;
+    p.noFill();
+    p.stroke(...theme.soft, 70);
+    p.strokeWeight(1);
+    p.beginShape();
+    r.acc.forEach((a, t) => p.vertex(PX(t), PY(a)));
+    p.endShape();
+  });
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2.2);
+  p.beginShape();
+  run.acc.forEach((a, t) => p.vertex(PX(t), PY(a)));
+  p.endShape();
+  // Retrain ticks under the axis.
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.4);
+  run.retrains.forEach((t) => p.line(PX(t), Y0 + 3, PX(t), Y0 + 13));
+  // The summary.
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`retrains: ${run.retrains.length}      mean accuracy: ${run.mean.toFixed(3)}`, X0 + 6, 4);
+
+  // The choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  POLICIES.forEach((name, i) => {
+    const on = i === pol;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === over ? 90 : 40);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(name, pillX(i) + PILL / 2, 12);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const r = RUNS;
+  const TEXT = [
+    `Trained once. Accuracy decays with drift and falls 8 points at the shift; by day 59 it is ${r[0].acc[DAYS - 1].toFixed(2)}, and nothing in the pipeline notices.`,
+    `A fixed weekly schedule: ${r[1].retrains.length} retrains, mean ${r[1].mean.toFixed(3)}. Simple to run, but after the shift the model stays wrong until the next scheduled run, ${r[1].retrains.find((t) => t >= SHIFT) - SHIFT} days later.`,
+    `Retraining every day: ${r[2].retrains.length} retrains for a mean of ${r[2].mean.toFixed(3)}, about seven times the compute of weekly for ${((r[2].mean - r[1].mean) * 100).toFixed(1)} points more.`,
+    `Retrain when the measured drop reaches 3 points: ${r[3].retrains.length} retrains, mean ${r[3].mean.toFixed(3)}, and the shift is fixed the next day. It needs labels, or a drift signal, that can be trusted.`,
+  ];
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(["No retraining", "Scheduled, weekly", "Scheduled, daily", "Triggered by a monitor"][pol], W + 16, 34);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(TEXT[pol], W + 16, 54, SIDE - 18);
+};
+```
+
+Figure: A made-up model's accuracy over 60 days under four retraining policies, with a sudden shift on day 38; ticks mark retrains. Pick a policy.
+
+**In practice.** A schedule matched to the pace of the data and to the training time is the usual starting point; a monitor-driven trigger adds a quick response to sudden shifts, as in the figure. Frequent retraining is only safe behind an automatic gate, the evaluation and push decision of [Section 4.1](/mlops/pipelines#section-ml-pipelines) and the release checks of [Chapter 6](/mlops/testing-and-cicd); the monitors themselves are [Chapter 8](/mlops/monitoring).
+
+## Pipeline Failures and Debugging
+
+```notes
+Pipelines fail often, and late failures waste the most.
+- Where they fail (Xin): bad data, faulty training code, failed validation; each after costly upstream steps. Validate early.
+- Data errors: hard, soft, drift (Shankar); false alarms are the commonest pain.
+- Table: failure classes and the first defence for each.
+- Lineage: MLMD's events let you walk back from a bad model to the data and code that made it.
+- Retries handle transient faults: Kubernetes backs off 10 s, 20 s, 40 s, up to 6 retries by default.
+```
+
+An ML pipeline can fail at every step: the data contain errors, the training code has a fault, the new model fails validation. Each failure comes after upstream steps that may have cost a great deal, which is why failures are expensive and catching them early pays.[^fail-xin] Data errors are the hardest, because many do not fail at all. Shankar et al.'s interviewees distinguished **hard** errors (swapped columns, a negative age), **soft** errors (a few null features that still give plausible predictions) and **drift**; the most common pain was false-positive alerts from monitoring every column.[^fail-shankar]
+
+| Failure | Example | First defence |
+|---|---|---|
+| Transient infrastructure | A node lost, a timeout | Automatic retries with backoff[^fail-t-k8s] |
+| Hard data error | Swapped columns, negative ages | Schema checks before training |
+| Soft data error | Some nulls, a stale feature | Statistics compared with past runs |
+| Code fault | Training crashes after an upgrade | Tests in CI; rerun from cache |
+| Model regression | New model worse than current | Evaluation gate before push |
+
+Table: Kinds of pipeline failure and the first line of defence against each, after Xin et al. and Shankar et al.
+
+[^fail-xin]: Xin et al., 2021 [@xin2021], §3.
+
+[^fail-shankar]: Shankar et al., 2022 [@shankar2022], §5.1.2.
+
+[^fail-t-k8s]: A failed Kubernetes Job's Pods are recreated with a back-off of 10 s, 20 s, 40 s, … capped at ten minutes, and a Job fails after six retries by default: The Kubernetes Authors, 2026 [@k8sjob].
+
+Finding the cause of a soft failure means tracing a model back to what made it. TFX records this in ML Metadata: **artifacts**, **executions** and the **events** linking them, so that from any artifact it can "recurse back from any artifact to all of its upstream inputs", answering which dataset, hyperparameters, pipeline run and library version produced a model.[^fail-mlmd] In practice the walk looks like this:
+
+[^fail-mlmd]: Google, 2024 [@tfxmlmd].
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart RL
+  M["Model v42: worse in production"] -- "output of" --> T["Trainer run, Mar 14"]
+  T -- "read" --> X["Transformed examples"]
+  T -- "read" --> H["Hyperparameters"]
+  X -- "output of" --> TR["Transform run"]
+  TR -- "read" --> E["Examples, span Mar 13"]
+  TR -- "read" --> S["Schema v12"]
+  E -- "output of" --> EG["ExampleGen run: source table changed"]
+```
+
+Figure: Debugging by lineage: walking back from a bad model through the recorded executions and artifacts to the data that changed (a made-up incident, in ML Metadata's terms).
+
+**In practice.** Teams pair this record with people: Shankar et al.'s interviewees ran one- or two-week on-call rotations for production models, filing every pipeline failure or complaint as a ticket.[^fail-oncall] Monitoring of live models, where many of these failures are first seen, is [Chapter 8](/mlops/monitoring).
+
+[^fail-oncall]: Shankar et al., 2022 [@shankar2022], §4.5.6.
