@@ -1,0 +1,577 @@
+---
+title: Post-Training Quantization
+description: How a quantizer is defined (scale, zero point, range and granularity), the four methods that made large language models quantizable, and training with quantization in the loop when post-training methods fall short
+date: 2026-12-31
+tags: [AI Model Engineering, Quantization]
+order: 1
+---
+
+```notes
+Section 10.1: storing and computing a trained model in fewer bits.
+- First the quantizer itself: scale, zero point, range, granularity, and the trade-off between rounding and clipping error.
+- Then why LLMs broke the old recipe (outlier features) and the four methods that fixed it: LLM.int8(), SmoothQuant, GPTQ, AWQ.
+- Last, when post-training is not enough: quantization-aware training with the straight-through estimator.
+```
+
+## Quantization Basics
+
+```notes
+One formula: x_int = clamp(round(x/s) + z, 0, 2^b − 1); x̂ = s (x_int − z).
+- Scale s is the step; zero point z is the integer that real zero maps to, so zero padding and ReLU stay exact. Symmetric: z = 0.
+- The trade-off: widen the range and every value rounds more coarsely; narrow it and the tail is clipped.
+- On the figure: INT8 is fine with min–max. INT4 symmetric: clipping at about half the max nearly halves the error. Asymmetric is better again because these values are almost all positive.
+- Granularity: per tensor, per output channel, per group. Weights per channel is cheap; activations per channel is not.
+```
+
+A **uniform affine quantizer** maps a real value $x$ to a $b$-bit integer with a **scale** $s$ (the step between levels) and a **zero point** $z$ (the integer that represents real zero exactly, so that zero padding and ReLU add no error):[^cite-nagel-affine]
+
+$$
+x_{\text{int}} = \operatorname{clamp}\!\left(\left\lfloor \tfrac{x}{s} \right\rceil + z;\ 0,\ 2^b - 1\right), \qquad \hat{x} = s\,(x_{\text{int}} - z).
+$$
+
+This is the scheme $r = S(q - Z)$ of Jacob et al., which lets inference run in integer arithmetic.[^cite-jacob] A **symmetric** quantizer fixes $z = 0$. The grid covers $[-sz,\ s(2^b - 1 - z)]$: values outside are **clipped**, values inside are **rounded** with error at most $s/2$. Widening the range removes clipping error but coarsens every step, so the range is a choice: **min–max** covers everything and is sensitive to outliers; an **MSE** criterion picks the range with the least total error. **Granularity** is how many values share $(s, z)$: per tensor, per output channel, or per group. Per-channel weight scales are cheap, since they factor out of each dot product; per-channel activation scales do not, which is why activations are usually per tensor, and asymmetric while weights stay symmetric, to avoid a data-dependent correction term.[^cite-nagel-choices]
+
+> **Example** (8-bit asymmetric, made-up numbers). Activations in $[-0.5, 3.1]$: $s = 3.6/255 \approx 0.0141$ and $z = \lfloor 0.5/0.0141 \rceil = 35$. Then $x = 1.0$ becomes $\lfloor 70.8 \rceil + 35 = 106$, and $\hat{x} = 0.0141 \times (106 - 35) \approx 1.002$.
+
+[^cite-nagel-affine]: Nagel et al., 2021 [@nagel2021].
+[^cite-jacob]: Jacob et al., 2018 [@jacob2018].
+[^cite-nagel-choices]: Nagel et al., 2021 [@nagel2021], Sections 2.4 and 3.1.
+
+```p5
+// A quantizer on 2,000 made-up activations with a long positive tail
+// (−0.17 … 3.0, most near 0). Top: their histogram (square-root height).
+// Middle: the grid of levels; dashed amber lines: the clipping range.
+// Bottom: the histogram after quantization: every value lands on a level.
+// The strip: mean squared error, split into rounding and clipping.
+// Pick INT8/INT4 and symmetric/asymmetric; drag the clipping range.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236;
+const k = Math.min(1, W / 680);
+let seed = 11;
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const X = [];
+for (let i = 0; i < 2000; i++) X.push(-0.17 - 0.32 * Math.log(1 - rnd() * 0.99995));
+const XMAX = Math.max(...X), XMIN = Math.min(...X);
+const BITS = [8, 4], SCHEMES = ["symmetric", "asymmetric"];
+let canvas, bi = 1, si = 0, c = 1, dragging = false; // c: clip at c × max
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PW + 6);
+const pillAt = (mx, my) => {
+  const i = [0, 1].find((j) => mx >= pillX(j) && mx <= pillX(j) + PW);
+  if (i === undefined) return ["", -1];
+  if (my >= 1 && my <= 23) return ["bits", i];
+  if (my >= 28 && my <= 50) return ["scheme", i];
+  return ["", -1];
+};
+const TX0 = W + 22, TX1 = W + SIDE - 12, TY = 78, C0 = 0.2;
+const onTrack = (mx, my) => Math.abs(my - TY) < 10 && mx > TX0 - 10 && mx < TX1 + 10;
+const setC = (mx) => (c = C0 + (1 - C0) * Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0))));
+const A0 = -0.35, A1 = 3.1, xOf = (v) => 10 + ((v - A0) / (A1 - A0)) * (W - 20);
+
+const quantize = () => {
+  const b = BITS[bi], asym = si === 1;
+  let s, z, qmin, qmax;
+  if (asym) {
+    const lo = Math.min(0, XMIN), hi = c * XMAX;
+    s = (hi - lo) / (2 ** b - 1);
+    z = Math.round(-lo / s);
+    qmin = 0;
+    qmax = 2 ** b - 1;
+  } else {
+    s = (c * XMAX) / (2 ** (b - 1) - 1);
+    z = 0;
+    qmin = -(2 ** (b - 1));
+    qmax = 2 ** (b - 1) - 1;
+  }
+  let r = 0, cl = 0;
+  const counts = new Map();
+  X.forEach((x) => {
+    const raw = Math.round(x / s) + z, q = Math.min(qmax, Math.max(qmin, raw)), e = (s * (q - z) - x) ** 2;
+    if (raw > qmax || raw < qmin) cl += e;
+    else r += e;
+    counts.set(q, (counts.get(q) || 0) + 1);
+  });
+  return { s, z, qmin, qmax, round: r / X.length, clip: cl / X.length, counts };
+};
+// The histogram of the raw values, binned once.
+const NB = 90, hist = new Array(NB).fill(0);
+X.forEach((x) => hist[Math.min(NB - 1, Math.floor(((x - A0) / (A1 - A0)) * NB))]++);
+const HMAX = Math.sqrt(Math.max(...hist));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const [kind, i] = pillAt(mx, my);
+  if (kind === "bits") bi = i;
+  else if (kind === "scheme") si = i;
+  else if (onTrack(mx, my)) {
+    dragging = true;
+    setC(mx);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setC(mouse()[0]);
+};
+p.mouseReleased = () => {
+  dragging = false;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), [kind, over] = pillAt(mx, my), overT = onTrack(mx, my);
+  p.cursor(dragging ? "grabbing" : overT ? "grab" : over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const Q = quantize(), amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const lo = Q.s * (Q.qmin - Q.z), hi = Q.s * (Q.qmax - Q.z);
+  // Labels.
+  setFont(10.5 * k + 1, true);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("values x (2,000, made up)", 10, 2);
+  p.text("after quantization: x̂ = s (x_int − z)", 10, 98);
+  // Raw histogram.
+  const bw = (W - 20) / NB, BASE1 = 80;
+  hist.forEach((h, i) => {
+    if (!h) return;
+    p.fill(...theme.soft, 150);
+    p.rect(10 + i * bw, BASE1 - (Math.sqrt(h) / HMAX) * 58, Math.max(1, bw - 0.5), (Math.sqrt(h) / HMAX) * 58);
+  });
+  // The grid of levels.
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(10, 88, W - 10, 88);
+  for (let q = Q.qmin; q <= Q.qmax; q++) {
+    const v = Q.s * (q - Q.z);
+    if (v < A0 || v > A1) continue;
+    p.stroke(...theme.accent, 150);
+    p.line(xOf(v), 84, xOf(v), 92);
+  }
+  // Quantized histogram: one spike per level that was used.
+  const BASE2 = 176, qmaxCount = Math.sqrt(Math.max(...Q.counts.values()));
+  Q.counts.forEach((n, q) => {
+    const v = Q.s * (q - Q.z), h = (Math.sqrt(n) / Math.max(HMAX, qmaxCount)) * 62;
+    p.stroke(...theme.accent);
+    p.strokeWeight(2.5);
+    p.line(xOf(v), BASE2, xOf(v), BASE2 - h);
+  });
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(10, BASE2, W - 10, BASE2);
+  // Clipping range.
+  p.stroke(...amber);
+  p.drawingContext.setLineDash([4, 3]);
+  [lo, hi].forEach((v) => v >= A0 && v <= A1 && p.line(xOf(v), 14, xOf(v), BASE2));
+  p.drawingContext.setLineDash([]);
+  setFont(9.5 * k + 1, false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  [0, 1, 2, 3].forEach((v) => p.text(v, xOf(v), BASE2 + 3));
+  // Error strip: rounding (accent) + clipping (amber).
+  const SC = (W - 230 * k - 20) / 0.018, ey = H - 20;
+  const rw = Math.min(W, Q.round * SC), cw = Math.min(W, Q.clip * SC), ex = 220 * k + 10;
+  setFont(11 * k + 1, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`MSE ×10⁻⁴: ${(1e4 * (Q.round + Q.clip)).toFixed(1)}`, 10, ey + 6);
+  p.fill(...theme.accent);
+  p.rect(ex, ey, Math.max(1, Math.min(rw, W - 10 - ex)), 12, 2);
+  p.fill(...amber);
+  if (cw > 0.5) p.rect(ex + rw, ey, Math.max(1, Math.min(cw, W - 10 - ex - rw)), 12, 2);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const pill = (x, y, w, label, on, hot) => {
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : hot ? 70 : 28);
+    p.rect(x, y, w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(label, x + w / 2, y + 11);
+  };
+  BITS.forEach((b, i) => pill(pillX(i), 1, PW, `INT${b}`, i === bi, kind === "bits" && i === over));
+  SCHEMES.forEach((s, i) => pill(pillX(i), 28, PW, s, i === si, kind === "scheme" && i === over));
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("Clip at", W + 16, TY - 7);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(c > 0.995 ? "max (min–max)" : `${Math.round(c * 100)}% of max`, TX1, TY - 7);
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(TX0, TY, TX1, TY);
+  const kx = TX0 + ((c - C0) / (1 - C0)) * (TX1 - TX0);
+  p.stroke(...theme.accent);
+  p.line(TX0, TY, kx, TY);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(kx, TY, dragging || overT ? 14 : 12);
+  const b = BITS[bi], parts = [];
+  parts.push(`s = ${Q.s.toFixed(4)}, z = ${Q.z}: ${Q.qmax - Q.qmin + 1} levels.`);
+  if (b === 8) parts.push(c > 0.97 ? "Steps are so fine that rounding error is tiny: min–max is enough at 8 bits." : "Clipping only adds error at 8 bits: the steps were already fine.");
+  else if (c > 0.97) parts.push("Stretched to reach a few rare large values, the steps are coarse and the bulk near 0 lands on two or three levels.");
+  else parts.push("Clipping the rare tail makes the steps finer for the bulk; past a point, the clipped tail costs more than it saves.");
+  if (si === 0) parts.push("Symmetric spends half its levels on negatives that these values barely reach.");
+  else parts.push("Asymmetric puts all levels where the values are.");
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(parts.join(" "), W + 16, 94, SIDE - 18);
+};
+```
+
+Figure: Quantizing 2,000 made-up activations: the histogram before (top) and after (bottom) quantization, the grid of levels and the clipping range (dashed), with the error split into rounding (blue) and clipping (amber); pick the bits and scheme and drag the range.
+
+**In practice.** Every runtime in [Section 10.2](/ai-model-engineering/compression-and-export#section-export-and-runtimes) implements this quantizer, and the number formats it targets (INT8, FP8, FP4) are the subject of [Chapter 4](/ai-model-engineering/numerics). The bulk-plus-rare-tail shape in the figure is exactly what large language models' activations look like, which is the problem of the next sub-section.
+
+## LLM Quantization: LLM.int8(), SmoothQuant, GPTQ, AWQ
+
+```notes
+Why LLMs broke 8-bit quantization: from about 6.7B parameters, a handful of activation dimensions carry huge values in every layer.
+- LLM.int8(): keep those dimensions (|x| ≥ 6, about 0.1%) in 16-bit, the other 99.9% in INT8. No accuracy loss up to 175B.
+- SmoothQuant: move the difficulty from activations into weights with a per-channel scale; W8A8, up to 1.56× faster.
+- GPTQ: weights only, 3–4 bits, column by column with second-order error correction; 175B in about 4 GPU hours.
+- AWQ: weights only, protect the 1% of channels with large activations by scaling them up first.
+- On the figure: slide α. At 0 the activations are hopeless; at 1 the weights are; at 0.5 both share the difficulty.
+```
+
+Large language models broke the old 8-bit recipe. From about 6.7 billion parameters, a few hidden dimensions carry extreme values in every layer: at that scale, 150,000 outliers per sequence fall in just 6 feature dimensions, and zeroing them degrades perplexity by 600–1000%, so a per-tensor scale set by them rounds everything else to a few levels.[^cite-int8-outliers] Four methods deal with this in different ways:
+
+Table: Four post-training quantization methods for LLMs, from their papers (W: weights, A: activations; W8A8 means both in 8 bits).[^cite-ptq-table]
+
+| Method | What is quantized | Idea | Calibration | Reported result |
+| --- | --- | --- | --- | --- |
+| LLM.int8() | W8A8, outliers in 16-bit | Per-row and per-column scales; the ≈0.1% of dimensions with a value $\geq 6$ multiplied in 16-bit | None | Up to 175B with no degradation; half the memory |
+| SmoothQuant | W8A8 | Divide each activation channel by $s_j$, multiply the weights by $s_j$ | Channel maxima on samples | Up to 1.56× faster, 2× less memory |
+| GPTQ | Weights, 3–4 bits | Quantize column by column, updating the rest with the inverse Hessian to keep $\lVert WX - \hat{W}X \rVert^2$ small | 128 segments of 2,048 tokens | 175B in about 4 GPU hours; 3.25× faster on A100 |
+| AWQ | Weights, 4 bits | Scale up the ≈1% of salient channels, found from activation sizes, before quantizing | Activation statistics, no backprop | Over 3× faster than FP16 (TinyChat) |
+
+[^cite-int8-outliers]: Dettmers et al., 2022 [@dettmers2022].
+[^cite-ptq-table]: Dettmers et al., 2022 [@dettmers2022]; Xiao et al., 2023 [@xiao2023]; Frantar et al., 2023 [@frantar2023]; Lin et al., 2024 [@lin2024].
+
+SmoothQuant shows the engineering idea most clearly. A linear layer computes $Y = XW$; dividing input channel $j$ of $X$ by $s_j$ and multiplying row $j$ of $W$ by $s_j$ leaves $Y$ unchanged, and the scales are computed offline and fused into the weights and the previous layer. With $s_j = \max |X_j|^{\alpha} / \max |W_j|^{1-\alpha}$, the **migration strength** $\alpha$ sets how much of the activations' difficulty moves into the weights: $\alpha = 0.5$ splits it evenly for OPT and BLOOM; GLM-130B, with more outliers, uses about 0.75.[^cite-smooth][^fig2-try]
+
+[^cite-smooth]: Xiao et al., 2023 [@xiao2023].
+[^fig2-try]: **Try it:** drag $\alpha$. Channel maxima are made up; two activation channels are about 50 times the rest.
+
+```p5
+// SmoothQuant's migration on made-up channel maxima: eight input channels
+// of a linear layer, activation maxima max|X_j| (two outlier channels) and
+// weight maxima max|W_j|. Scales s_j = max|X_j|^α / max|W_j|^(1−α) divide the
+// activations and multiply the weights. Bars are relative to each tensor's
+// largest channel, which sets a per-tensor INT8 scale; the label is how many
+// of the 127 positive levels a typical (median) channel gets. Drag α.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 170;
+const k = Math.min(1, W / 680);
+const XM = [0.9, 1.2, 0.8, 55, 1.1, 0.7, 42, 1.0];
+const WM = [0.42, 0.5, 0.46, 0.35, 0.6, 0.5, 0.4, 0.55];
+let canvas, a = 0, dragging = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const TX0 = W + 22, TX1 = W + SIDE - 12, TY = 26;
+const onTrack = (mx, my) => Math.abs(my - TY) < 10 && mx > TX0 - 10 && mx < TX1 + 10;
+const setA = (mx) => (a = Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0))));
+const median = (v) => {
+  const s = [...v].sort((x, y) => x - y);
+  return (s[3] + s[4]) / 2;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  if (onTrack(mx, my)) {
+    dragging = true;
+    setA(mx);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setA(mouse()[0]);
+};
+p.mouseReleased = () => {
+  dragging = false;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), overT = onTrack(mx, my);
+  p.cursor(dragging ? "grabbing" : overT ? "grab" : p.ARROW);
+  p.background(...theme.paper);
+  const s = XM.map((x, j) => x ** a / WM[j] ** (1 - a));
+  const Xs = XM.map((x, j) => x / s[j]), Ws = WM.map((w, j) => w * s[j]);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const group = (vals, x0, title, col) => {
+    const mx2 = Math.max(...vals), levels = (127 * median(vals)) / mx2;
+    const gw = (W - 40) / 2, bw = gw / vals.length, base = H - 30, top = 34;
+    setFont(12 * k + 1, true);
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(title, x0, 4);
+    vals.forEach((v, j) => {
+      const h = (v / mx2) * (base - top);
+      p.fill(...col, j === 3 || j === 6 ? 255 : 150);
+      p.rect(x0 + j * bw + 2, base - h, bw - 4, h, 2);
+    });
+    p.stroke(...theme.soft, 120);
+    p.strokeWeight(1);
+    p.line(x0, base, x0 + gw, base);
+    p.noStroke();
+    setFont(11 * k + 1, false);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`typical channel: ${levels < 10 ? levels.toFixed(1) : Math.round(levels)} of 127 levels`, x0, base + 6);
+    return levels;
+  };
+  const lx = group(Xs, 10, "activations X / s", theme.accent);
+  const lw = group(Ws, 30 + (W - 40) / 2, "weights W · s", amber);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("Migration α", W + 16, TY - 7);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(a.toFixed(2), TX1, TY - 7);
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(TX0, TY, TX1, TY);
+  p.strokeWeight(1);
+  const mid = (TX0 + TX1) / 2;
+  p.line(mid, TY + 5, mid, TY + 10);
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  const kx = TX0 + a * (TX1 - TX0);
+  p.line(TX0, TY, kx, TY);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(kx, TY, dragging || overT ? 14 : 12);
+  const text =
+    a < 0.2
+      ? `Near 0, s_j ≈ 1 / max|W_j|: the weights are flat and all the difficulty stays in the activations, where a typical channel gets ${lx.toFixed(1)} levels.`
+      : a > 0.8
+        ? `Full migration: activations are flat, but the outliers now sit in the weights, whose typical channel gets ${lw.toFixed(1)} levels.`
+        : `Both share the difficulty: at α = 0.5 every channel of X / s and W · s has the same maximum, √(max|X| · max|W|).`;
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(text, W + 16, 50, SIDE - 18);
+  setFont(11 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("Darker bars: the two outlier channels.", W + 16, H - 18);
+};
+```
+
+Figure: SmoothQuant's migration on made-up channel maxima: activations divided and weights multiplied by $s_j$, bars relative to each tensor's largest channel; drag $\alpha$ to move the difficulty from one to the other.
+
+**In practice.** Choose by bottleneck: weight-only 4-bit methods (GPTQ, AWQ) shrink the bytes read per token, which is what limits decoding; W8A8 methods (SmoothQuant) also speed up the matrix multiplications of large batches and prefill. How each fits a serving stack, and FP8 and FP4 formats, are in the LLM notes' [quantization section](/large-language-models/inference-optimization#section-quantization).
+
+## Quantization-Aware Training
+
+```notes
+When post-training quantization loses too much (usually at 4 bits and below), train with the quantizer in the loop.
+- Forward: fake-quantize (quantize and dequantize) weights and activations, so the loss sees the rounding.
+- Backward: round has zero gradient almost everywhere, so pretend it is the identity inside the range (the straight-through estimator), zero outside.
+- On the figure: the staircase is what the forward pass uses; the bottom strip compares the true derivative (zero) with STE's.
+- LLM-QAT: data-free, the model's own generations as training data. torchao: prepare, fine-tune, convert; recovered up to 96% of the hellaswag loss on Llama3-8B.
+```
+
+**Quantization-aware training** (QAT) inserts simulated quantization, quantize then dequantize, into the forward pass while keeping full-precision master weights, so training adapts the weights to the rounding they will meet.[^cite-nagel-qat] The obstacle is the backward pass: rounding has zero gradient almost everywhere. The **straight-through estimator** (STE), named by Bengio et al., treats it as the identity, $\partial \lfloor y \rceil / \partial y \approx 1$, inside the clipping range and as zero outside.[^cite-ste] Jacob et al. co-designed such a training procedure with their integer-only inference scheme.[^cite-jacob-qat]
+
+```python
+def fake_quant(w, bits=4):
+    qmax = 2 ** (bits - 1) - 1
+    s = w.abs().amax(dim=1, keepdim=True) / qmax        # one scale per output channel
+    q = torch.clamp(torch.round(w / s), -qmax - 1, qmax) * s
+    return w + (q - w).detach()   # forward: q; backward: the gradient of w (STE)
+```
+
+For language models, post-training methods hold up at 8 bits but break down at lower precision. LLM-QAT fine-tunes LLaMA models of 7B to 30B parameters with weights, activations and the KV cache quantized down to 4 bits, using the model's own generations as training data so that no original data is needed, and improves markedly on training-free methods.[^cite-llmqat] PyTorch's torchao exposes QAT as *prepare* (insert fake quantization), fine-tune, *convert*: on Llama3-8B with INT8 dynamic activations and INT4 grouped weights it recovered up to 96% of the HellaSwag accuracy lost by post-training quantization, and the converted model ran on a phone with 16.8% lower perplexity than the PTQ model, at the same size and speed.[^cite-torchao][^fig3-try]
+
+[^cite-nagel-qat]: Nagel et al., 2021 [@nagel2021], Section 4.
+[^cite-ste]: Bengio et al., 2013 [@bengio2013].
+[^cite-jacob-qat]: Jacob et al., 2018 [@jacob2018].
+[^cite-llmqat]: Liu et al., 2023 [@liu2023].
+[^cite-torchao]: Or et al., 2024 [@or2024].
+[^fig3-try]: **Try it:** pick the bit width and point along the axis.
+
+```p5
+// The forward and backward views of a symmetric quantizer on [−1, 1]:
+// top, the staircase q(x) the forward pass computes (with the identity
+// dashed); bottom, its derivative: the true one is 0 between steps, the
+// straight-through estimator's is 1 inside the range and 0 outside.
+// Pick 2, 3 or 4 bits; point along the axis to read off one value.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const BITS = [2, 3, 4];
+let canvas, bi = 1, px = 0.42;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : BITS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const X0 = 40, X1 = W - 20, R = 1.4;
+const xOf = (v) => X0 + ((v + R) / (2 * R)) * (X1 - X0), vOf = (x) => -R + ((x - X0) / (X1 - X0)) * 2 * R;
+const TOP0 = 10, TOP1 = 120, yOf = (v) => TOP1 - ((v + R) / (2 * R)) * (TOP1 - TOP0);
+const BOT0 = 142, BOT1 = 180, dOf = (d) => BOT1 - d * (BOT1 - BOT0);
+const quant = (x, b) => {
+  const qmax = 2 ** (b - 1) - 1, s = 1 / qmax;
+  return Math.max(-qmax - 1, Math.min(qmax, Math.round(x / s))) * s;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) bi = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), over = pillAt(mx, my);
+  if (mx >= X0 && mx <= X1 && my >= 0 && my <= H) px = vOf(mx);
+  p.cursor(over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const b = BITS[bi], qmax = 2 ** (b - 1) - 1, s = 1 / qmax, lo = (-qmax - 1) * s, hi = 1;
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  // Axes.
+  p.stroke(...theme.soft, 110);
+  p.strokeWeight(1);
+  p.line(X0, yOf(0), X1, yOf(0));
+  p.line(xOf(0), TOP0, xOf(0), TOP1);
+  p.line(X0, dOf(0), X1, dOf(0));
+  // The clipping range, shaded.
+  p.noStroke();
+  p.fill(...theme.accent, 18);
+  p.rect(xOf(lo), TOP0, xOf(hi) - xOf(lo), BOT1 - TOP0);
+  // Identity, dashed.
+  p.stroke(...theme.soft);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(xOf(-R), yOf(-R), xOf(R), yOf(R));
+  p.drawingContext.setLineDash([]);
+  // The staircase.
+  p.stroke(...theme.accent);
+  p.strokeWeight(2.2);
+  let prev = null;
+  for (let x = X0; x <= X1; x += 1) {
+    const v = vOf(x), q = quant(v, b), y = yOf(q);
+    if (prev && Math.abs(prev[1] - y) < 1) p.line(prev[0], prev[1], x, y);
+    prev = [x, y];
+  }
+  // Derivatives: true (0, with jumps marked) and STE (1 inside the range).
+  p.stroke(...amber);
+  p.strokeWeight(2);
+  p.line(X0, dOf(0) + 0.5, X1, dOf(0) + 0.5);
+  for (let q = -qmax - 1; q < qmax; q++) {
+    const jump = (q + 0.5) * s;
+    p.line(xOf(jump), dOf(0), xOf(jump), dOf(0) - 6);
+  }
+  p.stroke(...theme.accent);
+  p.line(xOf(lo), dOf(1), xOf(hi), dOf(1));
+  p.line(X0, dOf(0) - 2, xOf(lo), dOf(0) - 2);
+  p.line(xOf(hi), dOf(0) - 2, X1, dOf(0) - 2);
+  // Labels.
+  p.noStroke();
+  setFont(10.5 * k + 1, true);
+  p.fill(...theme.accent);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("forward: q(x)", X0 + 4, TOP0);
+  p.text("STE: 1 in range", xOf(lo) + 4, dOf(1) - 14);
+  p.fill(...amber);
+  p.text("true derivative: 0 (jumps at the ticks)", xOf(hi) - 190 * k, BOT1 + 2);
+  // The pointer.
+  const q = quant(px, b);
+  p.stroke(...theme.ink, 120);
+  p.strokeWeight(1);
+  p.line(xOf(px), TOP0, xOf(px), BOT1);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.circle(xOf(px), yOf(q), 7);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  BITS.forEach((bb, i) => {
+    const on = i === bi;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === over ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${bb}-bit`, pillX(i) + PILL / 2, 12);
+  });
+  const inside = px >= lo - s / 2 && px <= hi + s / 2;
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`x = ${px.toFixed(2)} → q = ${q.toFixed(2)}`, W + 16, 34);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `${2 ** b} levels, ${s.toFixed(2)} apart. ${inside ? "Inside the range, the STE passes the gradient through unchanged, as if q(x) were x." : "Outside the range the value is clipped, and the STE passes no gradient, so the weight is not pushed further out."} The true derivative would pass nothing anywhere.`,
+    W + 16,
+    54,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: A symmetric quantizer seen by the forward pass (the staircase, with the identity dashed) and by the backward pass (the true derivative, 0 between jumps, against the straight-through estimator's 1 inside the range); pick the bits and point along the axis.
+
+**In practice.** QAT is usually a short fine-tune of a trained model rather than training from scratch, and it pays off where post-training quantization loses too much: 4 bits and below, small models, and [on-device deployment](/ai-model-engineering/on-device). Its training-loop changes fit the recipes of [Chapter 6](/ai-model-engineering/training-recipes); the same compression goals are surveyed in [Efficient Deep Learning](/deep-learning/efficient-deep-learning#section-compression).
