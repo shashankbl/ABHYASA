@@ -1,0 +1,441 @@
+---
+title: How Autodiff Works
+description: "Forward and reverse mode on an evaluation trace, the two ways to implement them (run-time tapes and ahead-of-time source transformation), and higher-order derivatives and custom gradient rules."
+date: 2026-12-31
+tags: [ML Systems, Autodiff]
+order: 1
+---
+
+```notes
+Section 2.1: the machinery of AD.
+- Forward and reverse mode, worked on one small function from Baydin et al.'s survey.
+- Two ways to build it: record a tape while the program runs, or transform the program before it runs.
+- And beyond the gradient: Hessian-vector products, and telling the system a better derivative than the one it would derive.
+```
+
+## Forward and Reverse Mode
+
+```notes
+The two orders of the chain rule, and why ML uses the second.
+- An evaluation trace: the program as a list of primitives (a Wengert list).
+- Forward mode carries tangents with values: one pass per input. Reverse mode carries adjoints back from the output: one pass per output.
+- The cost theorem: n passes against m passes, each a small constant c times the function (c < 6, typically 2–3).
+- Figure: run both modes on f(x1, x2) = ln x1 + x1·x2 − sin x2 at (2, 5). Forward gets ∂y/∂x1 = 5.5; reverse gets both, 5.5 and 1.716, in one backward pass.
+```
+
+AD works on the operations a program actually executes. Writing them out one per line, each a primitive applied to earlier values, gives an **evaluation trace**, also called a **Wengert list**.[^cite-wengert] The chain rule can then be applied along the trace in either direction.
+
+[^cite-wengert]: Baydin et al., 2018 [@baydin2018].
+
+> **Definition** (Forward and reverse mode). Let $f: \mathbb{R}^n \to \mathbb{R}^m$ be evaluated as a trace of intermediate values $v_i$. **Forward mode** pairs each $v_i$ with a **tangent** $\dot v_i = \partial v_i / \partial x_j$ and computes both together, from inputs to outputs; seeded with a direction $\dot x = r$, one pass gives the **Jacobian-vector product** (JVP) $J_f\, r$. **Reverse mode** first runs $f$ forward, keeping the $v_i$, then propagates **adjoints** $\bar v_i = \partial y_j / \partial v_i$ from outputs to inputs; seeded with $\bar y = r$, one pass gives the **vector-Jacobian product** (VJP) $r^\top J_f$.[^cite-modes-def]
+
+[^cite-modes-def]: Baydin et al., 2018 [@baydin2018].
+
+> **Proposition** (Cost of the two modes). If evaluating $f$ takes $\text{ops}(f)$ operations, the full $m \times n$ Jacobian costs $n\, c\, \text{ops}(f)$ in forward mode and $m\, c\, \text{ops}(f)$ in reverse mode, where $c$ is a constant below 6 and typically 2 to 3 (Griewank and Walther). Reverse mode's storage grows, in the worst case, with the number of operations in $f$.[^cite-modes-cost]
+
+[^cite-modes-cost]: As stated by Baydin et al., 2018 [@baydin2018].
+
+A training loss has millions of inputs and one output, so reverse mode gives the whole gradient in one backward pass, where forward mode would need one pass per parameter. JAX's documentation puts the two side by side: both a JVP and a VJP cost about three times the function in FLOPs, but forward mode stores nothing for later, so its memory is independent of the depth of the computation, while reverse mode's memory grows with it.[^cite-jax-cost] Below, both modes run on the survey's example $y = \ln x_1 + x_1 x_2 - \sin x_2$ at $(2, 5)$.[^cite-example]
+
+[^cite-jax-cost]: JAX documentation, The Autodiff Cookbook [@jaxcookbook].
+[^cite-example]: The function and the values are Tables 2 and 3 of Baydin et al., 2018 [@baydin2018].
+
+```p5
+// Forward and reverse mode on y = ln(x1) + x1*x2 - sin(x2) at (2, 5), the
+// example of Baydin et al. (2018). Pick a mode; Back/Next step through it, or
+// click a step. Forward carries tangents (d/dx1) with the values; reverse runs
+// the function first, then carries adjoints back from y.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222;
+const k = Math.min(1, W / 680);
+const NODES = [
+  { name: "x1", expr: "input", fx: 0.0, fy: 0.22, v: "2", t: "1", a: "5.5", fs: 0, rs: 5 },
+  { name: "x2", expr: "input", fx: 0.0, fy: 0.8, v: "5", t: "0", a: "1.716", fs: 0, rs: 4 },
+  { name: "v1", expr: "ln x1", fx: 0.34, fy: 0.08, v: "0.693", t: "0.5", a: "1", fs: 1, rs: 3 },
+  { name: "v2", expr: "x1 · x2", fx: 0.34, fy: 0.5, v: "10", t: "5", a: "1", fs: 2, rs: 3 },
+  { name: "v3", expr: "sin x2", fx: 0.34, fy: 0.92, v: "−0.959", t: "0", a: "−1", fs: 3, rs: 2 },
+  { name: "v4", expr: "v1 + v2", fx: 0.67, fy: 0.29, v: "10.693", t: "5.5", a: "1", fs: 4, rs: 2 },
+  { name: "y", expr: "v4 − v3", fx: 1.0, fy: 0.6, v: "11.652", t: "5.5", a: "1", fs: 5, rs: 1 },
+];
+const EDGES = [[0, 2], [0, 3], [1, 3], [1, 4], [2, 5], [3, 5], [5, 6], [4, 6]];
+const MODES = [
+  {
+    name: "Forward",
+    steps: ["seed x1", "v1 = ln x1", "v2 = x1 · x2", "v3 = sin x2", "v4 = v1 + v2", "y = v4 − v3"],
+    say: [
+      "Seed the inputs, x1 = 2 and x2 = 5, with tangents ẋ1 = 1 and ẋ2 = 0: we differentiate with respect to x1.",
+      "v1 = ln x1 = 0.693. Its tangent is ẋ1 / x1 = 1/2 = 0.5.",
+      "v2 = x1 · x2 = 10. Its tangent is ẋ1 · x2 + x1 · ẋ2 = 5 + 0 = 5.",
+      "v3 = sin x2 = −0.959. Its tangent is cos(x2) · ẋ2 = 0.",
+      "v4 = v1 + v2 = 10.693. Its tangent is 0.5 + 5 = 5.5.",
+      "y = 11.652 and ∂y/∂x1 = 5.5, in one pass with the function. ∂y/∂x2 needs a second pass, seeded ẋ2 = 1.",
+    ],
+  },
+  {
+    name: "Reverse",
+    steps: ["forward pass", "seed ȳ = 1", "v4 and v3", "v1 and v2", "x2", "x1"],
+    say: [
+      "Run the function forward and keep every intermediate value: y = 11.652. Nothing is differentiated yet.",
+      "Seed the output's adjoint: ȳ = ∂y/∂y = 1.",
+      "y = v4 − v3, so v̄4 = ȳ · 1 = 1 and v̄3 = ȳ · (−1) = −1.",
+      "v4 = v1 + v2, so v̄1 = v̄2 = v̄4 = 1.",
+      "x2 feeds v2 and v3, so x̄2 = v̄2 · x1 + v̄3 · cos x2 = 2 − 0.284 = 1.716.",
+      "x1 feeds v1 and v2, so x̄1 = v̄1 / x1 + v̄2 · x2 = 0.5 + 5 = 5.5. Both partials from one backward pass.",
+    ],
+  },
+];
+const BWID = 96 * k + 8, BHT = 46;
+let canvas, mode = 0, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, y: 1, label: "Back" },
+  { go: 1, x: W + 78, w: 56, y: 1, label: "Next" },
+];
+const MW = (SIDE - 22) / 2;
+const modePills = MODES.map((m, i) => ({ i, x: W + 16 + i * (MW + 4), y: 28, w: MW, label: m.name }));
+const inBox = (mx, my, c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22;
+const usable = (c) => c && step + c.go >= 0 && step + c.go < 6;
+const TOP = 58;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const pos = (n) => [6 + n.fx * (W - BWID - 12), 6 + n.fy * (H - BHT - 12)];
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controls.find((q) => inBox(mx, my, q)), m = modePills.find((q) => inBox(mx, my, q));
+  const s = stepHit(mx, my, 6, W, TOP);
+  if (m && m.i !== mode) { mode = m.i; step = 0; }
+  else if (s >= 0) step = s;
+  else if (usable(c)) step += c.go;
+};
+
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controls.find((q) => inBox(mx, my, q)), overMode = modePills.find((q) => inBox(mx, my, q));
+  p.cursor(usable(hit) || overMode || stepHit(mx, my, 6, W, TOP) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const fwd = mode === 0;
+  const shown = (n) => (fwd ? n.fs <= step : true); // is the value computed yet?
+  const hasD = (n) => (fwd ? n.fs <= step : step >= 1 && n.rs <= step); // its derivative?
+
+  // Edges: forward ones in soft ink; the ones in use now in the accent (reversed in reverse mode).
+  EDGES.forEach(([a, b]) => {
+    const [ax, ay] = pos(NODES[a]), [bx, by] = pos(NODES[b]);
+    const from = [ax + BWID, ay + BHT / 2], to = [bx, by + BHT / 2];
+    const live = fwd ? NODES[b].fs === step && step > 0 : NODES[a].rs === step && step >= 2;
+    p.stroke(...(live ? theme.accent : theme.soft), live ? 255 : shown(NODES[b]) ? 150 : 60);
+    p.strokeWeight(live ? 2 : 1);
+    if (fwd || !live) arrow(from[0], from[1], to[0], to[1], 6);
+    else arrow(to[0], to[1], from[0], from[1], 7);
+  });
+
+  // Nodes: name and operation, value, and the tangent or adjoint once known.
+  NODES.forEach((n) => {
+    const [x, y] = pos(n);
+    const now = fwd ? n.fs === step : (step === 0 ? false : n.rs === step);
+    p.stroke(...(now ? theme.accent : theme.soft), shown(n) ? 255 : 90);
+    p.strokeWeight(now ? 2 : 1);
+    p.fill(...theme.paper);
+    p.rect(x, y, BWID, BHT, 5);
+    p.noStroke();
+    p.textAlign(p.LEFT, p.TOP);
+    setFont(11 * k + 1, true);
+    p.fill(...theme.ink, shown(n) ? 255 : 90);
+    p.text(`${n.name} = ${n.expr}`, x + 6, y + 4);
+    setFont(11 * k + 1, false);
+    if (shown(n)) p.text(n.name === "x1" || n.name === "x2" ? `value ${n.v}` : `= ${n.v}`, x + 6, y + 18);
+    if (hasD(n)) {
+      p.fill(...theme.accent);
+      setFont(11 * k + 1, true);
+      p.text(fwd ? `ẋ: ${n.t}` : `adjoint: ${n.a}`, x + 6, y + 31);
+    }
+  });
+
+  // The explanation column: Back/Next, the two modes, the steps, then this step.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  }
+  modePills.forEach((q) => {
+    const on = q.i === mode;
+    p.fill(...theme.accent, on ? 230 : q === overMode ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  const M = MODES[mode], perCol = 3, colW = (SIDE - 18) / 2;
+  p.textAlign(p.LEFT, p.TOP);
+  M.steps.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, TOP + (i % perCol) * 15);
+  });
+  const ly = TOP + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(M.say[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Forward and reverse mode on $y = \ln x_1 + x_1 x_2 - \sin x_2$ at $(2, 5)$, with the values of Baydin et al.'s Tables 2 and 3; pick a mode and step through it.
+
+**In practice.** Every framework's `backward()` or `grad` is reverse mode, because a loss is one number and the parameters are many. Forward mode is there too, as `jax.jvp` and as PyTorch's dual tensors,[^cite-pt-fwd] for Jacobian-vector products and for functions with few inputs and many outputs. The calculus behind both is in [Calculus for Learning](/calculus/calculus-for-learning#section-backpropagation).
+
+[^cite-pt-fwd]: PyTorch documentation, Forward-mode Automatic Differentiation [@ptforwardad].
+
+## Tapes vs Source Transformation
+
+```notes
+Two ways to build reverse mode, and the trade between them.
+- Operator overloading: every primitive also logs itself to a tape; walk the tape backwards at run time. Easy, follows any Python, but pays per operation and cannot optimize the adjoint ahead of time.
+- Source transformation: write the adjoint program once, before it runs; optimizable, but needs rules for every language construct.
+- Dataflow graphs: the adjoint is just more graph.
+- Table: Zygote's 2018 benchmarks; on a scalar sin-cos, 20.7 ns against PyTorch's 69,900 ns; on an MLP, 207 µs against 369 µs.
+- Today's systems mix both: JAX traces then transforms; PyTorch 2's AOTAutograd runs the tape on fake tensors to record a graph.
+```
+
+Reverse mode needs the program run backwards, and there are two ways to get a backward program.[^cite-oo-st]
+
+[^cite-oo-st]: van Merriënboer et al., 2018 [@vanmerrienboer2018].
+
+> **Definition** (Operator overloading and source transformation). In **operator overloading** (OO), every primitive is overloaded to also append itself and its inputs to a **tape** as the program runs; the gradient is computed by walking the tape in reverse. In **source transformation** (ST), a tool reads the program and writes out its adjoint program, with control flow reversed, once and ahead of time; the adjoint is then compiled and run like any other code.
+
+OO is simple and follows whatever the host language does, since tracing passes through calls, loops and branches. But it records and reverses the program at run time, so it pays an overhead on every operation, which matters when primitives are cheap, and the adjoint cannot be optimized ahead of time. PyTorch, Autograd and Chainer use OO.[^cite-oo] ST pays nothing at run time and hands the whole adjoint to a compiler, but needs transformation rules for every construct in the language and a way to keep the forward values alive for the adjoint: a run-time stack of intermediates (Tapenade for Fortran and C, Tangent for Python) or closures (Myia).[^cite-st] Dataflow-graph frameworks such as TensorFlow sidestep both: the adjoint is more nodes in the same graph.[^cite-graph-ad]
+
+[^cite-oo]: van Merriënboer et al., 2018 [@vanmerrienboer2018].
+[^cite-st]: van Merriënboer et al., 2018 [@vanmerrienboer2018]; Tangent: van Merriënboer et al., 2018 [@tangent2018].
+[^cite-graph-ad]: van Merriënboer et al., 2018 [@vanmerrienboer2018].
+
+The overhead is measurable. Zygote, an ST system for Julia that differentiates the compiler's SSA form, was benchmarked against a plain forward pass and against PyTorch (then OO only):[^cite-zygote]
+
+[^cite-zygote]: Table 2 of Innes, 2018 [@innes2018]. PyTorch as of 2018; its per-operation tracing overhead is the point, not the absolute speed.
+
+Table: Time per gradient on small functions (Innes, 2018).
+
+| Function | Forward pass only | Zygote (ST) | PyTorch (OO) |
+|---|---|---|---|
+| sin and cos of a scalar | 15.9 ns | 20.7 ns | 69,900 ns |
+| log-sum-exp | 0.96 µs | 1.26 µs | 219 µs |
+| 2-layer MNIST MLP | 27.7 µs | 207 µs | 369 µs |
+
+On scalars, OO's per-operation cost is thousands of times the arithmetic; on array code it shrinks to a factor below two. Today's systems mix the two. JAX traces a Python function into a jaxpr and then transforms that ([Section 2.2](/ml-systems/automatic-differentiation#section-autodiff-implementation)); PyTorch 2's AOTAutograd runs PyTorch's tape-based autograd on "fake" tensors to record one joint forward and backward graph, then splits it with a min-cut algorithm that recomputes cheap activations.[^cite-aot]
+
+[^cite-aot]: Ansel et al., 2024 [@ansel2024].
+
+**In practice.** Research code runs on OO tapes because they follow any Python; production paths increasingly differentiate a captured graph, so the backward pass can be fused and planned like the forward one. The graph capture itself is [Design Principles](/ml-systems/foundations#section-design-principles); the graphs and their runtimes are [Chapter 3](/ml-systems/dataflow-and-execution).
+
+## Higher-Order Derivatives and Custom Gradients
+
+```notes
+Beyond the plain gradient.
+- Hessian-vector products without the Hessian: forward-over-reverse, O(n) (Pearlmutter). JAX's own timings: 2.35 ms against 22.1 ms for the full Hessian.
+- Nesting has a classic bug, perturbation confusion; and tape-based ST systems mostly cannot do reverse-over-reverse.
+- Custom rules: when the derivative of the code is not the derivative you want. JAX's log1pexp: the derived gradient is NaN at x = 100.
+- Figure: float32 arithmetic of both gradients; pick x; past 88.7, exp overflows.
+```
+
+Because AD's output is itself a program, it can be differentiated again. A Newton-type method needs the Hessian $H$, an $n \times n$ matrix too large to store for a network, but usually only its product with a vector. **Forward-over-reverse** gives it: take the gradient program by reverse mode, then its directional derivative along $v$ by forward mode, and the result is $Hv$ at $O(n)$ cost (Pearlmutter, 1994).[^cite-hvp] JAX's documentation, which writes it `jvp(grad(f), (x,), (v,))`, timed the options on a $30 \times 40$ input: forward-over-reverse 2.35 ms, reverse-over-forward 6.96 ms, reverse-over-reverse 10.1 ms, and building the full Hessian 22.1 ms.[^cite-hvp-time] Nesting has its own hazard, **perturbation confusion**: two differentiations active in the same code must keep their perturbations apart.[^cite-confusion]
+
+[^cite-hvp]: Baydin et al., 2018 [@baydin2018].
+[^cite-hvp-time]: JAX documentation, The Autodiff Cookbook [@jaxcookbook]; one run on the documentation's machine.
+[^cite-confusion]: Baydin et al., 2018 [@baydin2018].
+
+> **Definition** (Custom derivative rule). A **custom derivative rule** replaces the derivative AD would derive for a function with one the user supplies: in PyTorch, a `torch.autograd.Function` with `forward` and `backward` methods, the latter a VJP; in JAX, `jax.custom_jvp` or `jax.custom_vjp`, where a `fwd` function also returns the **residuals** its `bwd` function will need.[^cite-custom]
+
+[^cite-custom]: PyTorch documentation, Extending PyTorch [@ptextending]; JAX documentation, Custom derivative rules [@jaxcustom].
+
+Rules are for when the derivative of the code is not the derivative wanted: for numerical stability, for speed and memory (a hand-written backward that saves fewer buffers), or to change the gradient on purpose, as in the JAX documentation's gradient-clipping example.[^cite-why-custom] The stability case is JAX's `log1pexp`, $\log(1 + e^x)$. AD differentiates the code as written, $\frac{1}{1+e^x} \cdot e^x$, which in 32-bit floats becomes $0 \times \infty$ once $e^x$ overflows; the rule supplies $1 - \frac{1}{1+e^x}$ instead.[^cite-log1pexp]
+
+[^cite-why-custom]: JAX documentation, Custom derivative rules [@jaxcustom]; PyTorch documentation, Extending PyTorch [@ptextending].
+[^cite-log1pexp]: JAX documentation, Custom derivative rules [@jaxcustom]: `grad(log1pexp)(100.)` gives `nan`, and 1.0 with the rule.
+
+```python
+@jax.custom_jvp
+def log1pexp(x): return jnp.log(1. + jnp.exp(x))
+
+@log1pexp.defjvp
+def log1pexp_jvp(primals, tangents):
+    (x,), (t,) = primals, tangents
+    return log1pexp(x), (1 - 1 / (1 + jnp.exp(x))) * t   # no 0 × inf
+```
+
+```p5
+// The gradient of log(1 + e^x) in 32-bit floats, as AD derives it from the
+// code, (1 / (1 + e^x)) * e^x, and with JAX's custom rule, 1 - 1 / (1 + e^x).
+// Every value is computed in float32 (Math.fround) right here. Pick an x.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 172;
+const k = Math.min(1, W / 680);
+const f = Math.fround;
+const XS = [3, 20, 80, 88, 89, 100];
+const naive = (x) => { const e = f(Math.exp(x)); return f(f(1 / f(1 + e)) * e); };
+const custom = (x) => { const e = f(Math.exp(x)); return f(1 - f(1 / f(1 + e))); };
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const L0 = 44 * k, R0 = W - 12, T0 = 30, B0 = H - 34, X1 = 110;
+const xOf = (x) => L0 + (x / X1) * (R0 - L0);
+const yOf = (g) => B0 - (g / 1.1) * (B0 - T0);
+const OVER = Math.log(3.4028234663852886e38); // where e^x leaves float32: 88.72
+let canvas, pick = 4;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 8) / 3;
+const pills = XS.map((x, i) => ({ i, x: W + 16 + (i % 3) * (PW + 4), y: 1 + Math.floor(i / 3) * 26, w: PW }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+const sci = (v) => (!isFinite(v) ? (isNaN(v) ? "NaN" : "inf") : v === 0 ? "0" : Math.abs(v) >= 1e4 || Math.abs(v) < 1e-3 ? v.toExponential(2) : `${+v.toPrecision(8)}`);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) pick = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hover = pillAt(mx, my);
+  p.cursor(hover ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let x = 0; x <= 100; x += 20) p.text(`${x}`, xOf(x), B0 + 4);
+  p.text("x", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 0.5, 1].forEach((g) => p.text(`${g}`, L0 - 5, yOf(g)));
+  p.text("NaN", L0 - 5, 14);
+
+  // Where e^x overflows.
+  p.stroke(...theme.soft);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(xOf(OVER), 8, xOf(OVER), B0);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("e^x overflows float32 at 88.72", xOf(OVER) - 5, yOf(0.75));
+
+  // The custom rule (green) and the derived gradient (amber, crosses where NaN).
+  p.noFill();
+  p.stroke(...GREEN);
+  p.strokeWeight(3);
+  p.beginShape();
+  for (let x = 0; x <= X1; x += 0.25) p.vertex(xOf(x), yOf(custom(x)));
+  p.endShape();
+  p.stroke(...AMBER);
+  p.strokeWeight(1.6);
+  p.beginShape();
+  for (let x = 0; x <= OVER; x += 0.25) p.vertex(xOf(x), yOf(naive(x)));
+  p.endShape();
+  for (let x = 90; x <= X1; x += 4) {
+    p.line(xOf(x) - 3, 11, xOf(x) + 3, 17);
+    p.line(xOf(x) - 3, 17, xOf(x) + 3, 11);
+  }
+  const x = XS[pick], g = naive(x);
+  p.stroke(...theme.accent);
+  p.strokeWeight(1);
+  p.line(xOf(x), 8, xOf(x), B0);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(xOf(x), isNaN(g) ? 14 : yOf(g), 8);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.fill(...AMBER);
+  p.text("derived from the code", xOf(4), yOf(0.5) - 2);
+  p.fill(...GREEN);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("custom rule", xOf(30), yOf(1) + 6);
+
+  // The explanation column: the x pills, then the float32 arithmetic.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  pills.forEach((q) => {
+    const on = q.i === pick;
+    p.fill(...theme.accent, on ? 230 : q === hover ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`x = ${XS[q.i]}`, q.x + q.w / 2, q.y + 11);
+  });
+  const e = f(Math.exp(x)), r = f(1 / f(1 + e));
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`e^x = ${sci(e)}\nr = 1 / (1 + e^x) = ${sci(r)}`, W + 16, 56, SIDE - 18);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...AMBER);
+  p.text(`derived, r · e^x = ${sci(g)}`, W + 16, 90, SIDE - 18);
+  p.fill(...GREEN);
+  p.text(`custom, 1 − r = ${sci(custom(x))}`, W + 16, 108, SIDE - 18);
+  setFont(11 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text(isNaN(g) ? "0 × inf is NaN: the true gradient here is 1." : x === 88 ? "Not yet NaN, but already off: 1/(1 + e^x) is a subnormal." : "Both agree while e^x fits in float32.", W + 16, 130, SIDE - 18);
+};
+```
+
+Figure: The gradient of $\log(1 + e^x)$ in 32-bit floats, as derived from the code and with a custom rule, computed in the figure itself; pick an $x$.
+
+**In practice.** Custom rules are how fused kernels join autodiff: a hand-written C++ forward and backward, wrapped in one `Function`.[^cite-pt-fused]
+
+[^cite-pt-fused]: PyTorch documentation, Extending PyTorch [@ptextending].

@@ -1,0 +1,522 @@
+---
+title: Design Principles
+description: "Three ideas that recur in every ML system: what an abstraction costs, the trade between static graphs and dynamic programs, and how to measure a system by time to a result rather than speed per step."
+date: 2026-12-31
+tags: [ML Systems]
+order: 2
+---
+
+```notes
+Section 1.2: three principles that come back in every later chapter.
+- Abstractions are why the stack is usable, and each one costs something: overhead, lost optimization, glue.
+- Static against dynamic: the oldest argument in ML frameworks, and how it was settled by having both.
+- Measurement: a faster step is not a faster result, which is why benchmarks time training to a quality target.
+```
+
+## Abstractions and Their Costs
+
+```notes
+Every layer is an abstraction, and each costs something.
+- Overhead per call: the framework tax. Eager frameworks pay a fixed CPU cost per operator; at small batches it dominates.
+- PyTorch hides it by running ahead of the GPU on a stream (GPU work 3× longer than scheduling in their ResNet-50 trace).
+- Boundaries block optimization: a library kernel cannot fuse with its neighbour; Barham and Isard's "stuck in a rut".
+- PyTorch's stated rule: 10% of speed for simplicity is fine, 100% is not.
+- Figure: step through the batch sizes; eager is flat until the GPU work exceeds the dispatch time.
+```
+
+> **Definition** (Abstraction, overhead). An **abstraction** is an interface that hides how something is done: a tensor operator hides its kernel, a framework hides the device, a graph hides the order of execution. Its **overhead** is the time or memory spent on the interface rather than on the work: dispatching a call, checking types, recording history, copying across a boundary.
+
+The cost shows first as time per call. An eager framework runs each operator through the Python interpreter and its own dispatch code before a kernel is launched. When kernels are large this is hidden: PyTorch queues kernels on a CUDA stream and lets the CPU run ahead, and in the authors' ResNet-50 trace the GPU work took about three times longer than the CPU spent scheduling it.[^cite-async] When kernels are small it is not. Fernandez et al. call this the **framework tax**: at small batch sizes and short sequences the model becomes **framework-bound**, its latency constant whatever the batch size or arithmetic, and the gap grows as hardware gets faster.[^cite-tax]
+
+[^cite-async]: Paszke et al., 2019 [@paszke2019]. Runtimes are [Chapter 3](/ml-systems/dataflow-and-execution).
+[^cite-tax]: Fernandez et al., 2023 [@fernandez2023].
+
+A second cost is lost optimization. An operator behind an interface cannot be fused with its neighbours, so the compiler layer exists largely to look across those boundaries. Barham and Isard argue the dependence runs deeper: accelerators favour large, hand-optimized monolithic kernels, and frameworks built around them make new kinds of models hard to express efficiently, leaving systems "stuck in a rut".[^cite-rut] The third cost is code around the abstraction: the glue that adapts data to a generic package and freezes the system to it.[^cite-glue] PyTorch's designers stated their price openly: trading 10% of speed for a much simpler model is acceptable; 100% is not.[^cite-pt-10]
+
+[^cite-rut]: Barham and Isard, 2019 [@barham2019].
+[^cite-glue]: Sculley et al., 2015 [@sculley2015].
+[^cite-pt-10]: Paszke et al., 2019 [@paszke2019].
+
+```p5
+// The framework tax, after Fernandez et al.: an eager framework spends a fixed
+// CPU time per operator; the GPU work grows with the batch. With asynchronous
+// launch the step takes the larger of the two. A compiled graph launches once.
+// All numbers are illustrative. Back/Next/Play step the batch; click a point.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const OPS = 100, CPU_OP = 10, CPU_GRAPH = 50; // µs: per eager operator; per compiled step
+const gpu = (b) => OPS * (2 + 0.08 * b); // µs of kernel work per step
+const eager = (b) => Math.max(OPS * CPU_OP, gpu(b));
+const compiled = (b) => Math.max(CPU_GRAPH, gpu(b));
+const BATCH = Array.from({ length: 11 }, (_, i) => 2 ** i);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const L0 = 50 * k, R0 = W - 12, T0 = 10, B0 = H - 34;
+const xOf = (b) => L0 + (Math.log2(b) / 10) * (R0 - L0);
+const yOf = (us) => B0 - ((Math.log10(us / 1000) + 1) / 2) * (B0 - T0); // 0.1 to 10 ms, log
+let canvas, step = 0, playing = false, last = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 60, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (step + c.go >= 0 && step + c.go < BATCH.length));
+const pointAt = (mx, my) => BATCH.findIndex((b) => Math.abs(mx - xOf(b)) < 8 && (Math.abs(my - yOf(eager(b))) < 9 || Math.abs(my - yOf(compiled(b))) < 9));
+const ms = (us) => (us / 1000).toFixed(us < 1000 ? 2 : 1);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), pt = pointAt(mx, my);
+  if (pt >= 0) { step = pt; playing = false; }
+  else if (usable(c)) {
+    if (c.go === 0) { playing = !playing; if (step === BATCH.length - 1) step = 0; last = p.millis(); }
+    else { step += c.go; playing = false; }
+  }
+};
+
+const curve = (fn, col, dash) => {
+  p.noFill();
+  p.stroke(...col);
+  p.strokeWeight(1.6);
+  if (dash) p.drawingContext.setLineDash([5, 4]);
+  p.beginShape();
+  for (let e = 0; e <= 10.001; e += 0.05) p.vertex(xOf(2 ** e), yOf(fn(2 ** e)));
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+};
+
+p.draw = () => {
+  if (playing && p.millis() - last > 800) {
+    last = p.millis();
+    if (step < BATCH.length - 1) step++;
+    else playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || pointAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes: batch (log 2) and step latency (log 10).
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  [1, 4, 16, 64, 256, 1024].forEach((b) => p.text(`${b}`, xOf(b), B0 + 4));
+  p.text("batch size (log)", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [[100, "0.1"], [1000, "1"], [10000, "10"]].forEach(([us, lab]) => p.text(lab, L0 - 5, yOf(us)));
+  p.push();
+  p.translate(10, (T0 + B0) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("ms per step (log)", 0, 0);
+  p.pop();
+
+  // The two curves, then the chosen batch on each.
+  curve(eager, AMBER, false);
+  curve(compiled, theme.accent, true);
+  const b = BATCH[step];
+  p.stroke(...theme.soft, 120);
+  p.line(xOf(b), T0, xOf(b), B0);
+  p.noStroke();
+  p.fill(...AMBER);
+  p.circle(xOf(b), yOf(eager(b)), 9);
+  p.fill(...theme.accent);
+  p.circle(xOf(b), yOf(compiled(b)), 9);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.fill(...AMBER);
+  p.text("eager: 10 µs per operator", xOf(1) + 6, yOf(eager(1)) - 4);
+  p.fill(...theme.accent);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("compiled graph: one launch", xOf(1) + 6, yOf(compiled(1)) + 5);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.go === 0 && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  const bound = OPS * CPU_OP >= gpu(b);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Batch ${b}`, W + 16, 34);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `Dispatching 100 operators takes 1.0 ms of CPU; the kernels take ${ms(gpu(b))} ms of GPU. ` +
+      `Eager: ${ms(eager(b))} ms, ${bound ? "framework-bound" : "compute-bound"}. ` +
+      `Compiled: ${ms(compiled(b))} ms, ${(eager(b) / compiled(b)).toFixed(1)}× faster.`,
+    W + 16, 54, SIDE - 18,
+  );
+  setFont(11 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text(bound ? "A bigger batch costs no latency here." : "The overhead is hidden behind the kernels.", W + 16, 160, SIDE - 18);
+};
+```
+
+Figure: The framework tax: step latency of an eager framework (fixed CPU cost per operator) and a compiled graph as the batch grows; numbers illustrative. Step through the batch sizes, or click a point.
+
+**In practice.** The tax is why inference at small batches is served from compiled graphs or captured kernel sequences rather than eager Python, and why eager frameworks batch aggressively in training. Fernandez et al. recommend static or ahead-of-time runtimes for small-batch inference, and note that in the framework-bound regime a wider model costs no extra latency.[^cite-tax-rec] Kernel launch overheads and their remedies are taken apart in [Chapter 3](/ml-systems/dataflow-and-execution).
+
+[^cite-tax-rec]: Fernandez et al., 2023 [@fernandez2023].
+
+## Static vs Dynamic: the Recurring Trade-off
+
+```notes
+The oldest argument in ML frameworks, and its settlement.
+- Static (define-and-run): the whole graph before it runs; optimization, serialization, distribution. Dynamic (define-by-run): Python control flow, debugging.
+- The settlement is multi-stage: run imperatively, stage the hot functions into graphs. TF Eager's tf.function, JAX's jit, PyTorch 2's torch.compile.
+- Figure: TF Eager on a TPU; staging is 20× faster at batch 1, 8× at batch 32: the overhead shrinks as the kernels grow.
+- What remains: a trace sees one path; PyTorch 2 handles the rest with graph breaks and guards.
+```
+
+> **Definition** (Static and dynamic graphs). In a **static** (define-and-run) framework the program first builds a dataflow graph, which is then optimized and executed, possibly many times. In a **dynamic** (define-by-run) framework the operations run as the host program executes, and the graph needed for differentiation is recorded along the way.
+
+Each side gets what the other gives up. A static graph gives the system "visibility into the whole computation ahead of time", for optimization and scaling, at the cost of ease of use, debugging, and the kinds of computation it can express;[^cite-static] graph frameworks need special operators for loops and conditionals, the subject of [Chapter 3](/ml-systems/dataflow-and-execution). A dynamic program is ordinary Python, but every operator pays the interpreter's overhead and no step sees beyond the next operator.
+
+[^cite-static]: Paszke et al., 2019 [@paszke2019].
+
+The settlement was to have both, in stages. **TensorFlow Eager** runs operations immediately and offers a decorator that traces a Python function into a dataflow graph, which then runs without Python; it calls this a **multi-stage** programming model.[^cite-tfe] **JAX** runs a function on tracer objects that record its operations into an intermediate form, a jaxpr, which it can differentiate and compile; the trace records only the branch taken for the given inputs and none of Python's side effects.[^cite-jax-trace] **PyTorch 2** captures graphs from running Python bytecode, and where it meets code it cannot capture it breaks the graph and falls back to Python: TorchDynamo worked on 74 of 80 TorchBench models (93%) where TorchScript worked on 36 (45%), with under 5% capture overhead.[^cite-pt2-capture]
+
+[^cite-tfe]: Agrawal et al., 2019 [@agrawal2019].
+[^cite-jax-trace]: JAX documentation, Just-in-time compilation [@jaxjit].
+[^cite-pt2-capture]: Ansel et al., 2024 [@ansel2024].
+
+The price of staying dynamic is largest where kernels are small. Agrawal et al. trained ResNet-50 on a Cloud TPU one operation at a time and with the step staged as a graph function:[^cite-tfe-tab]
+
+[^cite-tfe-tab]: Examples per second, Table 1 of Agrawal et al., 2019 [@agrawal2019]. The authors note neither setting uses the hardware optimally.
+
+```p5
+// TensorFlow Eager on a TPU: ResNet-50 examples per second, one operation at a
+// time (eager) and staged into a graph function, from Agrawal et al. (2019),
+// Table 1. Back/Next step through the batch sizes; click a pair of bars.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680);
+const BATCH = [1, 2, 4, 8, 16, 32];
+const EAGER = [1.06, 1.99, 4.3, 8.4, 16.6, 30.3];
+const STAGED = [21.7, 42.6, 83.9, 165.8, 197.7, 241.9];
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const L0 = 50 * k, R0 = W - 10, T0 = 22, B0 = H - 34;
+const yOf = (v) => B0 - ((Math.log10(v) + 0.5) / 3.5) * (B0 - T0); // 0.3 to 1,000, log
+const GW = (R0 - L0) / BATCH.length, BW = Math.min(30, GW * 0.3);
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < BATCH.length;
+const groupAt = (mx, my) => (mx > L0 && mx < R0 && my > T0 - 10 && my < B0 + 14 ? Math.floor((mx - L0) / GW) : -1);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), g = groupAt(mx, my);
+  if (g >= 0) step = g;
+  else if (usable(c)) step += c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), g = groupAt(mx, my);
+  p.cursor(usable(hit) || g >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [[1, "1"], [10, "10"], [100, "100"], [1000, "1,000"]].forEach(([v, lab]) => p.text(lab, L0 - 5, yOf(v)));
+  p.push();
+  p.translate(10, (T0 + B0) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("examples / s (log)", 0, 0);
+  p.pop();
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("batch size", (L0 + R0) / 2, B0 + 17);
+
+  // A pair of bars per batch size, with the ratio over them.
+  BATCH.forEach((b, i) => {
+    const cx = L0 + GW * (i + 0.5), on = i === step;
+    if (on) {
+      p.fill(...theme.accent, 26);
+      p.rect(cx - GW / 2 + 3, T0 - 14, GW - 6, B0 - T0 + 14, 4);
+    }
+    p.fill(...AMBER, on ? 255 : 170);
+    p.rect(cx - BW - 2, yOf(EAGER[i]), BW, B0 - yOf(EAGER[i]), 2, 2, 0, 0);
+    p.fill(...GREEN, on ? 255 : 170);
+    p.rect(cx + 2, yOf(STAGED[i]), BW, B0 - yOf(STAGED[i]), 2, 2, 0, 0);
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(11.5 * k, on);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(`${(STAGED[i] / EAGER[i]).toFixed(1)}×`, cx, yOf(STAGED[i]) - 3);
+    p.fill(...theme.soft);
+    setFont(10.5 * k, on);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`${b}`, cx, B0 + 4);
+  });
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.fill(...AMBER);
+  p.rect(L0 + 8, 4, 10, 10, 2);
+  p.fill(...theme.soft);
+  p.text("eager, one operation at a time", L0 + 23, 9);
+  p.fill(...GREEN);
+  p.rect(L0 + 8 + 210 * k, 4, 10, 10, 2);
+  p.fill(...theme.soft);
+  p.text("staged as a graph function", L0 + 23 + 210 * k, 9);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  const i = step;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Batch ${BATCH[i]}`, W + 16, 34);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `Eager: ${EAGER[i]} examples/s. Staged: ${STAGED[i]}, ${(STAGED[i] / EAGER[i]).toFixed(1)}× faster. ` +
+      (i < 4
+        ? "Each operation's fixed cost dwarfs its tiny kernel, so staging wins by about 20×."
+        : "Bigger kernels hide more of the per-operation cost, and the gap narrows."),
+    W + 16, 54, SIDE - 18,
+  );
+};
+```
+
+Figure: ResNet-50 training on a Cloud TPU with TensorFlow Eager, one operation at a time and staged as a graph function, from Agrawal et al. (2019); step through the batch sizes or click a pair.
+
+**In practice.** Today's frameworks are all multi-stage: researchers write eager code and wrap the hot path in `jax.jit`, `tf.function` or `torch.compile`. What is left of the trade-off is in the edges: a trace sees one path through the program, so data-dependent control flow, conversions to Python values and calls into other libraries are where PyTorch 2 breaks its graphs.[^cite-breaks] [Chapter 3](/ml-systems/dataflow-and-execution) studies the graphs; how an engineer uses the compilers is [AI Model Engineering](/ai-model-engineering).
+
+[^cite-breaks]: The three most common causes of graph breaks: Ansel et al., 2024 [@ansel2024].
+
+## Measuring Systems: Benchmarks and MLPerf
+
+```notes
+How to measure a system so that a faster step is a faster result.
+- Throughput can mislead: bigger batches and lower precision speed up steps and may cost accuracy.
+- Time-to-accuracy: DAWNBench (2018), then MLPerf Training: time to a quality target.
+- MLPerf's three problems: throughput vs time to solution (64 vs 80+ epochs), run-to-run variance (5 or 10 runs, drop extremes), diverse software (closed vs open division).
+- Results: 1.3× in six months on the same hardware; 5.5× more chips for the fastest result. Inference: four scenarios.
+- Figure: more chips keep cutting time per epoch; time to train flattens because the epochs needed grow.
+```
+
+A system can be made to look fast by measuring the wrong thing. Many optimizations change what is computed: larger batches and reduced precision raise throughput, but can stop a model reaching the same accuracy on unseen data, so throughput and time-per-epoch are only proxies.[^cite-dawn-proxy] **DAWNBench** (2018) was the first multi-entrant competition to rank systems by **time-to-accuracy**, the time to train to a near-state-of-the-art accuracy on held-out data; its best entries trained ImageNet models in under 3 minutes, and the analysis found that distributed entries could spend more than half their time communicating.[^cite-dawn]
+
+[^cite-dawn-proxy]: Coleman et al., 2019 [@coleman2019].
+[^cite-dawn]: Coleman et al., 2019 [@coleman2019].
+
+> **Definition** (Time-to-train). **MLPerf Training** measures the end-to-end time for a system to train a benchmark model to a defined quality target, data pipeline and accuracy checks included. Submissions in the **closed division** must be mathematically equivalent to the reference implementation, with restricted hyperparameters; the **open division** allows other models and training procedures on the same data and metric.[^cite-mlperf-def]
+
+[^cite-mlperf-def]: Mattson et al., 2020 [@mattson2020].
+
+MLPerf's authors name three problems the definition has to survive.[^cite-mlperf-3] Speed can cost convergence: their ResNet-50 needed about 64 epochs to reach 74.9% top-1 at a batch of 4K, and more than 80 at 16K, 30% more computation. Training is stochastic: so vision benchmarks require 5 runs (enough for 90% of entries from one system to fall within 5%) and the others 10, and the result is the mean after dropping the fastest and slowest. And software differs: cuDNN alone offered about ten algorithms for a convolution's forward pass. Six months after the first round, on unchanged hardware, the best 16-chip results were 1.3× faster on average despite higher quality targets, and the fastest results used 5.5× more chips.[^cite-mlperf-res] **MLPerf Inference** adds four scenarios, single-stream, multistream, server and offline, each with its own metric; its first round in 2019 drew over 600 submissions from 14 organizations.[^cite-mlperf-inf]
+
+[^cite-mlperf-3]: Mattson et al., 2020 [@mattson2020].
+[^cite-mlperf-res]: Mattson et al., 2020 [@mattson2020].
+[^cite-mlperf-inf]: Reddi et al., 2020 [@reddi2020].
+
+```p5
+// Time per epoch against time to train as a data-parallel job grows. Each chip
+// keeps a batch of 256, so the global batch grows with the chips; parallel
+// efficiency falls, and past a batch of 4K more epochs are needed. The epoch
+// curve passes MLPerf's two ResNet-50 points (64 epochs at 4K, over 80 at 16K);
+// every other number is illustrative. Back/Next/Play step the chip count.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const CHIPS = [8, 16, 32, 64, 128, 256, 512, 1024];
+const D = 1e6, PER = 1000; // images per epoch; images/s per chip at full efficiency
+const batch = (n) => 256 * n;
+const epochs = (n) => 64 * Math.max(1, Math.pow(batch(n) / 4096, 0.25));
+const tput = (n) => (PER * n) / (1 + n / 512);
+const perEpoch = (n) => D / tput(n); // seconds
+const toTrain = (n) => epochs(n) * perEpoch(n);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const L0 = 50 * k, R0 = W - 14, T0 = 10, B0 = H - 34;
+const xOf = (n) => L0 + ((Math.log2(n) - 3) / 7) * (R0 - L0);
+const yOf = (s) => B0 - ((Math.log10(s) - 0) / 4.5) * (B0 - T0); // 1 s to ~9 h
+let canvas, step = 0, playing = false, last = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 60, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (step + c.go >= 0 && step + c.go < CHIPS.length));
+const pointAt = (mx, my) => CHIPS.findIndex((n) => Math.abs(mx - xOf(n)) < 8 && (Math.abs(my - yOf(toTrain(n))) < 9 || Math.abs(my - yOf(perEpoch(n))) < 9));
+const dur = (s) => (s >= 3600 ? `${(s / 3600).toFixed(1)} h` : s >= 60 ? `${(s / 60).toFixed(1)} min` : `${s.toFixed(1)} s`);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), pt = pointAt(mx, my);
+  if (pt >= 0) { step = pt; playing = false; }
+  else if (usable(c)) {
+    if (c.go === 0) { playing = !playing; if (step === CHIPS.length - 1) step = 0; last = p.millis(); }
+    else { step += c.go; playing = false; }
+  }
+};
+
+const line = (fn, col, dash) => {
+  p.noFill();
+  p.stroke(...col);
+  p.strokeWeight(1.6);
+  if (dash) p.drawingContext.setLineDash([5, 4]);
+  p.beginShape();
+  for (let e = 3; e <= 10.001; e += 0.05) p.vertex(xOf(2 ** e), yOf(fn(2 ** e)));
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+  CHIPS.forEach((n, i) => {
+    p.noStroke();
+    p.fill(...(i === step ? col : theme.paper));
+    p.stroke(...col);
+    p.strokeWeight(1);
+    p.circle(xOf(n), yOf(fn(n)), i === step ? 9 : 6);
+  });
+};
+
+p.draw = () => {
+  if (playing && p.millis() - last > 900) {
+    last = p.millis();
+    if (step < CHIPS.length - 1) step++;
+    else playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || pointAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  CHIPS.forEach((n) => p.text(`${n}`, xOf(n), B0 + 4));
+  p.text("chips (log), 256 images each per step", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [[1, "1 s"], [60, "1 min"], [3600, "1 h"]].forEach(([s, lab]) => p.text(lab, L0 - 5, yOf(s)));
+
+  line(toTrain, theme.accent, false);
+  line(perEpoch, AMBER, true);
+  setFont(11 * k, true);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.fill(...theme.accent);
+  p.text("time to train", xOf(8) + 8, yOf(toTrain(8)) - 6);
+  p.fill(...AMBER);
+  p.text("time per epoch", xOf(8) + 8, yOf(perEpoch(8)) - 6);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.go === 0 && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  const n = CHIPS[step], prev = step > 0 ? CHIPS[step - 1] : 0;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${n} chips, batch ${(batch(n) / 1024).toFixed(0)}K`, W + 16, 34);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `${Math.round(epochs(n))} epochs to the target, ${dur(perEpoch(n))} each: ${dur(toTrain(n))} to train.` +
+      (prev
+        ? ` Doubling from ${prev} chips made an epoch ${(perEpoch(prev) / perEpoch(n)).toFixed(2)}× faster, and training ${(toTrain(prev) / toTrain(n)).toFixed(2)}× faster.`
+        : " Step on to double the chips."),
+    W + 16, 54, SIDE - 18,
+  );
+};
+```
+
+Figure: Time per epoch and time to train as a data-parallel job grows (illustrative, with the epochs passing MLPerf's two ResNet-50 points); step through the chip counts.
+
+**In practice.** Time to a quality target is now the standard way training systems are compared, and MLPerf results are what vendors publish for new hardware. The same idea, measuring the useful result rather than the raw rate, returns as **goodput** in cluster scheduling ([Chapter 9](/ml-systems/cluster-scheduling)) and serving ([Chapter 7](/ml-systems/serving-systems)); how to predict these metrics before running anything is [AI Systems Modeling](/ai-systems-modeling).
