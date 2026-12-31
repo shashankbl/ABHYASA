@@ -1,0 +1,392 @@
+---
+title: Optimizers and Schedules
+description: AdamW and the values large runs give its hyperparameters, learning-rate schedules from warmup and cosine decay to warmup-stable-decay, and how the critical batch size bounds how far the batch can grow.
+date: 2026-12-31
+tags: [AI Model Engineering, Training]
+order: 1
+---
+
+```notes
+Section 6.1: three knobs of every recipe.
+- The optimizer, AdamW, and the values published runs give it.
+- The schedule: warmup, then cosine or warmup-stable-decay.
+- The batch size, and the critical batch size beyond which a bigger batch wastes compute.
+```
+
+## AdamW and Its Hyperparameters
+
+```notes
+AdamW is the default optimizer of large models.
+- Adam: running means of the gradient and of its square; the step is their ratio, so every weight gets its own step size.
+- AdamW decouples weight decay from that ratio; plain L2 regularization would be divided by the square root of v too.
+- Table: published values. Large runs use beta2 = 0.95, not 0.999; weight decay 0.1; clipping at 1.0.
+- OLMo 2: epsilon 1e-8 rather than 1e-5, and no weight decay on embeddings.
+- Code: parameter groups, decay on matrices only.
+```
+
+Adam keeps, for every weight, an exponential moving average of its gradient and of its squared gradient, and steps by their ratio, so each weight gets a step size scaled to its own gradients. Loshchilov and Hutter showed that adding an L2 penalty to the loss, the usual way of getting weight decay, is not weight decay in Adam: the penalty's gradient is divided by the same running root-mean-square, so weights with large past gradients are regularized less. **AdamW** applies the decay directly to the weights instead.[^adamw]
+
+[^adamw]: Loshchilov and Hutter, 2019 [@loshchilov2019].
+
+> **Definition** (AdamW). With gradient $g_t$, learning rate $\eta_t$, decay $\lambda$: $m_t = \beta_1 m_{t-1} + (1-\beta_1) g_t$, $v_t = \beta_2 v_{t-1} + (1-\beta_2) g_t^2$, bias-corrected $\hat m_t = m_t/(1-\beta_1^t)$, $\hat v_t = v_t/(1-\beta_2^t)$, and
+> $$\theta_t = \theta_{t-1} - \eta_t \Big( \frac{\hat m_t}{\sqrt{\hat v_t} + \epsilon} + \lambda\, \theta_{t-1} \Big).$$
+
+The defaults were set on small problems; large language models settle on different values.[^hp-sources]
+
+[^hp-sources]: Adam: Kingma and Ba, 2015 [@kingma2015]; PyTorch [@pytorch-adamw]; GPT-3: Brown et al., 2020 [@brown2020]; OPT: Zhang et al., 2022 [@zhang2022opt]; OLMo 2: Team OLMo et al., 2024 [@olmo2024].
+
+Table: AdamW's hyperparameters, as published.
+
+| | $\beta_1$ | $\beta_2$ | $\epsilon$ | Weight decay | Gradient clip |
+|---|---|---|---|---|---|
+| Adam paper's defaults | 0.9 | 0.999 | $10^{-8}$ | none | none |
+| PyTorch `AdamW` defaults | 0.9 | 0.999 | $10^{-8}$ | 0.01 | none |
+| GPT-3 (all sizes) | 0.9 | 0.95 | $10^{-8}$ | 0.1 | 1.0 |
+| OPT-175B | 0.9 | 0.95 | n/a | 0.1 | 1.0, then 0.3 |
+| OLMo 2 | n/a | n/a | $10^{-8}$, not $10^{-5}$ | 0.1, not on embeddings | n/a |
+
+Two lessons stand out. A smaller $\beta_2$ makes $v$ forget faster; PaLM, on Adafactor, found a $\beta_2$ that grows with the step more stable than 0.99, because rare tokens' embeddings otherwise get poorly estimated second moments.[^palm-b2] And $\epsilon$ is not inert: OLMo 2 lowered it from $10^{-5}$, the default of some training codebases, to $10^{-8}$, and its gradient norm settled faster and stayed lower; it also stopped decaying the embeddings, whose norms otherwise shrank until the early layers' gradients grew.[^olmo-eps]
+
+[^palm-b2]: Chowdhery et al., 2022 [@chowdhery2022].
+[^olmo-eps]: Team OLMo et al., 2024 [@olmo2024].
+
+```python
+decay, no_decay = [], []
+for name, p in model.named_parameters():
+    # weight matrices decay; biases, norm gains and embeddings don't (as in OLMo 2)
+    (decay if p.ndim == 2 and "embed" not in name else no_decay).append(p)
+opt = torch.optim.AdamW(
+    [{"params": decay, "weight_decay": 0.1}, {"params": no_decay, "weight_decay": 0.0}],
+    lr=3e-4, betas=(0.9, 0.95), eps=1e-8, fused=True)
+```
+
+**In practice.** AdamW with $\beta_2 = 0.95$, decay 0.1 on matrices and clipping at 1.0 is the common starting point; Llama 3 405B, for one, was trained with AdamW.[^llama-adamw] What else is used (Adafactor, Lion, Muon and memory-saving variants) is surveyed in [Optimizers](/large-language-models/optimization-and-scaling#section-optimizers).
+
+[^llama-adamw]: Grattafiori et al., 2024 [@grattafiori2024].
+
+## Learning-Rate Schedules: Cosine, Warmup, WSD
+
+```notes
+The schedule is the learning rate as a function of the step.
+- Warmup: start small and ramp up; Goyal et al. for large batches, Xiong et al. for Post-LN.
+- Cosine: decay to a floor; only optimal when its length equals the run (Chinchilla).
+- WSD: warmup, a long constant phase, a short decay; the decay can start from any checkpoint.
+- Figure: pick a schedule and decay length; extend the run to see why WSD is reusable.
+```
+
+A **schedule** sets the learning rate at each step. Almost every large run has three parts: a **warmup** from near zero, a high phase, and a decay. Warmup protects the first steps, when gradients are large and Adam's statistics are not yet estimated: Goyal et al. needed a gradual warmup to train with 8,192-image batches, and Post-LN transformers need one for the reason of the previous chapter.[^warmup]
+
+[^warmup]: Goyal et al., 2017 [@goyal2017]; for Post-LN, Xiong et al., 2020 [@xiong2020].
+
+> **Definition** (Cosine and WSD schedules). **Cosine decay** after warmup: $\eta_t = \eta_\text{min} + \tfrac12(\eta_\text{max} - \eta_\text{min})\big(1 + \cos(\pi t/T)\big)$, from $\eta_\text{max}$ at $t = 0$ to $\eta_\text{min}$ at $t = T$.[^sgdr] **Warmup-stable-decay (WSD)** holds $\eta_\text{max}$ after warmup until step $T$, then decays it by a decreasing function $f$ over the remaining steps.[^wsd]
+
+[^sgdr]: Loshchilov and Hutter, 2017 [@loshchilov2017].
+[^wsd]: Hu et al., 2024 [@hu2024minicpm].
+
+Cosine has a catch: it is best only when $T$ equals the run's length, as Chinchilla observed, so a run that might be extended, or checkpoints that should be compared mid-run, need a schedule per length.[^cosine-length] WSD fixes this. MiniCPM found that the loss drops sharply once the decay starts and that decaying over about 10% of the tokens was enough; Hägele et al. matched a tuned cosine with a constant rate and a cooldown of 20% of the steps, found the benefit of a longer cooldown plateaued around 20%, and found a $1-\sqrt{\cdot}$ cooldown better than a linear one.[^cooldown]
+
+[^cosine-length]: Hoffmann et al., 2022 [@hoffmann2022]; restated by Hägele et al., 2024 [@hagele2024].
+[^cooldown]: Hu et al., 2024 [@hu2024minicpm]; Hägele et al., 2024 [@hagele2024]. Try it: illustrative run of 100 units with 2% warmup; cosine decays to 10% of the peak, as GPT-3's did. Pick a schedule and decay length, then extend the run.
+
+```p5
+// Learning-rate schedules over an illustrative run of 100 units with 2%
+// warmup: cosine to 10% of the peak (GPT-3's floor), and WSD with a linear or
+// a 1−sqrt cooldown to zero over 10% or 20% of the run (MiniCPM; Hägele et
+// al.). "Extend" stretches the run to 150 units: cosine must be re-run from
+// the start; WSD resumes its constant phase from the checkpoint before decay.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const KINDS = ["Cosine", "WSD linear", "WSD 1−√"];
+const L0 = 36 * k, R0 = W - 10, T0 = 10, B0 = H - 32, XMAX = 150, WARM = 2;
+let canvas, kind = 2, frac = 0.2, extend = false;
+const lr = (t, S, kd) => {
+  if (t < WARM) return t / WARM;
+  if (kd === 0) return 0.1 + 0.45 * (1 + Math.cos((Math.PI * (t - WARM)) / (S - WARM)));
+  const T = S * (1 - frac);
+  if (t <= T) return 1;
+  const u = (t - T) / (S - T);
+  return kd === 1 ? 1 - u : 1 - Math.sqrt(u);
+};
+const xOf = (t) => L0 + (t / XMAX) * (R0 - L0);
+const yOf = (v) => B0 - v * (B0 - T0);
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW3 = (SIDE - 18 - 8) / 3, PW2 = (SIDE - 18 - 4) / 2;
+const pills = [
+  ...KINDS.map((label, i) => ({ row: 0, i, x: W + 16 + i * (PW3 + 4), y: 1, w: PW3, label })),
+  ...["Decay 10%", "Decay 20%"].map((label, i) => ({ row: 1, i, x: W + 16 + i * (PW2 + 4), y: 27, w: PW2, label })),
+  ...["Planned run", "Extend 1.5×"].map((label, i) => ({ row: 2, i, x: W + 16 + i * (PW2 + 4), y: 53, w: PW2, label })),
+];
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+const isOn = (q) => (q.row === 0 ? q.i === kind : q.row === 1 ? (q.i === 1) === (frac === 0.2) : (q.i === 1) === extend);
+const usable = (q) => q.row !== 1 || kind !== 0;
+const curve = (S, kd, from, to) => {
+  p.beginShape();
+  for (let t = from; t <= to + 1e-9; t += 0.25) p.vertex(xOf(t), yOf(lr(t, S, kd)));
+  p.endShape();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (!q || !usable(q)) return;
+  if (q.row === 0) kind = q.i;
+  if (q.row === 1) frac = q.i === 1 ? 0.2 : 0.1;
+  if (q.row === 2) extend = q.i === 1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit && usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= XMAX; t += 25) p.text(t, xOf(t), B0 + 4);
+  p.text("training progress (illustrative units)", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let v = 0; v <= 1.0001; v += 0.25) p.text(`${Math.round(v * 100)}%`, L0 - 5, yOf(v));
+
+  // The planned run, and what extending it costs.
+  p.noFill();
+  if (!extend) {
+    p.stroke(...theme.accent);
+    p.strokeWeight(2.2);
+    curve(100, kind, 0, 100);
+  } else if (kind === 0) {
+    p.stroke(...theme.soft, 150);
+    p.strokeWeight(1.4);
+    p.drawingContext.setLineDash([4, 4]);
+    curve(100, 0, 0, 100);
+    p.drawingContext.setLineDash([]);
+    p.stroke(...theme.accent);
+    p.strokeWeight(2.2);
+    curve(150, 0, 0, 150);
+  } else {
+    const T = 100 * (1 - frac);
+    p.stroke(...theme.soft, 150);
+    p.strokeWeight(1.4);
+    p.drawingContext.setLineDash([4, 4]);
+    curve(100, kind, T, 100);
+    p.drawingContext.setLineDash([]);
+    p.stroke(...theme.accent);
+    p.strokeWeight(2.2);
+    curve(150, kind, 0, 150);
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.circle(xOf(T), yOf(1), 8);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  pills.forEach((q) => {
+    const on = isOn(q) && usable(q);
+    p.noStroke();
+    p.fill(...theme.accent, !usable(q) ? 10 : on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent), usable(q) ? 255 : 90);
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 82, W + SIDE - 4, 82);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const pct = Math.round(frac * 100);
+  const text = !extend
+    ? kind === 0
+      ? "Cosine falls from the start of the run to 10% of the peak at its planned end: every step depends on the run's length."
+      : `Constant after warmup, then a ${kind === 1 ? "linear" : "1−√"} decay to zero over the last ${pct}%. Only the decay depends on the run's length.`
+    : kind === 0
+      ? "Extending a cosine run means a new schedule from step 0 (accent): the planned run's checkpoints (dashed) are of no use for it."
+      : `The dot is the checkpoint before the decay. Resume the constant phase from it, decay over the last ${pct}% of the longer run, and the planned run's decay (dashed) was the only extra work.`;
+  p.text(text, W + 16, 88, SIDE - 18);
+};
+```
+
+Figure: Cosine and warmup-stable-decay schedules over an illustrative run, as a share of the peak learning rate; pick a schedule and decay length, then extend the run to see which work can be reused.
+
+**In practice.** Published runs give the schedule in full. GPT-3 warmed up over 375M tokens and decayed by cosine to 10% of the peak over 260B tokens;[^gpt3-sched] Llama 3 405B warmed up for 8,000 steps and decayed by cosine from $8 \times 10^{-5}$ to $8 \times 10^{-7}$ over 1.2M steps, and annealed partly trained models linearly to zero on 40B tokens to judge new datasets, a use of a decay phase that WSD makes routine.[^llama-sched]
+
+[^gpt3-sched]: Brown et al., 2020 [@brown2020].
+[^llama-sched]: Grattafiori et al., 2024 [@grattafiori2024].
+
+## Batch Size and the Critical Batch Size
+
+```notes
+Larger batches let more GPUs work in parallel, but only up to a point.
+- Gradient noise scale: tr(Σ) over |G|², the batch at which the gradient's noise equals its signal.
+- McCandlish et al.: (S/Smin − 1)(E/Emin − 1) = 1; critical batch size Emin/Smin.
+- At B = Bcrit: twice the minimum steps and twice the minimum data.
+- Figure: slide along the trade-off curve.
+- Bcrit grows as the loss falls, hence batch ramps in GPT-3, PaLM and Llama 3.
+```
+
+A batch averages per-example gradients, and averaging more examples reduces the noise of the estimate. While the noise dominates, doubling the batch halves the number of steps; once the batch estimates the gradient well, a larger batch only spends more examples per step. McCandlish et al. measured where the transition lies.
+
+> **Definition** (Gradient noise scale and critical batch size). For a true gradient $G$ and per-example covariance $\Sigma$, the **simple noise scale** is $B_\text{simple} = \operatorname{tr}(\Sigma)/|G|^2$. To reach a given loss, a run needs at least $S_\text{min}$ steps (with very large batches) and $E_\text{min}$ examples (with very small ones), and the steps $S$ and examples $E$ of a run at batch $B = E/S$ satisfy
+> $$\Big(\frac{S}{S_\text{min}} - 1\Big)\Big(\frac{E}{E_\text{min}} - 1\Big) = 1.$$
+> The **critical batch size** is $B_\text{crit} = E_\text{min}/S_\text{min}$, and is predicted to be close to the noise scale.[^mccandlish]
+
+[^mccandlish]: McCandlish et al., 2018 [@mccandlish2018]. Try it: the curve is their equation; point along it to pick $B$ as a multiple of $B_\text{crit}$.
+
+```p5
+// The steps-versus-examples trade-off of McCandlish et al., 2018:
+// (S/Smin − 1)(E/Emin − 1) = 1, so at batch B a run takes S = Smin(1 + Bcrit/B)
+// steps and E = Emin(1 + B/Bcrit) examples. Point along the curve to choose B.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 210;
+const k = Math.min(1, W / 680);
+const MAXV = 6;
+const L0 = 40 * k, R0 = W - 10, T0 = 8, B0 = H - 32;
+let canvas, lb = 0; // log2 of B / Bcrit
+const xOf = (e) => L0 + ((e - 1) / (MAXV - 1)) * (R0 - L0);
+const yOf = (s) => B0 - ((s - 1) / (MAXV - 1)) * (B0 - T0);
+const at = (lg) => {
+  const r = 2 ** lg;
+  return { r, s: 1 + 1 / r, e: 1 + r };
+};
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const inPlot = (mx, my) => mx >= L0 && mx <= R0 && my >= T0 && my <= B0;
+const fmtR = (r) => (r >= 1 ? `${r < 10 ? r.toFixed(r < 2 ? 2 : 1) : Math.round(r)}` : `1/${(1 / r).toFixed(1 / r < 2 ? 2 : 1)}`);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  if (inPlot(mx, my)) {
+    // The point of the curve nearest the mouse.
+    let best = lb, bd = Infinity;
+    for (let g = -2.3; g <= 2.3; g += 0.02) {
+      const q = at(g), d = (xOf(q.e) - mx) ** 2 + (yOf(q.s) - my) ** 2;
+      if (d < bd) [best, bd] = [g, d];
+    }
+    lb = best;
+  }
+  p.cursor(inPlot(mx, my) ? p.CROSS : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes and the two minima.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let v = 1; v <= MAXV; v++) p.text(`${v}×`, xOf(v), B0 + 4);
+  p.text("examples processed E / Emin  (compute)", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let v = 1; v <= MAXV; v++) p.text(`${v}×`, L0 - 5, yOf(v));
+  p.push();
+  p.translate(9, (T0 + B0) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("steps S / Smin  (time)", 0, 0);
+  p.pop();
+
+  // The trade-off curve, with B = Bcrit marked.
+  p.noFill();
+  p.stroke(...theme.ink, 200);
+  p.strokeWeight(1.6);
+  p.beginShape();
+  for (let g = -2.33; g <= 2.33; g += 0.02) {
+    const q = at(g);
+    p.vertex(xOf(q.e), yOf(q.s));
+  }
+  p.endShape();
+  const c = at(0);
+  p.stroke(...theme.soft);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(xOf(c.e), yOf(c.s), xOf(c.e), B0);
+  p.line(L0, yOf(c.s), xOf(c.e), yOf(c.s));
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("B = Bcrit", xOf(c.e) + 5, yOf(c.s) - 3);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("small batches: data-efficient, slow", xOf(1.25), yOf(5.6));
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text("large batches: fast, data-hungry", xOf(5.9), yOf(1.25) - 2);
+
+  // The chosen batch.
+  const q = at(lb);
+  p.fill(...theme.accent);
+  p.circle(xOf(q.e), yOf(q.s), 9);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`B = ${fmtR(q.r)} × Bcrit`, W + 16, 2);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `${q.s.toFixed(2)}× the minimum steps and ${q.e.toFixed(2)}× the minimum examples. ` +
+      (lb < -0.3
+        ? "Below Bcrit, a bigger batch cuts the steps almost in proportion at little extra compute."
+        : lb > 0.3
+          ? "Above Bcrit, a bigger batch barely cuts the steps and its compute grows almost linearly."
+          : "At Bcrit, twice the minimum of each: the usual compromise."),
+    W + 16, 22, SIDE - 18,
+  );
+  p.fill(...theme.soft);
+  p.text("Point along the curve to change B.", W + 16, H - 34, SIDE - 18);
+};
+```
+
+Figure: The steps–examples trade-off of McCandlish et al.: each point is a batch size, as a multiple of the critical batch size; point along the curve.
+
+$B_\text{crit}$ is not a constant of the model. It grows as the loss falls, because the gradient shrinks while its noise does not: Kaplan et al. found that it roughly doubles for every 13% decrease in loss and does not depend directly on model size,[^kaplan-bcrit] and Zhang et al. found it scales mainly with the amount of data rather than the model's size.[^zhang-cbs] That is why large runs ramp the batch: GPT-3 grew it from 32K tokens over the first 4 to 12 billion tokens; PaLM 540B used 1M, then 2M, then 4M tokens; Llama 3 405B started at 4M tokens and doubled twice to 16M.[^ramps]
+
+[^kaplan-bcrit]: Kaplan et al., 2020 [@kaplan2020].
+[^zhang-cbs]: Zhang et al., 2025 [@zhang2025cbs].
+[^ramps]: Brown et al., 2020 [@brown2020]; Chowdhery et al., 2022 [@chowdhery2022]; Grattafiori et al., 2024 [@grattafiori2024].
+
+**In practice.** The batch is chosen from both ends: below $B_\text{crit}$ for compute efficiency, large enough to keep every accelerator busy (the per-GPU batch of [Chapter 5](/ai-model-engineering/architecture-engineering)'s alignment rules), with the learning rate retuned when it changes; for SGD, Goyal et al.'s rule multiplies the learning rate by $k$ when the batch is multiplied by $k$.[^linear-rule] How the global batch is spread over data-parallel replicas is in [Distributed Implementation](/ai-model-engineering/distributed-implementation).
+
+[^linear-rule]: Goyal et al., 2017 [@goyal2017].

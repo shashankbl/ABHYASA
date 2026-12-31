@@ -1,0 +1,515 @@
+---
+title: Initialization and Parameterization
+description: How weights start (Glorot, He, and the plain 0.02 of today's language models), how μP rescales initializations and learning rates so that hyperparameters tuned on a small model transfer to a large one, and where the normalization layers go.
+date: 2026-12-31
+tags: [AI Model Engineering, Architecture]
+order: 2
+---
+
+```notes
+Section 5.2: the numbers a model starts from, and how they scale with width.
+- Initialization: keep the signal's size steady through the layers.
+- μP: scale initializations and learning rates with width so a small model's tuning carries over.
+- Normalization placement: before, after or around each sublayer, and why it changes stability.
+```
+
+## Initialization Schemes
+
+```notes
+Each layer multiplies the signal's variance by about n·Var[w]; over many layers that factor is raised to a power.
+- Glorot: 2/(fan_in + fan_out), for linear and tanh units.
+- He: 2/fan_in for ReLU, which zeroes half its inputs.
+- Figure: pick a scheme and read the activation size at each depth; std 0.01 and Glorot vanish, He holds.
+- Transformers: OLMo 2 uses a plain N(0, 0.02) everywhere, which cut its gradient spikes.
+```
+
+Each layer multiplies its input by a weight matrix, and with independent weights the variance of the output is the variance of the input times $n \operatorname{Var}[w]$, where $n$ is the fan-in. Through $L$ layers the factor is raised to the power $L$: a little below 1 and the signal vanishes, a little above and it explodes. Initialization picks $\operatorname{Var}[w]$ to make the factor 1.
+
+> **Definition** (Glorot and He initialization). **Glorot** ("Xavier") initialization balances the forward and backward passes of linear or tanh layers: $\operatorname{Var}[W] = 2/(n_\text{in} + n_\text{out})$, drawn as $W \sim U\big[-\sqrt{6/(n_\text{in} + n_\text{out})},\ \sqrt{6/(n_\text{in} + n_\text{out})}\big]$.[^glorot-def] **He** initialization accounts for the ReLU, which zeroes half its inputs: since $\operatorname{Var}[y_L] = \operatorname{Var}[y_1] \prod_{l=2}^{L} \tfrac12 n_l \operatorname{Var}[w_l]$, it sets $\tfrac12 n \operatorname{Var}[w] = 1$, a Gaussian with standard deviation $\sqrt{2/n}$.[^he-def]
+
+[^glorot-def]: Glorot and Bengio, 2010 [@glorot2010].
+[^he-def]: He et al., 2015 [@he2015].
+
+The difference is a factor of 2 per layer, and it compounds. In He et al.'s experiments a 30-layer ReLU network trained from their initialization but stalled from Glorot's, whose gradients all diminished; a constant standard deviation of 0.01 explains why deep VGG models had stalled before.[^he-30] PyTorch's `nn.Linear` starts from $U(-\sqrt{k}, \sqrt{k})$ with $k = 1/n_\text{in}$, a variance of $1/(3n_\text{in})$; the same $n\operatorname{Var}[W] = 1/3$ that Glorot and Bengio showed makes back-propagated gradients shrink layer by layer.[^pt-linear]
+
+[^he-30]: He et al., 2015 [@he2015]. Try it: the curves are $(\tfrac12 n \operatorname{Var}[w])^{l/2}$, the size of a ReLU network's activations after $l$ layers relative to its input, for width $n = 1{,}024$ (illustrative); pick a scheme and point along the layers.
+[^pt-linear]: The default: PyTorch [@pytorch-linear]; its effect: Glorot and Bengio, 2010 [@glorot2010].
+
+```p5
+// The size (standard deviation) of a plain ReLU network's activations after
+// l layers, relative to its input, from He et al.'s product formula:
+// std ratio = (½·n·Var[w])^(l/2), for width n = 1,024 (illustrative).
+// Pick an initialization; point along the layers to read a value.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const n = 1024, LMAX = 50;
+const SCHEMES = [
+  { label: "std 0.01", v: 1e-4, note: "A fixed standard deviation ignores the width: here ½·n·Var[w] = 0.05, and the signal shrinks twentyfold every layer." },
+  { label: "PyTorch", v: 1 / (3 * n), note: "nn.Linear's default, U(±1/√n): Var[w] = 1/(3n), so each ReLU layer keeps a sixth of the variance." },
+  { label: "Glorot", v: 1 / n, note: "2/(n_in + n_out) = 1/n for equal widths: right for linear units, but the ReLU halves the variance, so after L layers the signal is 2^(−L/2) of its size." },
+  { label: "He", v: 2 / n, note: "2/n_in: ½·n·Var[w] = 1 exactly, so the activations keep their size at any depth." },
+];
+const E0 = -16, E1 = 1; // log10 of the std ratio shown
+const L0 = 42 * k, R0 = W - 10, T0 = 8, B0 = H - 32;
+let canvas, si = 2, at = 30;
+const ratio = (s, l) => Math.pow(0.5 * n * s.v, l / 2);
+const xOf = (l) => L0 + ((l - 1) / (LMAX - 1)) * (R0 - L0);
+const yOf = (r) => B0 - ((Math.max(E0, Math.min(E1, Math.log10(r))) - E0) / (E1 - E0)) * (B0 - T0);
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 4) / 2;
+const pills = SCHEMES.map((s, i) => ({ i, x: W + 16 + (i % 2) * (PW + 4), y: 1 + Math.floor(i / 2) * 26, w: PW, label: s.label }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+const inPlot = (mx, my) => mx >= L0 && mx <= R0 + 4 && my >= T0 && my <= B0 + 4;
+const sci = (r) => {
+  if (r >= 0.01) return r.toFixed(r >= 0.995 ? 2 : 3);
+  const e = Math.floor(Math.log10(r));
+  return `${(r / 10 ** e).toFixed(1)} × 10^${e}`;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) si = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : inPlot(mx, my) ? p.CROSS : p.ARROW);
+  if (inPlot(mx, my)) at = Math.max(1, Math.min(LMAX, Math.round(1 + ((mx - L0) / (R0 - L0)) * (LMAX - 1))));
+  p.background(...theme.paper);
+
+  // Axes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  [1, 10, 20, 30, 40, 50].forEach((l) => p.text(l, xOf(l), B0 + 4));
+  p.text("layer l", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let e = E0; e <= E1; e += 4) p.text(e === 0 ? "1" : `1e${e}`, L0 - 5, yOf(10 ** e));
+  p.stroke(...theme.soft, 90);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(L0, yOf(1), R0, yOf(1));
+  p.drawingContext.setLineDash([]);
+
+  // One curve per scheme; the chosen one in the accent.
+  SCHEMES.forEach((s, i) => {
+    const on = i === si;
+    p.noFill();
+    p.stroke(...(on ? theme.accent : theme.soft), on ? 255 : 150);
+    p.strokeWeight(on ? 2.2 : 1.2);
+    p.beginShape();
+    for (let l = 1; l <= LMAX; l++) p.vertex(xOf(l), yOf(ratio(s, l)));
+    p.endShape();
+    // Label each curve where it leaves the plot or at its end.
+    let l = LMAX;
+    while (l > 1 && Math.log10(ratio(s, l)) < E0) l--;
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.soft));
+    setFont(10.5 * k, on);
+    p.textAlign(p.RIGHT, p.BOTTOM);
+    p.text(s.label, xOf(l) - 2, yOf(ratio(s, l)) - 3);
+  });
+
+  // The point being read.
+  const s = SCHEMES[si], r = ratio(s, at);
+  p.stroke(...theme.accent, 110);
+  p.strokeWeight(1);
+  p.line(xOf(at), T0, xOf(at), B0);
+  p.noStroke();
+  p.fill(...theme.accent);
+  if (Math.log10(r) >= E0) p.circle(xOf(at), yOf(r), 8);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  pills.forEach((q) => {
+    const on = q.i === si;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 56, W + SIDE - 4, 56);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`After ${at} layer${at > 1 ? "s" : ""}: × ${sci(r)}`, W + 16, 62);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(s.note, W + 16, 82, SIDE - 18);
+};
+```
+
+Figure: Size of a plain ReLU network's activations after each layer, relative to its input, for four initializations (He et al.'s formula, width 1,024, illustrative); pick a scheme, point along the layers.
+
+Transformers add residual connections and normalization, which keep the signal bounded however the weights start, so their initialization is chosen for stability rather than survival. OLMo 2 replaced a depth-scaled initialization with $\mathcal{N}(0, 0.02^2)$ for every parameter; in a run set up to spike quickly, the new scheme had no loss spikes and its gradient-norm spike score fell from 0.40 to 0.03.[^olmo-init]
+
+[^olmo-init]: Team OLMo et al., 2024 [@olmo2024].
+
+**In practice.** Each scheme is one call in `torch.nn.init`: `xavier_uniform_` (Glorot), `kaiming_normal_` (He) or `normal_(w, std=0.02)`.[^pt-init] A model's code applies them in one `init_weights` function that overrides the layers' defaults, which is easy to get wrong and hard to notice. Signal propagation, normalization and residual connections are explained in [Initialization, Normalization and Residuals](/deep-learning/regularization-and-stability#section-stable-training).
+
+[^pt-init]: PyTorch [@pytorch-init].
+
+## μP and Hyperparameter Transfer
+
+```notes
+The problem: in the standard parameterization the best learning rate drifts as the model widens, so a small model's tuning doesn't carry over.
+- μP rescales initialization and per-layer learning rates with width so the best values stay put.
+- For Adam: hidden and output learning rates scale as 1/fan_in, output init variance 1/fan_in², attention 1/d.
+- Results: 40M proxy tuned GPT-3 6.7B for 7% of its pretraining cost; Cerebras-GPT used it up to 2.7B.
+- Figure: illustrative loss-vs-learning-rate curves at several widths, standard vs μP.
+```
+
+Tuning a large model's hyperparameters directly is unaffordable, so they are tuned on a small model and copied. In the **standard parameterization (SP)**, the defaults of the frameworks, that fails: the best learning rate moves as the width grows. Yang et al. derived the **Maximal Update Parameterization (μP)**, which scales each layer's initialization and learning rate with width so that the optimum stays where it was; tuning a small proxy and copying its values is **μTransfer**.[^mup-def]
+
+[^mup-def]: Yang et al., 2021 [@yang2021].
+
+> **Definition** (μP for Adam). Relative to SP, with fan-in $n$: hidden weight matrices keep initialization variance $1/n$ but get learning rate $\propto 1/n$; the output (unembedding) weights get initialization variance $1/n^2$ and learning rate $\propto 1/n$; input weights and biases keep both. Attention logits use $q^\top k / d$ instead of $q^\top k/\sqrt{d}$.[^mup-table]
+
+[^mup-table]: Table 3 and Definition 4.1 of Yang et al., 2021 [@yang2021]. Try it: the curves are made up to show the effect (an optimum that drifts with width in SP, a fixed one in μP); pick a parameterization and point at a width.
+
+```p5
+// Illustrative, made-up curves: training loss against learning rate for
+// models of several widths, in the standard parameterization (the optimum
+// drifts left as width grows, and the widest diverge at high rates) and in μP
+// (one optimum for all widths, and wider is always better). Pick one; point
+// at a curve to read its width and best learning rate.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680);
+const WIDTHS = [256, 512, 1024, 2048, 4096, 8192];
+const X0 = -14, X1 = -4; // log2 of the learning rate
+const L0 = 40 * k, R0 = W - 10, T0 = 8, B0 = H - 32, Y0 = 2.6, Y1 = 4.6;
+let canvas, mode = 0, wi = 5;
+const loss = (w, x) => {
+  const i = Math.log2(w / 256), floor = 3.6 - 0.12 * i;
+  const opt = mode === 0 ? -8 - 0.75 * i : -9;
+  let y = floor + 0.045 * (x - opt) ** 2;
+  if (mode === 0 && x > opt + 2.2) y += 0.4 * (x - opt - 2.2) ** 2; // instability past the optimum
+  return { y, opt };
+};
+const xOf = (x) => L0 + ((x - X0) / (X1 - X0)) * (R0 - L0);
+const yOf = (y) => B0 - ((Math.min(Y1, y) - Y0) / (Y1 - Y0)) * (B0 - T0);
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 4) / 2;
+const pills = ["Standard (SP)", "μP"].map((label, i) => ({ i, x: W + 16 + i * (PW + 4), y: 17, w: PW, label }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+const curveAt = (mx, my) => {
+  if (mx < L0 || mx > R0 || my < T0 || my > B0) return -1;
+  const x = X0 + ((mx - L0) / (R0 - L0)) * (X1 - X0);
+  let best = -1, bd = 12;
+  WIDTHS.forEach((w, i) => {
+    const d = Math.abs(yOf(loss(w, x).y) - my);
+    if (d < bd) [best, bd] = [i, d];
+  });
+  return best;
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) mode = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), c = curveAt(mx, my);
+  if (c >= 0) wi = c;
+  p.cursor(hit ? p.HAND : c >= 0 ? p.CROSS : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let x = X0; x <= X1; x += 2) p.text(`2^${x}`, xOf(x), B0 + 4);
+  p.text("learning rate (log scale)", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let y = 3; y <= 4.5; y += 0.5) p.text(y.toFixed(1), L0 - 5, yOf(y));
+
+  // One curve per width, darker for wider; the chosen one in the accent.
+  WIDTHS.forEach((w, i) => {
+    const on = i === wi;
+    p.noFill();
+    p.stroke(...(on ? theme.accent : theme.ink), on ? 255 : 50 + 25 * i);
+    p.strokeWeight(on ? 2.2 : 1.1);
+    p.beginShape();
+    for (let x = X0; x <= X1 + 1e-9; x += 0.05) p.vertex(xOf(x), yOf(loss(w, x).y));
+    p.endShape();
+    const o = loss(w, loss(w, 0).opt);
+    p.noStroke();
+    p.fill(...(on ? theme.accent : amber()), on ? 255 : 170);
+    p.circle(xOf(o.opt), yOf(o.y), on ? 8 : 5);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.soft);
+  p.text("Parameterization (made-up curves)", W + 16, 2);
+  pills.forEach((q) => {
+    const on = q.i === mode;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 48, W + SIDE - 4, 48);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const w = WIDTHS[wi], o = loss(w, 0).opt;
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Width ${w.toLocaleString("en-US")}: best rate 2^${Number.isInteger(o) ? o : o.toFixed(1)}`, W + 16, 54);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    mode === 0
+      ? "The optimum (amber dot) moves left as the model widens, and wide models blow up just past it: a rate tuned at width 256 would diverge at 8,192."
+      : "Every width has its optimum at the same rate, and wider is better at every rate: tune at width 256, copy the rate, and train at 8,192.",
+    W + 16, 74, SIDE - 18,
+  );
+};
+```
+
+Figure: Made-up loss curves against the learning rate for six widths: the optimum (dots) drifts in the standard parameterization and stays put in μP. Pick one, and point at a curve.
+
+The results are what made μP practical. Tuning a 40M-parameter proxy and transferring its hyperparameters outperformed the published GPT-3 6.7B, at a tuning cost of 7% of the pretraining; a 13M proxy outperformed published BERT-large.[^mup-results] Cerebras-GPT tuned a 40M μP model and transferred along its scaling law to 2.7B.[^cerebras] The theory is not settled: Everett et al., in tens of thousands of runs up to 26.8B parameters, found that every parameterization they tested can transfer with the right per-layer learning rates, and that Adam's $\epsilon$ must also be scaled to avoid gradient underflow.[^everett]
+
+[^mup-results]: Yang et al., 2021 [@yang2021].
+[^cerebras]: Dey et al., 2023 [@dey2023].
+[^everett]: Everett et al., 2024 [@everett2024].
+
+```python
+m = width / base_width          # 1 at the proxy's width, where μP equals SP
+groups = [
+    {"params": embeddings + biases + norms, "lr": lr},      # input-like: unchanged
+    {"params": hidden_matrices,             "lr": lr / m},  # ∝ 1/fan_in
+    {"params": [unembedding],               "lr": lr / m},  # and init std ∝ 1/fan_in
+]
+opt = torch.optim.AdamW(groups, betas=(0.9, 0.95))
+```
+
+**In practice.** μP is a few lines in the model and optimizer, plus attention's $1/d$; Yang et al. released it as the `mup` package for PyTorch.[^mup-pkg] It pays off when a family of models is trained at many widths. The LLM notes treat the theory in [Training Stability](/large-language-models/optimization-and-scaling#section-training-stability).
+
+[^mup-pkg]: Yang et al., 2021 [@yang2021].
+
+## Normalization Placement
+
+```notes
+Where the normalization sits around each sublayer changes how training behaves.
+- Post-LN, the original: norm after the residual add; large gradients near the output at init, so it needs warmup.
+- Pre-LN: norm inside the branch, before the sublayer; well-behaved gradients, can drop warmup; today's default.
+- DeepNorm: Post-LN with an up-weighted residual; 1,000 layers.
+- Peri-LN and OLMo 2's reordered norm: normalize the branch's output; OLMo 2 with QK-norm cut gradient spikes.
+- Figure: pick a placement and see the block.
+```
+
+A transformer block adds each sublayer's output (attention, then the MLP) back to a **residual stream**. The normalization, LayerNorm or the cheaper RMSNorm, which rescales by the root mean square without centring,[^rmsnorm] can go after the addition, inside the branch before the sublayer, or around it, and the choice changes how training behaves.
+
+[^rmsnorm]: Zhang and Sennrich, 2019 [@zhang2019].
+
+- **Post-LN**, the original Transformer's: $x_{l+1} = \mathrm{Norm}(x_l + F(x_l))$. Xiong et al. proved that at initialization the gradients of the last layer's parameters are of order $d\sqrt{\ln d}$, large, which is why Post-LN needs a learning-rate warmup.[^xiong]
+- **Pre-LN**: $x_{l+1} = x_l + F(\mathrm{Norm}(x_l))$. Its last-layer gradients scale as $d\sqrt{\ln d / L}$, shrinking with depth; Pre-LN trained without warmup and reached comparable results faster.[^xiong-pre] Pre-LN and Post-LN have long dominated practice; Llama 3 is Pre-LN.[^peri-pre]
+- **DeepNorm**: Post-LN with the residual up-weighted, $\mathrm{Norm}(\alpha x + F(x))$, and a matching initialization; it trained Transformers of 1,000 layers.[^deepnet]
+- **Output norm**: OLMo 2 normalizes the sublayer's output, $x_l + \mathrm{Norm}(F(x_l))$, and Peri-LN normalizes both its input and output, as the Gemma 2 and 3 models also do; with QK-norm, OLMo 2's change cut the gradient spike score from 0.108 to 0.069.[^olmo-norm]
+
+[^xiong]: Xiong et al., 2020 [@xiong2020].
+[^xiong-pre]: Xiong et al., 2020 [@xiong2020].
+[^peri-pre]: Kim et al., 2025 [@kim2025].
+[^deepnet]: Wang et al., 2022 [@wang2022deepnet].
+[^olmo-norm]: Team OLMo et al., 2024 [@olmo2024]; Peri-LN: Kim et al., 2025 [@kim2025]. Try it: pick a placement to see where the norm sits.
+
+```p5
+// Where the normalization sits in one residual block, for four placements:
+// Post-LN, Pre-LN, Peri-LN and OLMo 2's output norm. The residual stream runs
+// left to right along the bottom; the sublayer F (attention or MLP) sits on a
+// branch that leaves it and is added back. Pick a placement.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 170;
+const k = Math.min(1, W / 680);
+const KINDS = [
+  { label: "Post-LN", pre: false, out: false, after: true, f: "Norm(x + F(x))", note: "The original. The stream itself is normalized after every addition; large gradients near the output at initialization make a warmup necessary." },
+  { label: "Pre-LN", pre: true, out: false, after: false, f: "x + F(Norm(x))", note: "The branch normalizes its input; the stream is never normalized, so gradients flow straight through it. Today's default." },
+  { label: "Peri-LN", pre: true, out: true, after: false, f: "x + Norm(F(Norm(x)))", note: "Normalizes the branch's input and output, so each addition to the stream is of bounded size." },
+  { label: "OLMo 2", pre: false, out: true, after: false, f: "x + Norm(F(x))", note: "Normalizes only the branch's output; together with QK-norm it reduced OLMo 2's gradient spikes." },
+];
+let canvas, ki = 1;
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 4) / 2;
+const pills = KINDS.map((q, i) => ({ i, x: W + 16 + (i % 2) * (PW + 4), y: 1 + Math.floor(i / 2) * 26, w: PW, label: q.label }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+const arrow = (x1, y1, x2, y2) => {
+  const a = Math.atan2(y2 - y1, x2 - x1), h = 6;
+  p.line(x1, y1, x2, y2);
+  p.line(x2, y2, x2 - h * Math.cos(a - 0.45), y2 - h * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - h * Math.cos(a + 0.45), y2 - h * Math.sin(a + 0.45));
+};
+const box = (x, y, w, h, label, kind) => {
+  p.strokeWeight(1.4);
+  if (kind === "norm") {
+    p.stroke(...theme.accent);
+    p.fill(...theme.accent, 40);
+  } else {
+    p.stroke(...theme.ink);
+    p.fill(...theme.paper);
+  }
+  p.rect(x - w / 2, y - h / 2, w, h, 5);
+  p.noStroke();
+  p.fill(...(kind === "norm" ? theme.accent : theme.ink));
+  setFont(12 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(label, x, y);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) ki = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), K = KINDS[ki];
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The stream along the bottom, the branch above it.
+  const ys = H - 46, yb = 44, xs = 30 * k, xe = W - 20 * k;
+  const xSplit = xs + 0.16 * (xe - xs), xAdd = xs + 0.72 * (xe - xs), xPost = xs + 0.86 * (xe - xs);
+  const nodes = [];
+  if (K.pre) nodes.push(["Norm", "norm"]);
+  nodes.push(["F (attention or MLP)", "f"]);
+  if (K.out) nodes.push(["Norm", "norm"]);
+  const bw = (label) => (label === "Norm" ? 64 * k : 150 * k);
+  const total = nodes.reduce((s, [l]) => s + bw(l), 0) + (nodes.length - 1) * 18 * k;
+  let x = (xSplit + xAdd) / 2 - total / 2;
+  const centres = nodes.map(([l]) => {
+    const c = x + bw(l) / 2;
+    x += bw(l) + 18 * k;
+    return c;
+  });
+
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.6);
+  p.noFill();
+  arrow(xs, ys, (K.after ? xPost : xe) - (K.after ? 32 * k : 0), ys);
+  if (K.after) arrow(xPost + 32 * k, ys, xe, ys);
+  // Up into the branch, through its boxes, and back down into the addition.
+  p.line(xSplit, ys, xSplit, yb);
+  arrow(xSplit, yb, centres[0] - bw(nodes[0][0]) / 2, yb);
+  for (let i = 0; i + 1 < nodes.length; i++) arrow(centres[i] + bw(nodes[i][0]) / 2, yb, centres[i + 1] - bw(nodes[i + 1][0]) / 2, yb);
+  const lastR = centres[nodes.length - 1] + bw(nodes[nodes.length - 1][0]) / 2;
+  p.line(lastR, yb, xAdd, yb);
+  arrow(xAdd, yb, xAdd, ys - 12);
+  nodes.forEach(([l, kind], i) => box(centres[i], yb, bw(l), 28, l, kind));
+  // The addition, and Post-LN's norm on the stream.
+  p.stroke(...theme.ink);
+  p.fill(...theme.paper);
+  p.circle(xAdd, ys, 22);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(15 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("+", xAdd, ys - 1);
+  if (K.after) box(xPost, ys, 64 * k, 28, "Norm", "norm");
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("residual stream x", xs, ys + 12);
+  p.textAlign(p.CENTER, p.TOP);
+  setFont(12 * k, true);
+  p.fill(...theme.accent);
+  p.text(K.f, (xs + xe) / 2, H - 18);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  pills.forEach((q) => {
+    const on = q.i === ki;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 56, W + SIDE - 4, 56);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(K.note, W + 16, 62, SIDE - 18);
+};
+```
+
+Figure: One residual block under four normalization placements; the norms are in the accent. Pick a placement.
+
+**In practice.** Placement is a one-line change in a block's `forward`, and a common source of silent differences between a model and its reimplementation, so model code names it explicitly in its configuration. The trade-offs between LayerNorm and RMSNorm, and the pre- and post-norm dynamics, are explained in [Normalization and Feed-Forward Networks](/large-language-models/transformer-mechanics#section-normalization-and-ffn).

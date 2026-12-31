@@ -1,0 +1,536 @@
+---
+title: Keeping Training Stable
+description: What loss spikes and divergence look like in published large runs and what their teams did, the techniques that prevent them (QK-norm, z-loss, gradient clipping), and the signals to plot while a run trains.
+date: 2026-12-31
+tags: [AI Model Engineering, Training]
+order: 2
+---
+
+```notes
+Section 6.2: a large run is long, expensive and fragile.
+- What goes wrong: spikes and divergence, from PaLM, OPT and OLMo 2's reports.
+- What prevents it: QK-norm, z-loss, clipping and a few smaller fixes.
+- What to watch: the handful of curves that warn before the loss does.
+```
+
+## Loss Spikes and Divergence
+
+```notes
+Two failures: a spike (the loss jumps, then may recover) and a divergence (it doesn't).
+- PaLM 540B: about 20 spikes despite clipping; fix: restart ~100 steps earlier and skip 200 to 500 batches. Not bad data alone: the same batches from an earlier checkpoint didn't spike.
+- OPT-175B: divergences with the loss scale crashing; restart from a healthy checkpoint with a lower learning rate.
+- Theory (Molybog et al.): Adam's update becomes large and uncorrelated with the gradient when early layers' gradients drop below epsilon.
+- Figure: step through a made-up spike and the rollback.
+```
+
+> **Definition** (Loss spike and divergence). A **loss spike** is a sudden rise of the training loss over a few steps, after which the loss may return to its trend; a **divergence** is a rise it does not recover from, often ending in overflow (NaN or infinite values).
+
+Both are reported by nearly every large run. PaLM 540B's loss spiked about 20 times despite gradient clipping, at irregular intervals; the team restarted from a checkpoint about 100 steps before each spike and skipped 200 to 500 batches, after which it did not recur. The data alone was not the cause: the same batches, fed from an earlier checkpoint, did not spike.[^palm-spikes] OPT-175B's divergences coincided with its FP16 loss scale crashing to zero and the last layer's activation norm growing; it restarted from checkpoints where both were still healthy, with a lower learning rate.[^opt-div]
+
+[^palm-spikes]: Chowdhery et al., 2022 [@chowdhery2022].
+[^opt-div]: Zhang et al., 2022 [@zhang2022opt].
+
+Why it happens is partly understood. Molybog et al., from runs of 7B to 546B parameters, traced spikes to Adam: when an early layer's gradients fall below $\epsilon$ and become correlated across steps, the update grows large while no longer pointing downhill; deep models with large batches are the most exposed.[^molybog] OLMo 2 found that spikes in the gradient norm often preceded spikes in the loss, that larger models spiked more often, and that batches with long repeated n-grams were a common trigger.[^olmo-spikes]
+
+[^molybog]: Molybog et al., 2023 [@molybog2023].
+[^olmo-spikes]: Team OLMo et al., 2024 [@olmo2024]. Try it: the curves are made up; step through a spike and the rollback PaLM's team used.
+
+```p5
+// A made-up loss spike and the rollback reported for PaLM: the gradient norm
+// spikes first, the loss follows; the run restarts from a checkpoint about
+// 100 steps before the spike and skips the batches around it. Step through
+// with Back and Next, or click a step.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222;
+const k = Math.min(1, W / 680);
+const STEPS = ["Healthy", "Grad spike", "Loss spike", "Roll back", "Resume"];
+const TEXT = [
+  "Loss falls smoothly and the gradient norm is flat: checkpoints are saved every so often (ticks).",
+  "The gradient norm jumps first: in OLMo 2's runs, gradient spikes often came before loss spikes.",
+  "The loss jumps a few steps later. Left alone, it may recover, or diverge.",
+  "Restart from a checkpoint about 100 steps before the spike, and skip the 200 to 500 batches around it (shaded).",
+  "Training resumes past the skipped batches; in PaLM's run the spike did not recur at that point.",
+];
+const N = 400, S0 = 230, CKPT = 50;
+let canvas, step = 0;
+// Seeded noise, so the figure is the same every time.
+let seed = 7;
+const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+const base = Array.from({ length: N + 120 }, (_, i) => 3.2 * Math.exp(-i / 260) + 2.1 + 0.03 * (rnd() - 0.5));
+const gn = Array.from({ length: N + 120 }, () => 0.35 + 0.05 * (rnd() - 0.5));
+const lossAt = (i) => base[i] + (i >= S0 + 6 && i < S0 + 60 ? 1.4 * Math.exp(-(i - S0 - 6) / 14) * Math.min(1, (i - S0 - 5) / 4) : 0);
+const gnAt = (i) => gn[i] + (i >= S0 && i < S0 + 40 ? 2.2 * Math.exp(-(i - S0) / 6) : 0);
+const L0 = 36 * k, R0 = W - 10;
+const top = { T: 8, B: 118 }, bot = { T: 140, B: H - 22 };
+const xOf = (i) => L0 + (i / N) * (R0 - L0);
+const yL = (v) => top.B - ((v - 2) / 3.6) * (top.B - top.T);
+const yG = (v) => bot.B - (Math.min(v, 2.6) / 2.6) * (bot.B - bot.T);
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top0) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top0 - 2 || my > top0 + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top0 + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+const panel = (box, label, ticks, yOf) => {
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, box.B, R0, box.B);
+  p.line(L0, box.T, L0, box.B);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  ticks.forEach((v) => p.text(v, L0 - 5, yOf(v)));
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(label, L0 + 6, box.T);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), s = stepHit(mx, my, STEPS.length, W, 32);
+  if (s >= 0) step = s;
+  else if (usable(c)) step += c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  panel(top, "training loss", [2, 3, 4, 5], yL);
+  panel(bot, "gradient norm", [0, 1, 2], yG);
+
+  // How far the run has got at this step, and the rollback.
+  const end = [S0 - 10, S0 + 4, S0 + 30, S0 + 30, N][step];
+  const back = Math.floor((S0 - 100) / CKPT) * CKPT, skip0 = S0 - 20, skip1 = S0 + 60;
+  // Checkpoint ticks.
+  p.stroke(...theme.soft, 160);
+  for (let c = CKPT; c <= Math.min(end, N); c += CKPT) p.line(xOf(c), top.B - 4, xOf(c), top.B + 4);
+  // The skipped batches, shaded.
+  if (step >= 3) {
+    p.noStroke();
+    p.fill(...theme.accent, 28);
+    p.rect(xOf(skip0), top.T, xOf(skip1) - xOf(skip0), bot.B - top.T);
+    p.fill(...theme.accent);
+    setFont(10 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text("skipped batches", (xOf(skip0) + xOf(skip1)) / 2, bot.B + 4);
+  }
+  // The run as it happened (faded once rolled back), then the resumed run.
+  const draw = (from, to, f, yOf, faded, offset) => {
+    p.noFill();
+    p.stroke(...(faded ? theme.soft : theme.accent), faded ? 120 : 255);
+    p.strokeWeight(faded ? 1.1 : 1.6);
+    p.beginShape();
+    for (let i = from; i <= to; i++) p.vertex(xOf(i), yOf(f(i + offset)));
+    p.endShape();
+  };
+  const rolled = step >= 3;
+  draw(0, rolled ? back : end, lossAt, yL, false, 0);
+  draw(0, rolled ? back : end, gnAt, yG, false, 0);
+  if (rolled) {
+    draw(back, Math.min(end, S0 + 30), lossAt, yL, true, 0);
+    draw(back, Math.min(end, S0 + 30), gnAt, yG, true, 0);
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(xOf(back), top.T, xOf(back), bot.B);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.accent);
+    setFont(10 * k, true);
+    p.textAlign(p.RIGHT, p.TOP);
+    p.text("restart", xOf(back) - 3, top.T + 12);
+  }
+  if (step === 4) {
+    // Resumed: the clean batches after the skipped ones, joined at the restart point.
+    const shift = skip1 - skip0, f = (i) => base[i] - base[back + shift] + base[back];
+    draw(back, N - shift, (i) => (i <= back ? base[i] : f(i + shift)), yL, false, 0);
+    draw(back, N - shift, (i) => gn[i + (i > back ? shift : 0)], yG, false, 0);
+  }
+
+  // The explanation column: buttons, the numbered steps, then the current one.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  controls.forEach((c) => {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(TEXT[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A made-up loss spike, gradient norm first, and the rollback PaLM's team used: restart about 100 steps back and skip the batches around the spike. Step through it.
+
+**In practice.** A rollback costs the steps since the checkpoint plus the time to notice, so large runs checkpoint often and watch the curves of the last part of this section; Molybog et al. note that batch skipping works well only early in training and needs manual intervention.[^skip-limits] Llama 3 405B, trained with a smaller batch early on for stability, reported few loss spikes and no interventions for divergence.[^llama-stable]
+
+[^skip-limits]: Molybog et al., 2023 [@molybog2023].
+[^llama-stable]: Grattafiori et al., 2024 [@grattafiori2024].
+
+## Stability Techniques: QK-Norm, z-Loss, Gradient Clipping
+
+```notes
+Three fixes, each for a named failure.
+- QK-norm: attention logits grow with the square of the weights' size until attention is one-hot. ViT-22B saw logits over 50,000. Normalize queries and keys.
+- z-loss: the output logits drift; a small penalty on (log Z)² keeps the softmax normalizer near 1. PaLM: 1e-4.
+- Clipping: rescale the whole gradient when its norm passes a threshold. GPT-3 1.0; OPT went to 0.3.
+- Figure: grow the weights' scale and watch attention collapse without QK-norm.
+```
+
+Each technique answers a named failure, and Wortsman et al. reproduced the first two in small models at high learning rates, which made them cheap to study.[^proxies]
+
+[^proxies]: Wortsman et al., 2023 [@wortsman2023].
+
+- **Attention logit growth → QK-norm.** Training ViT-22B diverged after a few thousand steps at around 8B parameters: attention logits grew beyond 50,000, the softmax became one-hot, and the loss rose. Normalizing the queries and keys with LayerNorm before their dot product fixed it.[^vit22b] Wortsman et al. trace the growth to the logits' quadratic dependence on the weights' size.[^wortsman-qk]
+- **Output logit divergence → z-loss.** PaLM added $10^{-4} \log^2 Z$, with $Z$ the softmax's normalizer, to keep $\log Z$ near zero, which it found made training more stable.[^palm-z] In Wortsman et al.'s runs, models without weight decay diverged this way late in training, and z-loss resolved it.[^wortsman-z]
+- **Exploding gradients → clipping.** Pascanu et al. rescale the gradient $\hat g$ to $\text{threshold} \cdot \hat g/\lVert \hat g \rVert$ whenever its norm exceeds the threshold, keeping its direction.[^pascanu] GPT-3 clipped the global norm at 1.0; OPT lowered its threshold to 0.3 for stability.[^clip-values]
+
+[^vit22b]: Dehghani et al., 2023 [@dehghani2023].
+[^wortsman-qk]: Wortsman et al., 2023 [@wortsman2023]. Try it: made-up vectors; the scale multiplies every query and key, as weights growing during training would. Point along the track.
+[^palm-z]: Chowdhery et al., 2022 [@chowdhery2022].
+[^wortsman-z]: Wortsman et al., 2023 [@wortsman2023].
+[^pascanu]: Pascanu et al., 2013 [@pascanu2013].
+[^clip-values]: Brown et al., 2020 [@brown2020]; Zhang et al., 2022 [@zhang2022opt].
+
+```p5
+// Attention logit growth, illustrated with made-up vectors: one query against
+// eight keys (head dimension 16). The scale s multiplies every query and key,
+// as growing weights would, so raw logits grow as s². With QK-norm the query
+// and key are RMS-normalized first, so the logits stay put. Point along the
+// track to change s.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 172;
+const k = Math.min(1, W / 680);
+const D = 16, NK = 8;
+let seed = 11;
+const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 2 - 1;
+const q = Array.from({ length: D }, rnd), keys = Array.from({ length: NK }, () => Array.from({ length: D }, rnd));
+const rmsNorm = (v) => {
+  const r = Math.sqrt(v.reduce((a, x) => a + x * x, 0) / v.length);
+  return v.map((x) => x / r);
+};
+const rms = (v) => Math.sqrt(v.reduce((a, x) => a + x * x, 0) / v.length);
+// QK-norm's gain is set to the vectors' size at scale 1, so the two rows start equal.
+const attend = (s, norm) => {
+  const qq = norm ? rmsNorm(q).map((x) => x * rms(q)) : q.map((x) => x * s);
+  const logits = keys.map((key) => {
+    const kk = norm ? rmsNorm(key).map((x) => x * rms(key)) : key.map((x) => x * s);
+    return kk.reduce((a, x, i) => a + x * qq[i], 0) / Math.sqrt(D);
+  });
+  const m = Math.max(...logits), ex = logits.map((z) => Math.exp(z - m)), t = ex.reduce((a, b) => a + b, 0);
+  const w = ex.map((e) => e / t);
+  const H2 = -w.reduce((a, x) => a + (x > 0 ? x * Math.log2(x) : 0), 0);
+  return { logits, w, ent: H2, max: Math.max(...logits.map(Math.abs)) };
+};
+const S0 = 0.5, S1 = 6;
+const TX0 = 70 * k, TX1 = W - 20, TY = H - 22;
+let canvas, s = 1;
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const onTrack = (mx, my) => mx >= TX0 - 6 && mx <= TX1 + 6 && Math.abs(my - TY) < 14;
+const sx = (v) => TX0 + ((v - S0) / (S1 - S0)) * (TX1 - TX0);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  if (onTrack(mx, my)) s = Math.max(S0, Math.min(S1, S0 + ((mx - TX0) / (TX1 - TX0)) * (S1 - S0)));
+  p.cursor(onTrack(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Two rows of attention weights: without and with QK-norm.
+  const rows = [{ label: "plain", r: attend(s, false) }, { label: "QK-norm", r: attend(s, true) }];
+  const bx = 70 * k, bw = (W - bx - 20) / NK, bh = 46;
+  rows.forEach(({ label, r }, j) => {
+    const y0 = 6 + j * (bh + 22);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(label, 0, y0 + 2);
+    setFont(10 * k, false);
+    p.fill(...theme.soft);
+    p.text(`max |logit| ${r.max.toFixed(1)}`, 0, y0 + 18);
+    p.text(`entropy ${r.ent.toFixed(2)} bits`, 0, y0 + 32);
+    p.stroke(...theme.soft, 120);
+    p.line(bx, y0 + bh, bx + NK * bw, y0 + bh);
+    r.w.forEach((w, i) => {
+      p.noStroke();
+      p.fill(...theme.accent, 60 + 195 * w);
+      p.rect(bx + i * bw + 3, y0 + bh - w * bh, bw - 6, w * bh, 2);
+      p.fill(...theme.soft);
+      setFont(9.5 * k, false);
+      p.textAlign(p.CENTER, p.TOP);
+      p.text(`k${i + 1}`, bx + i * bw + bw / 2, y0 + bh + 2);
+    });
+  });
+
+  // The scale track.
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(TX0, TY, TX1, TY);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(sx(s), TY, 12);
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text(`scale ${s.toFixed(1)}×`, TX0 - 10, TY);
+
+  // The explanation column.
+  p.strokeWeight(1);
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const a = rows[0].r;
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Weights × ${s.toFixed(1)}: logits × ${(s * s).toFixed(1)}`, W + 16, 2);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    a.ent < 0.5
+      ? "Without QK-norm one key takes almost all the attention: the softmax has collapsed, and its gradient vanishes. With QK-norm nothing changed."
+      : "Queries and keys scale together, so the plain logits grow with the square of the scale and the softmax sharpens. QK-norm divides the scale out.",
+    W + 16, 22, SIDE - 18,
+  );
+  p.fill(...theme.soft);
+  p.text("Point along the track to grow the weights.", W + 16, H - 34, SIDE - 18);
+};
+```
+
+Figure: One query's attention over eight keys (made-up vectors) as the scale of queries and keys grows: plain attention collapses onto one key, QK-norm is unchanged. Point along the track.
+
+```python
+scores = q_norm(q) @ k_norm(k).transpose(-2, -1) / d_head ** 0.5  # QK-norm: RMSNorm per head
+log_z = torch.logsumexp(logits.float(), dim=-1)              # z-loss on the output softmax
+loss = F.cross_entropy(logits.flatten(0, 1), y.flatten()) + 1e-4 * (log_z ** 2).mean()
+gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)  # returns the norm: log it
+```
+
+**In practice.** OLMo 2 combines all three with RMSNorm on the sublayers' outputs.[^olmo-combo] Smaller fixes have their own evidence: BLOOM added a LayerNorm after the embedding to stabilize training,[^bloom] and Wortsman et al. found that longer warmup and weight decay applied independently of the learning rate both reduce sensitivity to the learning rate.[^wortsman-other] The numerical side (BF16, loss scaling) is in [Numerics](/ai-model-engineering/numerics).
+
+[^olmo-combo]: Team OLMo et al., 2024 [@olmo2024].
+[^bloom]: BigScience Workshop et al., 2022 [@bigscience2022].
+[^wortsman-other]: Wortsman et al., 2023 [@wortsman2023].
+
+## Monitoring a Run
+
+```notes
+A run is watched through a few curves, each an early warning for one failure.
+- Loss, train and validation: the outcome, but the last to show trouble.
+- Gradient norm: spikes come before loss spikes; slow growth comes before divergence.
+- Max attention logit and log Z: the two logit instabilities, before they diverge.
+- FP16 loss scale, final-layer activation norm, embedding norm.
+- OLMo 2's spike score: % of values beyond 7 standard deviations of a rolling window. Figure: change the threshold.
+```
+
+The loss is the outcome, and the last curve to show trouble. The others warn earlier, each for a failure of the previous two parts:
+
+Table: What to plot during a large run, and what each signal warns of.
+
+| Signal | Warns of | Reported by |
+|---|---|---|
+| Training and validation loss | Spikes, divergence, plateaus | PaLM, OPT[^m-loss] |
+| Global gradient norm | Spikes that precede loss spikes; slow growth before divergence | OLMo 2[^m-gn] |
+| Largest attention logit, per layer | Attention logit growth and collapse | ViT-22B, Wortsman et al.[^m-attn] |
+| $\log Z$ of the output softmax | Output logit divergence | Wortsman et al.[^m-z] |
+| FP16 loss scale; last layer's activation norm | Divergence (scale falling to zero, norm growing) | OPT[^m-opt] |
+| Embedding norm | Embeddings shrinking under weight decay | OLMo 2[^m-emb] |
+
+[^m-loss]: Chowdhery et al., 2022 [@chowdhery2022]; Zhang et al., 2022 [@zhang2022opt].
+[^m-gn]: Team OLMo et al., 2024 [@olmo2024].
+[^m-attn]: Dehghani et al., 2023 [@dehghani2023]; Wortsman et al., 2023 [@wortsman2023].
+[^m-z]: Wortsman et al., 2023 [@wortsman2023].
+[^m-opt]: Zhang et al., 2022 [@zhang2022opt].
+[^m-emb]: Team OLMo et al., 2024 [@olmo2024].
+
+Spikes are short and easy to miss on a plot of a million steps, so OLMo 2 counts them. Its **spike score** is the percentage of values in a series that lie at least seven standard deviations from the rolling average of the previous 1,000 values; it is computed for the loss and the gradient norm.[^spike-score]
+
+[^spike-score]: Team OLMo et al., 2024 [@olmo2024]. Try it: a made-up gradient-norm series with a rolling window of 100 (shortened from 1,000 to fit); pick the threshold.
+
+```p5
+// OLMo 2's spike score on a made-up gradient-norm series: the share of values
+// at least t standard deviations from the rolling mean of the previous values
+// (window shortened to 100 here; OLMo 2 uses 1,000). Flagged values are dots.
+// Pick the threshold.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 186;
+const k = Math.min(1, W / 680);
+const N = 900, WIN = 100;
+let seed = 3;
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const gauss = () => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+const SPIKES = [180, 420, 433, 610, 790];
+const xs = Array.from({ length: N }, (_, i) => {
+  let v = 0.3 + 0.12 * (i / N) + 0.012 * gauss(); // slow growth plus noise
+  SPIKES.forEach((s, j) => {
+    if (i >= s && i < s + 4) v += (0.18 + 0.05 * j) * Math.exp(-(i - s));
+  });
+  return v;
+});
+// Rolling mean and standard deviation of the previous WIN values.
+const stats = xs.map((_, i) => {
+  if (i < WIN) return undefined;
+  const w = xs.slice(i - WIN, i), m = w.reduce((a, b) => a + b, 0) / WIN;
+  return { m, sd: Math.sqrt(w.reduce((a, b) => a + (b - m) ** 2, 0) / WIN) };
+});
+const THRESH = [3, 5, 7];
+const L0 = 36 * k, R0 = W - 10, T0 = 8, B0 = H - 30, Y1 = 0.8;
+let canvas, ti = 2;
+const xOf = (i) => L0 + (i / (N - 1)) * (R0 - L0);
+const yOf = (v) => B0 - (Math.min(v, Y1) / Y1) * (B0 - T0);
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 8) / 3;
+const pills = THRESH.map((t, i) => ({ i, x: W + 16 + i * (PW + 4), y: 17, w: PW, label: `${t}σ` }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) ti = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), t = THRESH[ti];
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 0.4, 0.8].forEach((v) => p.text(v.toFixed(1), L0 - 5, yOf(v)));
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("training step (made-up series)", (L0 + R0) / 2, B0 + 6);
+
+  // The rolling band, the series, and the flagged values.
+  p.noStroke();
+  p.fill(...theme.accent, 26);
+  p.beginShape();
+  for (let i = WIN; i < N; i++) p.vertex(xOf(i), yOf(stats[i].m + t * stats[i].sd));
+  for (let i = N - 1; i >= WIN; i--) p.vertex(xOf(i), yOf(Math.max(0, stats[i].m - t * stats[i].sd)));
+  p.endShape(p.CLOSE);
+  p.noFill();
+  p.stroke(...theme.ink, 190);
+  p.strokeWeight(1);
+  p.beginShape();
+  xs.forEach((v, i) => p.vertex(xOf(i), yOf(v)));
+  p.endShape();
+  let flagged = 0;
+  p.noStroke();
+  p.fill(...theme.accent);
+  for (let i = WIN; i < N; i++)
+    if (Math.abs(xs[i] - stats[i].m) >= t * stats[i].sd) {
+      flagged++;
+      p.circle(xOf(i), yOf(xs[i]), 6);
+    }
+  const score = (100 * flagged) / (N - WIN);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.soft);
+  p.text("Threshold", W + 16, 2);
+  pills.forEach((q) => {
+    const on = q.i === ti;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 48, W + SIDE - 4, 48);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Spike score ${score.toFixed(2)}%`, W + 16, 54);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `${flagged} of ${N - WIN} values lie outside the band of ±${t}σ around the rolling mean. ` +
+      (t === 7 ? "At OLMo 2's 7σ only the real spikes count; the slow upward drift does not." : "A lower threshold also counts ordinary noise."),
+    W + 16, 74, SIDE - 18,
+  );
+};
+```
+
+Figure: OLMo 2's spike score on a made-up gradient-norm series: values outside the band of $t$ standard deviations around the rolling mean (dots) are counted. Pick the threshold.
+
+**In practice.** These curves come from the training loop, which logs them every step alongside throughput and learning rate, and from alerts that page a person when one crosses a threshold; tracking experiments and alerting on them belong to [MLOps](/mlops). A spike score counts sudden jumps, not the slow growth of the gradient norm that OLMo 2 also saw before divergence, so the norm's level is plotted too.
