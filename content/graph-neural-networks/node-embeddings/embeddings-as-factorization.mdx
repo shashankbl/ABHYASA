@@ -1,0 +1,498 @@
+---
+title: Embeddings as Matrix Factorization
+description: What random-walk embeddings compute (a factorization of a matrix built from the graph), why a table of one vector per node is limited, and how to evaluate embeddings honestly
+date: 2026-12-31
+tags: [Graph Neural Networks]
+order: 2
+---
+
+```notes
+Section 2.2: look under the hood of Section 2.1, then step back.
+- NetMF: DeepWalk and LINE secretly factorize one matrix built from powers of the random-walk matrix.
+- Shallow versus deep encoders: a lookup table cannot use features or embed a new node; a GNN can.
+- Evaluation: the protocols, and four ways to fool yourself.
+```
+
+## The NetMF View
+
+```notes
+Start from words: Levy and Goldberg showed skip-gram with k negatives factorizes the PMI matrix shifted by log k.
+- Qiu et al. did the same for graphs: DeepWalk with window T factorizes log of vol(G)/(bT) times the sum of P^r D^-1. LINE is T = 1.
+- So skip the walks: build the matrix, clip at 1, take the log, run an SVD. That is NetMF.
+- On the figure: T = 1 only sees edges; as T grows the matrix fills in within each group, and the two groups pull apart in the 2-D embedding.
+```
+
+Skip-gram looks like a neural network, but Levy and Goldberg showed that, trained with $k$ negative samples, it implicitly factorizes a matrix: the **pointwise mutual information** (PMI) of words and contexts, shifted by $\log k$.[^cite-lg] Qiu et al. carried the result over to graphs. Under the skip-gram of DeepWalk, a pair of nodes counts as word and context when they appear within $T$ steps of each other on a walk; as the walks grow long, those counts approach expectations that can be written with the random-walk matrix $P = D^{-1} A$.[^cite-netmf-idea]
+
+[^cite-lg]: Levy and Goldberg, 2014 [@levy2014sgns]. PMI is in [Mutual Information](/information-theory/entropy#section-mutual-information).
+[^cite-netmf-idea]: Qiu et al., 2018 [@qiu2018netmf], Section 2.
+
+> **Theorem** (DeepWalk factorizes a matrix). For an undirected, connected, non-bipartite graph with volume $\operatorname{vol}(G) = \sum_{u,v} a_{uv}$, DeepWalk with window $T$ and $b$ negative samples is, as the walk length goes to infinity, factorizing
+>
+> $$
+> \log\!\left(\frac{\operatorname{vol}(G)}{bT} \Big( \sum_{r=1}^{T} P^r \Big) D^{-1}\right).
+> $$
+>
+> With $T = 1$ this is $\log\big(\operatorname{vol}(G)\, D^{-1} A D^{-1}\big) - \log b$, the matrix of LINE's second-order objective: LINE is DeepWalk with a window of one.[^cite-netmf-thm]
+
+[^cite-netmf-thm]: Qiu et al., 2018 [@qiu2018netmf], Table 1 and Theorems 2.1–2.3; the logarithm is taken entry by entry. They also show node2vec factorizes a similar matrix built from its second-order walk.
+
+So the walks can be skipped. **NetMF** builds the matrix $M = \frac{\operatorname{vol}(G)}{bT} \big(\sum_{r=1}^T P^r\big) D^{-1}$ directly, clips it at 1 so the logarithm is defined and the result sparse, $M' = \max(M, 1)$, and takes a rank-$d$ singular value decomposition $\log M' \approx U_d \Sigma_d V_d^\top$; the embedding is $U_d \sqrt{\Sigma_d}$. On four networks used by DeepWalk and node2vec, it improved on DeepWalk and LINE by up to 50% (relative).[^cite-netmf-alg][^fig-netmf]
+
+[^cite-netmf-alg]: Qiu et al., 2018 [@qiu2018netmf], Algorithm 3 and Section 1. The singular value decomposition is in [Linear Algebra](/linear-algebra/decompositions#section-svd).
+[^fig-netmf]: **The figure.** A made-up graph of two groups of five joined by one edge, $b = 1$. Pick the window $T$; point at a node to find its row and its point.
+
+```p5
+// NetMF on a made-up graph of ten nodes (two groups of five joined by one
+// edge), with b = 1. Left: log max(M, 1), M = vol(G)/(bT) (P + … + P^T) D^-1,
+// one square per entry. Right: the 2-D embedding U_2 √Σ_2 from its two
+// largest singular values (here the eigenvalues of largest magnitude, as the
+// matrix is symmetric), computed live by Jacobi rotations. Pick T.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200, k = Math.min(1, W / 680), N = 10;
+const EDGES = [[0, 1], [0, 2], [1, 2], [1, 3], [2, 3], [2, 4], [3, 4], [4, 5], [5, 6], [5, 7], [6, 7], [6, 8], [7, 8], [7, 9], [8, 9]];
+const TS = [1, 2, 3, 5, 10];
+let canvas, ti = 0, hover = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+// Eigenvalues and eigenvectors of a symmetric matrix by Jacobi rotations.
+const jacobi = (S) => {
+  const n = S.length, a = S.map((r) => r.slice()), V = a.map((r, i) => r.map((_, j) => (i === j ? 1 : 0)));
+  for (let sweep = 0; sweep < 60; sweep++) {
+    let off = 0;
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) off += a[i][j] * a[i][j];
+    if (off < 1e-20) break;
+    for (let P = 0; P < n; P++)
+      for (let q = P + 1; q < n; q++) {
+        if (Math.abs(a[P][q]) < 1e-15) continue;
+        const th = (a[q][q] - a[P][P]) / (2 * a[P][q]), t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1));
+        const c = 1 / Math.sqrt(t * t + 1), s = t * c;
+        for (let r = 0; r < n; r++) [a[r][P], a[r][q]] = [c * a[r][P] - s * a[r][q], s * a[r][P] + c * a[r][q]];
+        for (let r = 0; r < n; r++) [a[P][r], a[q][r]] = [c * a[P][r] - s * a[q][r], s * a[P][r] + c * a[q][r]];
+        for (let r = 0; r < n; r++) [V[r][P], V[r][q]] = [c * V[r][P] - s * V[r][q], s * V[r][P] + c * V[r][q]];
+      }
+  }
+  return [a.map((r, i) => r[i]), V];
+};
+const A = Array.from({ length: N }, () => Array(N).fill(0));
+EDGES.forEach(([u, v]) => (A[u][v] = A[v][u] = 1));
+const deg = A.map((r) => r.reduce((x, y) => x + y, 0)), vol = deg.reduce((x, y) => x + y, 0);
+const mul = (X, Y) => X.map((r) => Y[0].map((_, j) => r.reduce((s, x, i) => s + x * Y[i][j], 0)));
+const Pm = A.map((r, i) => r.map((x) => x / deg[i]));
+// For each T: log max(M, 1), and the 2-D embedding.
+const SOLVED = TS.map((T) => {
+  let Pr = Pm, S = Pm.map((r) => r.slice());
+  for (let r = 2; r <= T; r++) {
+    Pr = mul(Pr, Pm);
+    S = S.map((row, i) => row.map((x, j) => x + Pr[i][j]));
+  }
+  const L = S.map((row, i) => row.map((x, j) => Math.log(Math.max(1, (vol / T) * x / deg[j]))));
+  const sym = L.map((row, i) => row.map((x, j) => (x + L[j][i]) / 2));
+  const [vals, V] = jacobi(sym);
+  const idx = vals.map((v, i) => i).sort((a, b) => Math.abs(vals[b]) - Math.abs(vals[a])).slice(0, 2);
+  const emb = Array.from({ length: N }, (_, n) => idx.map((c) => V[n][c] * Math.sqrt(Math.abs(vals[c]))));
+  idx.forEach((c, d) => {
+    if (emb[0][d] < 0) emb.forEach((e) => (e[d] = -e[d]));
+  });
+  const nz = L.flat().filter((x) => x > 1e-12).length;
+  return { L: sym, emb, nz, top: Math.max(...sym.flat()) };
+});
+const PW = (SIDE - 18 - 4 * 4) / 5;
+const pills = TS.map((T, i) => ({ i, label: `T = ${T}`, x: W + 16 + i * (PW + 4), y: 1, w: PW }));
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+const MY = 30, CH = (H - MY - 8) / N, CW = Math.min(30, (W * 0.5 - 30) / N), MX = 26;
+const EX = MX + N * CW + 40 * k, EW = W - EX - 10, EY = 30, EH = H - EY - 14;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (b) ti = b.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), S = SOLVED[ti];
+  // The embedding's bounds, shared by every T so the points move, not the axes.
+  const all = SOLVED.flatMap((s) => s.emb), lo = [0, 1].map((d) => Math.min(...all.map((e) => e[d]))), hi = [0, 1].map((d) => Math.max(...all.map((e) => e[d])));
+  const px = (e) => [EX + 12 + ((e[0] - lo[0]) / (hi[0] - lo[0] || 1)) * (EW - 24), EY + 12 + ((hi[1] - e[1]) / (hi[1] - lo[1] || 1)) * (EH - 24)];
+  hover = -1;
+  if (mx >= MX && mx < MX + N * CW && my >= MY && my < MY + N * CH) hover = Math.floor((my - MY) / CH);
+  S.emb.forEach((e, n) => {
+    const [x, y] = px(e);
+    if (Math.hypot(mx - x, my - y) < 10) hover = n;
+  });
+  p.cursor(hit || hover >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const group = (n) => (n < 5 ? theme.accent : amber());
+
+  // The matrix log max(M, 1): one square per entry.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`log max(M, 1), T = ${TS[ti]}`, MX, 4);
+  for (let i = 0; i < N; i++) {
+    p.noStroke();
+    p.fill(...(i === hover ? theme.ink : group(i)));
+    setFont(9.5 * k, i === hover);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(i + 1, MX - 5, MY + i * CH + CH / 2);
+    for (let j = 0; j < N; j++) {
+      const v = S.L[i][j], t = Math.min(1, v / Math.max(1e-9, S.top)), on = i === hover || j === hover;
+      p.stroke(...(on ? theme.ink : theme.soft), on ? 220 : 70);
+      p.strokeWeight(on ? 1.2 : 0.6);
+      p.fill(...theme.accent.map((c, q) => theme.paper[q] + (c - theme.paper[q]) * (v > 1e-12 ? 0.12 + 0.88 * t : 0)));
+      p.rect(MX + j * CW + 1, MY + i * CH + 1, CW - 2, CH - 2, 2);
+      if (CW >= 24 && v > 1e-12) {
+        p.noStroke();
+        p.fill(...(t > 0.55 ? theme.paper : theme.ink));
+        setFont(8.5, false);
+        p.textAlign(p.CENTER, p.CENTER);
+        p.text(v.toFixed(1), MX + j * CW + CW / 2, MY + i * CH + CH / 2 + 0.5);
+      }
+    }
+  }
+
+  // The 2-D embedding: one point per node, coloured by its group.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Embedding U₂√Σ₂", EX, 4);
+  p.noFill();
+  p.stroke(...theme.soft, 110);
+  p.rect(EX, EY, EW, EH, 4);
+  S.emb.forEach((e, n) => {
+    const [x, y] = px(e), on = n === hover;
+    p.stroke(...(on ? theme.ink : group(n)));
+    p.strokeWeight(on ? 2 : 1);
+    p.fill(...group(n), on ? 255 : 190);
+    p.circle(x, y, on ? 18 : 15);
+    p.noStroke();
+    p.fill(...theme.paper);
+    setFont(9 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(n + 1, x, y + 0.5);
+  });
+
+  // The explanation column: the window, and what changes with it.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  pills.forEach((b) => {
+    const on = b.i === ti;
+    p.fill(...theme.accent, on ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(b.label, b.x + b.w / 2, b.y + 11);
+  });
+  const T = TS[ti];
+  const text =
+    T === 1
+      ? `T = 1 is LINE's matrix, vol(G)·D⁻¹AD⁻¹: an entry is positive only where there is an edge. ${S.nz} of 100 entries survive the clip at 1.`
+      : `With T = ${T}, pairs up to ${T} steps apart count, so the matrix fills in within each group: ${S.nz} of 100 entries are positive. The groups' points ${T >= 3 ? "sit apart, with 5 and 6, the bridge, between them" : "begin to separate"}.`;
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(text, W + 16, 32, SIDE - 18);
+  if (hover >= 0) {
+    setFont(12 * Math.max(k, 0.85), true);
+    p.fill(...group(hover));
+    p.text(`Node ${hover + 1}: (${S.emb[hover][0].toFixed(2)}, ${S.emb[hover][1].toFixed(2)})`, W + 16, H - 18);
+  }
+};
+```
+
+Figure: NetMF on a made-up graph of two groups: the matrix $\log \max(M, 1)$ for a window $T$, and the two-dimensional embedding from its decomposition; pick $T$ and point at a node.
+
+```python
+import numpy as np
+
+def netmf(A, T=10, b=1, d=128):         # NetMF for a small window T
+    deg = A.sum(axis=1); vol = deg.sum()
+    P = A / deg[:, None]                        # D^-1 A
+    S, Pr = np.zeros_like(A), np.eye(len(A))
+    for _ in range(T):
+        Pr = Pr @ P; S += Pr                    # P + P^2 + ... + P^T
+    M = vol / (b * T) * S / deg[None, :]        # ... times D^-1
+    U, s, _ = np.linalg.svd(np.log(np.maximum(M, 1)))
+    return U[:, :d] * np.sqrt(s[:d])
+```
+
+**In practice.** The matrix $M$ is dense, so large graphs need approximations: for large $T$, NetMF works from the top eigenvectors of $D^{-1/2} A D^{-1/2}$.[^cite-netmf-large] The view also ties DeepWalk to the normalized Laplacian, whose low-rank transformation its matrix is, and so to spectral methods ([Chapter 1](/graph-neural-networks/foundations#section-classical-methods)); it is one route to the spectral GNNs of [Chapter 3](/graph-neural-networks/spectral-gnns).
+
+[^cite-netmf-large]: Qiu et al., 2018 [@qiu2018netmf], Algorithm 4.
+
+## Shallow vs Deep Encoders
+
+```notes
+A common frame for every method so far: an encoder maps a node to a vector, a decoder turns two vectors into a similarity.
+- Shallow encoder: a lookup table, one free vector per node. Three costs: parameters grow with the graph, no use of features, no vector for a new node.
+- Deep encoder: a function of the node's features and neighbourhood, a GNN. GraphSAGE embeds new nodes directly; DeepWalk had to walk and train again, 100 to 500 times slower at test time.
+- Point at the table: on ogbn-arxiv node2vec is close to a GCN, but far above an MLP on features alone.
+```
+
+Hamilton, Ying and Leskovec describe every method so far in one frame. An **encoder** maps each node to a vector, $\mathrm{ENC}: V \to \mathbb{R}^d$, and a **decoder** turns two vectors into a similarity; both are trained so that $\mathrm{DEC}(z_u, z_v)$ reconstructs a similarity $s_G(u, v)$ measured on the graph (an edge, or co-occurrence on walks), by minimizing $\sum_{(u,v)} \ell\big(\mathrm{DEC}(z_u, z_v), s_G(u, v)\big)$ over training pairs.[^cite-encdec] In DeepWalk, node2vec and LINE the encoder is **shallow**: a lookup in a table $Z \in \mathbb{R}^{|V| \times d}$ with one free row per node.
+
+[^cite-encdec]: Hamilton et al., 2017 [@hamilton2017review], Section 2.1.
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  v["Node v"] --> enc{"Encoder"}
+  enc -- "shallow: row v of a table Z" --> z["Embedding z_v"]
+  enc -- "deep: a GNN over v's features and neighbours" --> z
+  z --> dec["Decoder DEC(z_u, z_v)"]
+  u["Embedding z_u"] --> dec
+  dec --> s["Similarity, compared with s_G(u, v)"]
+```
+
+Figure: The encoder–decoder frame: an encoder maps a node to a vector, by a table lookup (shallow) or by a function of its features and neighbourhood (deep), and a decoder scores pairs of vectors against a similarity measured on the graph.
+
+> **Remark** (What a lookup table cannot do). A shallow encoder shares no parameters between nodes, so its size grows as $O(|V|)$; it ignores node attributes; and it is **transductive**: it has no vector for a node that was not in the graph during training, short of further optimization.[^cite-shallow]
+
+[^cite-shallow]: Hamilton et al., 2017 [@hamilton2017review], Section 2.3.
+
+A **deep** encoder computes $z_v$ from $v$'s features and its neighbourhood, with weights shared by all nodes: a graph neural network. GraphSAGE learns such a function by sampling and aggregating neighbours' features, so it embeds unseen nodes and even unseen graphs; DeepWalk had to sample new walks and run new rounds of gradient descent for each new node, which made it 100 to 500 times slower at test time.[^cite-sage]
+
+[^cite-sage]: Hamilton et al., 2017 [@hamilton2017sage], abstract and Section 4.3.
+
+Table: Shallow and deep encoders. The last row is test accuracy on ogbn-arxiv.[^cite-arxiv-acc]
+
+| | Shallow (DeepWalk, node2vec, LINE) | Deep (GCN, GraphSAGE) |
+| --- | --- | --- |
+| Encoder | A row of a table $Z$ | A function of features and neighbours |
+| Parameters | $O(\lvert V \rvert d)$ | Independent of the number of nodes |
+| Node features | Not used | Used |
+| A new node | New walks and training | One forward pass |
+| ogbn-arxiv | node2vec 70.07% (an MLP on features alone: 55.50%) | GCN 71.74%, GraphSAGE 71.49% |
+
+[^cite-arxiv-acc]: Hu et al., 2020 [@hu2020ogb], Table 6.
+
+**In practice.** Shallow embeddings remain a cheap choice for a fixed graph with no features, and they can be appended to features, as in GraphSAGE's "DeepWalk + features" baseline.[^cite-dwfeat] For graphs that change or carry features, deep encoders took over; they are the subject of the rest of the book, starting with [spectral GNNs](/graph-neural-networks/spectral-gnns) and [message passing](/graph-neural-networks/message-passing). Representation learning in general is in [Representation Learning](/deep-learning/representation-learning).
+
+[^cite-dwfeat]: Hamilton et al., 2017 [@hamilton2017sage], Table 1.
+
+## Evaluating Embeddings
+
+```notes
+Two standard protocols, then four ways to fool yourself.
+- Node classification: freeze the vectors, fit a logistic regression on some labelled nodes, test on the rest, repeat over splits.
+- Link prediction: hide edges, sample non-edges, score pairs, report AUC or a ranking metric like Hits@K.
+- Pitfalls: one fixed split; unequal tuning; easy random negatives; test edges leaking into training.
+- On the figure: with random negatives, common neighbours alone looks perfect; with hard negatives, which share a node with a positive, it struggles.
+```
+
+Embeddings are judged by what they make easy. For **node classification**, the vectors are frozen and a simple classifier is fitted on a labelled fraction of the nodes; DeepWalk's protocol trains a one-vs-rest logistic regression and averages Micro- and Macro-F1 over 10 random splits.[^cite-eval-nc] For **link prediction**, part of the edges are hidden: node2vec removed half of them at random, keeping the rest connected, sampled as many unconnected pairs as negatives, and reported the area under the ROC curve (AUC) of a classifier on pair features.[^cite-eval-lp] OGB instead ranks each held-out edge against many negatives, 100,000 for ogbl-collab, and reports the share ranked in the top $K$ (Hits@$K$).[^cite-eval-ogb]
+
+[^cite-eval-nc]: Perozzi et al., 2014 [@perozzi2014deepwalk], Section 6.1.
+[^cite-eval-lp]: Grover and Leskovec, 2016 [@grover2016node2vec], Section 4.7.
+[^cite-eval-ogb]: Hu et al., 2020 [@hu2020ogb], Section 5.2.
+
+Table: Four common pitfalls in evaluating graph models, and their remedies.
+
+| Pitfall | What goes wrong | Remedy |
+| --- | --- | --- |
+| One fixed split | On the standard Planetoid split GAT ranks first on Cora; on another random split of the same sizes GCN does[^cite-pit-split] | Average over many random splits and initializations |
+| Unequal tuning | A new model gets more tuning than its baselines; tuned alike, the simple GCN did best on average across datasets[^cite-pit-tune] | Same search space and budget for every model |
+| Easy negatives | Random pairs in a large graph almost never share a neighbour, so they are trivial to reject[^cite-pit-neg] | Hard negatives that share a node with the positive, such as HeaRT's |
+| Leakage | Held-out edges stay in the graph used to train embeddings or pass messages | Split edges first; PyG's `RandomLinkSplit` keeps validation and test edges out of the training graph[^cite-pit-leak] |
+
+[^cite-pit-split]: Shchur et al., 2018 [@shchur2018pitfalls], Table 2b.
+[^cite-pit-tune]: Shchur et al., 2018 [@shchur2018pitfalls], Table 2a.
+[^cite-pit-neg]: Li et al., 2023 [@li2023heart], Section 4.1.
+[^cite-pit-leak]: PyG documentation, `RandomLinkSplit` [@pyg-randomlinksplit].
+
+The easy-negatives problem is visible on a toy graph.[^fig-eval]
+
+[^fig-eval]: **The figure.** A made-up graph with three held-out edges; each candidate pair is scored by its number of common neighbours in the training graph. Pick the negatives; point at a row to find its pair.
+
+```p5
+// Link prediction on a made-up graph of twelve nodes. Three edges are held
+// out (dashed, accent): the positives. Negatives (dotted, amber) are either
+// six random unconnected pairs (seeded) or, for each positive (u, v), the two
+// non-neighbours w of u sharing the most neighbours with u (hard corruptions).
+// Every pair is scored by its common neighbours in the training graph, ranked,
+// and the AUC computed (ties count half). Pick the negatives with the pills.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226, k = Math.min(1, W / 680), N = 12;
+const POS = [[0.05, 0.2], [0.18, 0.05], [0.3, 0.3], [0.12, 0.6], [0.28, 0.78], [0.05, 0.95],
+  [0.62, 0.15], [0.82, 0.05], [0.95, 0.35], [0.7, 0.5], [0.9, 0.8], [0.62, 0.92]];
+const ALL = [[0, 1], [0, 2], [1, 2], [0, 3], [2, 3], [3, 4], [2, 4], [3, 5], [4, 5], [2, 9],
+  [6, 7], [6, 9], [7, 8], [7, 9], [8, 9], [9, 10], [8, 10], [10, 11], [9, 11], [4, 11]];
+const TEST = [[2, 3], [7, 9], [9, 10]];
+const key = (u, v) => (u < v ? `${u}-${v}` : `${v}-${u}`);
+const testKeys = new Set(TEST.map(([u, v]) => key(u, v)));
+const TRAIN = ALL.filter(([u, v]) => !testKeys.has(key(u, v)));
+const edgeSet = new Set(ALL.map(([u, v]) => key(u, v)));
+const NB = Array.from({ length: N }, (_, v) => new Set(TRAIN.flatMap(([a, b]) => (a === v ? [b] : b === v ? [a] : []))));
+const cn = (u, v) => [...NB[u]].filter((x) => NB[v].has(x)).length;
+const rand = (s) => () => ((s = (s * 16807) % 2147483647) - 1) / 2147483646;
+const RANDOM = (() => {
+  const r = rand(21), out = [], seen = new Set();
+  while (out.length < 6) {
+    const u = Math.floor(r() * N), v = Math.floor(r() * N);
+    if (u === v || edgeSet.has(key(u, v)) || seen.has(key(u, v))) continue;
+    seen.add(key(u, v));
+    out.push([u, v]);
+  }
+  return out;
+})();
+const HARD = (() => {
+  const out = [], seen = new Set();
+  TEST.forEach(([u]) => {
+    const cands = [];
+    for (let w = 0; w < N; w++) if (w !== u && !edgeSet.has(key(u, w)) && !seen.has(key(u, w))) cands.push([cn(u, w), w]);
+    cands.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
+    cands.slice(0, 2).forEach(([, w]) => (seen.add(key(u, w)), out.push([u, w])));
+  });
+  return out;
+})();
+let canvas, mode = 0, hover = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const pills = ["Random negatives", "Hard negatives"].map((label, i) => ({ i, label, x: W + 16, y: 1 + i * 27, w: SIDE - 30 }));
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+const GW = W * 0.5, R = Math.max(8, 10.5 * k);
+const node = (v) => [R + 4 + POS[v][0] * (GW - 2 * R - 8), 14 + POS[v][1] * (H - 28)];
+const LX = GW + 22 * k, LW = W - LX - 4, RH = Math.min(20, (H - 46) / 9);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (b) mode = b.i;
+};
+
+const pairLine = (u, v, hue, dash, weight) => {
+  const [x1, y1] = node(u), [x2, y2] = node(v);
+  p.stroke(...hue);
+  p.strokeWeight(weight);
+  p.drawingContext.setLineDash(dash);
+  p.line(x1, y1, x2, y2);
+  p.drawingContext.setLineDash([]);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  const negs = mode === 0 ? RANDOM : HARD;
+  const rows = TEST.map(([u, v]) => ({ u, v, pos: true, s: cn(u, v) }))
+    .concat(negs.map(([u, v]) => ({ u, v, pos: false, s: cn(u, v) })))
+    .sort((a, b) => b.s - a.s || (a.pos === b.pos ? 0 : a.pos ? -1 : 1));
+  hover = mx >= LX && mx <= LX + LW && my >= 30 && my < 30 + rows.length * RH ? Math.floor((my - 30) / RH) : -1;
+  p.cursor(hit || hover >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The training graph, the held-out positives and the negatives.
+  TRAIN.forEach(([u, v]) => pairLine(u, v, [...theme.ink, 120], [], 1.2));
+  rows.forEach((r, i) => pairLine(r.u, r.v, r.pos ? [...theme.accent, hover < 0 || i === hover ? 255 : 90] : [...amber(), hover < 0 ? 170 : i === hover ? 255 : 50], r.pos ? [6, 4] : [2, 4], i === hover ? 3.4 : r.pos ? 2 : 1.5));
+  for (let v = 0; v < N; v++) {
+    const [x, y] = node(v), on = hover >= 0 && (rows[hover].u === v || rows[hover].v === v);
+    p.stroke(...(on ? theme.ink : theme.ink));
+    p.strokeWeight(on ? 2.4 : 1.1);
+    p.fill(...(on ? theme.ink : theme.paper));
+    p.circle(x, y, 2 * R);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.ink));
+    setFont(10 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(v + 1, x, y + 0.5);
+  }
+
+  // The ranked list: pair, common neighbours, and whether it is a real edge.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Ranked by common neighbours", LX, 4);
+  const top = Math.max(1, ...rows.map((r) => r.s));
+  rows.forEach((r, i) => {
+    const y = 30 + i * RH, hue = r.pos ? theme.accent : amber();
+    if (i === hover) {
+      p.fill(...theme.soft, 40);
+      p.rect(LX - 2, y - 1, LW + 4, RH, 3);
+    }
+    p.fill(...hue);
+    setFont(10.5 * k, i === hover);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${i + 1}. (${r.u + 1}, ${r.v + 1})`, LX, y + RH / 2);
+    p.rect(LX + 70 * k, y + 4, ((LW - 150 * k) * r.s) / top, RH - 8, 2);
+    p.fill(...theme.ink);
+    p.text(`${r.s}`, LX + 74 * k + ((LW - 150 * k) * r.s) / top, y + RH / 2);
+    p.fill(...hue);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(r.pos ? "edge" : "non-edge", LX + LW, y + RH / 2);
+  });
+  // AUC: the share of (positive, negative) pairs ranked the right way round.
+  let good = 0;
+  TEST.forEach(([a, b]) => negs.forEach(([c, d]) => (good += cn(a, b) > cn(c, d) ? 1 : cn(a, b) === cn(c, d) ? 0.5 : 0)));
+  const auc = good / (TEST.length * negs.length);
+
+  // The explanation column: the negatives, and what the score makes of them.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  pills.forEach((b) => {
+    const on = b.i === mode;
+    p.fill(...theme.accent, on ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(b.label, b.x + b.w / 2, b.y + 11);
+  });
+  setFont(13 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`AUC = ${auc.toFixed(2)}`, W + 16, 62);
+  const text =
+    mode === 0
+      ? "Random pairs mostly join nodes that share few neighbours, so counting common neighbours, a score that knows nothing else, ranks every real edge above every random pair."
+      : "Each negative now starts at a positive's first node and ends at a node that shares neighbours with it. The same score confuses them with real edges.";
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(text, W + 16, 84, SIDE - 18);
+};
+```
+
+Figure: Link prediction on a made-up graph: three held-out edges ranked against random or hard negatives by their number of common neighbours; with random negatives the AUC is near perfect, with hard ones it falls. Pick the negatives, and point at a row.
+
+**In practice.** Report the mean and spread over several splits and seeds, tune every model alike, and evaluate links the way they will be used: for one user, against that user's plausible candidates. Benchmarks with fixed splits and official evaluators, such as OGB's, make results comparable.[^cite-ogb-eval] General practice is in [Model Evaluation](/machine-learning/evaluation-and-practice#section-model-evaluation).
+
+[^cite-ogb-eval]: Hu et al., 2020 [@hu2020ogb], Section 3.
