@@ -1,0 +1,609 @@
+---
+title: Private Training
+description: Differentially private SGD, the per-example gradient engineering that makes it fast in Opacus, and what privacy costs in accuracy, compute and fairness
+date: 2026-12-31
+tags: [ML Systems, Differential Privacy, Privacy]
+order: 2
+---
+
+```notes
+Section 11.2: federated learning keeps data on the device; it does not stop the model from memorizing it. Differential privacy does.
+- Three parts: the algorithm (DP-SGD), the system that makes it practical (Opacus and per-example gradients), and the bill: accuracy, compute, memory, fairness.
+- The systems twist: DP-SGD needs one gradient per example, and every framework is built to sum them away.
+```
+
+## DP-SGD
+
+```notes
+The algorithm of Abadi et al., CCS 2016.
+- Define (epsilon, delta)-DP: adding or removing one example changes the probability of any outcome by at most a factor e^epsilon, plus delta.
+- DP-SGD: per-example gradients, clip each to norm C, sum, add Gaussian noise of scale sigma C, average, step. Clipping bounds one example's influence; noise hides it.
+- The moments accountant: same training, much tighter epsilon. q = 0.01, sigma = 4: 100 epochs give 1.26 instead of 9.34.
+- Figure: step through clipping and noise; switch C. Small C: the outlier is tamed but useful gradients shrink too. Large C: more noise.
+- Results: MNIST 97% at epsilon 8; CIFAR-10 73% against an 80% baseline.
+```
+
+A trained model can leak its training data, as the extraction attacks of the chapter's introduction showed. **Differential privacy** (DP) bounds that leak for every individual at once, by making the training procedure barely depend on any one example.
+
+> **Definition** ($(\varepsilon, \delta)$-differential privacy). A randomized mechanism $\mathcal{M}$ is $(\varepsilon, \delta)$-DP if for any two datasets $d, d'$ that differ in one example and any set of outcomes $S$: $\Pr[\mathcal{M}(d) \in S] \le e^{\varepsilon} \Pr[\mathcal{M}(d') \in S] + \delta$.[^dp-def]
+
+Smaller $\varepsilon$ means stronger privacy; $\delta$ is a small probability of failure, below one over the dataset's size. **DP-SGD** makes one change to each step of SGD.[^dp-alg] Sample a **lot** by including each of the $N$ examples with probability $q = L/N$; compute each example's gradient $g_i$; **clip** it to norm at most $C$, $\bar g_i = g_i / \max(1, \lVert g_i \rVert_2 / C)$; and add Gaussian noise to the sum:
+
+$$
+\tilde g = \frac{1}{L}\Big(\sum_i \bar g_i + \mathcal{N}(0, \sigma^2 C^2 I)\Big).
+$$
+
+Clipping caps how far one example can move the sum, at $C$; the noise, scaled to that cap, hides whether it was there. A **privacy accountant** adds up the loss over all steps. Abadi et al.'s **moments accountant** tracks the privacy loss's moments rather than composing worst cases. For $q = 0.01$, $\sigma = 4$ and $\delta = 10^{-5}$, 100 epochs cost $\varepsilon = 1.26$ by it against 9.34 by the strong composition theorem, and 400 epochs 2.55 against 24.22.[^dp-acct] The figure shows one step.[^dp-fig]
+
+[^dp-def]: Abadi et al., 2016 [@abadi2016], Definition 1.
+
+[^dp-alg]: Abadi et al., 2016 [@abadi2016], Algorithm 1 and §3.1. For memory, a lot is computed in smaller batches.
+
+[^dp-acct]: Abadi et al., 2016 [@abadi2016], §5.1. Today's libraries use the related Rényi DP accountant, Mironov, 2017 [@mironov2017].
+
+[^dp-fig]: **Try it:** step through, and switch the clipping norm $C$. Eight made-up per-example gradients, one an outlier; the noise draw is fixed, scaled by $\sigma C$ with $\sigma = 1$.
+
+```p5
+// One step of DP-SGD in two dimensions. Left: eight per-example gradients
+// (made up), one of them an outlier, and the clipping circle of radius C.
+// Right: the sums. The plain sum (dashed), the sum of clipped gradients
+// (accent), and the noisy sum (amber), with a circle of radius sigma C
+// showing the noise's scale. Pills set C; sigma = 1.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 228;
+const k = Math.min(1, W / 680);
+const GR = [[0.6, 0.3], [0.8, -0.1], [0.5, 0.5], [0.7, 0.2], [0.4, -0.3], [0.9, 0.4], [0.6, 0.0], [-2.4, 2.0]];
+const Z = [0.9, -1.3], SIGMA = 1;
+const CS = [0.5, 1, 2];
+const STEPS = ["Per-example", "Clip to C", "Sum", "Add noise"];
+let canvas, step = 0, ci = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const PW = (SIDE - 30) / 3;
+const pills = CS.map((c, i) => ({ i, x: W + 16 + i * (PW + 6), w: PW, label: `C = ${c}` }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (my < 29 || my > 51 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const TOP = 60;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const clip = (g, C) => {
+  const n = Math.hypot(g[0], g[1]), f = Math.max(1, n / C);
+  return [g[0] / f, g[1] / f];
+};
+const arrow = (x0, y0, x1, y1, col, wgt, dashed) => {
+  p.stroke(...col);
+  p.strokeWeight(wgt);
+  if (dashed) p.drawingContext.setLineDash([4, 3]);
+  p.line(x0, y0, x1, y1);
+  p.drawingContext.setLineDash([]);
+  const a = Math.atan2(y1 - y0, x1 - x0), h = 6 + wgt;
+  if (Math.hypot(x1 - x0, y1 - y0) < 2) return;
+  p.line(x1, y1, x1 - h * Math.cos(a - 0.4), y1 - h * Math.sin(a - 0.4));
+  p.line(x1, y1, x1 - h * Math.cos(a + 0.4), y1 - h * Math.sin(a + 0.4));
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, TOP), c = controlAt(mx, my), q = pillAt(mx, my);
+  if (q) ci = q.i;
+  else if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+  else if (mx <= W) step = (step + 1) % STEPS.length;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), hp = pillAt(mx, my);
+  p.cursor(usable(hit) || hp || stepHit(mx, my, STEPS.length, W, TOP) >= 0 || (mx >= 0 && mx <= W && my >= 0 && my <= H) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const C = CS[ci];
+  const clipped = GR.map((g) => clip(g, C));
+  const raw = GR.reduce((a, g) => [a[0] + g[0], a[1] + g[1]], [0, 0]);
+  const sum = clipped.reduce((a, g) => [a[0] + g[0], a[1] + g[1]], [0, 0]);
+  const noisy = [sum[0] + SIGMA * C * Z[0], sum[1] + SIGMA * C * Z[1]];
+
+  // Left panel: per-example gradients.
+  const LW = W * 0.45, s1 = Math.min(LW / 6.2, (H - 30) / 4.4);
+  const ox = LW * 0.62, oy = H * 0.55;
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("per-example gradients", 4, 2);
+  p.stroke(...theme.soft, 60);
+  p.strokeWeight(1);
+  p.line(ox - 2.9 * s1, oy, ox + 2.2 * s1, oy);
+  p.line(ox, oy - 2.6 * s1, ox, oy + 1.6 * s1);
+  if (step >= 1) {
+    p.noFill();
+    p.stroke(...green());
+    p.strokeWeight(1.4);
+    p.drawingContext.setLineDash([4, 3]);
+    p.circle(ox, oy, 2 * C * s1);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...green());
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(`‖g‖ ≤ C = ${C}`, ox + C * s1 * 0.72 + 4, oy - C * s1 * 0.72);
+  }
+  GR.forEach((g, i) => {
+    const v = step >= 1 ? clipped[i] : g;
+    if (step >= 1) arrow(ox, oy, ox + g[0] * s1, oy - g[1] * s1, theme.soft, 0.8, true);
+    arrow(ox, oy, ox + v[0] * s1, oy - v[1] * s1, i === GR.length - 1 ? amber() : theme.ink, 1.4);
+  });
+  p.noStroke();
+  p.fill(...amber());
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("outlier", ox - 2.4 * s1 * (step >= 1 ? Math.min(1, C / 3.1) : 1) - 4, oy - 2.0 * s1 * (step >= 1 ? Math.min(1, C / 3.1) : 1));
+
+  // Right panel: the sums.
+  p.stroke(...theme.soft, 90);
+  p.line(LW + 6, 4, LW + 6, H - 4);
+  const s2 = Math.min((W - LW - 20) / 15, (H - 30) / 9);
+  const ox2 = LW + 18 + 3.5 * s2, oy2 = H * 0.62;
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("sum over the lot", LW + 16, 2);
+  p.stroke(...theme.soft, 60);
+  p.strokeWeight(1);
+  p.line(ox2 - 3 * s2, oy2, ox2 + 10.5 * s2, oy2);
+  p.line(ox2, oy2 - 6 * s2, ox2, oy2 + 3 * s2);
+  if (step >= 2) {
+    arrow(ox2, oy2, ox2 + raw[0] * s2, oy2 - raw[1] * s2, theme.soft, 1.2, true);
+    arrow(ox2, oy2, ox2 + sum[0] * s2, oy2 - sum[1] * s2, theme.accent, 2.2);
+  }
+  if (step >= 3) {
+    p.noFill();
+    p.stroke(...amber(), 150);
+    p.strokeWeight(1);
+    p.circle(ox2 + sum[0] * s2, oy2 - sum[1] * s2, 2 * SIGMA * C * s2);
+    arrow(ox2, oy2, ox2 + noisy[0] * s2, oy2 - noisy[1] * s2, amber(), 2.2);
+  }
+  p.noStroke();
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  if (step >= 2) {
+    p.fill(...theme.soft);
+    p.text("plain sum", ox2 + raw[0] * s2 + 4, oy2 - raw[1] * s2 - 14);
+    p.fill(...theme.accent);
+    p.text("clipped", ox2 + sum[0] * s2 + 6, oy2 - sum[1] * s2 + 2);
+  }
+  if (step >= 3) {
+    p.fill(...amber());
+    p.text("noisy", ox2 + noisy[0] * s2 + 6, oy2 - noisy[1] * s2 - 4);
+  }
+
+  // The explanation column: buttons, pills, steps, and what this step shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  for (const c of pills) {
+    const on = c.i === ci;
+    p.fill(...theme.accent, on ? 255 : c === hp ? 90 : 35);
+    p.rect(c.x, 29, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.ink));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 40);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, TOP + i * 15);
+  });
+  const ly = TOP + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const ang = (v) => Math.atan2(v[1], v[0]);
+  const lessons = [
+    "Eight examples' gradients. Seven agree; one outlier is long and points elsewhere. Unclipped, it would steer the step.",
+    `Each gradient is scaled down to norm at most C = ${C}. Short ones keep their size; the outlier now counts no more than any other.`,
+    `The clipped sum (accent) points ${Math.abs(((ang(sum) - ang(raw)) * 180) / Math.PI).toFixed(0)}° away from the plain sum (dashed): the outlier lost its pull.`,
+    `Noise of scale σC = ${(SIGMA * C).toFixed(1)} is added to the sum. Larger C keeps more signal but adds more noise.`,
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: One DP-SGD step: per-example gradients clipped to norm $C$, summed, and noised with scale $\sigma C$. Gradients made up. Step through; the pills set $C$.
+
+On MNIST, a small network reached 90%, 95% and 97% test accuracy at $\varepsilon = 0.5$, 2 and 8 ($\delta = 10^{-5}$), against 98.3% without privacy; on CIFAR-10, with convolutional layers pretrained on CIFAR-100, it reached 67%, 70% and 73% at $\varepsilon = 2$, 4 and 8, against about 80%.[^dp-res]
+
+[^dp-res]: Abadi et al., 2016 [@abadi2016], §5.2–5.3.
+
+**In practice.** DP-SGD is the standard way to train a network with a formal privacy guarantee; in federated learning the same clip-and-noise step is applied to whole users' updates, which protects each user rather than each example.[^dp-user] The Gaussian and the sampling it relies on are in [Statistics and Probability](/statistics-and-probability).
+
+[^dp-user]: McMahan et al., 2018 [@mcmahan2018].
+
+## Systems for DP Training: Opacus
+
+```notes
+The systems problem in DP-SGD: per-example gradients.
+- A framework's backward pass sums over the batch inside each matmul. Micro-batching (batches of one) gets them back, but idles the GPU.
+- Opacus (Meta, PyTorch): per-layer formulas, evaluated batched. For a linear layer, the per-example gradient is the outer product of the backprop and the activation, captured with forward and backward hooks, one einsum.
+- API: make_private wraps model, optimizer, data loader. Validation, Poisson sampling, virtual steps, secure RNG.
+- Figure: memory overhead against batch size. Per-example gradients cost b copies of the parameters; when L is small against activations, little; when large, up to b times.
+- Runtime: 2 to 2.9x on three of four benchmarks; 25 to 30x on an LSTM. XLA-compiled JAX was faster after a costly first epoch. Ghost clipping avoids materializing per-example gradients.
+```
+
+Clipping needs each example's gradient, and frameworks never compute one: in a linear layer's backward pass the batch dimension is summed away inside a single matrix product. The naive fix, **micro-batching**, runs batches of one example and clips each, which is correct but leaves the accelerator, built for large batches, mostly idle.[^op-micro] **Opacus**, Meta's library for PyTorch, computes per-example gradients batched. For a linear layer $Y = WX$, the gradient for example $b$ is the outer product of the gradient arriving at the output and the input activation; Opacus saves the activations in **forward hooks**, captures the output gradients in **backward hooks**, and forms all the outer products at once with `einsum("n...i,n...j->nij", B, A)`. Other layers get their own formulas.[^op-einsum] The API wraps the three training objects:
+
+```python
+from opacus import PrivacyEngine
+engine = PrivacyEngine()                      # tracks the privacy budget (RDP)
+model, optimizer, loader = engine.make_private(
+    module=model, optimizer=optimizer, data_loader=loader,
+    noise_multiplier=1.0, max_grad_norm=1.0)  # sigma and C
+```
+
+The wrapped model computes per-example gradients, the wrapped optimizer clips and adds noise, and the loader samples batches by Poisson sampling, as the privacy analysis assumes. Opacus also rejects layers that mix examples, such as BatchNorm, splits a large logical batch into physical ones that fit in memory (**virtual steps**), and offers a cryptographically secure random generator for the noise.[^op-feat] The price is memory: a module with $L$ parameters and $C$ values of features and outputs per example uses $bC + 2L$ for a batch of $b$ without DP, and $bC + (1 + b)L$ with it, since it holds $b$ gradients.[^op-mem]
+
+[^op-micro]: Yousefpour et al., 2021 [@yousefpour2021], §1.
+
+[^op-einsum]: Yousefpour et al., 2021 [@yousefpour2021], Appendix B. Goodfellow, 2015 [@goodfellow2015] gave the trick for per-example gradient norms.
+
+[^op-feat]: Yousefpour et al., 2021 [@yousefpour2021], §2.
+
+[^op-mem]: Yousefpour et al., 2021 [@yousefpour2021], §3.2, Eqs. (1)–(3). $C$ here is not the clipping norm.
+
+```p5
+// Memory overhead of per-example gradients, from Opacus's model:
+// without DP a module uses bC + 2L, with DP bC + (1 + b)L, for batch b,
+// L parameters and C values of features and outputs per example. The
+// ratio is plotted against b on log-log axes for three ratios L/C.
+// Point at the plot to read a value.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 190;
+const k = Math.min(1, W / 680);
+const RATIOS = [
+  { r: 0.01, name: "L/C = 0.01", note: "activation-heavy, like a convolution on a large image" },
+  { r: 1, name: "L/C = 1", note: "parameters and activations of the same size" },
+  { r: 100, name: "L/C = 100", note: "parameter-heavy, like a large linear or embedding layer" },
+];
+const B0 = 0, B1 = 11, Y0 = 0, Y1 = 11; // log2 batch; log2 overhead
+const AL = 46 * k + 8, AR = W - 12, AT = 8, AB = H - 34;
+let canvas, sel = 2, hb = 7;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const cols = () => [green(), theme.ink, amber()];
+const over = (b, r) => (b + (1 + b) * r) / (b + 2 * r);
+const px = (l) => AL + ((l - B0) / (B1 - B0)) * (AR - AL);
+const py = (v) => AB - ((Math.log2(v) - Y0) / (Y1 - Y0)) * (AB - AT);
+const PH = 22;
+const pills = RATIOS.map((c, i) => ({ i, x: W + 16, y: 1 + i * (PH + 5), w: SIDE - 24, label: c.name }));
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + PH);
+const inPlot = (mx, my) => mx >= AL && mx <= AR && my >= 0 && my <= H;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) sel = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hp = pillAt(mx, my);
+  if (inPlot(mx, my)) hb = Math.max(B0, Math.min(B1, B0 + ((mx - AL) / (AR - AL)) * (B1 - B0)));
+  p.cursor(hp ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes.
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const e of [0, 2, 4, 6, 8, 10]) {
+    p.stroke(...theme.soft, 50);
+    p.line(AL, py(2 ** e), AR, py(2 ** e));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(`${2 ** e}×`, AL - 6, py(2 ** e));
+  }
+  p.textAlign(p.CENTER, p.TOP);
+  for (const e of [0, 2, 4, 6, 8, 10]) {
+    p.stroke(...theme.soft, 50);
+    p.line(px(e), AT, px(e), AB);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(2 ** e, px(e), AB + 4);
+  }
+  p.fill(...theme.ink);
+  p.text("batch size b (log scale)", (AL + AR) / 2, AB + 18);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("memory with DP ÷ without", AL + 6, AT + 2);
+
+  // The three curves; the selected one bold.
+  RATIOS.forEach((c, i) => {
+    p.noFill();
+    p.stroke(...cols()[i], i === sel ? 255 : 110);
+    p.strokeWeight(i === sel ? 2.6 : 1.3);
+    p.beginShape();
+    for (let l = B0; l <= B1 + 1e-9; l += 0.1) p.vertex(px(l), py(over(2 ** l, c.r)));
+    p.endShape();
+  });
+  // The pointed batch size.
+  const b = 2 ** hb, v = over(b, RATIOS[sel].r);
+  p.stroke(...theme.accent, 120);
+  p.strokeWeight(1);
+  p.line(px(hb), AT, px(hb), AB);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(px(hb), py(v), 9);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  for (const c of pills) {
+    const on = c.i === sel;
+    p.fill(...cols()[c.i], on ? 255 : c === hp ? 90 : 40);
+    p.rect(c.x, c.y, c.w, PH, 4);
+    p.fill(...(on ? theme.paper : theme.ink));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, c.y + PH / 2);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`b = ${Math.round(b)}: ${v.toFixed(v < 10 ? 2 : 0)}× the memory`, W + 16, 84);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`${RATIOS[sel].note[0].toUpperCase() + RATIOS[sel].note.slice(1)}. Point at the plot to choose b.`, W + 16, 104, SIDE - 18);
+};
+```
+
+Figure: Memory with per-example gradients divided by memory without, against batch size, from Opacus's model; the pills set the ratio of parameters to per-example activations. Point at the plot to read a value.
+
+Measured, DP cost 2 to 2.9 times plain PyTorch's runtime on MNIST, CIFAR-10 and an IMDb embedding model, and 25 to 30 times on an LSTM.[^op-run] Vectorized, XLA-compiled DP-SGD in JAX ran up to 50 times faster than the alternatives,[^op-jax] after a first epoch of compiling that took up to 101 times a later one.[^op-jit] For Transformers, **ghost clipping** computes per-example gradient norms without materializing the gradients, at almost the memory of non-private training.[^op-ghost]
+
+[^op-run]: Yousefpour et al., 2021 [@yousefpour2021], §3.1 and §3.2.3.
+
+[^op-jax]: Subramani et al., 2021 [@subramani2021].
+
+[^op-jit]: Yousefpour et al., 2021 [@yousefpour2021], §3.1.
+
+[^op-ghost]: Li et al., 2022 [@li2022dp], §4.
+
+**In practice.** The same hook-and-einsum design, or a vectorizing transform, sits under every DP library; how frameworks compute gradients at all is in [Chapter 2](/ml-systems/automatic-differentiation).
+
+## Costs of Privacy
+
+```notes
+What privacy costs, measured.
+- Accuracy: Abadi's CIFAR-10 gap was about 7 points. Tramer and Boneh: at moderate epsilon, linear models on handcrafted features beat end-to-end deep nets.
+- But the gap is shrinking: De et al. reach 81.4% on CIFAR-10 at epsilon 8 with large batches (4096), augmentation multiplicity and careful tuning; ImageNet fine-tuning 86.7%.
+- Figure: accuracy against epsilon from three papers. Point at a dot to see the source.
+- Compute: DP-FedAvg needed ~60x the computation for the same accuracy.
+- Fairness: the accuracy drop falls hardest on underrepresented groups.
+```
+
+Privacy is paid for in accuracy, and the bill has been falling. Tramèr and Boneh found that DP deep learning had not yet had its "AlexNet moment": at moderate privacy budgets, linear models on handcrafted features beat end-to-end networks, and beating them took either much more private data or features learned on public data.[^cp-tramer] By 2022, with careful tuning, group normalization, batches of 4096 and several augmentations of each example averaged into one gradient, a 40-layer Wide-ResNet reached 81.4% on CIFAR-10 at $\varepsilon = 8$, up from the previous best of 71.7%; and fine-tuning a network pretrained on public data reached 86.7% top-1 on ImageNet, 4.3 points below the non-private best.[^cp-de] Language models follow the same pattern: fine-tuning a large pretrained model privately works well, and the noise did not hurt larger models more, as had been feared.[^cp-li] The figure collects the published points.[^cp-fig]
+
+[^cp-tramer]: Tramèr and Boneh, 2021 [@tramer2021].
+
+[^cp-de]: De et al., 2022 [@de2022], abstract and Table 2.
+
+[^cp-li]: Li et al., 2022 [@li2022dp], abstract.
+
+[^cp-fig]: **Try it:** point at a dot. Values from Abadi et al., 2016 [@abadi2016], §5, and De et al., 2022 [@de2022], Table 1; $\delta = 10^{-5}$ throughout.
+
+```p5
+// Accuracy against epsilon, from published results: MNIST and CIFAR-10
+// from Abadi et al. (2016; CIFAR-10 with convolutions pretrained on
+// CIFAR-100), and CIFAR-10 without extra data from De et al. (2022,
+// WRN-40-4). Dashed lines: the non-private baselines Abadi et al. report.
+// Point at a dot to read it.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const k = Math.min(1, W / 680);
+const SERIES = [
+  { name: "MNIST, Abadi et al. 2016", pts: [[0.5, 90], [2, 95], [8, 97]], base: 98.3, c: 0 },
+  { name: "CIFAR-10, Abadi et al. 2016", pts: [[2, 67], [4, 70], [8, 73]], base: 80, c: 1 },
+  { name: "CIFAR-10, De et al. 2022", pts: [[1, 56.8], [2, 65.9], [4, 73.5], [8, 81.4]], base: null, c: 2 },
+];
+const E0 = -1.2, E1 = 3.3, A0 = 50, A1 = 100; // log2 epsilon; accuracy %
+const AL = 40 * k + 10, AR = W - 12, AT = 8, AB = H - 34;
+let canvas;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const cols = () => [green(), amber(), theme.accent];
+const px = (e) => AL + ((Math.log2(e) - E0) / (E1 - E0)) * (AR - AL);
+const py = (a) => AB - ((a - A0) / (A1 - A0)) * (AB - AT);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.background(...theme.paper);
+  // Axes.
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const a of [50, 60, 70, 80, 90, 100]) {
+    p.stroke(...theme.soft, 50);
+    p.strokeWeight(1);
+    p.line(AL, py(a), AR, py(a));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(`${a}%`, AL - 6, py(a));
+  }
+  p.textAlign(p.CENTER, p.TOP);
+  for (const e of [0.5, 1, 2, 4, 8]) {
+    p.stroke(...theme.soft, 50);
+    p.line(px(e), AT, px(e), AB);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(e, px(e), AB + 4);
+  }
+  p.fill(...theme.ink);
+  p.text("privacy budget ε (log scale; smaller is more private)", (AL + AR) / 2, AB + 18);
+
+  // Baselines, lines and dots; find the dot under the mouse.
+  let near = null, best = 12;
+  SERIES.forEach((s) => {
+    const col = cols()[s.c];
+    if (s.base) {
+      p.stroke(...col, 140);
+      p.strokeWeight(1);
+      p.drawingContext.setLineDash([4, 4]);
+      p.line(AL, py(s.base), AR, py(s.base));
+      p.drawingContext.setLineDash([]);
+    }
+    p.noFill();
+    p.stroke(...col);
+    p.strokeWeight(1.8);
+    p.beginShape();
+    for (const [e, a] of s.pts) p.vertex(px(e), py(a));
+    p.endShape();
+    for (const [e, a] of s.pts) {
+      const d = Math.hypot(mx - px(e), my - py(a));
+      if (d < best) (best = d), (near = { s, e, a });
+    }
+  });
+  SERIES.forEach((s) => {
+    p.noStroke();
+    for (const [e, a] of s.pts) {
+      const on = near && near.s === s && near.e === e;
+      p.fill(...cols()[s.c]);
+      p.circle(px(e), py(a), on ? 11 : 7);
+    }
+  });
+  p.cursor(near ? p.HAND : p.ARROW);
+
+  // The explanation column: a legend, then the pointed dot.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  SERIES.forEach((s, i) => {
+    p.fill(...cols()[s.c]);
+    p.rect(W + 16, 4 + i * 17, 12, 10, 2);
+    p.fill(...theme.ink);
+    setFont(11.5 * Math.max(k, 0.85), false);
+    p.text(s.name, W + 34, 2 + i * 17);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 58, W + SIDE - 4, 58);
+  p.noStroke();
+  if (near) {
+    setFont(12.5 * Math.max(k, 0.85), true);
+    p.fill(...cols()[near.s.c]);
+    p.text(`${near.a}% at ε = ${near.e}`, W + 16, 66);
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.text(
+      near.s.base ? `${near.s.name}. Non-private baseline ${near.s.base}%, ${(near.s.base - near.a).toFixed(1)} points higher.` : `${near.s.name}, trained from scratch: no public data, large batches and augmentation multiplicity.`,
+      W + 16,
+      86,
+      SIDE - 18,
+    );
+  } else {
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.soft);
+    p.text("Point at a dot to read it. Dashed lines: the non-private baselines.", W + 16, 66, SIDE - 18);
+  }
+};
+```
+
+Figure: Test accuracy against the privacy budget $\varepsilon$ in published DP-SGD results, with non-private baselines dashed. Point at a dot to read it.
+
+Accuracy is not the only cost. Under user-level DP, a federated language model matched its non-private accuracy only by averaging about 5000 users per round instead of 100, roughly 60 times the computation.[^cp-compute] And the cost is not shared equally: DP-SGD's clipping and noise lower accuracy most for underrepresented classes and groups, so a model that was unfair becomes more so.[^cp-fair]
+
+Table: What privacy costs, by kind, with the measured evidence.
+
+| Cost | Evidence |
+|---|---|
+| Accuracy | about 7 points on CIFAR-10 at $\varepsilon = 8$ in 2016,[^cp-t1] 4.3 points on ImageNet with public pretraining in 2022[^cp-t2] |
+| Computation | about 60× for user-level DP in federated training at equal accuracy[^cp-t3] |
+| Time and memory | 2–30× runtime; per-example gradients up to $b$ times a layer's gradient memory[^cp-t4] |
+| Fairness | larger drops for underrepresented groups[^cp-t5] |
+| Engineering | no BatchNorm, Poisson sampling, a secure random generator[^cp-t6] |
+
+[^cp-compute]: McMahan et al., 2018 [@mcmahan2018], §1: 763,430 users, $(4.6, 10^{-9})$-DP.
+
+[^cp-fair]: Bagdasaryan and Shmatikov, 2019 [@bagdasaryan2019].
+
+[^cp-t1]: Abadi et al., 2016 [@abadi2016], §5.3.
+
+[^cp-t2]: De et al., 2022 [@de2022], at $(8, 8 \cdot 10^{-7})$.
+
+[^cp-t3]: McMahan et al., 2018 [@mcmahan2018].
+
+[^cp-t4]: Yousefpour et al., 2021 [@yousefpour2021], §3.
+
+[^cp-t5]: Bagdasaryan and Shmatikov, 2019 [@bagdasaryan2019].
+
+[^cp-t6]: Yousefpour et al., 2021 [@yousefpour2021], §2.
+
+**In practice.** The recipe that works today is public pretraining plus private fine-tuning with large batches, accepting more compute for less accuracy loss. Choosing $\varepsilon$ remains a policy decision, not a technical one; the systems' job is to make every unit of budget buy as much accuracy as possible.

@@ -1,0 +1,570 @@
+---
+title: Sparse and Mixture-of-Experts Systems
+description: How systems train and serve models that route each token to a few of many experts, from GShard's capacity limits to dropless kernels, hierarchical all-to-all and expert offloading
+date: 2026-12-31
+tags: [ML Systems, Mixture of Experts, Distributed Training]
+order: 1
+---
+
+```notes
+Section 12.1: a mixture of experts buys parameters without arithmetic; the systems pay for it.
+- Three parts: training systems (capacity, padding, dropping, dropless kernels), the all-to-all that moves tokens to experts, and inference, where memory dominates.
+- The theme: the work per expert is decided at run time, by a learned router. Every system here is a way to live with that.
+```
+
+## MoE Training Systems
+
+```notes
+From the model to the system problem.
+- MoE layer: a router sends each token to k of E experts. Parameters grow with E, compute with k. The architecture is in the LLM notes; here, the machinery.
+- The problem: the number of tokens per expert is known only at run time and is uneven; accelerators and XLA want fixed shapes.
+- GShard's answer: a fixed expert capacity; overflowing tokens are dropped (they skip the layer through the residual), short experts are padded. Plus local groups, an auxiliary loss and random routing. 600B parameters, 2048 TPU v3, 4 days.
+- Figure: capacity factor. At 1.0 many tokens drop; at 2.0 almost none, but half the compute is padding. Dropless: MegaBlocks pads only to a block.
+- Then Tutel adapts to the changing load; MegaBlocks never drops; DeepSeek-V3 balances well enough not to drop.
+```
+
+A **mixture-of-experts** (MoE) layer replaces one feed-forward network with $E$ smaller ones, the **experts**, and a **router** that sends each token to the best $k$ of them. Parameters grow with $E$, arithmetic only with $k$, so a model can hold far more weights than it multiplies per token.[^mt-moe] The architecture is covered in [Mixture of Experts](/large-language-models/frontier-architectures#section-mixture-of-experts); the systems problem is that the router decides at run time how many tokens each expert gets, the counts are uneven, and accelerators and their compilers want every tensor's shape fixed in advance.
+
+GShard, which trained the first MoE Transformers at scale, fixed the shapes.[^mt-gshard] It gave each expert a **capacity**, a number of token slots, and kept the load near even with an auxiliary loss, routing in independent local groups, and a random second choice.
+
+> **Definition** (Expert capacity). For $T$ tokens per batch, $E$ experts, top-$k$ routing and a **capacity factor** $f \ge 1$, each expert takes at most $k f T / E$ tokens. Tokens beyond it are **dropped**: they skip the layer through the residual connection. Slots left empty are **padded**, computed and thrown away.[^mt-cap]
+
+With these rules GShard expressed the model through a few sharding annotations and let the XLA compiler partition it. A 600-billion-parameter translation model, with an MoE in every other feed-forward layer, trained on 2048 TPU v3 cores in 4 days: 22 TPU core-years, against 235.5 for the best dense model (2.3 billion parameters, 6 weeks), which it beat.[^mt-cost] The capacity factor is a dial between two wastes, as the figure shows.[^mt-fig]
+
+[^mt-moe]: Shazeer et al., 2017 [@shazeer2017].
+
+[^mt-gshard]: Lepikhin et al., 2020 [@lepikhin2020], §2.2.
+
+[^mt-cap]: Hwang et al., 2023 [@hwang2023], Eq. (1); Gale et al., 2022 [@gale2022], §2.2.
+
+[^mt-cost]: Lepikhin et al., 2020 [@lepikhin2020], abstract and Figure 1.
+
+[^mt-fig]: **Try it:** switch the capacity factor. 64 tokens, 8 experts, top-1; the router's counts are made up. "Dropless" pads each expert only to a block of 4 slots.
+
+```p5
+// Expert capacity. A router has sent 64 tokens to 8 experts (top-1; the
+// counts are made up). Each expert has capacity f * T / E slots. Tokens
+// beyond capacity are dropped (amber); unused slots are padding (dashed).
+// "Dropless" sizes each expert to its own count, rounded up to a block of
+// 4 slots, as block-sparse kernels do. Pills choose the capacity factor.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 212;
+const k = Math.min(1, W / 680);
+const COUNTS = [14, 5, 9, 3, 11, 8, 4, 10];
+const T = 64, E = 8, BLOCK = 4;
+const FS = [1.0, 1.25, 1.5, 2.0, 0];
+const AL = 34 * k + 10, AR = W - 8, AT = 12, AB = H - 34;
+let canvas, fi = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const PW = (SIDE - 30) / 3;
+const pills = FS.map((f, i) => ({
+  i,
+  x: W + 16 + (i % 3) * (PW + 6),
+  y: 1 + Math.floor(i / 3) * 27,
+  w: i === 4 ? 2 * PW + 6 : PW,
+  label: f ? `f = ${f}` : "Dropless",
+}));
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const cap = (e) => (FS[fi] ? Math.floor((FS[fi] * T) / E) : Math.ceil(COUNTS[e] / BLOCK) * BLOCK);
+const YMAX = 17;
+const py = (v) => AB - (v / YMAX) * (AB - AT);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) fi = q.i;
+  else if (mx <= W) fi = (fi + 1) % FS.length;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hp = pillAt(mx, my);
+  p.cursor(hp || (mx >= 0 && mx <= W && my >= 0 && my <= H) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axis.
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const v of [0, 4, 8, 12, 16]) {
+    p.stroke(...theme.soft, 50);
+    p.strokeWeight(1);
+    p.line(AL, py(v), AR, py(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(v, AL - 6, py(v));
+  }
+  const bw = (AR - AL) / E;
+  let dropped = 0, padded = 0, slots = 0;
+  COUNTS.forEach((n, e) => {
+    const c = cap(e), x = AL + e * bw + bw * 0.18, w = bw * 0.64;
+    const kept = Math.min(n, c), drop = n - kept, pad = c - kept;
+    dropped += drop;
+    padded += pad;
+    slots += c;
+    // Kept tokens, dropped tokens, padding.
+    p.noStroke();
+    p.fill(...theme.accent, 170);
+    p.rect(x, py(kept), w, py(0) - py(kept));
+    if (drop > 0) {
+      p.fill(...amber(), 200);
+      p.rect(x, py(n), w, py(kept) - py(n));
+    }
+    if (pad > 0) {
+      p.noFill();
+      p.stroke(...theme.soft);
+      p.strokeWeight(1);
+      p.drawingContext.setLineDash([3, 3]);
+      p.rect(x, py(c), w, py(kept) - py(c));
+      p.drawingContext.setLineDash([]);
+    }
+    // The capacity line of this expert.
+    p.stroke(...green());
+    p.strokeWeight(2);
+    p.line(x - 3, py(c), x + w + 3, py(c));
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * Math.max(k, 0.85), false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`E${e + 1}`, x + w / 2, AB + 4);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(n, x + w / 2, py(Math.max(n, c)) - 2);
+  });
+  p.fill(...theme.ink);
+  setFont(11 * Math.max(k, 0.85), false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("experts (number above: tokens routed)", (AL + AR) / 2, AB + 18);
+  // A small legend.
+  p.textAlign(p.LEFT, p.CENTER);
+  setFont(10.5 * Math.max(k, 0.85), false);
+  const lg = [[theme.accent, "computed"], [amber(), "dropped"], [green(), "capacity"]];
+  lg.forEach(([col, s], i) => {
+    p.fill(...col);
+    p.rect(AL + 6 + i * 84 * k + i * 6, 3, 10, 8, 2);
+    p.fill(...theme.ink);
+    p.text(s, AL + 20 + i * 84 * k + i * 6, 7);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  for (const c of pills) {
+    const on = c.i === fi;
+    p.fill(...theme.accent, on ? 255 : c === hp ? 90 : 35);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.ink));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(FS[fi] ? `Capacity ${cap(0)} slots per expert` : "Each expert sized to its load", W + 16, 62);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `${dropped} of ${T} tokens dropped (${Math.round((100 * dropped) / T)}%). ${padded} of ${slots} slots are padding (${Math.round((100 * padded) / slots)}%): computed, then discarded.`,
+    W + 16,
+    82,
+    SIDE - 18,
+  );
+  p.fill(...theme.soft);
+  p.text(FS[fi] ? "Raising f trades dropped tokens for wasted compute." : "Variable sizes need kernels that accept them: block-sparse products.", W + 16, H - 34, SIDE - 18);
+};
+```
+
+Figure: Expert capacity with made-up router counts: tokens beyond capacity are dropped, unused slots padded. The pills set the capacity factor; "Dropless" sizes each expert to its load.
+
+The systems that followed attacked the dial. DeepSpeed-MoE reported the same model quality as dense autoregressive language models for about a fifth of the training cost.[^mt-ds] Tutel observed that the load changes every iteration, so a fixed $f$ is either wasteful or lossy; it keeps the minimum capacity each step needs and switches parallelism and pipelining at run time at no cost, speeding up a single MoE layer 4.96 times on 16 A100 GPUs and 5.75 times on 2,048 over the previous state of the art.[^mt-tutel] **MegaBlocks** removed the dial: it writes the experts' computation as block-sparse matrix products, so each expert takes exactly its tokens, padded only to a block; it never drops a token and trained up to 40% faster end to end than Tutel.[^mt-mb]
+
+[^mt-ds]: Rajbhandari et al., 2022 [@rajbhandari2022], §3.4.
+
+[^mt-tutel]: Hwang et al., 2023 [@hwang2023], abstract and §2.
+
+[^mt-mb]: Gale et al., 2022 [@gale2022], abstract and §3–5. Also 2.4× over dense models trained with Megatron-LM.
+
+**In practice.** Recent large MoE models train without dropping: DeepSeek-V3 (671 billion parameters, 37 billion active per token) balances its experts well enough to drop no token in training or inference.[^mt-dsv3] Which parallelism hosts the experts is the subject of [Chapter 5](/ml-systems/large-model-systems).
+
+[^mt-dsv3]: DeepSeek-AI, 2024 [@deepseekv3], §2.1.2.
+
+## Expert Parallel Communication
+
+```notes
+Experts live on different GPUs, so tokens must travel: an all-to-all to dispatch them, another to bring the results back. Per MoE layer, forward and backward.
+- Linear all-to-all: each of n GPUs sends n - 1 chunks of S/n bytes. As n grows, chunks shrink and per-message cost dominates.
+- Hierarchical: exchange inside the node first, over NVLink, then across nodes with fewer, bigger messages. DeepSpeed-MoE: O(p) hops to O(G + p/G) at twice the volume. Tutel's 2DH adds stride copies.
+- Figure: model of both. Small buffers and many GPUs favour hierarchical; large buffers and few GPUs favour linear.
+- DeepSeek-V3: co-design the router with the network. At most 4 nodes per token, so IB traffic is bounded; forward over NVLink. 20 SMs suffice.
+```
+
+Under **expert parallelism** the experts are spread over devices, so every MoE layer moves tokens twice: an **all-to-all** sends each token to the device of its expert (**dispatch**), and a second brings the results back (**combine**); the backward pass repeats both. In an all-to-all, each participant splits its buffer into one piece per peer and receives one piece from each.[^ec-a2a] The usual implementation, **linear** all-to-all, has each of $n$ GPUs send $n - 1$ messages of $S/n$ bytes for a buffer of $S$ bytes. The buffer is fixed by the model, so the messages shrink as the cluster grows, until per-message overhead, not bandwidth, sets the time and fast links sit idle.[^ec-small]
+
+The fix is a two-level exchange. **Hierarchical all-to-all** first exchanges inside each node, over NVLink, gathering together the data bound for the same remote node, then sends it across nodes in fewer, larger messages. DeepSpeed-MoE cut the number of message hops from $O(p)$ to $O(G + p/G)$ for $p$ GPUs with $G$ per node, at the price of sending the data twice.[^ec-ds] Tutel's two-dimensional hierarchical (2DH) all-to-all adds strided memory copies so that each phase moves contiguous data; its advantage grows as $S/n$ shrinks.[^ec-2dh] The figure models both with the alpha-beta cost of [Chapter 5 of AI Systems Modeling](/ai-systems-modeling/communication-modeling).[^ec-fig]
+
+[^ec-a2a]: Lepikhin et al., 2020 [@lepikhin2020], §3.3.1.
+
+[^ec-small]: Hwang et al., 2023 [@hwang2023], Appendix A.1.
+
+[^ec-ds]: Rajbhandari et al., 2022 [@rajbhandari2022], §5.
+
+[^ec-2dh]: Hwang et al., 2023 [@hwang2023], Appendix A.
+
+[^ec-fig]: **Model:** 8 GPUs per node; links of 160 GB/s inside a node and 50 GB/s between nodes, the H800 figures of DeepSeek-AI, 2024 [@deepseekv3], §3.2.2; 3 µs per message, assumed. Sends of one phase are not overlapped.
+
+```p5
+// All-to-all time against the number of GPUs, linear vs hierarchical,
+// in an alpha-beta model. n GPUs, G = 8 per node, S bytes per GPU.
+// Linear: (n - 1) messages; S/n bytes to each peer, inside the node over
+// NVLink (160 GB/s) and across nodes over the network (50 GB/s), at once.
+// Hierarchical: an intra-node exchange of S (G - 1)/G bytes, then
+// n/G - 1 inter-node messages carrying the same cross-node bytes.
+// alpha = 3 us per message is assumed. Pills set S; point to read.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 210;
+const k = Math.min(1, W / 680);
+const G = 8, ALPHA = 3e-6, BNV = 160e9, BIB = 50e9;
+const SS = [1e6, 16e6, 256e6];
+const N0 = 3, N1 = 11, Y0 = -5, Y1 = -1.5; // log2 GPUs; log10 seconds
+const AL = 52 * k + 6, AR = W - 12, AT = 8, AB = H - 34;
+let canvas, si = 1, ln = 8;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const lin = (n, S) => (n - 1) * ALPHA + Math.max(((G - 1) * S) / n / BNV, ((n - G) * S) / n / BIB);
+const hier = (n, S) => (G - 1 + n / G - 1) * ALPHA + ((G - 1) * S) / G / BNV + ((n - G) * S) / n / BIB;
+const px = (l) => AL + ((l - N0) / (N1 - N0)) * (AR - AL);
+const py = (s) => AB - ((Math.log10(s) - Y0) / (Y1 - Y0)) * (AB - AT);
+const fmtT = (s) => (s >= 1e-3 ? (s * 1e3).toFixed(s >= 1e-2 ? 1 : 2) + " ms" : (s * 1e6).toFixed(0) + " µs");
+const PW = (SIDE - 30) / 3;
+const pills = SS.map((s, i) => ({ i, x: W + 16 + i * (PW + 6), w: PW, label: `${s / 1e6} MB` }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const inPlot = (mx, my) => mx >= AL - 4 && mx <= AR + 4 && my >= 0 && my <= H;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) si = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hp = pillAt(mx, my);
+  if (inPlot(mx, my) && mx <= W) ln = Math.round(Math.max(N0, Math.min(N1, N0 + ((mx - AL) / (AR - AL)) * (N1 - N0))));
+  p.cursor(hp ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const S = SS[si];
+
+  // Axes.
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [[-5, "10 µs"], [-4, "100 µs"], [-3, "1 ms"], [-2, "10 ms"]].forEach(([e, s]) => {
+    p.stroke(...theme.soft, 50);
+    p.strokeWeight(1);
+    p.line(AL, py(10 ** e), AR, py(10 ** e));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(s, AL - 6, py(10 ** e));
+  });
+  p.textAlign(p.CENTER, p.TOP);
+  for (let l = N0; l <= N1; l++) {
+    p.stroke(...theme.soft, 50);
+    p.line(px(l), AT, px(l), AB);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(2 ** l, px(l), AB + 4);
+  }
+  p.fill(...theme.ink);
+  p.text("GPUs n (log scale)", (AL + AR) / 2, AB + 18);
+
+  // The two curves.
+  const curve = (f, col) => {
+    p.noFill();
+    p.stroke(...col);
+    p.strokeWeight(2.2);
+    p.beginShape();
+    for (let l = N0; l <= N1 + 1e-9; l += 0.05) p.vertex(px(l), py(f(2 ** l, S)));
+    p.endShape();
+  };
+  curve(lin, amber());
+  curve(hier, theme.accent);
+  const n = 2 ** ln, tl = lin(n, S), th = hier(n, S);
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.line(px(ln), AT, px(ln), AB);
+  p.noStroke();
+  p.fill(...amber());
+  p.circle(px(ln), py(tl), 8);
+  p.fill(...theme.accent);
+  p.circle(px(ln), py(th), 8);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...amber());
+  p.text("linear", AL + 6, AT + 2);
+  p.fill(...theme.accent);
+  p.text("hierarchical", AL + 6, AT + 18);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  for (const c of pills) {
+    const on = c.i === si;
+    p.fill(...theme.accent, on ? 255 : c === hp ? 90 : 35);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.ink));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${n} GPUs, ${S / 1e6} MB each`, W + 16, 34);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const win = th < tl ? "Hierarchical" : "Linear";
+  p.text(
+    `Linear ${fmtT(tl)}, hierarchical ${fmtT(th)}. ${win} wins: ` +
+      (th < tl
+        ? `${n - 1} tiny messages of ${((S / n) / 1e3).toFixed(0)} KB cost more than one extra pass over NVLink.`
+        : "the messages are large enough that sending the data twice costs more than the messages saved."),
+    W + 16,
+    54,
+    SIDE - 18,
+  );
+  p.fill(...theme.soft);
+  p.text("Point at the plot to choose n.", W + 16, H - 18, SIDE - 18);
+};
+```
+
+Figure: Modelled time of one all-to-all against cluster size, linear against hierarchical; bandwidths from a published cluster, per-message cost assumed. The pills set the buffer size; point to choose $n$.
+
+The other lever is the router. DeepSeek-V3 routes with the network in mind: each token may go to experts on at most 4 nodes, chosen by the experts' scores. A token crosses the network (50 GB/s per GPU) once per target node, to the GPU with the same index there, and is forwarded over NVLink (160 GB/s) to its experts, so the two kinds of link work at once. Each token can reach an average of 3.2 experts per node at no extra network cost, and only 20 of the GPU's streaming multiprocessors are needed to drive the transfers.[^ec-dsv3]
+
+[^ec-dsv3]: DeepSeek-AI, 2024 [@deepseekv3], §2.1.2 and §3.2.2. The model uses 8 routed experts but could use up to 13 at the same cost.
+
+**In practice.** Routing limits, hierarchical exchanges and dispatch kernels that overlap with computation are now standard in MoE training; the collective algorithms underneath are in [Networks for ML](/networking/networks-for-ml).
+
+## MoE Inference
+
+```notes
+At serving time, an MoE's virtue (few FLOPs per token) meets its vice (many bytes of weights).
+- Small batches are memory-bound: latency is the time to read parameters. DeepSpeed-MoE: spread experts over many GPUs to add up their bandwidth. 7.3x better latency and cost than earlier MoE inference.
+- DeepSeek-V3's deployment: prefill on 32 GPUs, decode on 320 with one expert per GPU, redundant copies of hot experts recomputed every 10 minutes.
+- Few GPUs: offload experts to CPU memory. Problem: you learn which expert you need just in time. LRU cache plus speculative loading: Mixtral at 2-3 tokens/s on consumer GPUs.
+- Figure: LRU cache over a made-up routing sequence; switch cache size, watch the hit rate.
+- Pre-gated MoE: the router picks the next layer's experts, so they can be fetched ahead.
+```
+
+Serving reverses the economics of training. A token touches only its experts' weights, but all the weights must be in memory, and at small batch sizes each step's latency is set by how fast the parameters are read, not by arithmetic.[^mi-mem] Mixtral 8x7B, for instance, has 47 billion parameters but uses 13 billion per token.[^mi-mixtral] Two regimes follow.
+
+With many GPUs, spread the experts so that their memory bandwidth adds up. DeepSpeed-MoE combined expert parallelism and **expert slicing** (splitting an expert across GPUs) with tensor and data parallelism for the dense parts, and restricted all-to-all to the GPUs that share a tensor-parallel rank; it reported 7.3 times lower latency and cost than earlier MoE inference systems.[^mi-ds] DeepSeek-V3 serves prefill and decoding separately. Prefill runs on units of 32 GPUs with 32-way expert parallelism; the most loaded experts are detected from live traffic and given a redundant copy, recomputed about every 10 minutes. Decoding runs on 320 GPUs, one expert per GPU, 64 of them holding redundant and shared experts; two micro-batches are overlapped to hide the all-to-all.[^mi-dsv3]
+
+With one GPU, keep the experts in CPU memory and fetch them as needed. The catch is that a layer learns which experts it needs only from the previous layer's output, so loading cannot start early. Eliseev and Mazur keep each layer's recently used experts on the GPU in an **LRU cache**, since a token often reuses the experts of the tokens before it, and **speculatively** load experts guessed from an earlier layer's hidden state; with mixed quantization, Mixtral 8x7B ran at 2 to 3 tokens per second on consumer GPUs.[^mi-off] The figure simulates the cache.[^mi-fig]
+
+[^mi-mem]: Rajbhandari et al., 2022 [@rajbhandari2022], §5.
+
+[^mi-mixtral]: Jiang et al., 2024 [@jiang2024].
+
+[^mi-ds]: Rajbhandari et al., 2022 [@rajbhandari2022], abstract and §5.
+
+[^mi-dsv3]: DeepSeek-AI, 2024 [@deepseekv3], §3.4.
+
+[^mi-off]: Eliseev and Mazur, 2023 [@eliseev2023], §3: on a T4, an RTX 3060 and an RTX 3080 Mobile.
+
+[^mi-fig]: **Try it:** switch the cache size. Eight experts, top-2, 32 tokens; the routing is made up, with some reuse from token to token.
+
+```p5
+// An LRU cache of experts for one MoE layer while decoding. Columns are
+// tokens, rows the 8 experts; each token uses 2 (made up, seeded, with
+// some reuse between neighbouring tokens). A used expert is a hit (green)
+// if it was cached, a miss (amber) if it had to be loaded. Faint squares
+// show what stays cached. Pills set the cache size k.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const E = 8, TOK = 32, KS = [2, 4, 6];
+let canvas, kci = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// A seeded routing: each token keeps each previous expert with prob 0.5.
+const rng = (s) => () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
+const ROUTE = (() => {
+  const r = rng(2024), out = [];
+  let prev = [0, 3];
+  for (let t = 0; t < TOK; t++) {
+    const cur = prev.filter(() => r() < 0.5);
+    while (cur.length < 2) {
+      const pick = r() < 0.55 ? [0, 1, 3, 5][Math.floor(r() * 4)] : Math.floor(r() * E);
+      if (!cur.includes(pick)) cur.push(pick);
+    }
+    out.push(cur);
+    prev = cur;
+  }
+  return out;
+})();
+const simulate = (cap) => {
+  let cache = [];
+  const cells = [], held = [];
+  ROUTE.forEach((ex) => {
+    const col = {};
+    ex.forEach((e) => {
+      const hit = cache.includes(e);
+      col[e] = hit;
+      cache = cache.filter((c) => c !== e).concat([e]);
+    });
+    while (cache.length > cap) cache.shift();
+    cells.push(col);
+    held.push(cache.slice());
+  });
+  return { cells, held };
+};
+const PW = (SIDE - 30) / 3;
+const pills = KS.map((c, i) => ({ i, x: W + 16 + i * (PW + 6), w: PW, label: `k = ${c}` }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) kci = q.i;
+  else if (mx <= W) kci = (kci + 1) % KS.length;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hp = pillAt(mx, my);
+  p.cursor(hp || (mx >= 0 && mx <= W && my >= 0 && my <= H) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const { cells, held } = simulate(KS[kci]);
+  const X0 = 40 * k + 8, Y0 = 8, cw = (W - X0 - 6) / TOK, ch = Math.min(18, (H - 40) / E);
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let e = 0; e < E; e++) {
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.text(`E${e + 1}`, X0 - 6, Y0 + e * ch + ch / 2);
+  }
+  let hits = 0, misses = 0;
+  for (let t = 0; t < TOK; t++) {
+    for (let e = 0; e < E; e++) {
+      const x = X0 + t * cw + 1, y = Y0 + e * ch + 1, w = cw - 2, h = ch - 2;
+      if (e in cells[t]) {
+        const hit = cells[t][e];
+        hit ? hits++ : misses++;
+        p.noStroke();
+        p.fill(...(hit ? green() : amber()));
+        p.rect(x, y, w, h, 2);
+      } else if (t > 0 && held[t - 1].includes(e)) {
+        p.noStroke();
+        p.fill(...theme.soft, 45);
+        p.rect(x, y, w, h, 2);
+      } else {
+        p.noFill();
+        p.stroke(...theme.soft, 40);
+        p.strokeWeight(1);
+        p.rect(x, y, w, h, 2);
+      }
+    }
+  }
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("tokens, in the order they are generated →", (X0 + W) / 2, Y0 + E * ch + 6);
+  p.textAlign(p.LEFT, p.TOP);
+  const lg = [[green(), "hit"], [amber(), "miss: load"], [theme.soft, "cached, unused"]];
+  lg.forEach(([col, s], i) => {
+    p.fill(...col, i === 2 ? 90 : 255);
+    p.rect(X0 + i * 110 * k, Y0 + E * ch + 24, 10, 10, 2);
+    p.fill(...theme.ink);
+    p.text(s, X0 + i * 110 * k + 14, Y0 + E * ch + 22);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  for (const c of pills) {
+    const on = c.i === kci;
+    p.fill(...theme.accent, on ? 255 : c === hp ? 90 : 35);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.ink));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Hit rate ${Math.round((100 * hits) / (hits + misses))}%`, W + 16, 34);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `${KS[kci]} of 8 experts stay on the GPU. ${misses} expert loads over ${TOK} tokens, ${(misses / TOK).toFixed(1)} per token; each load waits on the CPU–GPU link, since the router chooses just in time.`,
+    W + 16,
+    54,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: An LRU expert cache for one layer over made-up routing: hits in green, loads in amber. The pills set how many experts the GPU holds.
+
+The cache cuts the loads; it cannot hide the ones left, because each is needed at once. **Pre-gated MoE** changes the model so the system can prefetch: its router chooses the experts of the next MoE block, giving a whole block's time to move them, and it ran large MoE models on a single GPU.[^mi-pre] For batch throughput rather than latency, MoE-Lightning pipelines CPU computation, GPU computation and transfers, reaching up to 10.3 times the throughput of earlier offloading systems for Mixtral 8x7B on one 16 GB T4.[^mi-light]
+
+[^mi-pre]: Hwang et al., 2024 [@hwang2024pregated].
+
+[^mi-light]: Cao et al., 2025 [@cao2025].
+
+**In practice.** Large MoE models are served across many GPUs with expert parallelism, replicated hot experts and separate prefill and decode pools; offloading is for running them where memory is scarce. Serving engines and disaggregation in general are in [Chapter 7](/ml-systems/serving-systems) and [Deployment Patterns](/large-language-models/production-serving#section-deployment-patterns).
