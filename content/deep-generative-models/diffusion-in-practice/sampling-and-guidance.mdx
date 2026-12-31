@@ -1,0 +1,706 @@
+---
+title: Sampling and Guidance
+description: From a thousand network calls to a handful, and from generic samples to ones that follow the condition; deterministic samplers, classifier and classifier-free guidance, and distilled one-step models
+date: 2026-12-31
+tags: [Generative Models, Diffusion, Sampling]
+order: 1
+---
+
+```notes
+Section 8.1: making a trained diffusion model fast and controllable at sampling time.
+- Three parts: fast samplers (DDIM, DPM-Solver), guidance (classifier, classifier-free), and distillation into few-step or one-step models (progressive distillation, consistency models).
+- The first two need no retraining; the third trains a new, faster model from the old one.
+```
+
+## Fast Samplers: DDIM and DPM-Solver
+
+```notes
+Fewer steps from the same trained network.
+- The cost: DDPM's 1000 steps; 17 s for 256 CIFAR images, 300 s for 128 at 256 x 256 on a TPU v3-8.
+- DDIM's observation: the loss sees only the marginals, so any process with the same marginals reuses the model. Deterministic member: DDIM. Skip steps freely.
+- 10 to 50 times faster; 20 to 100 steps close to 1000.
+- DPM-Solver: solve the linear part exactly in the half log-SNR; Taylor-expand the network. First order is DDIM. 10 to 20 calls.
+- Figure: the ring with 1 to 1000 DDIM steps, deterministic or with DDPM's noise.
+```
+
+DDPM's sampler calls the network once per step, 1000 times per sample. On a TPU v3-8 a batch of 256 CIFAR-10 images took 17 seconds, and a batch of 128 images of $256 \times 256$ took 300 seconds.[^fs-cost] Song, Meng and Ermon noticed that DDPM's loss depends only on the marginals $q(\mathbf{x}_t \mid \mathbf{x}_0)$, not on the chain that produces them, so many non-Markovian forward processes share the same trained network.[^fs-ddim]
+
+> **Definition** (DDIM step). With the network's guess of the clean data $\hat{\mathbf{x}}_0 = (\mathbf{x}_t - \sqrt{1 - \bar\alpha_t}\,\boldsymbol\epsilon_\theta(\mathbf{x}_t, t)) / \sqrt{\bar\alpha_t}$, a step to any earlier time $s$ is $\mathbf{x}_s = \sqrt{\bar\alpha_s}\,\hat{\mathbf{x}}_0 + \sqrt{1 - \bar\alpha_s - \sigma^2}\,\boldsymbol\epsilon_\theta(\mathbf{x}_t, t) + \sigma\mathbf{z}$. With $\sigma$ equal to DDPM's posterior standard deviation it is DDPM; with $\sigma = 0$ it is deterministic, the **denoising diffusion implicit model** (DDIM).[^fs-step]
+
+Since $s$ can be any earlier time, the sampler can walk a sub-sequence of $S \ll T$ steps without retraining. DDIM produced samples of quality comparable to 1000 steps in 20 to 100, 10 to 50 times faster in wall-clock time; the stochastic DDPM sampler deteriorated rapidly at 10 steps, and on CelebA 100 DDPM steps matched 20 DDIM steps. Because $\mathbf{x}_T$ alone fixes a DDIM sample, interpolating between two noises interpolates between images.[^fs-res]
+
+DDIM is a first-order solver of the probability-flow ODE. Lu et al. wrote that ODE's exact solution: in the **half log-SNR** $\lambda_t = \log(\alpha_t / \sigma_t)$, where $\mathbf{x}_t = \alpha_t\mathbf{x}_0 + \sigma_t\boldsymbol\epsilon$, the linear part integrates exactly, $\mathbf{x}_t = \frac{\alpha_t}{\alpha_s}\mathbf{x}_s - \alpha_t\int_{\lambda_s}^{\lambda_t} e^{-\lambda}\hat{\boldsymbol\epsilon}_\theta(\hat{\mathbf{x}}_\lambda, \lambda)\,d\lambda$, and only the network's part is approximated, by a Taylor expansion in $\lambda$. Its first order is exactly DDIM; its second and third orders, **DPM-Solver**, need 10 to 20 network calls, with FIDs of 4.70 at 10 and 2.87 at 20 on CIFAR-10.[^fs-dpm] The figure runs DDIM with exact noise predictions.[^fs-try]
+
+[^fs-cost]: Ho et al., 2020 [@ho2020], Appendix B.
+
+[^fs-ddim]: Song, Meng and Ermon, 2021 [@song2021ddim], abstract and §3.
+
+[^fs-step]: Song, Meng and Ermon, 2021 [@song2021ddim], Eq. (12), in DDPM's notation ($\bar\alpha$ for their $\alpha$).
+
+[^fs-res]: Song, Meng and Ermon, 2021 [@song2021ddim], abstract, §5.1 and §5.2.
+
+[^fs-dpm]: Lu et al., 2022 [@lu2022], Proposition 3.1, §4.1 and abstract.
+
+[^fs-try]: **Try it:** choose the steps (deterministic or stochastic) and their number $S$. The ring is made up and the noise predictions exact, as in Chapter 7; in this easy toy the two samplers come out close.
+
+```p5
+// DDIM on the made-up ring of six clusters, with exact noise predictions
+// (the toy's E[eps | x_t]) and DDPM's linear schedule (T = 1000). The sampler
+// walks S evenly spaced steps from t = 1000 to 0, either deterministically
+// (sigma = 0, DDIM) or adding DDPM's posterior noise. Left: the 300 samples;
+// right: the first coordinate of twelve of them, with a dot per step.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226, k = Math.min(1, W / 680);
+const T = 1000, N = 300, R = 2.7, S2 = 0.01, TRACK = 12, SS = [1, 3, 10, 50, 1000];
+let canvas, stoch = 0, si = 2, result = null;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const rng = (s) => () => {
+  s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gauss = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+const AB = [1];
+for (let t = 1; t <= T; t++) AB.push(AB[t - 1] * (1 - (1e-4 + ((0.02 - 1e-4) * (t - 1)) / (T - 1))));
+const MU = [...Array(6)].map((_, i) => [Math.cos((i * Math.PI) / 3 + Math.PI / 6), Math.sin((i * Math.PI) / 3 + Math.PI / 6)]);
+// E[x0 | x_t] for the ring (see Chapter 7).
+const guess = (x, y, a) => {
+  const v = a * S2 + 1 - a, sa = Math.sqrt(a), g = (sa * S2) / v;
+  const ls = MU.map(([u, w]) => -((x - sa * u) ** 2 + (y - sa * w) ** 2) / (2 * v));
+  const top = Math.max(...ls);
+  let z = 0, gx = 0, gy = 0;
+  MU.forEach(([u, w], i) => {
+    const e = Math.exp(ls[i] - top);
+    z += e;
+    gx += e * (u + g * (x - sa * u));
+    gy += e * (w + g * (y - sa * w));
+  });
+  return [gx / z, gy / z];
+};
+const run = (S, st) => {
+  const r = rng(21), ts = [...Array(S + 1)].map((_, i) => Math.round(T - (i * T) / S));
+  const X = [...Array(N)].map(() => [gauss(r), gauss(r)]), paths = X.slice(0, TRACK).map((q) => [[T, q[0]]]);
+  for (let i = 0; i < S; i++) {
+    const t = ts[i], s = ts[i + 1], a = AB[t], b = AB[s];
+    const sig = st ? Math.sqrt(((1 - b) / (1 - a)) * (1 - a / b)) : 0;
+    X.forEach((q, j) => {
+      const [gx, gy] = guess(q[0], q[1], a);
+      const ex = (q[0] - Math.sqrt(a) * gx) / Math.sqrt(1 - a), ey = (q[1] - Math.sqrt(a) * gy) / Math.sqrt(1 - a);
+      const c = Math.sqrt(Math.max(0, 1 - b - sig * sig));
+      q[0] = Math.sqrt(b) * gx + c * ex + sig * gauss(r);
+      q[1] = Math.sqrt(b) * gy + c * ey + sig * gauss(r);
+      if (j < TRACK) paths[j].push([s, q[0]]);
+    });
+  }
+  const on = X.filter(([x, y]) => MU.some(([u, w]) => Math.hypot(x - u, y - w) < 0.3)).length / N;
+  return { X, paths, on };
+};
+let other = 0;
+const sample = () => {
+  result = run(SS[si], stoch);
+  other = run(SS[si], 1 - stoch).on;
+};
+
+const PS = H - 26, QL = PS + 30 + 18 * k, QR = W - 12, QT = 8, QB = H - 34;
+const sx = (x) => PS / 2 + (x * PS) / (2 * R), sy = (y) => 4 + PS / 2 - (y * PS) / (2 * R);
+const qx = (t) => QL + ((QR - QL) * (T - t)) / T, qy = (v) => (QT + QB) / 2 - (v * (QB - QT)) / (2 * R);
+const PW = (SIDE - 24) / 2, QW = (SIDE - 42) / 5;
+const pills = [
+  { kind: "m", v: 0, x: W + 16, y: 1, w: PW, label: "Deterministic" },
+  { kind: "m", v: 1, x: W + 22 + PW, y: 1, w: PW, label: "Stochastic" },
+  ...SS.map((s, i) => ({ kind: "s", v: i, x: W + 16 + i * (QW + 6), y: 28, w: QW, label: `${s}` })),
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+  sample();
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (!c) return;
+  if (c.kind === "m") stoch = c.v;
+  else si = c.v;
+  sample();
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hp = pillAt(mx, my);
+  p.cursor(hp ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The samples, over the clusters' true places.
+  p.noFill();
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  p.rect(0.5, 4.5, PS - 1, PS - 1, 3);
+  p.noStroke();
+  p.fill(...theme.soft, 60);
+  for (const [u, w] of MU) p.circle(sx(u), sy(w), (0.4 * PS) / (2 * R));
+  p.fill(...theme.accent, 170);
+  for (const [x, y] of result.X) if (Math.abs(x) < R && Math.abs(y) < R) p.circle(sx(x), sy(y), 3.4);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(`samples after ${SS[si]} step${SS[si] > 1 ? "s" : ""}`, PS / 2, PS + 9);
+
+  // Paths of the first coordinate.
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const v of [-2, -1, 0, 1, 2]) {
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(QL, qy(v), QR, qy(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(v, QL - 6, qy(v));
+  }
+  p.textAlign(p.CENTER, p.TOP);
+  for (const t of [1000, 750, 500, 250, 0]) p.text(t, qx(t), QB + 5);
+  p.text("step t (sampling runs left to right)", (QL + QR) / 2, QB + 19);
+  for (const path of result.paths) {
+    p.noFill();
+    p.stroke(...theme.accent, 150);
+    p.strokeWeight(1.2);
+    p.beginShape();
+    for (const [t, x] of path) p.vertex(qx(t), qy(Math.max(-R, Math.min(R, x))));
+    p.endShape();
+    if (path.length <= 51) {
+      p.noStroke();
+      p.fill(...theme.accent);
+      for (const [t, x] of path) p.circle(qx(t), qy(Math.max(-R, Math.min(R, x))), 4);
+    }
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.kind === "m" ? c.v === stoch : c.v === si;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hp ? 90 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  }
+  const S = SS[si], det = Math.round(100 * (stoch ? other : result.on)), sto = Math.round(100 * (stoch ? result.on : other));
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${S} network call${S > 1 ? "s" : ""}. On a cluster: ${det}% deterministic, ${sto}% stochastic`, W + 16, 58, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const note = [
+    "One step jumps straight to the guess of x₀ made from pure noise: the data's average, near the centre.",
+    "Three steps still end near the centre: each guess of x₀ is made from too much noise to pick a cluster.",
+    "Ten steps find the ring, though samples still smear along it between the clusters.",
+    "Fifty steps put nearly every sample on a cluster.",
+    "1000 steps: DDPM's full chain. The deterministic paths are smooth, the stochastic ones jitter.",
+  ][si];
+  p.text(`${note} (On a cluster: within 0.3 of a centre.)`, W + 16, 92, SIDE - 18);
+};
+```
+
+Figure: DDIM's deterministic steps and DDPM's stochastic ones on the made-up ring, with exact noise predictions, for $S$ steps from 1 to 1000. Choose the mode and $S$.
+
+**In practice.** The sampler is chosen at inference time, independently of training: DDIM, DPM-Solver and the Heun sampler of [Chapter 7](/deep-generative-models/diffusion) all reuse the same network, so the step count is a dial between speed and quality. Latent diffusion's text-to-image samples, for instance, were drawn with 200 DDIM steps.[^fs-ldm]
+
+[^fs-ldm]: Rombach et al., 2022 [@rombach2022], Figure 5.
+
+## Classifier and Classifier-Free Guidance
+
+```notes
+Guidance: trade diversity for fidelity at sampling time.
+- Classifier guidance: add the gradient of a noisy-image classifier, scaled by w. Samples from p(x | c) p(c | x)^w. ADM: FID 2.97, 4.59, 7.72 on ImageNet at 128, 256, 512.
+- Classifier-free: one network, condition dropped 10-20% of the time; mix the two predictions. Bayes turns the classifier term into a difference of scores.
+- Worked numbers: w = 3, 0.5 and 0.2 make 1.4.
+- Trade-off: best FID at w of 0.1 to 0.3, best IS at 4 and above.
+- Figure: three classes; raise w and watch them pull apart and tighten.
+```
+
+A conditional diffusion model samples $p(\mathbf{x} \mid c)$, but nothing in it trades diversity for fidelity the way truncation does for GANs. Dhariwal and Nichol added one: **classifier guidance** trains a classifier $p_\phi(c \mid \mathbf{x}_t)$ on noisy images and adds $w$ times its gradient to the score, so the sampler draws from $\tilde p(\mathbf{x}_t \mid c) \propto p(\mathbf{x}_t \mid c)\,p_\phi(c \mid \mathbf{x}_t)^w$. With a better U-Net it reached FIDs of 2.97, 4.59 and 7.72 on ImageNet at $128$, $256$ and $512$ pixels, beating GANs.[^cg-adm]
+
+Ho and Salimans removed the classifier. One network learns both $\boldsymbol\epsilon_\theta(\mathbf{z}, c)$ and $\boldsymbol\epsilon_\theta(\mathbf{z}) = \boldsymbol\epsilon_\theta(\mathbf{z}, \varnothing)$: during training the condition is replaced by a null token with probability $p_{\text{uncond}}$, and 0.1 or 0.2 worked about equally well, 0.5 worse.[^cg-drop]
+
+> **Proposition** (Classifier-free guidance). By Bayes, $p(c \mid \mathbf{z}) \propto p(\mathbf{z} \mid c)/p(\mathbf{z})$, so $\nabla\log\big[p(\mathbf{z} \mid c)\,p(c \mid \mathbf{z})^w\big] = (1 + w)\nabla\log p(\mathbf{z} \mid c) - w\nabla\log p(\mathbf{z})$. As $\boldsymbol\epsilon_\theta = -\sigma\,\nabla\log p$, the guided prediction is $\tilde{\boldsymbol\epsilon}_\theta(\mathbf{z}, c) = (1 + w)\,\boldsymbol\epsilon_\theta(\mathbf{z}, c) - w\,\boldsymbol\epsilon_\theta(\mathbf{z})$, an implicit classifier at the price of two network calls per step.[^cg-cfg]
+
+> **Example** (One coordinate). Made-up predictions $\epsilon(\mathbf{z}, c) = 0.5$ and $\epsilon(\mathbf{z}) = 0.2$ with $w = 3$ give $4 \times 0.5 - 3 \times 0.2 = 1.4$: guidance extrapolates past the conditional prediction, away from the unconditional one.
+
+On ImageNet the best FID came with a little guidance ($w = 0.1$ or $0.3$), the best Inception score with strong guidance ($w \ge 4$), and FID and IS traded off monotonically in between.[^cg-trade] The figure applies it to three classes.[^cg-try]
+
+[^cg-adm]: Dhariwal and Nichol, 2021 [@dhariwal2021], abstract; the guided form is as written by Ho and Salimans, 2022 [@ho2022cfg], §3.1.
+
+[^cg-drop]: Ho and Salimans, 2022 [@ho2022cfg], Algorithm 1 and §4.2.
+
+[^cg-cfg]: Ho and Salimans, 2022 [@ho2022cfg], §3.2 and Algorithm 2.
+
+[^cg-trade]: Ho and Salimans, 2022 [@ho2022cfg], §4.1.
+
+[^cg-try]: **Try it:** choose the guidance weight $w$. Three made-up classes, each a Gaussian; exact conditional and unconditional noise predictions, 50 deterministic steps.
+
+```p5
+// Classifier-free guidance on three made-up classes in the plane, each an
+// isotropic Gaussian (std 0.35). Exact conditional and unconditional noise
+// predictions (the unconditional data is the equal mixture), combined as
+// (1 + w) eps(z, c) - w eps(z), and 50 deterministic DDIM steps on DDPM's
+// linear schedule. 90 samples per class; rings: the class's 1 and 2 std.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226, k = Math.min(1, W / 680);
+const T = 1000, PER = 90, R = 2.2, SDC = 0.35, WS = [0, 1, 3, 8];
+const MU = [90, 210, 330].map((d) => [0.75 * Math.cos((d * Math.PI) / 180), 0.75 * Math.sin((d * Math.PI) / 180)]);
+let canvas, wi = 0, result = null;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const hue = (c) => [theme.accent, amber(), green()][c];
+const rng = (s) => () => {
+  s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gauss = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+const AB = [1];
+for (let t = 1; t <= T; t++) AB.push(AB[t - 1] * (1 - (1e-4 + ((0.02 - 1e-4) * (t - 1)) / (T - 1))));
+// E[x0 | x_t] given class c (cs = [c]) or unconditionally (cs = all three).
+const guess = (x, y, a, cs) => {
+  const s2 = SDC * SDC, v = a * s2 + 1 - a, sa = Math.sqrt(a), g = (sa * s2) / v;
+  const ls = cs.map((c) => -((x - sa * MU[c][0]) ** 2 + (y - sa * MU[c][1]) ** 2) / (2 * v));
+  const top = Math.max(...ls);
+  let z = 0, gx = 0, gy = 0;
+  cs.forEach((c, i) => {
+    const e = Math.exp(ls[i] - top), [u, w] = MU[c];
+    z += e;
+    gx += e * (u + g * (x - sa * u));
+    gy += e * (w + g * (y - sa * w));
+  });
+  return [gx / z, gy / z];
+};
+const sample = () => {
+  const w = WS[wi], r = rng(8), S = 50, ts = [...Array(S + 1)].map((_, i) => Math.round(T - (i * T) / S));
+  const pts = [];
+  for (let c = 0; c < 3; c++)
+    for (let i = 0; i < PER; i++) {
+      let x = gauss(r), y = gauss(r);
+      for (let j = 0; j < S; j++) {
+        const a = AB[ts[j]], b = AB[ts[j + 1]], sa = Math.sqrt(a), sn = Math.sqrt(1 - a);
+        const [cx, cy] = guess(x, y, a, [c]), [ux, uy] = guess(x, y, a, [0, 1, 2]);
+        const ex = (1 + w) * ((x - sa * cx) / sn) - w * ((x - sa * ux) / sn);
+        const ey = (1 + w) * ((y - sa * cy) / sn) - w * ((y - sa * uy) / sn);
+        const gx = (x - sn * ex) / sa, gy = (y - sn * ey) / sa;
+        x = Math.sqrt(b) * gx + Math.sqrt(1 - b) * ex;
+        y = Math.sqrt(b) * gy + Math.sqrt(1 - b) * ey;
+      }
+      pts.push([x, y, c]);
+    }
+  // Diversity: mean distance of each sample from its class's own centroid.
+  // Fidelity, crudely: how many samples sit nearer another class's mean.
+  let spread = 0, wrong = 0;
+  const cen = [0, 1, 2].map((c) => {
+    const q = pts.filter((t) => t[2] === c);
+    return [q.reduce((a, t) => a + t[0], 0) / q.length, q.reduce((a, t) => a + t[1], 0) / q.length];
+  });
+  for (const [x, y, c] of pts) {
+    const d = MU.map(([u, v]) => Math.hypot(x - u, y - v));
+    spread += Math.hypot(x - cen[c][0], y - cen[c][1]) / pts.length;
+    if (Math.min(...d) < d[c]) wrong += 1;
+  }
+  result = { pts, spread, wrong };
+};
+
+const PH = H - 26, PWd = Math.round(W * 0.62), SC = PH / (2 * R), CX = PWd / 2, CY = 4 + PH / 2;
+const sx = (x) => CX + x * SC, sy = (y) => CY - y * SC;
+const QW = (SIDE - 36) / 4;
+const pills = WS.map((w, i) => ({ v: i, x: W + 16 + i * (QW + 6), y: 1, w: QW, label: `w = ${w}` }));
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+  sample();
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) {
+    wi = c.v;
+    sample();
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hp = pillAt(mx, my);
+  p.cursor(hp ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  p.noFill();
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  p.rect(0.5, 4.5, PWd - 1, PH - 1, 3);
+  // Each class's density: rings at 1 and 2 standard deviations.
+  MU.forEach(([u, v], c) => {
+    p.stroke(...hue(c), 90);
+    p.circle(sx(u), sy(v), 2 * SDC * SC);
+    p.circle(sx(u), sy(v), 4 * SDC * SC);
+  });
+  p.noStroke();
+  for (const [x, y, c] of result.pts) {
+    if (Math.abs(x) > (CX - 2) / SC || Math.abs(y) > R) continue;
+    p.fill(...hue(c), 200);
+    p.circle(sx(x), sy(y), 4);
+  }
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(`samples with guidance w = ${WS[wi]}`, PWd / 2, PH + 9);
+
+  // Two numbers beside the plot.
+  const BX = PWd + 24, BW = W - BX - 6;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.ink);
+  p.text("nearer another class", BX, 30);
+  p.text("spread within a class", BX, 100);
+  setFont(22 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${result.wrong} of ${3 * PER}`, BX, 48);
+  p.text(result.spread.toFixed(2), BX, 118);
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("(mean distance from the class's centroid; 0.44 for the data itself)", BX, 152, BW);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.v === wi;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hp ? 90 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  }
+  const text = [
+    "w = 0: plain conditional sampling. Each class fills its own Gaussian, overlaps included: some samples sit nearer another class's mean.",
+    "w = 1: the guided prediction 2·ε(z, c) − ε(z). Samples move away from the other classes; none is left in the overlaps.",
+    "w = 3: the classes pull further apart and each tightens toward the region the implicit classifier is surest of. Fidelity up, diversity down.",
+    "w = 8: strong guidance. Beyond w = 3 little changes in this toy: each class sits in a tight cluster past its own mean, far from the others. High fidelity in the Inception-score sense, little variety.",
+  ][wi];
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(text, W + 16, 34, SIDE - 18);
+};
+```
+
+Figure: Classifier-free guidance on three made-up Gaussian classes (rings at 1 and 2 standard deviations) with exact noise predictions. Choose the weight $w$.
+
+**In practice.** The models of [the next section](#section-latent-diffusion) use classifier-free guidance: latent diffusion's text-to-image samples used a guidance scale of 10, and DiT's state-of-the-art ImageNet FID of 2.27 was measured with it.[^cg-use] The weight is a knob for the user, and its cost is two network evaluations per step instead of one.
+
+[^cg-use]: Rombach et al., 2022 [@rombach2022], Figure 5; Peebles and Xie, 2023 [@peebles2023], §3.1 and §5.1. DiT writes the guided prediction as $\epsilon(\mathbf{x}_t, \varnothing) + s\,(\epsilon(\mathbf{x}_t, c) - \epsilon(\mathbf{x}_t, \varnothing))$, so its scale is $s = 1 + w$.
+
+## Distillation and Consistency Models
+
+```notes
+Train a new model that needs only a few steps.
+- Progressive distillation: a student learns to match two steps of a deterministic teacher in one; repeat. 8192 steps down to 4; FID 3.0 on CIFAR-10 at 4 steps; no more compute in total than training the original.
+- Consistency models: map every point of a probability-flow path to its origin. Self-consistency; the boundary condition at the smallest noise; EDM-like skip parameterization.
+- Two ways to train: distil from a diffusion model, or train alone.
+- One step: FID 3.55 on CIFAR-10, 6.20 on ImageNet 64. More steps trade compute for quality; zero-shot editing.
+- Figure: step through the halving, then the consistency map.
+```
+
+Samplers can only go so far with a network trained for small steps; the next move is to train a new network for large ones. Salimans and Ho's **progressive distillation** starts from a deterministic sampler with $N$ steps (the teacher) and trains a student, initialized from the teacher, to match two teacher steps with one. The student then becomes the teacher, and the halving repeats. From samplers of up to 8192 steps they reached 4 steps without losing much quality, an FID of 3.0 on CIFAR-10, and distilling to 4 steps cost about as much as training the original model, or less. Results stayed near optimal down to 4 or 8 steps and degraded faster at 2 and 1, while the undistilled DDIM sampler degraded sharply below 128 steps.[^ds-pd]
+
+**Consistency models** go to one step directly. Every point on a probability-flow trajectory has the same origin, so they learn that map.[^ds-cm]
+
+> **Definition** (Consistency model). For a probability-flow ODE on $t \in [\epsilon, T]$, the **consistency function** maps every point of a trajectory to its origin, $f(\mathbf{x}_t, t) = \mathbf{x}_\epsilon$, so $f(\mathbf{x}_t, t) = f(\mathbf{x}_{t'}, t')$ on one trajectory (**self-consistency**) and $f(\mathbf{x}, \epsilon) = \mathbf{x}$ (the **boundary condition**). A consistency model $f_\theta(\mathbf{x}, t) = c_{\text{skip}}(t)\,\mathbf{x} + c_{\text{out}}(t)\,F_\theta(\mathbf{x}, t)$, with $c_{\text{skip}}(\epsilon) = 1$ and $c_{\text{out}}(\epsilon) = 0$, meets the boundary condition by construction.
+
+It is trained either by **consistency distillation**, which takes one ODE step $\hat{\mathbf{x}}_{t_n}$ from $\mathbf{x}_{t_{n+1}}$ with a pre-trained diffusion model and minimizes $d\big(f_\theta(\mathbf{x}_{t_{n+1}}, t_{n+1}), f_{\theta^-}(\hat{\mathbf{x}}_{t_n}, t_n)\big)$ against a running average $\theta^-$ of its own weights, or by **consistency training** with no diffusion model at all. Following EDM, they set $T = 80$ and $\epsilon = 0.002$.[^ds-train] The figure steps through both ideas on the 1-D mixture of Chapter 7.[^ds-try]
+
+[^ds-pd]: Salimans and Ho, 2022 [@salimans2022], abstract, §3 and §5.2.
+
+[^ds-cm]: Song et al., 2023 [@song2023cm], §3 and Figure 2.
+
+[^ds-train]: Song et al., 2023 [@song2023cm], §2–5 and Definition 1; $d$ was an $\ell_2$, $\ell_1$ or LPIPS distance.
+
+[^ds-try]: **Try it:** step through or Play. Exact probability-flow paths of the made-up 1-D mixture, drawn as in Chapter 7's last figure; the teacher is 16 deterministic (Euler, that is DDIM) steps on EDM's schedule, and each student is idealized as matching its teacher exactly.
+
+```p5
+// Progressive distillation and consistency models on the made-up 1-D mixture
+// (35% at -1, 65% at +1) with its exact denoiser. Faint: exact probability-
+// flow paths for six starting points. Step 1: an 8-step deterministic
+// teacher (Euler on EDM's schedule, i.e. DDIM). Steps 2-4: idealized
+// students that match two teacher steps with one: 4, 2 and 1 jumps. Step 5:
+// a consistency model maps points anywhere on a path to its origin.
+// Horizontal: log sigma; vertical: x scaled by c_in = 1 / sqrt(sigma^2 + 0.25).
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226, k = Math.min(1, W / 680);
+const M = [[-1, 0.15, 0.35], [1, 0.2, 0.65]], SD = 0.5, SMAX = 80, SMIN = 0.002, RHO = 7;
+const STARTS = [-1.8, -1.2, -0.7, 0.1, 0.6, 1.4];
+let canvas, step = 0, playing = false, playAt = 0, changedAt = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const D = (x, sig) => {
+  const ls = M.map(([m, s, w]) => Math.log(w) - 0.5 * Math.log(s * s + sig * sig) - (x - m) ** 2 / (2 * (s * s + sig * sig)));
+  const top = Math.max(...ls);
+  let z = 0, g = 0;
+  M.forEach(([m, s], i) => {
+    const v = s * s + sig * sig, e = Math.exp(ls[i] - top);
+    z += e;
+    g += e * (m + ((s * s) / v) * (x - m));
+  });
+  return g / z;
+};
+const sched = (n) => [...[...Array(n)].map((_, i) => Math.pow(Math.pow(SMAX, 1 / RHO) + (i / (n - 1)) * (Math.pow(SMIN, 1 / RHO) - Math.pow(SMAX, 1 / RHO)), RHO)), 0];
+const euler = (x, sigs) => {
+  const out = [[sigs[0], x]];
+  for (let i = 0; i < sigs.length - 1; i++) {
+    x = x + (sigs[i + 1] - sigs[i]) * ((x - D(x, sigs[i])) / sigs[i]);
+    out.push([sigs[i + 1], x]);
+  }
+  return out;
+};
+const heun = (x, sigs) => {
+  const out = [[sigs[0], x]];
+  for (let i = 0; i < sigs.length - 1; i++) {
+    const s = sigs[i], s2 = sigs[i + 1], d = (x - D(x, s)) / s;
+    let xn = x + (s2 - s) * d;
+    if (s2 > 0) xn = x + (s2 - s) * 0.5 * (d + (xn - D(xn, s2)) / s2);
+    x = xn;
+    out.push([s2, x]);
+  }
+  return out;
+};
+const X0 = STARTS.map((z) => z * Math.sqrt(SMAX * SMAX + SD * SD));
+const EXACT = X0.map((x) => heun(x, sched(300)));
+const TEACH = X0.map((x) => euler(x, sched(16)));
+// A student with n jumps lands on every (16 / n)-th point of the teacher's path.
+const student = (j, n) => TEACH[j].filter((_, i) => i % (16 / n) === 0);
+
+const STEPS = ["Teacher, 16", "Student, 8", "Student, 4", "Student, 2", "Student, 1", "Consistency"];
+const LESSONS = [
+  "A trained model sampled with 16 deterministic DDIM steps (dots). Its paths stay close to the exact probability-flow paths (faint).",
+  "Round 1: a student, started from the teacher's weights, learns to match two teacher steps with one. Its 8 jumps land where every second teacher step did.",
+  "Round 2: the student becomes the teacher, and the steps halve again, to 4.",
+  "Round 3: two jumps. Each round is a short training run: 50 thousand updates in the paper's runs (100 thousand for the last two).",
+  "Round 4: one jump from noise to the teacher's endpoint. Real students only approximate their teachers: Salimans and Ho found quality near optimal down to 4 or 8 steps, falling faster at 2 and 1.",
+  "A consistency model learns f(x, σ) = the path's origin for every point of a path (arrows from points at σ = 40, 4 and 0.4): one call from any noise level.",
+];
+
+const PL = 30 + 8 * k, PR = W - 34, PT = 8, PB = H - 34, YR = 2.9, LMAX = Math.log(SMAX), LMIN = Math.log(SMIN);
+const px = (sig) => (sig <= 0 ? PR : PL + ((PR - 22 - PL) * (LMAX - Math.log(sig))) / (LMAX - LMIN));
+const py = (v) => (PT + PB) / 2 - (v * (PB - PT)) / (2 * YR);
+const cin = (x, sig) => x / Math.sqrt(sig * sig + SD * SD);
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { play: true, x: W + 140, w: 56, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.play || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (i) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, i));
+  changedAt = p.millis();
+};
+const arrow = (x1, y1, x2, y2) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  p.line(x2, y2, x2 - 6 * Math.cos(a - 0.4), y2 - 6 * Math.sin(a - 0.4));
+  p.line(x2, y2, x2 - 6 * Math.cos(a + 0.4), y2 - 6 * Math.sin(a + 0.4));
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const s = stepHit(mx, my, STEPS.length, W, 32);
+  if (s >= 0) {
+    playing = false;
+    return goTo(s);
+  }
+  const c = controlAt(mx, my);
+  if (!usable(c)) return;
+  if (c.play) {
+    playing = !playing;
+    if (playing) {
+      if (step === STEPS.length - 1) goTo(0);
+      playAt = p.millis();
+    }
+  } else {
+    playing = false;
+    goTo(step + c.go);
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  if (playing && p.millis() - playAt > 2400) {
+    if (step === STEPS.length - 1) playing = false;
+    else {
+      goTo(step + 1);
+      playAt = p.millis();
+    }
+  }
+  const hit = controlAt(mx, my);
+  p.cursor(stepHit(mx, my, STEPS.length, W, 32) >= 0 || usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes.
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const v of [-2, 0, 2]) p.text(v, PL - 6, py(v));
+  p.textAlign(p.CENTER, p.TOP);
+  for (const s of [80, 10, 1, 0.1, 0.01]) p.text(s, px(s), PB + 5);
+  p.text("0", PR, PB + 5);
+  p.text("noise level σ, log scale (sampling runs left to right)", (PL + PR) / 2, PB + 19);
+  p.noFill();
+  p.stroke(...theme.soft, 80);
+  p.strokeWeight(1);
+  p.rect(PL, PT, PR - PL, PB - PT);
+  for (const path of EXACT) {
+    p.stroke(...theme.soft, 150);
+    p.beginShape();
+    for (const [s, x] of path) p.vertex(px(s), py(cin(x, s)));
+    p.endShape();
+  }
+
+  const grow = Math.min(1, (p.millis() - changedAt) / 700);
+  if (step <= 4) {
+    // The teacher (faded once students take over), then the student's jumps.
+    TEACH.forEach((path) => {
+      p.noStroke();
+      p.fill(...theme.ink, step === 0 ? 220 : 80);
+      for (const [s, x] of path) p.circle(px(s), py(cin(x, s)), step === 0 ? 5 : 4);
+      if (step === 0) {
+        p.noFill();
+        p.stroke(...theme.ink, 160);
+        p.strokeWeight(1.2);
+        p.beginShape();
+        for (const [s, x] of path) p.vertex(px(s), py(cin(x, s)));
+        p.endShape();
+      }
+    });
+    if (step >= 1) {
+      const n = [0, 8, 4, 2, 1][step];
+      TEACH.forEach((_, j) => {
+        const pts = student(j, n);
+        p.stroke(...theme.accent, 220);
+        p.strokeWeight(1.8);
+        for (let i = 0; i < pts.length - 1; i++) {
+          const [s1, x1] = pts[i], [s2, x2] = pts[i + 1];
+          const a = [px(s1), py(cin(x1, s1))], b = [px(s2), py(cin(x2, s2))];
+          p.line(a[0], a[1], a[0] + (b[0] - a[0]) * grow, a[1] + (b[1] - a[1]) * grow);
+        }
+        p.noStroke();
+        p.fill(...theme.accent);
+        for (const [s, x] of pts) p.circle(px(s), py(cin(x, s)), 6);
+      });
+    }
+  } else {
+    // Consistency: from points at three noise levels on each exact path, an arrow to its origin.
+    EXACT.forEach((path) => {
+      const end = path[path.length - 1];
+      for (const target of [40, 4, 0.4]) {
+        const [s, x] = path.reduce((best, q) => (Math.abs(Math.log(q[0] + 1e-9) - Math.log(target)) < Math.abs(Math.log(best[0] + 1e-9) - Math.log(target)) ? q : best));
+        const a = [px(s), py(cin(x, s))], b = [px(end[0]), py(cin(end[1], end[0]))];
+        p.stroke(...amber(), 200);
+        p.strokeWeight(1.3);
+        arrow(a[0], a[1], a[0] + (b[0] - a[0]) * grow, a[1] + (b[1] - a[1]) * grow);
+        p.noStroke();
+        p.fill(...amber());
+        p.circle(a[0], a[1], 5);
+      }
+      p.fill(...theme.ink);
+      p.circle(px(end[0]), py(cin(end[1], end[0])), 6);
+    });
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.play && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...theme.paper);
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.play && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 90);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Progressive distillation and a consistency model on the made-up 1-D mixture: a 16-step teacher, idealized students with 8, 4, 2 and 1 jumps, then the consistency map from points on each exact path to its origin. Step through or Play.
+
+**In practice.** Consistency distillation beat earlier distillation methods at one and few steps, with new state-of-the-art one-step FIDs of 3.55 on CIFAR-10 and 6.20 on ImageNet $64 \times 64$; trained alone, consistency models beat earlier one-step non-adversarial models. A few more steps trade compute for quality, and the same model does inpainting, colorization and super-resolution zero-shot.[^ds-res] The other road to one-step generation, adversarial training, is [Chapter 5](/deep-generative-models/gans).
+
+[^ds-res]: Song et al., 2023 [@song2023cm], abstract.

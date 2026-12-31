@@ -1,0 +1,768 @@
+---
+title: Denoising Diffusion Probabilistic Models
+description: Destroy the data in small Gaussian steps and learn to undo each one; the forward process, the reverse process with its simple noise-prediction loss, and the noise schedules that set the pace
+date: 2026-12-31
+tags: [Generative Models, Diffusion]
+order: 1
+---
+
+```notes
+Section 7.1: the discrete-time diffusion model, DDPM.
+- Three parts: the forward process that turns data into noise, the reverse process the network learns and the loss that trains it, and the noise schedule.
+- Keep the ink-in-water picture in mind: the forward film is easy, the backward film is the model.
+```
+
+## Forward Noising Process
+
+```notes
+The forward process: fixed, no parameters, a Markov chain of small Gaussian steps.
+- Origin: Sohl-Dickstein et al. 2015, from non-equilibrium physics; Ho et al. 2020 (DDPM) made it produce high-quality images.
+- Definition: shrink by root(1 - beta), add noise of variance beta. Variance stays 1 if it was 1.
+- The key proposition: jump to any t in one draw. Training never simulates the chain.
+- Worked numbers: DDPM's linear schedule, abar at 100, 250, 500, 1000.
+- Figure: play the ring of clusters into a Gaussian; point at the plot to scrub t.
+```
+
+The idea comes from non-equilibrium statistical physics: slowly destroy the structure in a data distribution with an iterative **forward diffusion process**, then learn a reverse process that restores it.[^fw-sd] Ho et al. made it produce high-quality images and named the result **denoising diffusion probabilistic models** (DDPM).[^fw-ho]
+
+> **Definition** (Forward process). For a **variance schedule** $\beta_1, \dots, \beta_T \in (0, 1)$, the forward process is the Markov chain $q(\mathbf{x}_t \mid \mathbf{x}_{t-1}) = \mathcal{N}\big(\mathbf{x}_t;\, \sqrt{1 - \beta_t}\,\mathbf{x}_{t-1},\, \beta_t \mathbf{I}\big)$ for $t = 1, \dots, T$, started at a data point $\mathbf{x}_0$. It has no learned parameters.
+
+Each step shrinks the point a little and adds a little noise; if $\mathbf{x}_{t-1}$ has unit variance, so does $\mathbf{x}_t$, since $(1 - \beta_t) + \beta_t = 1$.
+
+> **Proposition** (Any step in one jump). With $\alpha_t = 1 - \beta_t$ and $\bar\alpha_t = \prod_{s=1}^{t} \alpha_s$, $q(\mathbf{x}_t \mid \mathbf{x}_0) = \mathcal{N}\big(\sqrt{\bar\alpha_t}\,\mathbf{x}_0,\, (1 - \bar\alpha_t)\mathbf{I}\big)$, that is, $\mathbf{x}_t = \sqrt{\bar\alpha_t}\,\mathbf{x}_0 + \sqrt{1 - \bar\alpha_t}\,\boldsymbol\epsilon$ with $\boldsymbol\epsilon \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$.[^fw-closed]
+
+> **Proof**. By induction: $\sqrt{\alpha_t}\big(\sqrt{\bar\alpha_{t-1}}\,\mathbf{x}_0 + \sqrt{1 - \bar\alpha_{t-1}}\,\boldsymbol\epsilon_1\big) + \sqrt{1 - \alpha_t}\,\boldsymbol\epsilon_2$ has mean $\sqrt{\bar\alpha_t}\,\mathbf{x}_0$, and its two independent noises add up to variance $\alpha_t (1 - \bar\alpha_{t-1}) + 1 - \alpha_t = 1 - \bar\alpha_t$. ∎
+
+> **Example** (DDPM's schedule). Ho et al. use $T = 1000$ and $\beta_t$ rising linearly from $10^{-4}$ to $0.02$, for data scaled to $[-1, 1]$.[^fw-sched] Multiplying out, $\bar\alpha_{100} \approx 0.897$, $\bar\alpha_{250} \approx 0.524$, $\bar\alpha_{500} \approx 0.079$ and $\bar\alpha_{1000} \approx 4 \times 10^{-5}$: at the end the data's coefficient $\sqrt{\bar\alpha_T}$ is $0.006$, and $\mathbf{x}_T$ is, for every practical purpose, a standard Gaussian.
+
+The figure runs the forward process on a toy data set in the plane.[^fw-try]
+
+[^fw-sd]: Sohl-Dickstein et al., 2015 [@sohldickstein2015], abstract.
+
+[^fw-ho]: Ho et al., 2020 [@ho2020].
+
+[^fw-closed]: Ho et al., 2020 [@ho2020], Eq. (4).
+
+[^fw-sched]: Ho et al., 2020 [@ho2020], §4. With it the last KL term, $D_{\mathrm{KL}}(q(\mathbf{x}_T \mid \mathbf{x}_0) \,\Vert\, \mathcal{N}(\mathbf{0}, \mathbf{I}))$, is about $10^{-5}$ bits per dimension.
+
+[^fw-try]: **Try it:** Play, step through, or point at the plot to choose $t$. The ring of six clusters is made up; each point keeps one noise draw $\boldsymbol\epsilon$ throughout.
+
+```p5
+// The forward process on a toy data set: 300 points from a ring of six
+// Gaussian clusters (made up). Each point keeps one noise draw eps, so
+// x_t = sqrt(abar_t) x0 + sqrt(1 - abar_t) eps slides it from the data to
+// noise as t grows. DDPM's linear schedule: beta from 1e-4 to 0.02, T = 1000.
+// Left: the points; middle: the two coefficients against t (point to choose
+// t); right: the steps and what each shows.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232, k = Math.min(1, W / 680);
+const T = 1000, N = 300, R = 2.7;
+let canvas, tNow = 0, si = 0, playing = false, playFrom = 0, playAt = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+// A seeded generator (mulberry32) and Gaussian draws: the same figure every time.
+const rng = (s) => () => {
+  s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gauss = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// abar_t for t = 0..T under the linear schedule.
+const AB = [1];
+for (let t = 1; t <= T; t++) AB.push(AB[t - 1] * (1 - (1e-4 + ((0.02 - 1e-4) * (t - 1)) / (T - 1))));
+const MU = [...Array(6)].map((_, i) => [Math.cos((i * Math.PI) / 3 + Math.PI / 6), Math.sin((i * Math.PI) / 3 + Math.PI / 6)]);
+const r = rng(11);
+const X0 = [], EPS = [];
+for (let i = 0; i < N; i++) {
+  const m = MU[Math.floor(r() * 6)];
+  X0.push([m[0] + 0.1 * gauss(r), m[1] + 0.1 * gauss(r)]);
+  EPS.push([gauss(r), gauss(r)]);
+}
+
+const STEPS = [0, 100, 250, 500, 1000];
+const NAMES = ["the data, t = 0", "t = 100", "t = 250", "t = 500", "t = 1000"];
+const lesson = (t) => {
+  const a = AB[t], s = Math.sqrt(a).toFixed(2), n = Math.sqrt(1 - a).toFixed(2);
+  const mix = `ᾱ = ${a < 0.001 ? a.toExponential(0) : a.toFixed(3)}, so each point is ${s}·x₀ + ${n}·ε.`;
+  if (t === 0) return `The data: ${N} points from a ring of six clusters, within about ±1. Each point keeps one noise draw ε for the whole figure.`;
+  if (t === 100) return `t = 100: ${mix} The clusters blur into a thick ring.`;
+  if (t === 250) return `t = 250: ${mix} Signal and noise weigh about the same; the ring is barely visible.`;
+  if (t === 500) return `t = 500: ${mix} The cloud is almost a Gaussian; only a trace of the data is left.`;
+  if (t === 1000) return `t = 1000: ᾱ = 4e-5, so each point is 0.006·x₀ + 1.00·ε. The cloud is a standard Gaussian; nothing of the data is left.`;
+  return `t = ${t}: ${mix}`;
+};
+
+// Layout: the points (a square), then the plot of the coefficients.
+const PS = H - 26, PL = PS + 30 + 22 * k, PR = W - 12, PT = 16, PB = H - 34;
+const sx = (x) => PS / 2 + (x * PS) / (2 * R), sy = (y) => 4 + PS / 2 - (y * PS) / (2 * R);
+const tx = (t) => PL + ((PR - PL) * t) / T, vy = (v) => PB - (PB - PT) * v;
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { play: true, x: W + 140, w: 56, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const nextStep = (dir) => {
+  if (si >= 0) return Math.max(0, Math.min(STEPS.length - 1, si + dir));
+  const i = STEPS.findIndex((t) => t > tNow);
+  return dir > 0 ? (i < 0 ? STEPS.length - 1 : i) : Math.max(0, (i < 0 ? STEPS.length : i) - 1);
+};
+const usable = (c) => c && (c.play || (si >= 0 ? si + c.go >= 0 && si + c.go < STEPS.length : true));
+const goTo = (i) => {
+  si = i;
+  tNow = STEPS[i];
+  playing = false;
+};
+const inPlot = (mx, my) => mx >= PL - 6 && mx <= PR + 6 && my >= PT - 6 && my <= PB + 6;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const s = stepHit(mx, my, STEPS.length, W, 32);
+  if (s >= 0) return goTo(s);
+  const c = controlAt(mx, my);
+  if (c && usable(c)) {
+    if (c.play) {
+      playing = !playing;
+      if (playing) {
+        if (tNow >= T) tNow = 0;
+        playFrom = tNow;
+        playAt = p.millis();
+      }
+    } else goTo(nextStep(c.go));
+  }
+};
+p.mouseDragged = () => {
+  const [mx, my] = mouse();
+  if (inPlot(mx, my)) {
+    playing = false;
+    tNow = Math.round(Math.max(0, Math.min(T, ((mx - PL) / (PR - PL)) * T)));
+    si = STEPS.indexOf(tNow);
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const over = inPlot(mx, my) && my >= 0 && my <= H;
+  if (over && !playing) {
+    tNow = Math.round(Math.max(0, Math.min(T, ((mx - PL) / (PR - PL)) * T)));
+    si = STEPS.indexOf(tNow);
+  }
+  if (playing) {
+    tNow = Math.min(T, Math.round(playFrom + ((p.millis() - playAt) / 4000) * T));
+    si = STEPS.indexOf(tNow);
+    if (tNow >= T) playing = false;
+  }
+  const hit = controlAt(mx, my);
+  p.cursor(over || stepHit(mx, my, STEPS.length, W, 32) >= 0 || usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The points at tNow, over a faint copy of the data.
+  const a = AB[tNow], sa = Math.sqrt(a), sn = Math.sqrt(1 - a);
+  p.noFill();
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  p.rect(0.5, 4.5, PS - 1, PS - 1, 3);
+  p.line(sx(0), 6, sx(0), PS + 2);
+  p.line(2, sy(0), PS - 2, sy(0));
+  p.noStroke();
+  p.fill(...theme.soft, 45);
+  for (const [x, y] of X0) p.circle(sx(x), sy(y), 3);
+  p.fill(...theme.accent, 170);
+  X0.forEach(([x, y], i) => {
+    const u = sa * x + sn * EPS[i][0], v = sa * y + sn * EPS[i][1];
+    if (Math.abs(u) < R && Math.abs(v) < R) p.circle(sx(u), sy(v), 3.6);
+  });
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(`x at t = ${tNow}`, PS / 2, PS + 9);
+
+  // The coefficients of x0 and eps against t.
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const v of [0, 0.5, 1]) {
+    p.stroke(...theme.soft, 45);
+    p.line(PL, vy(v), PR, vy(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(v.toFixed(1), PL - 6, vy(v));
+  }
+  p.textAlign(p.CENTER, p.TOP);
+  for (const t of [0, 250, 500, 750, 1000]) p.text(t, tx(t), PB + 5);
+  p.text("step t", (PL + PR) / 2, PB + 19);
+  const curve = (f, col) => {
+    p.noFill();
+    p.stroke(...col);
+    p.strokeWeight(2);
+    p.beginShape();
+    for (let t = 0; t <= T; t += 5) p.vertex(tx(t), vy(f(AB[t])));
+    p.endShape();
+  };
+  curve((v) => Math.sqrt(v), theme.accent);
+  curve((v) => Math.sqrt(1 - v), amber());
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.CENTER);
+  p.fill(...theme.accent);
+  p.text("√ᾱ, weight of x₀", tx(470), vy(0.45));
+  p.fill(...amber());
+  p.text("√(1 − ᾱ), weight of ε", tx(560), vy(0.87));
+  // The cursor at tNow.
+  p.stroke(...theme.ink, 120);
+  p.strokeWeight(1);
+  p.line(tx(tNow), PT - 4, tx(tNow), PB);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(tx(tNow), vy(sa), 7);
+  p.fill(...amber());
+  p.circle(tx(tNow), vy(sn), 7);
+
+  // The explanation column: buttons, steps, what the step shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.play && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...theme.paper);
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.play && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach((t, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === si);
+    p.fill(...(i === si ? theme.accent : t < tNow ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${NAMES[i]}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 90);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(lesson(tNow), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The forward process on a made-up ring of six clusters: each point is $\sqrt{\bar\alpha_t}\,\mathbf{x}_0 + \sqrt{1 - \bar\alpha_t}\,\boldsymbol\epsilon$ under DDPM's linear schedule. Play, step through, or point at the plot of the two weights to choose $t$.
+
+**In practice.** Because $\mathbf{x}_t$ can be drawn in one step from $\mathbf{x}_0$, training never simulates the chain: each example gets one random $t$ and one noise draw. The models of this chapter and the next all corrupt their data this way, or with the continuous-time version of [the next section](#section-score-sdes). The algebra of adding Gaussians is in [The Gaussian](/statistics-and-probability/multivariate#section-gaussian).
+
+## The Reverse Process and the Simplified Loss
+
+```notes
+The model: a chain of Gaussians that runs the film backwards.
+- Why Gaussian: for small steps the reverse step has the same form as the forward one (Feller, via Sohl-Dickstein).
+- The bound: a VAE with a fixed encoder and T layers of latents. The KL terms compare Gaussians in closed form because the forward posterior given x0 is Gaussian.
+- The derivation: same variances, so KL is a squared distance of means; write x0 in terms of eps; predict eps.
+- Ho's choice: drop the weights. L_simple, down-weighting easy small-t terms. The code is six lines.
+- Figure: the reverse chain on the toy, with the exact denoiser standing in for the network. Watch the hollow guesses of x0.
+```
+
+If each forward step is small, the reverse of a step is close to a Gaussian too, so the model runs a chain of learned Gaussians backwards from noise.[^rv-feller]
+
+> **Definition** (Reverse process). $p(\mathbf{x}_T) = \mathcal{N}(\mathbf{0}, \mathbf{I})$ and $p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t) = \mathcal{N}\big(\mathbf{x}_{t-1};\, \boldsymbol\mu_\theta(\mathbf{x}_t, t),\, \sigma_t^2 \mathbf{I}\big)$, with one network $\boldsymbol\mu_\theta$ shared across all $t$ and fixed variances such as $\sigma_t^2 = \beta_t$.[^rv-def]
+
+It is a latent-variable model whose encoder $q$ is fixed, so it trains on the variational bound of [Chapter 3](/deep-generative-models/vaes). The bound splits into one KL term per step, and each compares $p_\theta$ with the **forward posterior**, which is Gaussian once $\mathbf{x}_0$ is known:
+
+$$
+\mathbb{E}_q\Big[\underbrace{D_{\mathrm{KL}}\big(q(\mathbf{x}_T \mid \mathbf{x}_0) \Vert p(\mathbf{x}_T)\big)}_{L_T} + \sum_{t > 1} \underbrace{D_{\mathrm{KL}}\big(q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0) \Vert p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t)\big)}_{L_{t-1}} \underbrace{- \log p_\theta(\mathbf{x}_0 \mid \mathbf{x}_1)}_{L_0}\Big],
+$$
+
+with $q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0) = \mathcal{N}(\tilde{\boldsymbol\mu}_t, \tilde\beta_t \mathbf{I})$, $\tilde{\boldsymbol\mu}_t = \frac{\sqrt{\bar\alpha_{t-1}}\,\beta_t}{1 - \bar\alpha_t}\mathbf{x}_0 + \frac{\sqrt{\alpha_t}(1 - \bar\alpha_{t-1})}{1 - \bar\alpha_t}\mathbf{x}_t$ and $\tilde\beta_t = \frac{1 - \bar\alpha_{t-1}}{1 - \bar\alpha_t}\beta_t$.[^rv-post]
+
+> **Proposition** (Predict the noise). Two Gaussians with the same variance $\sigma_t^2$ have $L_{t-1} = \frac{1}{2\sigma_t^2}\lVert \tilde{\boldsymbol\mu}_t - \boldsymbol\mu_\theta \rVert^2 + C$. Substituting $\mathbf{x}_0 = (\mathbf{x}_t - \sqrt{1 - \bar\alpha_t}\,\boldsymbol\epsilon) / \sqrt{\bar\alpha_t}$ gives $\tilde{\boldsymbol\mu}_t = \frac{1}{\sqrt{\alpha_t}}\big(\mathbf{x}_t - \frac{\beta_t}{\sqrt{1 - \bar\alpha_t}}\boldsymbol\epsilon\big)$. So let a network $\boldsymbol\epsilon_\theta(\mathbf{x}_t, t)$ predict the noise and set $\boldsymbol\mu_\theta$ by the same formula; then $L_{t-1} - C = \frac{\beta_t^2}{2\sigma_t^2 \alpha_t (1 - \bar\alpha_t)} \mathbb{E}\,\lVert \boldsymbol\epsilon - \boldsymbol\epsilon_\theta(\mathbf{x}_t, t) \rVert^2$.[^rv-eps]
+
+Ho et al. drop the weight and train on $L_{\text{simple}} = \mathbb{E}_{t, \mathbf{x}_0, \boldsymbol\epsilon}\lVert \boldsymbol\epsilon - \boldsymbol\epsilon_\theta(\sqrt{\bar\alpha_t}\,\mathbf{x}_0 + \sqrt{1 - \bar\alpha_t}\,\boldsymbol\epsilon, t) \rVert^2$, with $t$ uniform. With $\sigma_t^2 = \beta_t$ the dropped weight is $\beta_t / (2\alpha_t(1 - \bar\alpha_t))$: $0.5$ at $t = 1$ but about $0.01$ at $t = 1000$ (our arithmetic). Dropping it down-weights the easy small-$t$ terms, so the network spends itself on the harder, noisier ones, and samples improved.[^rv-simple] A training step:
+
+```python
+def train_step(eps_model, x0, abar, opt):        # abar: tensor of the T values of abar_t
+    t = torch.randint(0, len(abar), (x0.shape[0],))
+    eps = torch.randn_like(x0)
+    a = abar[t].view(-1, *[1] * (x0.dim() - 1))
+    loss = ((eps - eps_model(a.sqrt() * x0 + (1 - a).sqrt() * eps, t)) ** 2).mean()
+    opt.zero_grad(); loss.backward(); opt.step()
+```
+
+To sample, start from $\mathbf{x}_T \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$ and for $t = T, \dots, 1$ set $\mathbf{x}_{t-1} = \frac{1}{\sqrt{\alpha_t}}\big(\mathbf{x}_t - \frac{\beta_t}{\sqrt{1 - \bar\alpha_t}}\boldsymbol\epsilon_\theta(\mathbf{x}_t, t)\big) + \sigma_t \mathbf{z}$, with fresh $\mathbf{z} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$ (none at the last step).[^rv-alg] In the figure the network is replaced by the best possible noise predictor, $\mathbb{E}[\boldsymbol\epsilon \mid \mathbf{x}_t]$, which is exact for a toy mixture of Gaussians.[^rv-try]
+
+[^rv-feller]: Sohl-Dickstein et al., 2015 [@sohldickstein2015], §2, after Feller's 1949 result on diffusion processes.
+
+[^rv-def]: Ho et al., 2020 [@ho2020], Eq. (1) and §3.2; $\sigma_t^2 = \beta_t$ and $\sigma_t^2 = \tilde\beta_t$ gave similar results.
+
+[^rv-post]: Ho et al., 2020 [@ho2020], Eqs. (5)–(7).
+
+[^rv-eps]: Ho et al., 2020 [@ho2020], Eqs. (8)–(12).
+
+[^rv-simple]: Ho et al., 2020 [@ho2020], Eq. (14) and §3.4.
+
+[^rv-alg]: Ho et al., 2020 [@ho2020], Algorithms 1 and 2.
+
+[^rv-try]: **Try it:** Play or step through. The large dots are three tracked samples; the hollow circle joined to each is its current guess of $\mathbf{x}_0$. Right: the first coordinate of twelve samples against $t$.
+
+```p5
+// The reverse process on the toy ring of six clusters (made up). DDPM's
+// sampler, x_{t-1} = (x_t - beta_t / sqrt(1 - abar_t) eps) / sqrt(alpha_t)
+// + sqrt(beta_t) z, run for T = 1000 steps on 300 points from pure noise.
+// The network is replaced by the exact E[eps | x_t] of the toy data, a
+// mixture of Gaussians. Three samples are tracked with their guess of x0;
+// the right panel plots the first coordinate of twelve samples against t.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232, k = Math.min(1, W / 680);
+const T = 1000, N = 300, R = 2.7, S2 = 0.01, EVERY = 10, TRACK = 12, SHOWN = 3;
+let canvas, tNow = T, si = 0, playing = false, playFrom = T, playAt = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const rng = (s) => () => {
+  s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gauss = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+const BETA = [0], AB = [1];
+for (let t = 1; t <= T; t++) {
+  BETA.push(1e-4 + ((0.02 - 1e-4) * (t - 1)) / (T - 1));
+  AB.push(AB[t - 1] * (1 - BETA[t]));
+}
+const MU = [...Array(6)].map((_, i) => [Math.cos((i * Math.PI) / 3 + Math.PI / 6), Math.sin((i * Math.PI) / 3 + Math.PI / 6)]);
+// E[x0 | x_t] for the ring: each cluster N(mu, S2 I) gives
+// mu + sqrt(a) S2 / v (x - sqrt(a) mu), with v = a S2 + 1 - a, weighted by
+// how likely x_t is under it.
+const guess = (x, y, a) => {
+  const v = a * S2 + 1 - a, sa = Math.sqrt(a), g = (sa * S2) / v;
+  const ls = MU.map(([u, w]) => -((x - sa * u) ** 2 + (y - sa * w) ** 2) / (2 * v));
+  const top = Math.max(...ls);
+  let z = 0, gx = 0, gy = 0;
+  MU.forEach(([u, w], i) => {
+    const e = Math.exp(ls[i] - top);
+    z += e;
+    gx += e * (u + g * (x - sa * u));
+    gy += e * (w + g * (y - sa * w));
+  });
+  return [gx / z, gy / z];
+};
+// Run the sampler once, keeping every 10th step.
+const SNAP = [];
+{
+  const r = rng(5), X = new Float64Array(2 * N);
+  for (let i = 0; i < 2 * N; i++) X[i] = gauss(r);
+  SNAP.push(Float64Array.from(X));
+  for (let t = T; t >= 1; t--) {
+    const a = AB[t], c = BETA[t] / Math.sqrt(1 - a), sb = t > 1 ? Math.sqrt(BETA[t]) : 0;
+    for (let i = 0; i < N; i++) {
+      const x = X[2 * i], y = X[2 * i + 1], [gx, gy] = guess(x, y, a);
+      const ex = (x - Math.sqrt(a) * gx) / Math.sqrt(1 - a), ey = (y - Math.sqrt(a) * gy) / Math.sqrt(1 - a);
+      X[2 * i] = (x - c * ex) / Math.sqrt(1 - BETA[t]) + sb * gauss(r);
+      X[2 * i + 1] = (y - c * ey) / Math.sqrt(1 - BETA[t]) + sb * gauss(r);
+    }
+    if ((t - 1) % EVERY === 0) SNAP.push(Float64Array.from(X));
+  }
+}
+// The points at any t, between the kept steps.
+const at = (t, i) => {
+  const j = (T - t) / EVERY, j0 = Math.floor(j), j1 = Math.min(SNAP.length - 1, j0 + 1), f = j - j0;
+  return [SNAP[j0][2 * i] * (1 - f) + SNAP[j1][2 * i] * f, SNAP[j0][2 * i + 1] * (1 - f) + SNAP[j1][2 * i + 1] * f];
+};
+
+const STEPS = [1000, 750, 500, 250, 100, 0];
+const NAMES = ["t = 1000", "t = 750", "t = 500", "t = 250", "t = 100", "t = 0"];
+const LESSONS = [
+  "Start: 300 points of pure noise, x_T ~ N(0, I). Each hollow circle, the guess of x₀ for a tracked point (large dot), sits near the centre: the mean of the data.",
+  "t = 750: each step removes a little of the predicted noise and adds back fresh noise, σ² = β. The points wander; x_t still says almost nothing about x₀, so the guesses stay central.",
+  "t = 500: still mostly noise (ᾱ = 0.08). The guesses begin to drift off the centre.",
+  "t = 250: the guesses lean toward clusters, and the cloud starts to gather around the ring.",
+  "t = 100: the guesses sit on clusters with their points close behind; the last steps only sharpen the clusters.",
+  "t = 0: samples of the ring; most of the structure formed in the last quarter of the steps. The exact E[ε | x_t] stood in for a trained ε_θ.",
+];
+
+const PS = H - 26, QL = PS + 30 + 18 * k, QR = W - 12, QT = 8, QB = H - 34;
+const sx = (x) => PS / 2 + (x * PS) / (2 * R), sy = (y) => 4 + PS / 2 - (y * PS) / (2 * R);
+const qx = (t) => QL + ((QR - QL) * (T - t)) / T, qy = (v) => (QT + QB) / 2 - (v * (QB - QT)) / (2 * R);
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { play: true, x: W + 140, w: 56, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.play || (si + c.go >= 0 && si + c.go < STEPS.length));
+const goTo = (i) => {
+  si = i;
+  tNow = STEPS[i];
+  playing = false;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const s = stepHit(mx, my, STEPS.length, W, 32);
+  if (s >= 0) return goTo(s);
+  const c = controlAt(mx, my);
+  if (!c || !usable(c)) return;
+  if (!c.play) return goTo(si + c.go);
+  playing = !playing;
+  if (playing) {
+    if (tNow <= 0) tNow = T;
+    playFrom = tNow;
+    playAt = p.millis();
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  if (playing) {
+    tNow = Math.max(0, playFrom - ((p.millis() - playAt) / 5000) * T);
+    const passed = STEPS.filter((t) => t >= tNow).length - 1;
+    si = Math.max(0, passed);
+    if (tNow <= 0) playing = false;
+  }
+  const hit = controlAt(mx, my);
+  p.cursor(stepHit(mx, my, STEPS.length, W, 32) >= 0 || usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const tt = Math.round(tNow), a = AB[tt];
+
+  // The samples, with three tracked ones and their guesses of x0.
+  p.noFill();
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  p.rect(0.5, 4.5, PS - 1, PS - 1, 3);
+  p.noStroke();
+  p.fill(...theme.soft, 60);
+  for (const [u, w] of MU) p.circle(sx(u), sy(w), 0.2 * (PS / (2 * R)) * 2);
+  p.fill(...theme.accent, 150);
+  for (let i = TRACK; i < N; i++) {
+    const [x, y] = at(tNow, i);
+    if (Math.abs(x) < R && Math.abs(y) < R) p.circle(sx(x), sy(y), 3.4);
+  }
+  for (let i = 0; i < SHOWN; i++) {
+    const [x, y] = at(tNow, i), [gx, gy] = guess(x, y, a);
+    p.stroke(...amber(), 200);
+    p.strokeWeight(1);
+    p.line(sx(x), sy(y), sx(gx), sy(gy));
+    p.noFill();
+    p.strokeWeight(1.6);
+    p.circle(sx(gx), sy(gy), 9);
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.circle(sx(x), sy(y), 7);
+  }
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(`samples at t = ${tt}`, PS / 2, PS + 9);
+
+  // First coordinate of twelve samples against t (T on the left, 0 on the right).
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const v of [-2, -1, 0, 1, 2]) {
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(QL, qy(v), QR, qy(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(v, QL - 6, qy(v));
+  }
+  p.textAlign(p.CENTER, p.TOP);
+  for (const t of [1000, 750, 500, 250, 0]) p.text(t, qx(t), QB + 5);
+  p.text("step t (sampling runs left to right)", (QL + QR) / 2, QB + 19);
+  // Where the clusters' first coordinates lie.
+  p.stroke(...theme.soft, 140);
+  for (const v of [-0.866, 0, 0.866]) p.line(QR - 4, qy(v), QR + 6, qy(v));
+  p.noFill();
+  for (let i = 0; i < TRACK; i++) {
+    p.stroke(...(i < SHOWN ? theme.ink : theme.accent), i < SHOWN ? 220 : 120);
+    p.strokeWeight(i < SHOWN ? 1.6 : 1);
+    p.beginShape();
+    for (let t = T; t >= tNow; t -= EVERY) p.vertex(qx(t), qy(Math.max(-R, Math.min(R, at(t, i)[0]))));
+    p.vertex(qx(tNow), qy(Math.max(-R, Math.min(R, at(tNow, i)[0]))));
+    p.endShape();
+  }
+  p.stroke(...theme.ink, 110);
+  p.line(qx(tNow), QT, qx(tNow), QB);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.play && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...theme.paper);
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.play && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach((t, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === si);
+    p.fill(...(i === si ? theme.accent : i < si ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${NAMES[i]}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 90);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(LESSONS[si], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: DDPM's sampler on the made-up ring, run from pure noise with the exact $\mathbb{E}[\boldsymbol\epsilon \mid \mathbf{x}_t]$ in place of a network; hollow circles are the current guesses of $\mathbf{x}_0$. Play or step through.
+
+**In practice.** $L_{\text{simple}}$, a mean squared error on the noise, is still how most diffusion models are trained, and the noise predictor is the same object as a denoiser and as the score of [the next section](#section-score-sdes). The bound behind it is the evidence lower bound of [Chapter 3](/deep-generative-models/vaes), and its KL terms are those of [Divergences](/information-theory/divergences). Ho et al.'s model reached an FID of 3.17 on unconditional CIFAR-10, with an Inception score of 9.46.[^rv-fid] Its cost is the sampler: one network call per step, 1000 of them, which [Chapter 8](/deep-generative-models/diffusion-in-practice) cuts down.
+
+[^rv-fid]: Ho et al., 2020 [@ho2020], abstract. FID and Inception score are explained in [Chapter 11](/deep-generative-models/evaluation).
+
+## Noise Schedules
+
+```notes
+The schedule: how fast information is destroyed, so where the training effort goes.
+- Linear schedule: fine at 256 x 256, but for 32 and 64 pixel images the last quarter is almost pure noise; skipping up to 20% of the reverse process barely hurts FID (Nichol and Dhariwal).
+- Cosine schedule: abar as cos squared; linear drop in the middle, flat at both ends; s = 0.008; clip beta at 0.999.
+- SNR as the natural coordinate. VDM: the continuous bound depends on the schedule only through its endpoints.
+- Worked numbers at t = 500 and 750.
+- Figure: point at the plot; watch the two clouds.
+```
+
+The schedule decides how fast the data is destroyed, and since training draws $t$ uniformly, how much of the network's effort goes to each noise level. Nichol and Dhariwal found DDPM's linear schedule sub-optimal for $64 \times 64$ and $32 \times 32$ images: the end of the forward process is so noisy that it contributes little, and a model trained with it barely gets worse when up to 20% of the reverse process is skipped.[^ns-lin] They defined $\bar\alpha_t$ directly instead.
+
+> **Definition** (Cosine schedule). $\bar\alpha_t = f(t) / f(0)$ with $f(t) = \cos^2\!\big(\frac{t/T + s}{1 + s}\cdot\frac{\pi}{2}\big)$ and a small offset $s = 0.008$; then $\beta_t = 1 - \bar\alpha_t / \bar\alpha_{t-1}$, clipped to at most $0.999$ near $t = T$.[^ns-cos]
+
+It falls linearly in the middle and changes little near $t = 0$ and $t = T$, so no noise level is jumped over abruptly. A schedule is best compared through the **signal-to-noise ratio** $\mathrm{SNR}(t) = \bar\alpha_t / (1 - \bar\alpha_t)$, the variance of the data's part of $\mathbf{x}_t$ over that of the noise.
+
+> **Example** (Two schedules at the same step). With $T = 1000$: at $t = 500$ the linear schedule has $\bar\alpha = 0.079$ (SNR $0.085$), the cosine $0.494$ (SNR $0.98$); at $t = 750$, $0.003$ against $0.144$. Past the midpoint, the linear schedule spends every step on images whose noise has more than ten times the variance of their signal (our arithmetic from the two definitions).
+
+> **Remark** (What the schedule does not change). In continuous time the variational bound depends on the schedule only through the SNR at its two ends; the shape in between changes the variance of the loss estimate, and the weighting of losses like $L_{\text{simple}}$, not the bound itself.[^ns-vdm]
+
+The figure puts the two schedules side by side.[^ns-try]
+
+[^ns-lin]: Nichol and Dhariwal, 2021 [@nichol2021], §3.2 and Figures 3–4.
+
+[^ns-cos]: Nichol and Dhariwal, 2021 [@nichol2021], Eq. (17). The offset keeps $\beta_t$ from being too small near $t = 0$.
+
+[^ns-vdm]: Kingma et al., 2021 [@kingma2021], abstract and §5; there $\mathrm{SNR}(t) = \alpha_t^2 / \sigma_t^2$, in our notation $\bar\alpha_t / (1 - \bar\alpha_t)$.
+
+[^ns-try]: **Try it:** point at the plot to choose $t$, and switch between $\bar\alpha_t$ and $\log \mathrm{SNR}$. The two clouds are the made-up ring with the same noise draws.
+
+```p5
+// Linear and cosine schedules (T = 1000). Left: abar_t, or log SNR, for both;
+// point to choose t. Right: the made-up ring of six clusters noised to that
+// t under each schedule, with the same noise draws, so the difference is the
+// schedule alone.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 212, k = Math.min(1, W / 680);
+const T = 1000, N = 260, R = 2.7;
+let canvas, tNow = 300, mode = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const rng = (s) => () => {
+  s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gauss = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+const LIN = [1], COS = [1];
+const f = (t) => Math.cos((((t / T + 0.008) / 1.008) * Math.PI) / 2) ** 2;
+for (let t = 1; t <= T; t++) {
+  LIN.push(LIN[t - 1] * (1 - (1e-4 + ((0.02 - 1e-4) * (t - 1)) / (T - 1))));
+  COS.push(COS[t - 1] * (1 - Math.min(0.999, 1 - f(t) / f(t - 1))));
+}
+const MU = [...Array(6)].map((_, i) => [Math.cos((i * Math.PI) / 3 + Math.PI / 6), Math.sin((i * Math.PI) / 3 + Math.PI / 6)]);
+const r = rng(11);
+const X0 = [], EPS = [];
+for (let i = 0; i < N; i++) {
+  const m = MU[Math.floor(r() * 6)];
+  X0.push([m[0] + 0.1 * gauss(r), m[1] + 0.1 * gauss(r)]);
+  EPS.push([gauss(r), gauss(r)]);
+}
+
+const PS = Math.min(H - 40, (W * 0.42) / 2), PL = 34 + 8 * k, PR = W - 2 * PS - 30, PT = 12, PB = H - 34;
+const tx = (t) => PL + ((PR - PL) * t) / T;
+const val = (a) => (mode === 0 ? a : Math.log(a / (1 - a)));
+const vy = (v) => (mode === 0 ? PB - (PB - PT) * v : PB - ((PB - PT) * (Math.max(-12, Math.min(12, v)) + 12)) / 24);
+const PW = (SIDE - 24) / 2;
+const pills = [
+  { m: 0, x: W + 16, label: "ᾱ_t" },
+  { m: 1, x: W + 22 + PW, label: "log SNR" },
+];
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + PW));
+const inPlot = (mx, my) => mx >= PL - 6 && mx <= PR + 6 && my >= 0 && my <= H;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) mode = c.m;
+};
+
+const cloud = (AB, x0, label, col) => {
+  const a = AB[tNow], sa = Math.sqrt(a), sn = Math.sqrt(1 - a), cy = 4 + PS / 2;
+  p.noFill();
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  p.rect(x0 + 0.5, 4.5, PS - 1, PS - 1, 3);
+  p.noStroke();
+  p.fill(...col, 170);
+  X0.forEach(([x, y], i) => {
+    const u = sa * x + sn * EPS[i][0], v = sa * y + sn * EPS[i][1];
+    if (Math.abs(u) < R && Math.abs(v) < R) p.circle(x0 + PS / 2 + (u * PS) / (2 * R), cy - (v * PS) / (2 * R), 3);
+  });
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...col);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(label, x0 + PS / 2, PS + 9);
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`ᾱ = ${a < 0.001 ? a.toExponential(0) : a.toFixed(3)}`, x0 + PS / 2, PS + 24);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  if (inPlot(mx, my)) tNow = Math.round(Math.max(0, Math.min(T, ((mx - PL) / (PR - PL)) * T)));
+  p.cursor(inPlot(mx, my) || pillAt(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes and the two curves.
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const v of mode === 0 ? [0, 0.5, 1] : [-10, 0, 10]) {
+    p.stroke(...theme.soft, 45);
+    p.strokeWeight(1);
+    p.line(PL, vy(v), PR, vy(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(mode === 0 ? v.toFixed(1) : v, PL - 6, vy(v));
+  }
+  p.textAlign(p.CENTER, p.TOP);
+  for (const t of [0, 500, 1000]) p.text(t, tx(t), PB + 5);
+  p.text("step t", (PL + PR) / 2, PB + 19);
+  const curve = (AB, col) => {
+    p.noFill();
+    p.stroke(...col);
+    p.strokeWeight(2);
+    p.beginShape();
+    for (let t = 1; t <= T; t += 4) p.vertex(tx(t), vy(val(AB[t])));
+    p.endShape();
+  };
+  curve(LIN, theme.accent);
+  curve(COS, green());
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.noStroke();
+  p.textAlign(p.RIGHT, p.TOP);
+  p.fill(...theme.accent);
+  p.text("linear", PR - 4, PT + 2);
+  p.fill(...green());
+  p.text("cosine", PR - 4, PT + 18);
+  p.stroke(...theme.ink, 110);
+  p.strokeWeight(1);
+  p.line(tx(tNow), PT - 4, tx(tNow), PB);
+  p.noStroke();
+  for (const [AB, col] of [[LIN, theme.accent], [COS, green()]]) {
+    p.fill(...col);
+    if (tNow > 0) p.circle(tx(tNow), vy(val(AB[tNow])), 7);
+  }
+
+  // The ring under each schedule at tNow.
+  cloud(LIN, W - 2 * PS - 12, "linear", theme.accent);
+  cloud(COS, W - PS, "cosine", green());
+
+  // The explanation column: the two pills, then the numbers at tNow.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  const hp = pillAt(mx, my);
+  for (const c of pills) {
+    p.noStroke();
+    p.fill(...theme.accent, c.m === mode ? 255 : c === hp ? 90 : 40);
+    p.rect(c.x, 1, PW, 22, 4);
+    p.fill(...(c.m === mode ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + PW / 2, 12);
+  }
+  const a = LIN[tNow], b = COS[tNow];
+  const snr = (v) => (v > 0.999 ? "> 1000" : v < 1e-4 ? "< 0.0001" : (v / (1 - v)).toPrecision(2));
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`t = ${tNow}`, W + 16, 34);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const text =
+    tNow === 0
+      ? "t = 0 is the data itself. Point at the plot to move t."
+      : `Linear: ᾱ = ${a < 0.001 ? a.toExponential(0) : a.toFixed(3)}, SNR ${snr(a)}. Cosine: ᾱ = ${b < 0.001 ? b.toExponential(0) : b.toFixed(3)}, SNR ${snr(b)}. ` +
+        (a < b * 0.7 ? "The linear schedule has destroyed more of the data by this step" + (a < 0.01 ? ", and its remaining steps work on near-pure noise." : ": its cloud has spread further.") : "Early on the two schedules are close.");
+  p.text(text, W + 16, 54, SIDE - 18);
+};
+```
+
+Figure: DDPM's linear schedule and the cosine schedule for $T = 1000$: $\bar\alpha_t$ or $\log \mathrm{SNR}$ against $t$, and the made-up ring noised to the chosen step under each. Point at the plot to move $t$.
+
+**In practice.** The schedule is one of the first knobs to revisit for a new resolution or data type: Nichol and Dhariwal found the linear schedule fine at high resolution but sub-optimal at $32$ and $64$ pixels, and with learned reverse variances they sampled in about 50 steps with little loss of quality.[^ns-fast] Continuous-time models replace the step index by the noise level itself, the choice that [the next section](#section-score-sdes) ends with.
+
+[^ns-fast]: Nichol and Dhariwal, 2021 [@nichol2021], abstract and §1.
