@@ -1,0 +1,495 @@
+---
+title: Continuous Flows
+description: Flows defined by differential equations, where a trace replaces the determinant; what any flow can and cannot represent, at what cost; and where flows are used now
+date: 2026-12-31
+tags: [Generative Models, Normalizing Flows, Neural ODE]
+order: 2
+---
+
+```notes
+Section 4.2: from a stack of layers to a flow in continuous time, then a step back to ask what flows can do and where they earn their keep.
+- Neural ODEs and FFJORD: the determinant becomes a trace, and the trace becomes a cheap random estimate.
+- Expressivity and cost: universal in principle, bounded by topology in practice.
+- Applications, sourced: speech, physics, inference, and a 2024 revival on images.
+```
+
+## Neural ODEs and FFJORD
+
+```notes
+Take a residual network to the limit.
+- h + f(h) is one Euler step of dh/dt = f(h, t). Let the solver choose the steps; backpropagate by the adjoint method at constant memory (Chen et al.).
+- A continuous normalizing flow moves samples along the ODE. Theorem: the log-density changes at rate minus the trace of the Jacobian. A trace, not a determinant, and f needs no special structure.
+- Exact trace: about D evaluations. FFJORD: Hutchinson's estimator, eps^T J eps, one vector-Jacobian product: O(D), unbiased. Worked 2x2 example.
+- Figure: play the flow. Points flow out to a ring; the centre empties because the divergence there is positive. Compare the exact log-density with the one-sample Hutchinson estimate.
+- Results: CIFAR-10 3.40 bits/dim, near Glow's 3.35 with under 2% of its parameters; but slower, and the number of solver steps grows in training.
+```
+
+A residual layer computes $h_{t+1} = h_t + f(h_t, \theta_t)$: one Euler step of the differential equation $\frac{dh}{dt} = f(h(t), t, \theta)$. Chen et al.'s **neural ODE** takes that view literally: a network $f$ defines the dynamics, a black-box ODE solver computes the output with as many steps as the accuracy asks for, and the **adjoint method** computes gradients by solving a second ODE backward in time, at memory cost constant in depth.[^cf-node] Moving samples along such an ODE is a **continuous normalizing flow** (CNF), and its density obeys a simpler law than the discrete one:
+
+> **Theorem** (Instantaneous change of variables). If $\frac{dz}{dt} = f(z(t), t)$ with $f$ uniformly Lipschitz in $z$ and continuous in $t$, then
+> $$\frac{\partial \log p(z(t))}{\partial t} = -\operatorname{tr}\!\left(\frac{\partial f}{\partial z(t)}\right).$$
+
+A trace replaces the determinant, and $f$ needs no triangular structure: any $f$ with unique solutions gives an invertible map.[^cf-thm] Where the flow spreads out (positive divergence) the density falls, as for a drop of ink in a current. The exact trace still costs about $D$ evaluations of $f$, one per diagonal entry. **FFJORD** (Grathwohl et al.) replaced it by **Hutchinson's estimator**: for noise $\varepsilon$ with mean 0 and identity covariance, $\operatorname{tr}(A) = \mathbb{E}[\varepsilon^\top A \varepsilon]$, and $\varepsilon^\top \frac{\partial f}{\partial z}$ is one vector-Jacobian product, so an unbiased estimate costs $O(D)$.[^cf-ffjord] For example (made up), $A = \begin{pmatrix} 2 & 1 \\ 0 & -1 \end{pmatrix}$ has trace 1; the four sign vectors $\varepsilon \in \{\pm 1\}^2$ give $\varepsilon^\top A \varepsilon = 2, 0, 0, 2$, whose mean is 1.[^cf-fig10]
+
+[^cf-node]: Chen et al., 2018 [@chen2018], §2–3.
+
+[^cf-thm]: Chen et al., 2018 [@chen2018], §4, Theorem 1.
+
+[^cf-ffjord]: Grathwohl et al., 2019 [@grathwohl2019], §3.1, Eq. (7); FFJORD keeps one $\varepsilon$ fixed through each solve.
+
+[^cf-fig10]: **Try it.** Play the flow: a made-up rotating field pushes points to radius 1.6. Click a point to follow its log-density, exact and by one Hutchinson sample.
+
+```p5
+// A continuous normalizing flow in 2-D with a made-up velocity field:
+// a push toward radius 1.6 plus a rotation that fades with time. 300 seeded
+// samples of N(0, 0.6^2 I) are integrated by Euler steps (dt = 0.02). Along
+// the circled sample, log p changes at rate -tr(J), integrated exactly and
+// with Hutchinson's estimate from one fixed Rademacher vector.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 216;
+const k = Math.min(1, W / 680);
+const N = 300, STEPS = 50, DT = 1 / STEPS, R0 = 1.6, SD = 0.6;
+const vel = (x, y, t) => {
+  const r = Math.hypot(x, y), g = (1.8 * (R0 - r)) / (r + 0.15), w = 1.6 * (1 - t);
+  return [g * x - w * y, g * y + w * x];
+};
+const jac = (x, y, t) => {
+  const h = 1e-4, a = vel(x + h, y, t), b = vel(x - h, y, t), c = vel(x, y + h, t), d = vel(x, y - h, t);
+  return [[(a[0] - b[0]) / (2 * h), (c[0] - d[0]) / (2 * h)], [(a[1] - b[1]) / (2 * h), (c[1] - d[1]) / (2 * h)]];
+};
+let seed = 21;
+const rand = () => {
+  seed = (seed * 16807) % 2147483647;
+  return seed / 2147483647;
+};
+const normal = () => Math.sqrt(-2 * Math.log(rand())) * Math.cos(2 * Math.PI * rand());
+const EPSV = Array.from({ length: N }, () => [rand() < 0.5 ? -1 : 1, rand() < 0.5 ? -1 : 1]);
+// Trajectories and log-densities, exact and estimated, for every sample.
+const TRAJ = [], LPE = [], LPH = [];
+for (let i = 0; i < N; i++) {
+  let x = SD * normal(), y = SD * normal();
+  let le = -Math.log(2 * Math.PI * SD * SD) - (x * x + y * y) / (2 * SD * SD), lh = le;
+  const tr = [[x, y]], a = [le], b = [lh], [e1, e2] = EPSV[i];
+  for (let s = 0; s < STEPS; s++) {
+    const t = s * DT, J = jac(x, y, t), v = vel(x, y, t);
+    le -= (J[0][0] + J[1][1]) * DT;
+    lh -= (e1 * (J[0][0] * e1 + J[0][1] * e2) + e2 * (J[1][0] * e1 + J[1][1] * e2)) * DT;
+    x += v[0] * DT;
+    y += v[1] * DT;
+    tr.push([x, y]);
+    a.push(le);
+    b.push(lh);
+  }
+  TRAJ.push(tr);
+  LPE.push(a);
+  LPH.push(b);
+}
+const S = (H - 20) / 5.4, C = [W * 0.42, H / 2];
+const P = ([x, y]) => [C[0] + x * S, C[1] - y * S];
+let canvas, playing = false, t = 0, last = 0, pick = 7;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const BTN = [{ name: "Play", x: W + 16, w: 56 }, { name: "Reset", x: W + 78, w: 56 }];
+const btnAt = (mx, my) => (my < 1 || my > 23 ? undefined : BTN.find((b) => mx >= b.x && mx <= b.x + b.w));
+const at = (arr, s) => {
+  const f = Math.min(STEPS, s * STEPS), i = Math.floor(f), u = f - i;
+  if (i >= STEPS) return arr[STEPS];
+  const a = arr[i], b = arr[i + 1];
+  return Array.isArray(a) ? [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u] : a + (b - a) * u;
+};
+const nearest = (mx, my) => {
+  let best = -1, bd = 100;
+  for (let i = 0; i < N; i++) {
+    const [x, y] = P(at(TRAJ[i], t)), d = (x - mx) ** 2 + (y - my) ** 2;
+    if (d < bd) [bd, best] = [d, i];
+  }
+  return best;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = btnAt(mx, my);
+  if (b && b.name === "Play") {
+    if (t >= 1) t = 0;
+    playing = !playing;
+    last = p.millis();
+  } else if (b && b.name === "Reset") {
+    playing = false;
+    t = 0;
+  } else if (mx <= W) {
+    const i = nearest(mx, my);
+    if (i >= 0) pick = i;
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hb = btnAt(mx, my);
+  const hov = mx >= 0 && mx <= W && my >= 0 && my <= H ? nearest(mx, my) : -1;
+  p.cursor(hb || hov >= 0 ? p.HAND : p.ARROW);
+  if (playing) {
+    t = Math.min(1, t + (p.millis() - last) / 3500);
+    last = p.millis();
+    if (t >= 1) playing = false;
+  }
+  p.background(...theme.paper);
+  // The velocity field at time t, as faint arrows.
+  p.stroke(...theme.soft, 90);
+  p.strokeWeight(1);
+  for (let gx = -2.5; gx <= 2.51; gx += 0.5)
+    for (let gy = -2.5; gy <= 2.51; gy += 0.5) {
+      const [x0, y0] = P([gx, gy]);
+      if (x0 < 4 || x0 > W - 4) continue;
+      const v = vel(gx, gy, t), m = Math.hypot(v[0], v[1]) || 1, L = Math.min(11, 4 + 3 * m);
+      const x1 = x0 + (v[0] / m) * L, y1 = y0 - (v[1] / m) * L;
+      p.line(x0, y0, x1, y1);
+      p.circle(x1, y1, 1.6);
+    }
+  p.noFill();
+  p.stroke(...green(), 120);
+  p.drawingContext.setLineDash([4, 4]);
+  p.circle(C[0], C[1], 2 * R0 * S);
+  p.drawingContext.setLineDash([]);
+  // The circled sample's path so far.
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.6);
+  p.beginShape();
+  const upto = Math.floor(t * STEPS);
+  for (let s = 0; s <= upto; s++) p.vertex(...P(TRAJ[pick][s]));
+  p.vertex(...P(at(TRAJ[pick], t)));
+  p.endShape();
+  // The samples.
+  p.noStroke();
+  for (let i = 0; i < N; i++) {
+    const [x, y] = P(at(TRAJ[i], t));
+    p.fill(...(TRAJ[i][0][0] < 0 ? amber() : theme.ink), 160);
+    p.circle(x, y, 4);
+  }
+  const [px, py] = P(at(TRAJ[pick], t));
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.circle(px, py, 12);
+  // Read-outs.
+  const [cx, cy] = at(TRAJ[pick], t), J = jac(cx, cy, Math.min(t, 1)), div = J[0][0] + J[1][1];
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.TOP);
+  const rx = W - 6;
+  p.text(`t = ${t.toFixed(2)}`, rx, 4);
+  p.text(`Euler steps so far: ${upto} of ${STEPS}`, rx, 20);
+  p.fill(...theme.accent);
+  p.text(`circled: tr J = ${div.toFixed(2)}`, rx, 44);
+  p.text(`log p exact ${at(LPE[pick], t).toFixed(2)}`, rx, 60);
+  p.fill(...amber());
+  p.text(`Hutchinson ${at(LPH[pick], t).toFixed(2)}`, rx, 76);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("dashed: radius 1.6", 6, H - 4);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  for (const b of BTN) {
+    const name = b.name === "Play" ? (playing ? "Pause" : "Play") : b.name, ok = b.name === "Play" || t > 0;
+    p.noStroke();
+    p.fill(...theme.accent, !ok ? 28 : b === hb ? 200 : 255);
+    p.rect(b.x, 1, b.w, 22, 4);
+    p.fill(...(ok ? theme.paper : theme.soft));
+    setFont(12, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, b.x + b.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(t === 0 ? "Base: N(0, 0.6² I)" : t < 1 ? "Flowing" : "At t = 1", W + 16, 32);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    t === 0
+      ? "Press Play. The field pushes points toward radius 1.6 and turns them; the turning fades as t grows."
+      : `Where tr J > 0 the flow spreads points apart and log p falls: near the centre, so the middle empties. On the ring tr J < 0: points crowd and log p rises. Hutchinson's value is unbiased, but one fixed ε makes it wander.`,
+    W + 16,
+    52,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: A continuous normalizing flow in a made-up 2-D field: seeded Gaussian samples flow to a ring. Play it, or click a sample to compare its exact log-density with a one-sample Hutchinson estimate.
+
+On CIFAR-10, FFJORD reached 3.40 bits per dimension against Glow's 3.35, with less than 2% of Glow's parameters; but it was slower than discrete flows, and the number of function evaluations the solver needs tends to grow during training until it can become prohibitive.[^cf-res]
+
+[^cf-res]: Grathwohl et al., 2019 [@grathwohl2019], Table 2, §4.2 and §6.
+
+**In practice.** Simulating the ODE during training is what limits CNFs. Flow matching ([Chapter 9](/deep-generative-models/flow-matching)) keeps the continuous flow but trains its vector field by regression on fixed probability paths, with no simulation, and that is how CNFs are trained at scale today.[^cf-fm]
+
+[^cf-fm]: Lipman et al., 2023 [@lipman2023], abstract.
+
+## Expressivity and Cost of Flows
+
+```notes
+Two questions: what can a flow represent, and what does it cost?
+- Universality: for well-behaved targets an invertible map from a Gaussian always exists (built from conditional CDFs, i.e. autoregressively). Autoregressive flows are universal with flexible enough networks.
+- A single coupling layer is not; D of them are, but then they are as sequential as an autoregressive flow. Fewer than O(D) is an open problem.
+- The real limit is topology: a flow keeps the shape of the space. Two separate modes from one Gaussian means a bridge of mass, unless the map gets arbitrarily steep. Figure: raise the steepness; the gap empties but the log-determinant climbs.
+- Cost table: general determinant O(D^3); coupling and autoregressive O(D); Glow's 1x1 convolution O(c^3), O(c) with LU; FFJORD O(D) per evaluation times the number of evaluations.
+```
+
+How expressive are flows? Papamakarios et al.'s review answers in two parts. In principle, completely: for any well-behaved target there is an invertible map from a Gaussian onto it, built one coordinate at a time from conditional distribution functions, which is an autoregressive map; so autoregressive flows with flexible enough networks are **universal approximators**. One coupling layer is not; $D$ of them are, but then they are as sequential as an autoregressive flow, and whether fewer suffice is open.[^cf-univ] In practice the limit is **topology**: a smooth invertible map cannot tear one connected Gaussian into two separate modes, so a flow fitted to two clusters leaves a bridge of probability between them, unless its slope, and so its log-determinant, grows without bound.[^cf-topo][^cf-fig11]
+
+[^cf-univ]: Papamakarios et al., 2021 [@papamakarios2021], §2.2 and §3.1.
+
+[^cf-topo]: Papamakarios et al., 2021 [@papamakarios2021], §5.5; this holds at every intermediate stage of a continuous flow too.
+
+[^cf-fig11]: **Try it.** The map is $T(u) = 0.4u + 2\tanh(a u)$, made up; the pills set its steepness $a$. Left: target (dashed) and model density; right: the map itself.
+
+```p5
+// Why a flow from one Gaussian cannot fully separate two modes (1-D,
+// made-up): x = T(u) = 0.4 u + 2 tanh(a u), u ~ N(0, 1). The model density
+// is phi(u) / T'(u). Raising the steepness a empties the gap between the
+// modes, but the slope T'(0) = 0.4 + 2a, and so the log-determinant, grows
+// without bound. Pills set a; amber shades the gap |x| < 1.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const AS = [0.5, 1, 3, 10, 40];
+const DL = 8, DR = Math.round(W * 0.6), DT = 22, DB = H - 34;
+const ML = DR + 44, MR = W - 8, MT = 22, MB = H - 34;
+const X0 = -4, X1 = 4, YMAX = 1.05;
+let canvas, ai = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const PW = (SIDE - 18 - 24) / 3;
+const pills = AS.map((a, i) => ({ i, x: W + 16 + (i % 3) * (PW + 6), y: 1 + Math.floor(i / 3) * 27, w: PW, label: `a = ${a}` }));
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const phi = (u) => Math.exp(-0.5 * u * u) / Math.sqrt(2 * Math.PI);
+const T = (u, a) => 0.4 * u + 2 * Math.tanh(a * u);
+const dT = (u, a) => 0.4 + (2 * a) / Math.cosh(a * u) ** 2;
+const Tinv = (x, a) => {
+  let lo = -12, hi = 12;
+  for (let i = 0; i < 60; i++) {
+    const m = (lo + hi) / 2;
+    if (T(m, a) < x) lo = m;
+    else hi = m;
+  }
+  return (lo + hi) / 2;
+};
+const target = (x) => 0.5 * (phi((x + 2.35) / 0.42) + phi((x - 2.35) / 0.42)) / 0.42;
+const dx = (x) => DL + ((x - X0) / (X1 - X0)) * (DR - DL);
+const dy = (d) => DB - (Math.min(d, YMAX) / YMAX) * (DB - DT);
+const mx_ = (u) => ML + ((u + 3) / 6) * (MR - ML);
+const my_ = (x) => MB - ((x - X0) / (X1 - X0)) * (MB - MT);
+// Probability the model puts in the gap |x| < 1.
+const gapMass = (a) => {
+  const u1 = Tinv(1, a);
+  let s = 0;
+  for (let i = 0; i < 400; i++) s += phi(-u1 + ((i + 0.5) * 2 * u1) / 400) * ((2 * u1) / 400);
+  return s;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) ai = q.i;
+  else if (mx <= W) ai = (ai + 1) % AS.length;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hp = pillAt(mx, my);
+  p.cursor(hp || (mx >= 0 && mx <= W && my >= 0 && my <= H) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const a = AS[ai];
+  // The gap.
+  p.noStroke();
+  p.fill(...amber(), 40);
+  p.rect(dx(-1), DT, dx(1) - dx(-1), DB - DT);
+  // Model density.
+  p.fill(...theme.accent, 70);
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.8);
+  p.beginShape();
+  p.vertex(DL, DB);
+  for (let px = DL; px <= DR; px += 1.5) {
+    const x = X0 + ((px - DL) / (DR - DL)) * (X1 - X0), u = Tinv(x, a);
+    p.vertex(px, dy(phi(u) / dT(u, a)));
+  }
+  p.vertex(DR, DB);
+  p.endShape(p.CLOSE);
+  // Target.
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.3);
+  p.drawingContext.setLineDash([4, 3]);
+  p.beginShape();
+  for (let px = DL; px <= DR; px += 2) p.vertex(px, dy(target(X0 + ((px - DL) / (DR - DL)) * (X1 - X0))));
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(DL, DB, DR, DB);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let x = -4; x <= 4; x += 2) p.text(x, dx(x), DB + 3);
+  p.text("x", dx(3.1), DB + 3);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), false);
+  p.text("model p(x) (filled), target (dashed)", DL, 2);
+  const gm = gapMass(a);
+  p.fill(...amber());
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(`${(100 * gm).toFixed(1)}% in the gap`, dx(0), DB + 17);
+
+  // The map T(u).
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(ML, MB, MR, MB);
+  p.line(ML, MT, ML, MB);
+  p.noStroke();
+  p.fill(...amber(), 40);
+  p.rect(ML, my_(1), MR - ML, my_(-1) - my_(1));
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.beginShape();
+  for (let u = -3; u <= 3; u += 0.01) p.vertex(mx_(u), my_(Math.max(X0, Math.min(X1, T(u, a)))));
+  p.endShape();
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("u", (ML + MR) / 2, MB + 3);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("x", ML - 5, MT + 6);
+  p.fill(...theme.ink);
+  setFont(11 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("the map x = T(u)", ML, 2);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  for (const c of pills) {
+    const on = c.i === ai;
+    p.fill(...theme.accent, on ? 255 : c === hp ? 90 : 35);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.ink));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  }
+  const slope = 0.4 + 2 * a;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Steepest slope T′(0) = ${slope.toFixed(1)}`, W + 16, 60);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `log |det| peaks at ${Math.log(slope).toFixed(2)}. The model leaves ${(100 * gm).toFixed(1)}% of its mass between the modes; to reach 0% the slope would have to be infinite.`,
+    W + 16,
+    80,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: A made-up one-dimensional flow from a Gaussian to two modes: model density against target, and the map. The pills set the steepness; the mass left in the gap falls only as the map's slope grows.
+
+Table: What one layer costs in $D$ dimensions, for the log-determinant (or log-density change) and the inverse.[^cf-cost]
+
+| Layer | Log-determinant | Inverse |
+| --- | --- | --- |
+| Any invertible map, dense Jacobian | $O(D^3)$ | depends on the map |
+| Coupling (NICE, RealNVP, Glow) | $O(D)$, sum of scales | one pass |
+| Autoregressive (MAF) | $O(D)$, sum of $\alpha_i$ | $D$ sequential passes |
+| Glow's $1 \times 1$ convolution, $c$ channels | $O(c^3)$, or $O(c)$ in LU form | invert a $c \times c$ matrix |
+| Continuous (FFJORD) | $O(D)$ per evaluation of $f$, times the solver's evaluations | solve the ODE backward |
+
+[^cf-cost]: Papamakarios et al., 2021 [@papamakarios2021], §2.1 and §3.1; Kingma and Dhariwal, 2018 [@kingma2018], §3.2; Grathwohl et al., 2019 [@grathwohl2019], §3.1 and §5.2.
+
+**In practice.** The trade-off is the design space: coupling layers buy fast sampling and density at some expressivity, autoregressive layers buy expressivity at sequential cost one way, and continuous flows buy free-form dynamics at the cost of a solver. The review's practical advice is to choose by which of sampling and density evaluation must be fast.[^cf-advice]
+
+[^cf-advice]: Papamakarios et al., 2021 [@papamakarios2021], §7.
+
+## Where Flows Are Used Today
+
+```notes
+Flows lost the image-quality race to diffusion, but they hold three niches, and came back on images in 2024.
+- Speed: Parallel WaveNet distilled WaveNet into an IAF, over 20 times faster than real time, served in Google Assistant; WaveGlow, a Glow-style vocoder, over 500 kHz on one V100.
+- Exact density: Boltzmann generators for molecules; flow proposals for lattice field theory; simulation-based inference with flows as density estimators; flexible VAE posteriors.
+- TarFlow: a Transformer version of MAF, first under 3 bits/dim on ImageNet 64, samples comparable to diffusion.
+- And the continuous line lives on as flow matching, chapter 9.
+```
+
+Image generation moved to diffusion models ([Chapter 7](/deep-generative-models/diffusion)), but flows kept the jobs that need their two strengths: sampling in one parallel pass, and an exact density.
+
+Table: Uses of normalizing flows, with what the flow contributes; sources in the notes.
+
+| Field | System | What the flow contributes |
+| --- | --- | --- |
+| Speech synthesis | Parallel WaveNet[^cf-pwn] | IAF student of WaveNet: one-pass sampling, over 20× real time, served in Google Assistant |
+| Speech synthesis | WaveGlow[^cf-wg] | Glow-based vocoder: over 500 kHz on a V100, rated as good as the best public WaveNet |
+| Molecular simulation | Boltzmann generators[^cf-bg] | One-shot, unbiased equilibrium samples of proteins; free-energy differences |
+| Lattice field theory | Flow-based MCMC[^cf-lat] | Markov chain proposals that cut autocorrelation near critical slowing down |
+| Simulation-based inference | Density estimators[^cf-sbi] | A tractable posterior or likelihood for a simulator that has none |
+| Variational inference | Flexible posteriors[^cf-vi] | Richer approximate posteriors than mean-field ones, as in VAEs |
+| Images | TarFlow (2024)[^cf-tar] | Transformer MAF: first under 3 bits/dim on ImageNet 64×64; samples comparable to diffusion |
+
+[^cf-pwn]: van den Oord et al., 2018 [@vandenoord2018], abstract.
+
+[^cf-wg]: Prenger et al., 2019 [@prenger2019], abstract.
+
+[^cf-bg]: Noé et al., 2019 [@noe2019], abstract.
+
+[^cf-lat]: Albergo et al., 2019 [@albergo2019], abstract; tested on $\phi^4$ theory in two dimensions.
+
+[^cf-sbi]: Cranmer et al., 2020 [@cranmer2020], §2–3.
+
+[^cf-vi]: Rezende and Mohamed, 2015 [@rezende2015]; Kingma et al., 2016 [@kingma2016].
+
+[^cf-tar]: Zhai et al., 2025 [@zhai2025], abstract, §1 and Table 2 (2.99 bits per dimension).
+
+**In practice.** Reach for a flow when you need $\log p(x)$ exactly (scoring, inference, physics, where unbiased samples matter) or a fast invertible sampler; the continuous flows of this section live on, trained a new way, in [Chapter 9](/deep-generative-models/flow-matching), and their likelihoods in evaluation are in [Chapter 11](/deep-generative-models/evaluation).
