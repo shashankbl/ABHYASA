@@ -1,0 +1,557 @@
+---
+title: Portability and Lock-In
+description: The vendor kernel libraries that make chips fast, the portable kernel languages and compiler infrastructure that try to free code from one vendor, and what moving between vendors has cost in measured studies
+date: 2026-12-31
+tags: [Hardware for ML]
+order: 2
+---
+
+```notes
+Section 11.2: why a model that runs fast on one vendor's chips may not on another's.
+- Kernel libraries: cuBLAS, cuDNN, CUTLASS and AMD's counterparts, and the tiling decisions inside them.
+- Portable kernels: Triton writes kernels per tile, MLIR is the infrastructure many compilers share.
+- The cost of switching: what measured studies and one real port found.
+```
+
+## Kernel Libraries: cuBLAS, cuDNN, CUTLASS
+
+```notes
+Most of a model's FLOPs run in a vendor library, not in code anyone at the model's lab wrote.
+- cuDNN was made to be "BLAS for deep learning": kernels re-tuned for every new chip, once, by the vendor.
+- cuBLASLt: GEMM with choices of layout and type, a heuristic picks the algorithm, epilogues fuse bias and GELU.
+- CUTLASS: the same hierarchical tiling as templates and a Python DSL.
+- Figure: the tile-size trade-off. Try 64, 128, 256: 128 wins here; 256 wastes a quarter on padding and leaves SMs idle.
+```
+
+Deep-learning kernels are hard to write and must be re-tuned for each new processor. cuDNN was created in 2014 to do for deep learning what **BLAS** had done for scientific computing: a library of tuned primitives that frameworks call, so the tuning is done once, by the vendor, for each new chip.[^cite-chetlur] NVIDIA's stack now has three layers of such code. **cuBLAS** implements BLAS on the GPU, and its **cuBLASLt** interface is devoted to matrix multiplication (GEMM), with choices of data layout, input and compute types, a heuristic that picks the algorithm for each shape, and **epilogues** that fuse a bias or a GELU into the same kernel.[^cite-cublas] **cuDNN** provides attention, matrix multiplication, convolution and fused multi-operation graphs, reached from PyTorch, JAX and NVIDIA's Transformer Engine.[^cite-cudnn] **CUTLASS** exposes the same hierarchical decomposition as CUDA C++ templates and Python DSLs, for kernels the libraries do not cover; NVIDIA reports its Python DSL within 2% of hand-written C++ on Blackwell.[^cite-cutlass] AMD's counterparts are rocBLAS and hipBLASLt, MIOpen, which also fuses and auto-tunes, and Composable Kernel.[^cite-amd-libs]
+
+[^cite-chetlur]: Chetlur et al., 2014 [@chetlur2014].
+
+[^cite-cublas]: NVIDIA, 2026 [@nvidiacublas].
+
+[^cite-cudnn]: NVIDIA, 2026 [@nvidiacudnn].
+
+[^cite-cutlass]: NVIDIA, 2026 [@nvidiacutlass].
+
+[^cite-amd-libs]: AMD, 2026 [@amdrocm]; AMD, 2026 [@amdmiopen]; AMD, 2026 [@amdck].
+
+Inside, a GEMM kernel is a nest of tiles, one level per level of the hardware: the output is cut into tiles for thread blocks, which load strips of the inputs through shared memory; each warp computes a sub-tile in registers with Tensor Core instructions. The tile size is a trade-off. A larger block tile fetches less from global memory, but may not fit the matrix and, when the matrix is small, launches too few blocks to fill the GPU.[^cite-cutlass-tiles][^fig3-try]
+
+[^cite-cutlass-tiles]: NVIDIA, 2026 [@nvidiacutlassgemm].
+
+[^fig3-try]: **Try it:** step through, then switch the tile size. The GEMM ($1{,}100^3$ in BF16), the 100 SMs and one block per SM at a time are made up; traffic counts only the reads of A and B.
+
+```p5
+// The tiling trade-off inside a GEMM library, for a made-up 1,100^3 BF16 GEMM on
+// a made-up GPU with 100 SMs running one block each at a time. The pills choose
+// the block tile T: tiles, HBM reads (2·T·K numbers per tile), padding at the edges
+// and waves of blocks follow from T. Steps: tiles, main loop, warps, edges and waves.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236, k = Math.min(1, W / 680);
+const STEPS = ["Output tiles", "Main loop", "Warps and MMA", "Edges and waves"];
+const TILES = [64, 128, 256], DIM = 1100, SMS = 100;
+let canvas, step = 0, since = 0, playing = false, changed = 0, ti = 1;
+
+const setFont = (sz, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(sz);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const PY = 100, PX = W + 50, PW = (SIDE - 18 - 34 - 8) / 3;
+const pills = TILES.map((t, i) => ({ kind: "tile", i, x: PX + i * (PW + 4), w: PW, y: PY, label: `${t}` }));
+const controlAt = (mx, my) =>
+  my >= 1 && my <= 23 ? controls.find((c) => mx >= c.x && mx <= c.x + c.w)
+  : my >= PY && my <= PY + 20 ? pills.find((c) => mx >= c.x && mx <= c.x + c.w) : undefined;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  const t = Math.max(0, Math.min(STEPS.length - 1, s));
+  if (t !== step) changed = p.millis();
+  step = t;
+};
+const stats = (T) => {
+  const per = Math.ceil(DIM / T), pad = per * T, tiles = per * per;
+  const bytes = tiles * 2 * T * DIM * 2, flops = 2 * DIM ** 3, waves = Math.ceil(tiles / SMS);
+  return { per, pad, tiles, bytes, intensity: flops / bytes, waste: 1 - (DIM / pad) ** 2, waves, last: tiles - (waves - 1) * SMS };
+};
+
+// Geometry: B above C, A to its left, metrics and insets on the right.
+const SC = (176 * k) / DIM, CX = 40 + 26 * k, CY = 34, STRIP = 20 * k;
+const RX = CX + 1280 * SC + 24 * k;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (c && c.kind === "tile") {
+    ti = c.i;
+    changed = p.millis();
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  if (playing && p.millis() - since > 2800) {
+    since = p.millis();
+    if (step < STEPS.length - 1) goTo(step + 1);
+    else playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || (hit && hit.kind === "tile") || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const T = TILES[ti], s = stats(T), t = (p.millis() - changed) / 1000;
+  const fr = 1, fc = 2; // the block shown in detail: tile row 1, column 2
+
+  // A, B and C, with the padded edge and the tile grid.
+  const cw = DIM * SC, pw = s.pad * SC, ts = T * SC;
+  p.noStroke();
+  p.fill(...theme.soft, 50);
+  p.rect(CX - STRIP - 6, CY, STRIP, cw, 2);
+  p.rect(CX, CY - STRIP - 6, cw, STRIP, 2);
+  setFont(10.5 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("A", CX - STRIP - 10, CY + cw / 2);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("B", CX + cw + 4, CY - 8);
+  for (let r = 0; r < s.per; r++)
+    for (let c = 0; c < s.per; c++) {
+      const idx = r * s.per + c, wave = Math.floor(idx / SMS);
+      const shown = step > 0 ? 1 : Math.min(1, Math.max(0, t * 3 - (idx / s.tiles) * 1.5));
+      p.fill(...theme.accent, step >= 3 ? (wave % 2 ? 55 : 120) : 70 * shown);
+      p.rect(CX + c * ts, CY + r * ts, ts, ts);
+    }
+  p.stroke(...theme.paper);
+  p.strokeWeight(1);
+  for (let i = 1; i < s.per; i++) {
+    p.line(CX + i * ts, CY, CX + i * ts, CY + pw);
+    p.line(CX, CY + i * ts, CX + pw, CY + i * ts);
+  }
+  if (step >= 3) {
+    p.noStroke();
+    p.fill(...amber(), 150);
+    p.rect(CX + cw, CY, pw - cw, pw);
+    p.rect(CX, CY + cw, cw, pw - cw);
+  }
+  p.noFill();
+  p.stroke(...theme.ink, 160);
+  p.rect(CX, CY, cw, cw);
+  if (step >= 3) {
+    p.stroke(...amber());
+    p.drawingContext.setLineDash([3, 3]);
+    p.rect(CX, CY, pw, pw);
+    p.drawingContext.setLineDash([]);
+  }
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10.5 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("C = A·B", CX + cw / 2, CY + cw / 2);
+
+  // Step 2: one block's strips of A and B, a stage sliding along K.
+  if (step === 1 || step === 2) {
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.8);
+    p.noFill();
+    p.rect(CX + fc * ts, CY + fr * ts, ts, ts);
+    p.noStroke();
+    p.fill(...theme.accent, 120);
+    p.rect(CX - STRIP - 6, CY + fr * ts, STRIP, ts);
+    p.rect(CX + fc * ts, CY - STRIP - 6, ts, STRIP);
+    if (step === 1) {
+      const u = (t * 0.5) % 1, sw = STRIP / 5;
+      p.fill(...theme.ink);
+      p.rect(CX - STRIP - 6 + u * (STRIP - sw), CY + fr * ts, sw, ts);
+      p.rect(CX + fc * ts, CY - STRIP - 6 + u * (STRIP - sw), ts, sw);
+    }
+  }
+
+  // The right panel: metrics, then what the step adds.
+  const rows = [
+    [`Tiles: ${s.per} × ${s.per} = ${s.tiles} blocks`, 0],
+    [`HBM reads: ${(s.bytes / 1e6).toFixed(1)} MB, ${s.intensity.toFixed(0)} FLOP/byte`, 1],
+    [`Padding: ${(100 * s.waste).toFixed(1)}% of the work`, 3],
+    [`Waves on ${SMS} SMs: ${s.waves}, the last ${s.last} SMs busy`, 3],
+  ];
+  rows.forEach(([txt, at], i) => {
+    const on = at === step || (at === 3 && step === 3);
+    setFont(11.5 * k, on);
+    p.fill(...(on ? theme.accent : theme.ink));
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(txt, RX, 6 + i * 17);
+  });
+  const IY = 86;
+  if (step === 1) {
+    setFont(11 * k, false);
+    p.fill(...theme.ink);
+    p.text(`Per block: ${T} × ${DIM} of A + ${DIM} × ${T} of B`, RX, IY);
+    p.text(`= ${(2 * T * DIM).toLocaleString("en-US")} numbers for ${(T * T).toLocaleString("en-US")} outputs`, RX, IY + 16);
+    p.fill(...theme.soft);
+    p.text("Stages of K pass through shared memory;", RX, IY + 40);
+    p.text("the dark band is the stage being loaded.", RX, IY + 56);
+  } else if (step === 2) {
+    const z = Math.min(120 * k, H - IY - 20), x0 = RX, y0 = IY + 4;
+    p.fill(...theme.accent, 70);
+    p.rect(x0, y0, z, z);
+    p.stroke(...theme.paper);
+    p.strokeWeight(2);
+    p.line(x0 + z / 2, y0, x0 + z / 2, y0 + z);
+    p.line(x0, y0 + z / 2, x0 + z, y0 + z / 2);
+    p.noStroke();
+    p.fill(...theme.accent, 160);
+    p.rect(x0, y0, z / 2, z / 2);
+    p.stroke(...theme.paper);
+    p.strokeWeight(1);
+    for (let i = 1; i < 4; i++) {
+      p.line(x0 + (i * z) / 8, y0, x0 + (i * z) / 8, y0 + z / 2);
+      p.line(x0, y0 + (i * z) / 8, x0 + z / 2, y0 + (i * z) / 8);
+    }
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.6);
+    p.noFill();
+    p.rect(x0, y0, z, z);
+    p.noStroke();
+    setFont(11 * k, false);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("one block's tile", x0 + z + 10, y0);
+    p.text("4 warp tiles (registers)", x0 + z + 10, y0 + 18);
+    p.text("each: many MMA", x0 + z + 10, y0 + 36);
+    p.text("instructions on", x0 + z + 10, y0 + 52);
+    p.text("Tensor Cores", x0 + z + 10, y0 + 68);
+  } else if (step === 3) {
+    const cols = 20, cs = Math.min(12 * k, (W - RX - 8) / cols - 2), y0 = IY + 4;
+    setFont(11 * k, false);
+    p.fill(...theme.ink);
+    p.text(`The last wave on the ${SMS} SMs:`, RX, y0);
+    for (let i = 0; i < SMS; i++) {
+      const x = RX + (i % cols) * (cs + 2), y = y0 + 20 + Math.floor(i / cols) * (cs + 2);
+      if (i < s.last) {
+        p.noStroke();
+        p.fill(...theme.accent, 170);
+        p.rect(x, y, cs, cs, 2);
+      } else {
+        p.stroke(...theme.soft, 140);
+        p.strokeWeight(0.8);
+        p.drawingContext.setLineDash([2, 2]);
+        p.noFill();
+        p.rect(x, y, cs, cs, 2);
+        p.drawingContext.setLineDash([]);
+      }
+    }
+    p.noStroke();
+    p.fill(...amber());
+    p.rect(RX, y0 + 30 + 5 * (cs + 2), 10, 10, 2);
+    p.fill(...theme.ink);
+    p.text("padding: multiply-adds on zeros", RX + 16, y0 + 28 + 5 * (cs + 2));
+  } else {
+    setFont(11 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("Each tile of C is one thread block;", RX, IY);
+    p.text("blocks run on the SMs in waves.", RX, IY + 16);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const on = usable(c), active = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, active ? 255 : on ? (c === hit ? 70 : 28) : 12);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(active ? theme.paper : theme.accent), on ? 255 : 90);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 95, W + SIDE - 4, 95);
+  p.noStroke();
+  setFont(11 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("Tile:", W + 16, PY + 10);
+  pills.forEach((c) => {
+    const on = c.i === ti;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hit ? 70 : 28);
+    p.rect(c.x, c.y, c.w, 20, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, c.y + 10);
+  });
+  const say = [
+    `The library cuts the 1,100 × 1,100 output into ${T} × ${T} tiles, one thread block each: ${s.tiles} blocks.`,
+    `Each block walks along K, loading strips of A and B stage by stage. Bigger tiles reuse each load more: ${(s.bytes / 1e6).toFixed(1)} MB read in all, ${s.intensity.toFixed(0)} FLOP per byte.`,
+    "Inside a block each warp owns a sub-tile in registers and issues Tensor Core MMA instructions on it: one level of tiling per level of the memory hierarchy.",
+    `Tiles overhang the edges, so ${(100 * s.waste).toFixed(1)}% of the work is padding, and ${s.tiles} blocks take ${s.waves} wave${s.waves > 1 ? "s" : ""}, the last filling ${s.last} of ${SMS} SMs. Libraries pick the tile per shape.`,
+  ][step];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(say, W + 16, PY + 30, SIDE - 18);
+};
+```
+
+Figure: The tiling trade-off inside a GEMM library, for a made-up $1{,}100^3$ GEMM on a made-up GPU with 100 SMs; step through, and switch the tile size between 64, 128 and 256.
+
+**In practice.** A new chip needs this whole library layer before frameworks run fast on it, and an operation no library covers runs far below peak unless an expert writes a kernel for it, the gap Triton was made to fill.[^cite-triton-gap] Writing such kernels is covered in [Custom Kernels](/ai-model-engineering/kernels-and-profiling#section-custom-kernels); tensor cores in [Chapter 3](/hardware-for-ml/matrix-engines).
+
+[^cite-triton-gap]: Tillet et al., 2019 [@tillet2019].
+
+## Portable Kernels: Triton and MLIR
+
+```notes
+Two ways of not writing one kernel per vendor.
+- Triton: a language and compiler built around tiles: you write what a block does with a tile, the compiler does threads, staging and matrix instructions.
+- TorchInductor writes Triton, on NVIDIA and AMD GPUs alike.
+- Portable is not tuned: AMD's guide gives its own settings for num_stages and an AMD-only knob, waves_per_eu.
+- MLIR: shared compiler infrastructure; dialects and progressive lowering. StableHLO and Triton's GPU IR are both MLIR.
+- Table: who decides what at each level.
+```
+
+**Triton** is a language and compiler built around the **tile**, a statically shaped block of an array. Its authors set out to make kernels for operations that vendor libraries do not cover, without an expert's CUDA and its loss of portability, and showed matrix multiplication and convolution on par with cuBLAS and cuDNN.[^cite-tillet] The programmer writes what one block does with its tiles; the compiler handles the threads, the staging through on-chip memory and the matrix instructions. Triton is also a compiler target: PyTorch 2's TorchInductor emits Triton for GPUs, on AMD's too, where it falls back to MIOpen, rocBLAS or hipBLASLt when a library kernel is faster.[^cite-inductor-amd] Portable source still needs per-vendor tuning. AMD's guide to Triton on its Instinct GPUs sets the number of software-pipelining stages to 2 for a kernel with one GEMM and 1 for kernels that fuse two, like FlashAttention, and adds an AMD-only hint, `waves_per_eu`, that trades registers for occupancy.[^cite-amd-triton]
+
+[^cite-tillet]: Tillet et al., 2019 [@tillet2019].
+
+[^cite-inductor-amd]: Ansel et al., 2024 [@ansel2024]; AMD, 2026 [@amdworkload].
+
+[^cite-amd-triton]: AMD, 2026 [@amdworkload].
+
+**MLIR** is the compiler infrastructure under much of this. Rather than one fixed intermediate representation, it lets each compiler define **dialects**, named sets of operations and types, and lower a program **progressively** from high-level dialects to low-level ones, so compilers for new hardware can reuse passes instead of starting over.[^cite-mlir] The StableHLO printed in Section 11.1 is MLIR text, a `stablehlo` dialect inside a `func` function, and AMD's Triton guide reads Triton's GPU-level IR, operations such as `triton_gpu.convert_layout`, in the same form.[^cite-mlir-seen]
+
+[^cite-mlir]: Lattner et al., 2020 [@lattner2020].
+
+[^cite-mlir-seen]: JAX, 2026 [@jaxaot]; AMD, 2026 [@amdworkload].
+
+Table: Who makes each decision at three levels of abstraction.[^t-levels]
+
+| Decision | CUDA or HIP (SIMT) | Triton, CUDA tiles | Graph compiler (XLA, Inductor) |
+|---|---|---|---|
+| Which thread computes what | You | Compiler | Compiler |
+| Staging through shared memory, LDS | You | Compiler | Compiler |
+| Matrix-unit instructions | You, or a library | Compiler | Compiler, or a library |
+| Tile sizes | You | You, or an autotuner | Compiler, or an autotuner |
+| Which operations share a kernel | You | You | Compiler (fusion) |
+
+[^t-levels]: NVIDIA, 2026 [@nvidiacuda]; Tillet et al., 2019 [@tillet2019]; AMD, 2026 [@amdworkload]; Ansel et al., 2024 [@ansel2024].
+
+**In practice.** Each step right in the table moves decisions from people to compilers: less code to port, more trust in one compiler's backend per chip. How Triton and Inductor generate code is in [ML Compilers](/ai-model-engineering/compilers#section-optimization-and-codegen).
+
+## The Cost of Switching Hardware
+
+```notes
+The measured cost of leaving the beaten path.
+- Hooker's hardware lottery: ideas win by fitting the hardware and software of the day.
+- Mince et al.: sample functions of TF, PyTorch, JAX on a GPU and a TPU. Figure: switch GPU/TPU, point at bars. PyTorch on TPU: 44% fail; JAX on TPU: 3%.
+- Even working functions slow down: 81% of PyTorch functions over 10× slower on TPU.
+- A real port: Megatron-DeepSpeed to Frontier's AMD GPUs; hipify, prebuilt ops, APEX with AMD's help, FlashAttention from Composable Kernel; 38% of peak.
+```
+
+Sara Hooker named the **hardware lottery**: a research idea wins because it suits the available hardware and software, not because it is better than the alternatives.[^cite-hooker] The lottery cuts both ways for chips: a new accelerator is judged by how well today's software runs on it. Mince and colleagues measured this in 2023. They ran a stratified sample of functions from TensorFlow, PyTorch and JAX on a T4 GPU and a v3-8 TPU, and found large gaps:[^cite-mince][^fig4-try]
+
+[^cite-hooker]: Hooker, 2021 [@hooker2021].
+
+[^cite-mince]: Mince et al., 2023 [@mince2023].
+
+[^fig4-try]: **Try it:** switch between the GPU and the TPU, and point at a bar. Rates are from the paper's Table 1 (TensorFlow 2.11, PyTorch 1.12, JAX 0.4.8).
+
+```p5
+// Portability of sampled TensorFlow, PyTorch and JAX functions on a T4 GPU and a
+// v3-8 TPU (Mince et al., 2023, Table 1): share that pass, fail partly, or fail
+// completely. Pills switch the hardware; pointing at a segment explains it.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 192, k = Math.min(1, W / 680);
+const NAMES = ["TensorFlow", "PyTorch", "JAX"];
+const DATA = {
+  GPU: [[78, 8, 14], [92, 3, 5], [98, 0, 2]],
+  TPU: [[71, 15, 14], [57, 27, 17], [97, 0, 3]],
+};
+const KINDS = ["pass", "fail partly", "fail completely"];
+let canvas, hw = "TPU";
+
+const setFont = (sz, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(sz);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const colour = (j) => (j === 0 ? [...theme.accent, 170] : j === 1 ? [...amber(), 200] : [...theme.ink, 150]);
+const pills = ["GPU", "TPU"].map((h, i) => ({ h, x: W + 16 + i * 74, w: 68 }));
+const pillAt = (mx, my) => (my >= 1 && my <= 23 ? pills.find((c) => mx >= c.x && mx <= c.x + c.w) : undefined);
+const BX = 92 * k, BR = W - 12, BY = 34, BH = 30, GAPY = 16;
+const segs = () =>
+  DATA[hw].flatMap((row, r) => {
+    const sum = row.reduce((a, b) => a + b, 0);
+    let x = BX;
+    return row.map((v, j) => {
+      const w = ((BR - BX) * v) / sum, s = { r, j, v, x, y: BY + r * (BH + GAPY), w };
+      x += w;
+      return s;
+    });
+  });
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) hw = c.h;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), c = pillAt(mx, my), all = segs();
+  const over = all.find((s) => s.v > 0 && mx >= s.x && mx <= s.x + s.w && my >= s.y && my <= s.y + BH);
+  p.cursor(c ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Legend.
+  setFont(11 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  let lx = BX;
+  KINDS.forEach((name, j) => {
+    p.noStroke();
+    p.fill(...colour(j));
+    p.rect(lx, 8, 11, 11, 2);
+    p.fill(...theme.ink);
+    p.text(name, lx + 16, 14);
+    lx += 16 + p.textWidth(name) + 22;
+  });
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text(hw === "GPU" ? "on a T4 GPU" : "on a v3-8 TPU", BR, 14);
+
+  // Bars.
+  NAMES.forEach((name, r) => {
+    setFont(12 * k, true);
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, BX - 8, BY + r * (BH + GAPY) + BH / 2);
+  });
+  all.forEach((s) => {
+    if (s.v <= 0) return;
+    const on = over === s;
+    p.noStroke();
+    p.fill(...colour(s.j));
+    p.rect(s.x, s.y, s.w, BH);
+    if (on) {
+      p.stroke(...theme.ink);
+      p.strokeWeight(1.8);
+      p.noFill();
+      p.rect(s.x, s.y, s.w, BH);
+    }
+    if (s.w > 26 * k) {
+      p.noStroke();
+      p.fill(...(s.j === 1 ? theme.ink : theme.paper));
+      setFont(11 * k, true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(`${s.v}%`, s.x + s.w / 2, s.y + BH / 2);
+    }
+  });
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  const ay = BY + 3 * (BH + GAPY) - 6;
+  p.line(BX, ay, BR, ay);
+  setFont(10 * k, false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  [0, 25, 50, 75, 100].forEach((v) => p.text(`${v}%`, BX + ((BR - BX) * v) / 100, ay + 4));
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  pills.forEach((q) => {
+    const on = q.h === hw;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : q === c ? 70 : 28);
+    p.rect(q.x, 1, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.h, q.x + q.w / 2, 12);
+  });
+  let title, say;
+  if (over) {
+    title = `${NAMES[over.r]} on the ${hw}: ${over.v}% ${KINDS[over.j]}`;
+    say = over.j === 0
+      ? "These functions ran all their benchmark tests on this hardware."
+      : over.j === 1
+        ? "Partial failure: some, but not all, of the function's benchmark tests fail to run here."
+        : "Complete failure: the function does not run on this device at all.";
+  } else if (hw === "GPU") {
+    title = "On the GPU";
+    say = "TensorFlow fails worst: 22% of its sampled functions fail partly or completely. PyTorch and JAX lose under a tenth. Point at a bar.";
+  } else {
+    title = "On the TPU";
+    say = "44% of PyTorch's functions fail partly or completely; JAX, built with XLA, fails 3%. Of PyTorch functions that run, 81% are over 10× slower than on a GPU.";
+  }
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(title, W + 16, 32, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(say, W + 16, 70, SIDE - 18);
+};
+```
+
+Figure: How portable framework functions were in 2023: the share of sampled TensorFlow, PyTorch and JAX functions that pass, partly fail or fail on a T4 GPU and a v3-8 TPU (Mince et al., Table 1); switch the hardware, and point at a bar.
+
+Functions that ran were not always usable: 81.4% of the PyTorch functions were more than ten times slower on the TPU than on the GPU, while 91.8% of JAX's, co-designed with TPUs through XLA, were faster on the TPU. Moving from a T4 to an A100 barely changed the failure rates.[^cite-mince-speed] A real port shows where the work goes. Oak Ridge researchers moving Megatron-DeepSpeed, an LLM trainer developed on NVIDIA GPUs, to Frontier's AMD MI250X GPUs converted its CUDA code with HIPIFY, pre-built DeepSpeed operations whose just-in-time build failed on ROCm, worked with AMD developers on a ROCm version of NVIDIA's APEX mixed-precision library, and took FlashAttention from AMD's Composable Kernel. They then reached 38% of the GPU's FP16 peak on a 22-billion-parameter model.[^cite-dash] The same gap appears between nations: a 2026 assessment judges Chinese AI chips to lag more in practice than their specifications suggest, because of a less mature software ecosystem.[^cite-pilz-sw]
+
+[^cite-mince-speed]: Mince et al., 2023 [@mince2023].
+
+[^cite-dash]: Dash et al., 2023 [@dash2023].
+
+[^cite-pilz-sw]: Pilz and Khan, 2026 [@pilz2026].
+
+**In practice.** Switching vendors costs porting, re-tuning and validation, concentrated in custom kernels and CUDA-only libraries; framework-level code and portable layers such as Triton and XLA reduce it without removing it. Benchmarks that measure whole hardware–software stacks are the subject of [Chapter 12](/hardware-for-ml/benchmarks-and-trends).
