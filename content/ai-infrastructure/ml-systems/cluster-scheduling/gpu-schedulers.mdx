@@ -1,0 +1,533 @@
+---
+title: GPU Cluster Schedulers
+description: "What production traces revealed about deep learning jobs, and three schedulers built on it: Gandiva's time-slicing and migration, Tiresias's attained-service priorities, and Pollux's goodput-driven elasticity"
+date: 2026-12-31
+tags: [ML Systems, Scheduling]
+order: 1
+---
+
+```notes
+Section 9.1: three generations of GPU schedulers, each built on something the previous one ignored.
+- First the evidence: what traces from Microsoft and Alibaba show about training jobs.
+- Then Gandiva and Tiresias: make GPUs shareable in time, and prioritize without knowing durations.
+- Then Pollux: let the scheduler choose the batch size too.
+```
+
+## What Makes ML Jobs Different
+
+```notes
+Start from the traces, not from the algorithms.
+- Philly: two months, about 100,000 jobs, hundreds of users. Three findings: queueing from fragmentation, low utilization, many failures.
+- Walk down the table: each property of a training job, what it costs the cluster, and the measured evidence.
+- Gang scheduling is the root: a job with eight GPUs cannot start on seven.
+- Close with the three guidelines the authors drew; every scheduler in this chapter follows at least one.
+```
+
+A **cluster scheduler** decides which job runs on which machines and when. Schedulers built for data analytics, such as YARN, assume many short tasks that can start anywhere, one at a time. Deep learning training breaks these assumptions, as Microsoft's two-month trace of about 100,000 jobs from hundreds of users on its Philly cluster showed.[^d-philly]
+
+> **Definition** (Gang scheduling). A job is **gang-scheduled** when all its workers must start together: a job that asks for $k$ GPUs runs only when $k$ are free at once. Its **job completion time** (JCT) runs from submission to finish, queueing included.
+
+| Training job | Cost to the cluster | Measured |
+|---|---|---|
+| Gang-scheduled | big jobs wait for a gap | two thirds of GPUs in use, under 4.5% of servers empty[^d-frag] |
+| Locality-sensitive | wait for close GPUs, or run slower | in-use GPUs busy 52% of the time; 16-GPU jobs 40%[^d-util] |
+| Unknown duration | no shortest-job-first | run times span four orders of magnitude[^d-ali] |
+| Over-requested | reserved GPUs idle | median Alibaba task used 0.042 of a GPU[^d-ali-use] |
+| Fails early | GPU-hours wasted | about 30% of Philly jobs killed or unsuccessful[^d-fail] |
+
+Table: Why training jobs strain a shared cluster, from the Philly (Microsoft) and PAI (Alibaba) traces.
+
+[^d-philly]: Jeon et al., 2019 [@jeon2019], §1.
+
+[^d-frag]: Jeon et al., 2019 [@jeon2019], §3.1.
+
+[^d-util]: Jeon et al., 2019 [@jeon2019], Table 3. Utilization is the GPU's coarse "any SM busy" counter, an upper bound.
+
+[^d-ali]: Weng et al., 2022 [@weng2022], §3: a two-month trace of a cluster of over 6,000 GPUs.
+
+[^d-ali-use]: Weng et al., 2022 [@weng2022], §3, per task instance.
+
+[^d-fail]: Jeon et al., 2019 [@jeon2019], §1.
+
+Waiting has two causes. **Fair-share delay** happens when a team has used its quota; **fragmentation delay**, when the quota allows the job but no set of GPUs close enough is free. The bigger the job, the more fragmentation dominates.[^d-delay]
+
+| Job size | Fair-share delay | Fragmentation delay |
+|---|---|---|
+| 2–4 GPUs | 5,168 (40.6%) | 7,567 (59.4%) |
+| 5–8 GPUs | 3,793 (25.8%) | 10,928 (74.2%) |
+| more than 8 GPUs | 66 (2.1%) | 3,117 (97.9%) |
+
+Table: How often each kind of queueing delay struck Philly jobs of two or more GPUs.
+
+From these data the authors drew three guidelines: trade queueing delay for locality, since jobs are long; isolate jobs on dedicated servers and migrate to defragment; and catch failing jobs early on a small pool before they take a large allocation.[^d-guide]
+
+[^d-delay]: Jeon et al., 2019 [@jeon2019], Table 2. Across all jobs, fragmentation caused about 80% of the waiting time.
+
+[^d-guide]: Jeon et al., 2019 [@jeon2019], §1 and §5.
+
+**In practice.** These properties are why GPU clusters are scheduled by whole jobs with topology-aware placement, not by tasks. The jobs' parallelism, which sets their gang size, is in [Chapter 4](/ml-systems/distributed-training-systems).
+
+## Gandiva and Tiresias
+
+```notes
+Two answers to the same problem: GPUs are held exclusively for hours.
+- Gandiva (OSDI 2018): training repeats the same iteration, so a GPU can be time-sliced like a CPU, cheaply, if you suspend between iterations.
+- Its mechanisms: suspend-resume, packing, migration, grow-shrink. 26% higher utilization on 180 GPUs.
+- Tiresias (NSDI 2019): nobody knows a job's duration, so prioritize by service received: GPUs times time.
+- Figure: switch FIFO, 2D-LAS, SRSF. FIFO blocks the short jobs behind A and B; 2D-LAS lets them through and lands close to the oracle. Point at B: the price is that big jobs wait.
+```
+
+A GPU held by one job for days makes short jobs wait behind it, which hurts most when a user explores many configurations and wants early feedback on all of them. Two schedulers attacked this from different sides.
+
+**Gandiva** exploits the fact that training repeats one iteration: GPU memory use rises and falls in a cycle, lowest between iterations.[^g-cycle] Suspending a job there copies little state, so a GPU can be **time-sliced** across jobs: suspend and resume took under 100 ms for image models and up to 1 s for translation models, under 2% of a one-minute slice. Gandiva also **packs** jobs that fit together on one GPU (and unpacks them if they interfere), **migrates** jobs to defragment the cluster (about a second or two for checkpoint-aware jobs), and **grows or shrinks** elastic jobs when the cluster is idle.[^g-mech] On a 180-GPU cluster it raised aggregate utilization by 26%.[^g-result]
+
+**Tiresias** schedules without knowing durations. It ranks jobs by **attained service**, $W_J \cdot t_J$, the GPUs a job holds times how long it has run: with no other information it runs the least-served first (two-dimensional least-attained service, **2D-LAS**); given the distribution of past durations, it uses a Gittins index instead.[^t-2das] To avoid constant preemption it groups jobs into a few priority queues by attained service (a multi-level feedback queue), demoting a job when it crosses a threshold and promoting a job that has starved. It also profiles each job's tensor sizes and relaxes consolidation for models that do not need it. On 60 P100 GPUs and in simulation, it cut average JCT by up to 5.5 times against Philly's YARN-based scheduler.[^t-result]
+
+[^g-cycle]: Xiao et al., 2018 [@xiao2018], §3.
+
+[^g-mech]: Xiao et al., 2018 [@xiao2018], §4; generic CRIU migration took about 8–10 s.
+
+[^g-result]: Xiao et al., 2018 [@xiao2018], abstract. Hyperparameter searches also ran up to ten times faster.
+
+[^t-2das]: Gu et al., 2019 [@gu2019], §4.1–4.2.
+
+[^t-result]: Gu et al., 2019 [@gu2019], abstract. Try it: switch policies, and point at a job to read its JCT. The jobs are made up and preemption is free here.
+
+```p5
+// Six made-up jobs on a 4-GPU cluster, scheduled three ways, as a Gantt chart:
+// one row per GPU, time in hours to the right, each job a colour with its
+// letter. FIFO is strict and non-preemptive (YARN-like); 2D-LAS (Tiresias)
+// re-ranks every 15 minutes by attained service, GPUs x hours, in two queues
+// (below and above 4 GPU-hours), preempting freely; SRSF is the oracle that
+// knows each job's remaining service. Ticks under the chart mark arrivals.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const JOBS = [
+  { id: "A", at: 0, g: 2, d: 8 },
+  { id: "B", at: 0, g: 4, d: 4 },
+  { id: "C", at: 1, g: 1, d: 1.5 },
+  { id: "D", at: 2, g: 2, d: 2 },
+  { id: "E", at: 3, g: 1, d: 1 },
+  { id: "F", at: 4, g: 2, d: 1.5 },
+];
+const NG = 4, DT = 0.25, TMAX = 18, QHI = 4;
+const POLICIES = [
+  ["fifo", "FIFO"],
+  ["las", "2D-LAS"],
+  ["srsf", "SRSF"],
+];
+const WHY = {
+  fifo: "Strict first-in, first-out, no preemption. B needs all four GPUs, so it waits for A; every later job waits behind B, however short.",
+  las: "Least attained service first, ranked by GPUs × hours run. Short jobs finish quickly without anyone knowing their length; B, big and served early, is pushed back.",
+  srsf: "Shortest remaining service first. The best average here, but it needs every job's duration in advance, which no real scheduler has.",
+};
+const L = 34 * k + 14, R = W - 8, T = 6, ROW = 30, B = T + NG * ROW;
+let canvas, pi = 1;
+
+// Simulate a policy in steps of DT hours.
+const simulate = (policy) => {
+  const js = JOBS.map((j) => ({ ...j, left: j.d, served: 0, start: null, end: null, gpus: [] }));
+  const grid = [];
+  for (let s = 0, t = 0; s < TMAX / DT && js.some((j) => j.end === null); s++, t += DT) {
+    const live = js.filter((j) => j.at <= t + 1e-9 && j.end === null);
+    const queue = (j) => (j.served >= QHI - 1e-9 ? 1 : 0);
+    const order =
+      policy === "fifo"
+        ? live.slice().sort((a, b) => a.at - b.at)
+        : policy === "las"
+          ? live.slice().sort((a, b) => queue(a) - queue(b) || (a.start ?? 1e9) - (b.start ?? 1e9) || a.at - b.at)
+          : live.slice().sort((a, b) => a.left * a.g - b.left * b.g || a.at - b.at);
+    let free = NG;
+    const run = [];
+    if (policy === "fifo") {
+      order.filter((j) => j.gpus.length).forEach((j) => { run.push(j); free -= j.g; });
+      for (const j of order) {
+        if (j.gpus.length) continue;
+        if (j.g > free) break;
+        run.push(j);
+        free -= j.g;
+      }
+    } else for (const j of order) if (j.g <= free) { run.push(j); free -= j.g; }
+    js.filter((j) => !run.includes(j)).forEach((j) => (j.gpus = []));
+    const used = new Set(run.flatMap((j) => j.gpus));
+    run.forEach((j) => {
+      for (let x = 0; x < NG && j.gpus.length < j.g; x++) if (!used.has(x)) { used.add(x); j.gpus.push(x); }
+    });
+    const row = Array(NG).fill(null);
+    run.forEach((j) => {
+      j.gpus.forEach((x) => (row[x] = j.id));
+      if (j.start === null) j.start = t;
+      j.left -= DT;
+      j.served += j.g * DT;
+      if (j.left <= 1e-9) [j.end, j.gpus] = [t + DT, []];
+    });
+    grid.push(row);
+  }
+  const avg = js.reduce((a, j) => a + j.end - j.at, 0) / js.length;
+  return { js, grid, avg };
+};
+const RUNS = Object.fromEntries(POLICIES.map(([key]) => [key, simulate(key)]));
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (SIDE - 30) / 3;
+const pills = POLICIES.map(([key, label], i) => ({ i, key, label, x: W + 16 + i * (pw + 6), y: 1, w: pw }));
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const xOf = (t) => L + (t / TMAX) * (R - L);
+const colour = (id) => {
+  const i = "ABCDEF".indexOf(id);
+  return [[...theme.accent, 230], [...AMBER, 230], [...GREEN, 230], [...theme.accent, 120], [...AMBER, 120], [...GREEN, 120]][i];
+};
+const jobAt = (mx, my) => {
+  if (mx < L || mx > R || my < T || my > B) return null;
+  const s = Math.floor(((mx - L) / (R - L)) * (TMAX / DT)), g = Math.floor((my - T) / ROW);
+  const row = RUNS[POLICIES[pi][0]].grid[s];
+  return row ? row[g] : null;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) pi = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my), over = jobAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const run = RUNS[POLICIES[pi][0]];
+
+  // Hour grid and the GPU rows.
+  setFont(10.5 * k, false);
+  for (let h = 0; h <= TMAX; h += 2) {
+    p.stroke(...theme.soft, 45);
+    p.line(xOf(h), T, xOf(h), B);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`${h}`, xOf(h), B + 26);
+  }
+  for (let g = 0; g < NG; g++) {
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`GPU ${g}`, L - 6, T + g * ROW + ROW / 2);
+  }
+  p.textAlign(p.CENTER, p.TOP);
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.text("hours", (L + R) / 2, B + 40);
+
+  // The schedule: each unbroken run of a job on a GPU as one bar, lettered.
+  for (let g = 0; g < NG; g++) {
+    for (let s = 0; s < run.grid.length; ) {
+      const id = run.grid[s][g];
+      let e = s + 1;
+      while (e < run.grid.length && run.grid[e][g] === id) e++;
+      if (id) {
+        const c = colour(id), x0 = xOf(s * DT) + 1, x1 = xOf(e * DT) - 1;
+        p.noStroke();
+        p.fill(c[0], c[1], c[2], over && over !== id ? c[3] * 0.35 : c[3]);
+        p.rect(x0, T + g * ROW + 2, x1 - x0, ROW - 4, 3);
+        if (x1 - x0 > 9) {
+          p.fill(...theme.paper);
+          setFont(11.5 * k, true);
+          p.textAlign(p.LEFT, p.CENTER);
+          p.text(id, x0 + 3, T + g * ROW + ROW / 2);
+        }
+      }
+      s = e;
+    }
+  }
+  p.stroke(...theme.ink, 160);
+  p.line(L, B, R, B);
+
+  // Arrivals and completions.
+  run.js.forEach((j) => {
+    const c = colour(j.id);
+    p.stroke(c[0], c[1], c[2]);
+    p.strokeWeight(1.5);
+    p.line(xOf(j.at), B + 3, xOf(j.at), B + 11);
+    p.strokeWeight(1);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    const same = run.js.filter((o) => o.at === j.at).indexOf(j);
+    p.text(j.id, xOf(j.at) + same * 9 * k, B + 12);
+  });
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  pills.forEach((c) => {
+    const on = c.i === pi;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hit ? 120 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const tx = W + 16, tw = SIDE - 18;
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Average JCT ${run.avg.toFixed(1)} h`, tx, 32, tw);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(WHY[POLICIES[pi][0]], tx, 52, tw);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  const j = over && run.js.find((o) => o.id === over);
+  p.fill(...(j ? theme.accent : theme.soft));
+  p.text(
+    j
+      ? `Job ${j.id}: ${j.g} GPU${j.g > 1 ? "s" : ""} for ${j.d} h, arrived at ${j.at} h, done at ${j.end} h: JCT ${(j.end - j.at).toFixed(1)} h.`
+      : `FIFO ${RUNS.fifo.avg.toFixed(1)} h, 2D-LAS ${RUNS.las.avg.toFixed(1)} h, SRSF ${RUNS.srsf.avg.toFixed(1)} h. Point at a job.`,
+    tx, H - 46, tw,
+  );
+};
+```
+
+Figure: Six made-up jobs on four GPUs under strict FIFO, Tiresias's 2D-LAS and the shortest-remaining-service oracle; pick a policy, and point at a job to read its completion time.
+
+The figure shows the trade: least-attained-service lets short jobs through without knowing their length and lands near the oracle, while a large job served early (B) is pushed back. Tiresias's own example gives average JCTs of 9.3, 10 and 11.7 time units for SRSF, 2D-Gittins and 2D-LAS: more information, better averages.[^t-example]
+
+[^t-example]: Gu et al., 2019 [@gu2019], §4.1, Figure 7.
+
+**In practice.** Time-slicing, preemption and migration all need jobs that can checkpoint and restore quickly; how often to checkpoint is modeled in [AI Systems Modeling](/ai-systems-modeling).
+
+## Elastic and Goodput-Aware Scheduling: Pollux
+
+```notes
+Pollux (OSDI 2021): the scheduler should choose the batch size, not just the GPU count.
+- Goodput = throughput times statistical efficiency. Define both; the efficiency formula comes from the gradient noise scale.
+- Figure: start at 4 GPUs, early in training: small batches win. Click "late": the noise scale grows and the best batch moves right. Then 16 GPUs.
+- Cluster level: a power mean of speedups, p = -1, a fairness knob; a penalty for every re-allocation.
+- Result: 37–50% lower average JCT than Tiresias and Optimus.
+```
+
+Earlier schedulers take a job's GPU count and batch size from the user. But the best GPU count depends on the batch size, and the best batch size changes as training proceeds. **Pollux** lets the scheduler pick both, maximizing a job's **goodput**: progress per second, not examples per second.[^p-goodput]
+
+> **Definition** (Goodput, Pollux). For a job with total batch size $M$ at iteration $t$,
+> $$
+> \text{GOODPUT}_t = \text{THROUGHPUT}(M) \times \text{EFFICIENCY}_t(M), \qquad \text{EFFICIENCY}_t(M) = \frac{\varphi_t + M_0}{\varphi_t + M},
+> $$
+> where $M_0$ is the user's batch size and $\varphi_t$ the (pre-conditioned) **gradient noise scale**: with efficiency $E$, batch $M$ needs $1/E$ times as many examples to make the same progress as $M_0$.
+
+Throughput rises with $M$, since a larger batch amortizes the gradient synchronization; efficiency falls with $M$, since each example adds less. Pollux models an iteration as $T_\text{iter} = (T_\text{grad}^\gamma + T_\text{sync}^\gamma)^{1/\gamma}$, which runs from no overlap ($\gamma = 1$) to full overlap ($\gamma \to \infty$), fitted online.[^p-model] The noise scale grows as training proceeds, so larger batches become worth it later.
+
+[^p-goodput]: Qiao et al., 2021 [@qiao2021], §3, Definition 3.1 and Eq. (6).
+
+[^p-model]: Qiao et al., 2021 [@qiao2021], §3.2, Eq. (10). The figure's constants are made up; $\gamma = 2$.
+
+```p5
+// Pollux's goodput against the total batch size M (log scale) for a job on
+// K GPUs: throughput M / T_iter (soft), with T_grad = 0.01 + 0.0005 m s per
+// GPU batch m (at most 1024, then gradient accumulation) and T_sync = 0.04 +
+// 0.004 K s, combined with gamma = 2; statistical efficiency (phi + M0) /
+// (phi + M) with M0 = 128; goodput = throughput x efficiency (accent), its
+// best batch size marked. Pick K and the stage of training (the noise scale
+// phi). All constants are illustrative.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const KS = [1, 4, 16], PHIS = [[300, "early"], [3000, "middle"], [30000, "late"]];
+const M0 = 128, MMAX = 16384, MCAP = 1024, GAMMA = 2;
+const L = 44 * k + 14, R = W - 34, T = 10, B = H - 36;
+let canvas, ki = 1, fi = 0;
+
+const tIter = (M, K) => {
+  const s = Math.max(0, Math.ceil(M / K / MCAP) - 1), m = M / K / (s + 1);
+  const tg = 0.01 + 0.0005 * m, ts = K > 1 ? 0.04 + 0.004 * K : 0;
+  return s * tg + Math.pow(tg ** GAMMA + ts ** GAMMA, 1 / GAMMA);
+};
+const thr = (M, K) => M / tIter(M, K);
+const eff = (M, phi) => (phi + M0) / (phi + M);
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (SIDE - 30) / 3;
+const pills = [
+  ...KS.map((K, i) => ({ row: 0, i, label: `${K} GPU${K > 1 ? "s" : ""}`, x: W + 16 + i * (pw + 6), y: 1, w: pw })),
+  ...PHIS.map(([, label], i) => ({ row: 1, i, label, x: W + 16 + i * (pw + 6), y: 27, w: pw })),
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const xOf = (M) => L + (Math.log2(M / M0) / Math.log2(MMAX / M0)) * (R - L);
+const mOf = (x) => M0 * Math.pow(2, ((x - L) / (R - L)) * Math.log2(MMAX / M0));
+const fmt = (v) => (v >= 1000 ? `${(v / 1000).toFixed(v >= 10000 ? 0 : 1)}k` : `${Math.round(v)}`);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c && c.row === 0) ki = c.i;
+  if (c && c.row === 1) fi = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my), over = mx >= L && mx <= R && my >= T && my <= B;
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const K = KS[ki], phi = PHIS[fi][0];
+  const Ms = [];
+  for (let e = 0; e <= Math.log2(MMAX / M0) + 1e-9; e += 0.05) Ms.push(M0 * Math.pow(2, e));
+  const top = Math.max(...Ms.map((M) => thr(M, K))) * 1.08;
+  const yOf = (v) => B - (v / top) * (B - T);
+  let best = Ms[0];
+  Ms.forEach((M) => { if (thr(M, K) * eff(M, phi) > thr(best, K) * eff(best, phi)) best = M; });
+
+  // Axes.
+  setFont(10.5 * k, false);
+  [128, 512, 2048, 8192].forEach((M) => {
+    p.stroke(...theme.soft, 45);
+    p.line(xOf(M), T, xOf(M), B);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(M.toLocaleString("en-US"), xOf(M), B + 4);
+  });
+  [0.25, 0.5, 0.75, 1].forEach((f) => {
+    p.stroke(...theme.soft, 45);
+    p.line(L, yOf(top * f / 1.08), R, yOf(top * f / 1.08));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(fmt((top * f) / 1.08), L - 5, yOf((top * f) / 1.08));
+  });
+  p.stroke(...theme.ink, 160);
+  p.line(L, B, R, B);
+  p.line(L, T, L, B);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("total batch size M (log scale)", (L + R) / 2, B + 18);
+  p.push();
+  p.translate(11, (T + B) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("examples per second", 0, 0);
+  p.pop();
+
+  // Throughput, goodput, and efficiency on its own 0–1 scale at the right.
+  const curve = (f, c, w, dash) => {
+    p.noFill();
+    p.stroke(...c);
+    p.strokeWeight(w);
+    if (dash) p.drawingContext.setLineDash([4, 3]);
+    p.beginShape();
+    Ms.forEach((M) => p.vertex(xOf(M), f(M)));
+    p.endShape();
+    p.drawingContext.setLineDash([]);
+  };
+  curve((M) => yOf(thr(M, K)), theme.soft, 1.6);
+  curve((M) => B - eff(M, phi) * (B - T), GREEN, 1.4, true);
+  curve((M) => yOf(thr(M, K) * eff(M, phi)), theme.accent, 2.4);
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.fill(...theme.soft);
+  p.text("throughput", R + 3, yOf(thr(MMAX, K)));
+  p.fill(...GREEN);
+  p.text("efficiency", R + 3, Math.min(B - 6, B - eff(MMAX, phi) * (B - T)));
+  p.fill(...theme.accent);
+  p.text("goodput", R + 3, Math.min(B - 18, yOf(thr(MMAX, K) * eff(MMAX, phi))));
+  p.circle(xOf(best), yOf(thr(best, K) * eff(best, phi)), 10);
+
+  // The reading under the mouse.
+  const at = over ? mOf(mx) : best;
+  if (over) {
+    p.stroke(...theme.accent, 120);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(mx, T, mx, B);
+    p.drawingContext.setLineDash([]);
+  }
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  pills.forEach((c) => {
+    const on = c.row === 0 ? c.i === ki : c.i === fi;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hit ? 120 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const tx = W + 16, tw = SIDE - 18;
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${over ? "At" : "Best"} M = ${Math.round(at).toLocaleString("en-US")}`, tx, 58, tw);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `${fmt(thr(at, K))} examples/s × efficiency ${eff(at, phi).toFixed(2)} = goodput ${fmt(thr(at, K) * eff(at, phi))}. ` +
+      (fi === 0
+        ? "Early on the noise scale is small: big batches waste examples, so the best batch is small."
+        : fi === 1
+          ? "As training goes on the noise scale grows, and the best batch moves right."
+          : "Late in training a big batch loses little efficiency, so more GPUs pay off."),
+    tx, 80, tw,
+  );
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  if (!over) p.text("Point at the plot to read any batch size.", tx, H - 18, tw);
+};
+```
+
+Figure: Goodput is throughput times statistical efficiency (dashed, on a 0–1 scale), so the best batch size grows as training proceeds and as GPUs are added; pick the GPU count and stage (illustrative constants), point to read any batch size.
+
+The cluster scheduler reallocates GPUs to maximize a power mean of the jobs' speedups over an equal share, $\left(\frac{1}{J}\sum_j \text{SPEEDUP}_j^{\,p}\right)^{1/p}$: $p = 1$ maximizes the average, $p \to -\infty$ equalizes (Pollux uses $p = -1$), and each reallocation, 15–120 s of restart, is penalized.[^p-sched] Against Tiresias and an oracle-informed Optimus, Pollux cut average JCT by 37–50%.[^p-result]
+
+[^p-sched]: Qiao et al., 2021 [@qiao2021], §4.2, Eqs. (14)–(15).
+
+[^p-result]: Qiao et al., 2021 [@qiao2021], abstract; a Pollux-based autoscaler could also cut the cloud cost of training by 25%.
+
+**In practice.** This needs elastic training, jobs that grow and shrink while running; data parallelism and batch size are in [Chapter 4](/ml-systems/distributed-training-systems).

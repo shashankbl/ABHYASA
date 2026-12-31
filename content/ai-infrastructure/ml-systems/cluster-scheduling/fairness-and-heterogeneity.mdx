@@ -1,0 +1,535 @@
+---
+title: Fairness and Heterogeneity
+description: "What fair sharing means for long, gang-scheduled training jobs (Themis's finish-time fairness, Gavel's policies as optimization), scheduling across GPU generations, and training and serving on preemptible capacity"
+date: 2026-12-31
+tags: [ML Systems, Scheduling]
+order: 2
+---
+
+```notes
+Section 9.2: three ways a real cluster departs from the clean model of 9.1.
+- Users compete, so the scheduler must be fair, and fairness for training jobs needs a new definition.
+- GPUs are not all alike: several generations sit side by side.
+- Some capacity is cheap but can be taken away: spot and preemptible instances.
+```
+
+## Fair Sharing: Themis and Gavel
+
+```notes
+Fairness is a promise to users: sharing should never be worse than owning a slice.
+- Define sharing incentive, then show why instantaneous shares fail: tasks run for hours and care about placement.
+- Themis: finish-time fairness, rho = shared over independent finish time. Work the example: 14 over 10, rho 1.4.
+- Its auction: the worst-treated apps bid for offered GPUs.
+- Gavel: write any policy as an optimization over the fraction of time each job spends on each GPU type; a round-based mechanism carries it out.
+- Table: the fairness notions side by side.
+```
+
+A shared cluster must give users a reason to share. **Sharing incentive** asks that with $N$ users, each does no worse than on a private cluster with $1/N$ of the resources. Classic fair schedulers (Quincy, DRF) aim for it with an equal share at each instant, which fails for training jobs: their tasks run for hours (the median task in the production trace Themis studied ran about 3.75 hours), must be gang-scheduled, and slow down when badly placed, so an equal share at one moment says little about the outcome.[^f-why]
+
+> **Definition** (Finish-time fairness, Themis). For an application shared among $N$, let $T_\text{sh}$ be its finish time in the shared cluster and $T_\text{id}$ its finish time alone on an exclusive $1/N$ share. Then $\rho = T_\text{sh} / T_\text{id}$, and sharing incentive holds when $\rho \le 1$.
+
+> **Example** (A worse-off job). Made-up numbers: four teams share a cluster; one job would finish in 10 h on a private quarter of it, but queueing and a scattered placement make it finish at 14 h. Its $\rho = 1.4 > 1$, so Themis lets it bid first in the next round.
+
+**Themis** schedules in two levels. A central arbiter offers free GPUs, in leases, to the fraction $1 - f$ of applications with the worst $\rho$; each bids its estimated $\rho$ for subsets of the offer, and a partial-allocation auction gives up some efficiency now for finish-time fairness over time. It improved fairness by more than 2.25 times and cluster efficiency by 5% to 250% over earlier schedulers on a production trace.[^f-themis]
+
+**Gavel** generalizes instead: it writes each policy as an optimization over an allocation matrix $X$, where $X_{mj}$ is the fraction of time job $m$ spends on accelerator type $j$. Least-attained-service becomes maximizing the minimum, over jobs, of each job's effective throughput relative to an equal share; finish-time fairness, FIFO, makespan and cost become other objectives over the same $X$, most of them linear programs. A round-based mechanism (6-minute rounds in its experiments) then places jobs so that each receives about its fraction $X$.[^f-gavel]
+
+| Fairness notion | Fair means | Scheduler |
+|---|---|---|
+| Instantaneous share | equal resources at each moment, within quotas | DRF, Quincy; Philly's quotas[^f-t-drf] |
+| Attained service | equal accumulated GPUs × time | Tiresias (Section 9.1)[^f-t-las] |
+| Finish-time fairness | $\rho \le 1$ for every application | Themis[^f-t-ftf] |
+| Normalized effective throughput | maximize the worst job's throughput relative to an equal share | Gavel[^f-t-gavel] |
+| Power mean of speedups | a knob $p$ from efficient to equal | Pollux (Section 9.1)[^f-t-pollux] |
+
+Table: What "fair" means to five schedulers.
+
+[^f-why]: Mahajan et al., 2020 [@mahajan2020], §1 and §3.1.
+
+[^f-themis]: Mahajan et al., 2020 [@mahajan2020], §3.2–3.3 and abstract.
+
+[^f-gavel]: Narayanan et al., 2020 [@narayanan2020], §3–5 and Table 1.
+
+[^f-t-drf]: Mahajan et al., 2020 [@mahajan2020], §1; Jeon et al., 2019 [@jeon2019], §3.1.
+
+[^f-t-las]: Gu et al., 2019 [@gu2019], §4.1.
+
+[^f-t-ftf]: Mahajan et al., 2020 [@mahajan2020], §3.2.
+
+[^f-t-gavel]: Narayanan et al., 2020 [@narayanan2020], §4.1.
+
+[^f-t-pollux]: Qiao et al., 2021 [@qiao2021], §4.2.
+
+**In practice.** Production clusters such as Philly enforce fairness through team quotas, preempting jobs over their share;[^f-quota] the policies above decide what to do within and between quotas. Capacity planning is in [MLOps](/mlops).
+
+[^f-quota]: Jeon et al., 2019 [@jeon2019], §2 and §3.1.
+
+## Heterogeneous Accelerators
+
+```notes
+Clusters accumulate GPU generations, and jobs value them differently.
+- Gavel's measurement: ResNet-50 about 10 times faster on a V100 than a K80, A3C only about 2 times.
+- Effective throughput: the time-weighted mix of a job's throughputs on each type.
+- Figure: two jobs, one V100, one K80. Click "agnostic": a heterogeneity-blind scheduler calls this fair, yet ResNet gets 18% of its fair throughput. "Max-min" equalizes; "max total" maximizes the sum but starves A3C.
+- Results: Gavel up to 3.5 times better average JCT; Sia adds elasticity, 30 to 93% lower JCT.
+```
+
+Clusters grow in generations, so several GPU types run side by side, and jobs gain from a faster GPU by different amounts: Gavel measured ResNet-50 nearly 10 times faster on a V100 than on a K80, but an A3C reinforcement-learning model only about 2 times; per dollar, the older P100 was competitive for many models.[^h-speedup] The high-end GPUs are also where the queues are: in Alibaba's cluster, tasks on V100s waited a median 113 s (13,709 s at the 90th percentile), against 11 s (360 s) on low-end GPUs.[^h-ali]
+
+A scheduler blind to speed differences can be fair in GPU-hours and unfair in progress. Gavel measures fairness in **effective throughput**: for allocation $X$ and throughput $T_{mj}$ of job $m$ on type $j$, $\text{throughput}(m, X) = \sum_j T_{mj} X_{mj}$.[^h-eff] Heterogeneity-aware versions of its policies improved average JCT by up to 3.5 times, makespan by 2.5 times and cost by 1.4 times in simulation.[^h-gavel-res] **Sia** adds Pollux's elasticity, matching each job's GPU type, count and configuration together: on 44–64-GPU clusters with three GPU types it cut average JCT by 30–93%.[^h-sia] The figure shows the choice in its smallest form.[^h-fig]
+
+[^h-speedup]: Narayanan et al., 2020 [@narayanan2020], §1, Figure 1.
+
+[^h-eff]: Narayanan et al., 2020 [@narayanan2020], §3.1.
+
+[^h-gavel-res]: Narayanan et al., 2020 [@narayanan2020], §1 and §7; up to 1.4 times on a physical cluster.
+
+[^h-sia]: Jayaram Subramanya et al., 2023 [@jayaram2023], abstract; it scales to 2,000-GPU clusters.
+
+[^h-fig]: Try it: drag across the plot, or pick a policy. The throughputs are illustrative, scaled from Gavel's "nearly 10 times" and "2 times".
+
+[^h-ali]: Weng et al., 2022 [@weng2022], §3.
+
+```p5
+// Two jobs share one V100 and one K80, one GPU each at any moment. x is the
+// fraction of time ResNet-50 (amber) spends on the V100; A3C (green) has the
+// V100 the rest of the time and the K80 otherwise. Illustrative throughputs:
+// ResNet 10 on a V100, 1 on a K80; A3C 2 and 1. The plot shows each job's
+// effective throughput relative to an equal split (x = 0.5), the minimum of
+// the two (accent, what max-min fairness maximizes) and their mean (dashed).
+// The bars on the left show the time split. Drag or click on the plot, or pick
+// a policy.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const SA = [10, 1], SB = [2, 1];
+const EQA = (SA[0] + SA[1]) / 2, EQB = (SB[0] + SB[1]) / 2;
+const nA = (x) => (SA[0] * x + SA[1] * (1 - x)) / EQA, nB = (x) => (SB[0] * (1 - x) + SB[1] * x) / EQB;
+const POLICIES = [
+  [0, "agnostic"],
+  [0.5, "max-min"],
+  [1, "max total"],
+];
+const BW = Math.round(150 * k + 40), PL = BW + 44 * k + 26, PR = W - 12, T = 10, B = H - 36, YMAX = 2;
+let canvas, x = 0.5, dragging = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (SIDE - 30) / 3;
+const pills = POLICIES.map(([v, label], i) => ({ v, label, x: W + 16 + i * (pw + 6), y: 1, w: pw }));
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const xOf = (v) => PL + v * (PR - PL), vOf = (px) => Math.max(0, Math.min(1, (px - PL) / (PR - PL)));
+const yOf = (v) => B - (Math.min(v, YMAX) / YMAX) * (B - T);
+const inPlot = (mx, my) => mx >= PL - 6 && mx <= PR + 6 && my >= T && my <= B;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) x = c.v;
+  else if (inPlot(mx, my)) [x, dragging] = [vOf(mx), true];
+};
+p.mouseDragged = () => {
+  if (dragging) x = vOf(mouse()[0]);
+};
+p.mouseReleased = () => {
+  dragging = false;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my);
+  p.cursor(hit || inPlot(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The two GPUs' time, split between the jobs.
+  setFont(11 * k, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("time on each GPU", 0, T);
+  [["V100", x, AMBER, GREEN], ["K80", 1 - x, AMBER, GREEN]].forEach(([name, fa, ca, cb], r) => {
+    const y = T + 30 + r * 58;
+    setFont(11 * k, true);
+    p.fill(...theme.ink);
+    p.text(name, 0, y - 16);
+    p.fill(...ca, 220);
+    p.rect(0, y, BW * fa, 26, 2);
+    p.fill(...cb, 220);
+    p.rect(BW * fa, y, BW * (1 - fa), 26, 2);
+    setFont(10.5 * k, true);
+    p.fill(...theme.paper);
+    p.textAlign(p.CENTER, p.CENTER);
+    if (fa > 0.18) p.text(`ResNet ${Math.round(fa * 100)}%`, (BW * fa) / 2, y + 13);
+    if (fa < 0.82) p.text(`A3C ${Math.round((1 - fa) * 100)}%`, BW * fa + (BW * (1 - fa)) / 2, y + 13);
+    p.textAlign(p.LEFT, p.TOP);
+  });
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.text("speedup on the V100:\nResNet 10×, A3C 2×", 0, T + 150, BW + 10);
+
+  // The plot: each job relative to an equal split.
+  setFont(10.5 * k, false);
+  [0, 0.5, 1].forEach((v) => {
+    p.stroke(...theme.soft, 45);
+    p.line(xOf(v), T, xOf(v), B);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`${v}`, xOf(v), B + 4);
+  });
+  [0, 0.5, 1, 1.5, 2].forEach((v) => {
+    p.stroke(...theme.soft, v === 1 ? 140 : 45);
+    p.line(PL, yOf(v), PR, yOf(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${v}×`, PL - 5, yOf(v));
+  });
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("x: ResNet's share of the V100", (PL + PR) / 2, B + 18);
+  const line = (f, c, w, dash) => {
+    p.stroke(...c);
+    p.strokeWeight(w);
+    if (dash) p.drawingContext.setLineDash([4, 3]);
+    p.line(xOf(0), yOf(f(0)), xOf(0.5), yOf(f(0.5)));
+    p.line(xOf(0.5), yOf(f(0.5)), xOf(1), yOf(f(1)));
+    p.drawingContext.setLineDash([]);
+  };
+  line(nA, AMBER, 1.6);
+  line(nB, GREEN, 1.6);
+  line((v) => (nA(v) + nB(v)) / 2, theme.soft, 1.3, true);
+  line((v) => Math.min(nA(v), nB(v)), theme.accent, 2.6);
+  p.strokeWeight(1);
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.fill(...AMBER);
+  p.text("ResNet", xOf(0.82), yOf(nA(0.82)) - 4);
+  p.fill(...GREEN);
+  p.text("A3C", xOf(0.04), yOf(nB(0.04)) - 4);
+  p.fill(...theme.soft);
+  p.text("mean", xOf(0.82), yOf((nA(0.82) + nB(0.82)) / 2) + 16);
+  p.stroke(...theme.accent, 150);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(xOf(x), T, xOf(x), B);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...AMBER);
+  p.circle(xOf(x), yOf(nA(x)), 8);
+  p.fill(...GREEN);
+  p.circle(xOf(x), yOf(nB(x)), 8);
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  pills.forEach((c) => {
+    const on = Math.abs(c.v - x) < 1e-9;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hit ? 120 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const tx = W + 16, tw = SIDE - 18;
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`ResNet ${nA(x).toFixed(2)}×, A3C ${nB(x).toFixed(2)}×`, tx, 32, tw);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    x === 0
+      ? "Each job always has one GPU, so a heterogeneity-blind scheduler calls this fair. But ResNet, stuck on the K80, gets 0.18 of its equal-split throughput."
+      : x === 1
+        ? "Maximum total throughput: ResNet, which gains most from the V100, keeps it. The cluster does more work, but A3C falls to 0.67 of its fair share."
+        : Math.abs(x - 0.5) < 1e-9
+          ? "Max-min fairness on effective throughput: no job can gain without the other losing more than its share. Both run at exactly their equal-split speed."
+          : "Moving V100 time to ResNet raises it 2.25 times as fast as it lowers A3C (per unit of their equal-split speed): efficiency against fairness.",
+    tx, 52, tw,
+  );
+};
+```
+
+Figure: Two jobs share a V100 and a K80; the plot shows each job's effective throughput relative to an equal split as ResNet's share of the V100 changes (illustrative throughputs). Drag across it, or pick a policy.
+
+With two jobs and two types, the fairest split is the equal one; with three types, jobs can trade by comparative advantage, and in Gavel's three-job example every job got about 10% more than under an equal split.[^h-trade]
+
+[^h-trade]: Narayanan et al., 2020 [@narayanan2020], §4.1.
+
+**In practice.** Per-type throughput models, which all of this needs, are in [AI Systems Modeling](/ai-systems-modeling).
+
+## Spot and Preemptible Capacity
+
+```notes
+Cheap capacity that can vanish: how training and serving survive preemptions.
+- Prices: spot typically 3 to 10 times cheaper; GPU spot on EC2 about 30% of on-demand.
+- Training: Varuna runs pipelines on low-priority VMs; Bamboo adds redundant computation in pipeline bubbles: 3.7 times the throughput of checkpointing.
+- Serving: SpotServe re-parallelizes and uses the grace period: 54% cheaper.
+- Deadlines: Can't Be Late. Figure: pick Trace A, compare Greedy and Uniform Progress. Greedy gambles on spot until the last moment; Uniform Progress keeps pace with the dashed line. Trace B shows greedy can win.
+```
+
+Clouds sell idle capacity as **spot** or **preemptible** instances, which may be reclaimed at short notice: typically 3–10 times cheaper than on-demand instances.[^s-price] A GPU spot instance on EC2 cost about 30% of its on-demand price when Bamboo was evaluated, and Azure's low-priority VMs were 4–5 times cheaper for Varuna.[^s-gpu] The price is uncertainty: a preempted job loses its machines, usually after a short grace period (30 s in SpotServe's setting).[^s-grace]
+
+| System | Workload | Idea | Result |
+|---|---|---|---|
+| Varuna | training | pipeline parallelism over commodity networks, configured automatically for whatever VMs it gets | a 200-billion-parameter model on spot VMs; up to 18 times faster than other model-parallel approaches[^s-varuna] |
+| Bamboo | training | redundant computation: each node also computes its neighbour's layers, in the pipeline's bubbles | 3.7 times the throughput of checkpointing; 2.4 times cheaper than on-demand[^s-bamboo] |
+| SpotServe | LLM serving | re-parallelize on preemption; save decoding progress within the grace period | P99 latency 2.4–9.1 times lower; 54% cheaper than on-demand only[^s-spotserve] |
+| Uniform Progress | deadline jobs | keep progress on pace with the deadline, falling back on on-demand | 27–84% cost savings on real workloads[^s-cbl] |
+
+Table: Four systems for preemptible capacity.
+
+A job with a deadline must decide, moment by moment, between waiting for spot, running on spot and paying for on-demand, where every switch costs a **changeover delay** $d$. The **greedy** policy uses spot whenever possible and moves to on-demand for good only when the time left $R(t)$ falls below the work left $C(t)$ plus $2d$. **Uniform Progress** keeps the progress made, $cp(t)$, at or above the straight line $ep(t) = t \cdot C(0)/R(0)$: idle and behind the line, it takes on-demand; on on-demand, it stays until $cp(t) \ge ep(t + 2d)$ (hysteresis); it takes spot whenever it is available.[^s-up]
+
+[^s-price]: Wu et al., 2024 [@wu2024], §1, Table 1.
+
+[^s-gpu]: Thorpe et al., 2023 [@thorpe2023], §1; Athlur et al., 2022 [@athlur2022], abstract.
+
+[^s-grace]: Miao et al., 2024 [@miao2024], §1.
+
+[^s-varuna]: Athlur et al., 2022 [@athlur2022], abstract.
+
+[^s-bamboo]: Thorpe et al., 2023 [@thorpe2023], abstract; evaluated on traces with 10%, 16% and 33% hourly preemption rates.
+
+[^s-spotserve]: Miao et al., 2024 [@miao2024], abstract.
+
+[^s-cbl]: Wu et al., 2024 [@wu2024], abstract.
+
+[^s-up]: Wu et al., 2024 [@wu2024], §3.3–3.4 and §5.2. Try it: pick a policy and a trace. The traces, prices (spot 0.3 of on-demand) and $d = 0.5$ h are made up; after its hysteresis the figure's Uniform Progress waits on on-demand for the next spot.
+
+```p5
+// A 30-hour job with a 48-hour deadline, on made-up spot availability (the
+// band at the bottom: spot available where filled). The line is the progress
+// made; the dashed diagonal is uniform progress, ep(t) = t C0 / R0. The strip
+// under the plot shows the job's state: spot (green), on-demand (amber), or
+// idle; each switch costs a changeover d = 0.5 h of paid time without
+// progress. Spot costs 0.3 of on-demand. Pick the policy and the trace; the
+// column gives the cost (in on-demand hours) and the finish time.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 224;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const R0 = 48, C0 = 30, D = 0.5, DT = 0.05, PS = 0.3;
+const POLICIES = [["od", "on-demand"], ["greedy", "greedy"], ["up", "uniform"]], SEEDS = [[23, "trace A"], [21, "trace B"], [10, "trace C"]];
+const L = 34 * k + 14, R = W - 8, T = 8, B = H - 78;
+let canvas, pi = 1, si = 0;
+
+const rngOf = (s) => () => {
+  s |= 0; s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+// Alternating periods with and without spot, exponential with mean 8 h.
+const trace = (seed) => {
+  const r = rngOf(seed), iv = [];
+  let t = 0, on = r() < 0.5;
+  while (t < R0) {
+    const len = -Math.log(1 - r()) * 8;
+    iv.push([t, Math.min(R0, t + len), on]);
+    t += len;
+    on = !on;
+  }
+  return iv;
+};
+const simulate = (policy, iv) => {
+  const avail = (t) => iv.some(([a, b, on]) => on && t >= a && t < b);
+  const ep = (t) => (t * C0) / R0;
+  let st = "idle", busy = 0, cp = 0, cost = 0, t = 0;
+  const pts = [[0, 0]], states = [];
+  const go = (s) => [st, busy] = [s, D];
+  for (; t < R0 + 4 && cp < C0 - 1e-9; t += DT) {
+    const sp = avail(t), safe = R0 - t >= C0 - cp + 2 * D + DT;
+    if (st === "spot" && !sp) st = "idle";
+    if (policy === "od") { if (st === "idle") go("od"); }
+    else if (policy === "greedy") { if (st === "idle") { if (!safe) go("od"); else if (sp) go("spot"); } }
+    else if (st === "idle") { if (!safe) go("od"); else if (sp) go("spot"); else if (cp < ep(t)) go("od"); }
+    else if (st === "od" && safe && cp >= ep(t + 2 * D) && sp) go("spot");
+    if (st !== "idle") {
+      cost += (st === "od" ? 1 : PS) * DT;
+      if (busy > 0) busy -= DT;
+      else cp += DT;
+    }
+    states.push(st);
+    pts.push([t + DT, cp]);
+  }
+  return { pts, states, cost, end: t, met: t <= R0 + 1e-6 };
+};
+const TRACES = SEEDS.map(([s]) => trace(s));
+const RUNS = TRACES.map((iv) => Object.fromEntries(POLICIES.map(([key]) => [key, simulate(key, iv)])));
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (SIDE - 30) / 3;
+const pills = [
+  ...POLICIES.map(([, label], i) => ({ row: 0, i, label, x: W + 16 + i * (pw + 6), y: 1, w: pw })),
+  ...SEEDS.map(([, label], i) => ({ row: 1, i, label, x: W + 16 + i * (pw + 6), y: 27, w: pw })),
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const xOf = (t) => L + (t / (R0 + 2)) * (R - L), yOf = (c) => B - (c / C0) * (B - T);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c && c.row === 0) pi = c.i;
+  if (c && c.row === 1) si = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const run = RUNS[si][POLICIES[pi][0]];
+
+  // Axes, the deadline and the uniform-progress line.
+  setFont(10.5 * k, false);
+  [0, 12, 24, 36, 48].forEach((h) => {
+    p.stroke(...theme.soft, 45);
+    p.line(xOf(h), T, xOf(h), B);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`${h} h`, xOf(h), H - 26);
+  });
+  [0, 10, 20, 30].forEach((c) => {
+    p.stroke(...theme.soft, 45);
+    p.line(L, yOf(c), R, yOf(c));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${c} h`, L - 5, yOf(c));
+  });
+  p.stroke(...theme.ink, 160);
+  p.line(L, B, R, B);
+  p.line(L, T, L, B);
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.5);
+  p.line(xOf(R0), T, xOf(R0), H - 30);
+  p.strokeWeight(1);
+  p.stroke(...theme.soft, 200);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(xOf(0), yOf(0), xOf(R0), yOf(C0));
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10.5 * k, true);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("deadline", xOf(R0) - 4, T);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("work done", L + 4, T);
+
+  // Progress.
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2.4);
+  p.beginShape();
+  run.pts.forEach(([t, c]) => p.vertex(xOf(t), yOf(c)));
+  p.endShape();
+  p.strokeWeight(1);
+
+  // The job's state, then spot availability.
+  const sy = B + 8, ay = B + 28;
+  run.states.forEach((s, i) => {
+    if (s === "idle") return;
+    p.noStroke();
+    p.fill(...(s === "spot" ? GREEN : AMBER), 220);
+    p.rect(xOf(i * DT), sy, xOf(DT) - xOf(0) + 0.6, 12);
+  });
+  TRACES[si].forEach(([a, b, on]) => {
+    if (!on) return;
+    p.noStroke();
+    p.fill(...theme.soft, 110);
+    p.rect(xOf(a), ay, xOf(Math.min(b, R0 + 2)) - xOf(a), 12);
+  });
+  setFont(10 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("job", L - 5, sy + 6);
+  p.text("spot", L - 5, ay + 6);
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  pills.forEach((c) => {
+    const on = c.row === 0 ? c.i === pi : c.i === si;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hit ? 120 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const tx = W + 16, tw = SIDE - 18, r = RUNS[si];
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Cost ${run.cost.toFixed(1)}; done at ${run.end.toFixed(1)} h${run.met ? "" : " (late)"}`, tx, 58, tw);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    [
+      "On-demand only: no risk, full price. Spot would cost 0.3 an hour.",
+      "Greedy waits for spot and moves to on-demand for good only when time runs short, so a late outage forces a long, expensive finish.",
+      "Uniform Progress takes on-demand whenever it falls behind the dashed line, so it never has to catch up at the end.",
+    ][pi],
+    tx, 80, tw,
+  );
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text(`This trace: on-demand ${r.od.cost.toFixed(1)}, greedy ${r.greedy.cost.toFixed(1)}, uniform ${r.up.cost.toFixed(1)}.`, tx, H - 34, tw);
+};
+```
+
+Figure: A deadline job on made-up spot availability: progress, the uniform-progress line (dashed), and the job's state (spot green, on-demand amber); pick a policy and a trace and compare the cost in on-demand hours.
+
+Neither policy wins on every trace: greedy is cheapest when spot lasts to the end (trace B), Uniform Progress when an outage comes late (trace A). On real AWS traces, Uniform Progress halved greedy's gap to the optimal policy, in both the average and the bad cases.[^s-up-res]
+
+[^s-up-res]: Wu et al., 2024 [@wu2024], abstract. Over 200 made-up traces of the figure's kind, its version cost 19.6 on-demand hours on average against greedy's 20.1, and 26.7 against 30.1 at the 90th percentile.
+
+**In practice.** Spot capacity suits work that checkpoints often or tolerates restarts: hyperparameter sweeps, batch inference, and training systems built for it. The redundancy-against-checkpointing trade is modeled in [AI Systems Modeling](/ai-systems-modeling); serving on such capacity returns in [Chapter 7](/ml-systems/serving-systems).
