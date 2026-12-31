@@ -1,0 +1,499 @@
+---
+title: Capturing Graphs
+description: How a compiler gets a graph out of Python code, the intermediate representations it lowers that graph into, and what happens at graph breaks and changing shapes
+date: 2026-12-31
+tags: [AI Model Engineering, Compilers]
+order: 1
+---
+
+```notes
+Section 3.1: before a compiler can optimize anything, it needs the program as a graph.
+- Three parts: how to capture the graph from Python, what IR it is written in, and what happens when Python does not fit a graph.
+```
+
+## Tracing vs Bytecode Capture
+
+```notes
+Graph capture: turn a Python function into a graph of tensor operations.
+- The difficulty: Python can do anything; a graph cannot hold a branch on a tensor's value, a print, a numpy call.
+- On the figure, step through the four ways PyTorch has tried, with the paper's own example: a branch on the number of non-zeros.
+- Point out: trace on [0, 0], then run on [1, 1]: the trace returns the wrong answer and says nothing.
+- Dynamo is the only one that is both correct and needs no rewrite: it splits the function where Python must decide.
+```
+
+**Graph capture** turns a function written in Python into a graph of tensor operations that a compiler can analyze. It is hard because a model's Python can do things no graph holds: branch on a tensor's value, call numpy, log, mutate a global.[^cite-capture] PyTorch has tried four ways: **record and replay** (`torch.jit.trace` runs the code once and records the operators), **parsing** the Python source (`torch.jit.script`), **symbolic tracing** with stand-in objects (`torch.fx.symbolic_trace`), and **bytecode capture** (TorchDynamo, behind `torch.compile`), which reads Python's bytecode as it is about to run.[^try-capture]
+
+[^cite-capture]: The four approaches and the example below are from Ansel et al., 2024 [@ansel2024].
+
+[^try-capture]: **Try it:** step through the methods, and switch the input from the example the capture saw, `[0, 0]`, to `[1, 1]`.
+
+```p5
+// Graph capture of the PyTorch 2 paper's example1 by four methods. Left: the
+// source; right: what each method captures; below: the result on the chosen
+// input, against eager PyTorch. The list (or Back, Next) picks the method;
+// the pills pick the input. The capture always saw x = [0, 0].
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const SOURCE = ["def example1(x):", "    if len(torch.nonzero(x)) > 1:", "        return x + 1", "    return x - 1"];
+const METHODS = [
+  {
+    name: "torch.jit.trace",
+    code: ["def captured(x):", "    torch.nonzero(x)", "    return x - 1"],
+    ok: [true, false],
+    say: "Record and replay: the operators run on [0, 0] are recorded in C++, below Python, so the if is invisible. The trace keeps the branch the example took and is silently wrong for [1, 1].",
+  },
+  {
+    name: "torch.jit.script",
+    code: ["def captured(x):", "    if len(torch.nonzero(x)) > 1:", "        return x + 1", "    return x - 1"],
+    ok: [true, true],
+    say: "Parses the source as a static language: both branches are kept, so it is sound. But it is all or nothing: any unsupported Python and the whole model fails.",
+  },
+  {
+    name: "torch.fx.symbolic_trace",
+    code: ["error: a Proxy cannot be", "used in control flow", "(rewrite the function)"],
+    ok: [null, null],
+    say: "Runs the code on Proxy objects that record operations. It notices the branch on a Proxy and stops with an error rather than guess; the user must rewrite the code.",
+  },
+  {
+    name: "TorchDynamo",
+    code: ["graph 1: (nonzero runs, its size", "         depends on the data)", "Python:  if len(...) > 1   (graph break)", "graph 2: x + 1   or   x - 1"],
+    ok: [true, true],
+    say: "Reads the bytecode as it runs. Where the next step depends on data, it ends the graph, lets Python decide, and compiles the rest as a new graph, guarded. Correct, with no rewrite.",
+  },
+];
+const INPUTS = [["x = [0, 0]", [-1, -1], [-1, -1]], ["x = [1, 1]", [2, 2], [0, 0]]];
+let canvas, step = 0, input = 0;
+
+const setFont = (size, bold, mono) => {
+  p.textFont(mono ? "JetBrains Mono" : "Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < METHODS.length;
+const PW = 76 * k + 10, pillX = (i) => W - (INPUTS.length - i) * (PW + 6);
+const inputAt = (mx, my) => (my < 1 || my > 23 ? -1 : INPUTS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PW));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, METHODS.length, W, 32), v = inputAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step += c.go;
+  else if (v >= 0) input = v;
+};
+
+const codeBox = (x, y, w, h, title, lines, accent) => {
+  p.stroke(...(accent ? theme.accent : theme.soft), accent ? 150 : 90);
+  p.strokeWeight(1);
+  p.fill(...(accent ? theme.accent : theme.soft), accent ? 14 : 8);
+  p.rect(x, y, w, h, 4);
+  p.noStroke();
+  p.fill(...(accent ? theme.accent : theme.ink));
+  setFont(11.5 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(title, x + 8, y + 6);
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false, true);
+  lines.forEach((line, i) => p.text(line, x + 8, y + 26 + i * 16 * Math.max(k, 0.8)));
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), overInput = inputAt(mx, my);
+  p.cursor(usable(hit) || overInput >= 0 || stepHit(mx, my, METHODS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const m = METHODS[step], [label, eager, traced] = INPUTS[input];
+
+  // The input pills, and a title.
+  p.textAlign(p.CENTER, p.CENTER);
+  INPUTS.forEach(([name], i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === input ? 255 : i === overInput ? 70 : 28);
+    p.rect(pillX(i), 1, PW, 22, 4);
+    p.fill(...(i === input ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(name, pillX(i) + PW / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.CENTER);
+  setFont(14 * k, true);
+  p.fill(...theme.ink);
+  p.text("Captured on x = [0, 0]; run on:", 4, 12);
+
+  // Source and capture.
+  const bw = (W - 16) / 2, by = 34, bh = 98;
+  codeBox(4, by, bw, bh, "Source", SOURCE, false);
+  codeBox(12 + bw, by, bw, bh, `Captured by ${m.name}`, m.code, true);
+  p.stroke(...theme.accent, 150);
+  p.strokeWeight(1.4);
+  p.line(4 + bw + 1, by + bh / 2, 12 + bw - 1, by + bh / 2);
+  p.noStroke();
+
+  // The results.
+  const y0 = by + bh + 22, show = (v) => `[${v.join(", ")}]`;
+  setFont(12.5 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`Eager PyTorch on ${label}:`, 4, y0);
+  setFont(12.5 * k, false, true);
+  p.text(show(eager), 4 + 215 * k, y0);
+  setFont(12.5 * k, true);
+  p.text(`Captured program on ${label}:`, 4, y0 + 24);
+  const ok = m.ok[input];
+  setFont(12.5 * k, false, true);
+  const got = ok === null ? "no graph" : ok ? show(eager) : show(traced);
+  p.text(got, 4 + 215 * k, y0 + 24);
+  setFont(12.5 * k, true);
+  p.fill(...(ok === null ? amber() : ok ? green() : amber()));
+  p.text(ok === null ? "error at capture: rewrite needed" : ok ? "correct" : "wrong, and no warning", 4 + 310 * k, y0 + 24);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  METHODS.forEach((mm, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${mm.name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + METHODS.length * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, width - 2, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(m.say, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Four ways to capture the same function, the PyTorch 2 paper's example, and what each returns on the input it saw and on a new one; step through the methods and switch the input.
+
+TorchDynamo hooks CPython's frame evaluation API (PEP 523): before a function runs, it symbolically evaluates its bytecode one instruction at a time, appending each tensor operation to an **FX graph** and collecting **guards**, checks on the inputs (types, shapes, constants) that must hold for the graph to be reused.[^cite-dynamo] Control flow on shapes and types is resolved at capture and guarded; control flow on tensor *values* becomes a graph break (part (c)). The paper's measurements show what this buys:
+
+Table: Graph capture on three benchmark suites (float32 inference, A100). Capture cost under 5% with TorchDynamo, against 38% (inference) and 90% (training) with Lazy Tensors.[^cite-dynamo-table]
+
+| | TorchBench | HuggingFace | TIMM |
+| :-- | --: | --: | --: |
+| Models | 80 | 46 | 62 |
+| Captured by TorchDynamo | 74 (93%) | 46 (100%) | 62 (100%) |
+| Captured by TorchScript | 36 (45%) | 0 (0%) | 61 (98%) |
+
+[^cite-dynamo]: TorchDynamo's design (frame hook, symbolic evaluation, guards, about 30 kinds of guard): Ansel et al., 2024 [@ansel2024].
+
+[^cite-dynamo-table]: Tables 1 and 2 of Ansel et al., 2024 [@ansel2024]. HuggingFace models return a `ModelOutput` class TorchScript does not support; overheads are on a V100.
+
+JAX made a different trade: `jax.jit` traces with abstract **tracers** that carry only shape and dtype, so a Python branch on a traced value is an error; the user writes `jax.lax.cond` or marks the argument static, recompiling for each new value.[^cite-jax]
+
+[^cite-jax]: How `jax.jit` traces and its rules: the JAX documentation [@jaxjit]; the comparison with TorchDynamo: Ansel et al., 2024 [@ansel2024].
+
+**In practice.** `torch.compile(model)` captures with TorchDynamo and compiles each graph with a backend, TorchInductor by default. ONNX export was built on `torch.jit.trace` and `torch.jit.script`, and inherited their limits; see [Compression and Export](/ai-model-engineering/compression-and-export).
+
+## Intermediate Representations
+
+```notes
+An IR is the form of the program the compiler works on; compilers use several, each lower than the last.
+- Graph level: FX graph, jaxpr: operators on whole tensors.
+- Tensor-op level: StableHLO / HLO: still whole tensors, but a small fixed op set the compiler understands.
+- Loop level: Inductor's loop IR, TVM's tensor IR: one element, explicit indices.
+- Machine level: Triton, LLVM, PTX.
+- MLIR's idea: one framework, many dialects, lower step by step.
+- Show the real JAX output on the next slide: 2x + y as jaxpr and StableHLO.
+```
+
+An **intermediate representation** (IR) is the form of the program a compiler reads, rewrites and lowers. ML compilers use a ladder of them, each closer to the hardware: a **graph IR** of operators on whole tensors (an FX graph, a jaxpr); a **tensor-operation IR** with a small, fixed operator set (XLA's HLO, or StableHLO, the form JAX lowers to); a **loop-level IR** that says how to compute one element (TorchInductor's IR, TVM's tensor expressions); and machine code.[^cite-ir] Each lowering step makes the program more explicit and fixes more decisions.
+
+[^cite-ir]: The stages of `jax.jit` (trace to jaxpr, lower to StableHLO, compile): the JAX documentation [@jaxaot]; XLA's HLO as the IR of TensorFlow, JAX and TPUs, and Inductor's IR: Ansel et al., 2024 [@ansel2024].
+
+```mermaid
+flowchart LR
+  A["PyTorch 2: Python"] -- "TorchDynamo" --> B["FX graph"] -- "AOTAutograd" --> C["ATen graph (fwd + bwd)"] -- "Inductor" --> D["Loop-level IR"] --> E["Triton, C++"]
+  F["JAX: Python"] -- "tracing" --> G["jaxpr"] -- "lowering" --> H["StableHLO"] -- "XLA" --> I["Optimized HLO"] --> J["CPU, GPU, TPU code"]
+```
+
+Figure: Two lowering ladders: PyTorch 2 from Python to Triton or C++, and JAX from Python to a compiled XLA executable. Each arrow is a pass that makes the program more explicit.
+
+**MLIR** generalizes the ladder into a framework: operations, types and attributes are grouped into **dialects**, ops from several dialects may sit side by side in one program, and a compiler lowers **progressively**, dialect by dialect, instead of jumping from a graph straight to machine code.[^cite-mlir] StableHLO is such a dialect, and Triton uses MLIR internally.[^cite-triton-mlir] The JAX documentation shows the top of the ladder for $f(x, y) = 2x + y$ on 32-bit integers:
+
+[^cite-mlir]: Lattner et al., 2020 [@lattner2020].
+
+[^cite-triton-mlir]: Ansel et al., 2024 [@ansel2024].
+
+```python
+traced = jax.jit(lambda x, y: 2 * x + y).trace(3, 4)
+print(traced.jaxpr)                  # graph IR
+# { lambda ; a:i32[] b:i32[]. let c:i32[] = mul 2:i32[] a; d:i32[] = add c b in (d,) }
+print(traced.lower().as_text())      # StableHLO (abridged)
+# %c = stablehlo.constant dense<2> : tensor<i32>
+# %0 = stablehlo.multiply %c, %arg0 : tensor<i32>
+# %1 = stablehlo.add %0, %arg1 : tensor<i32>
+```
+
+Lower still, TorchInductor writes each output element as a small Python function over symbolic indices, from 54 primitive operations such as `ops.load`, `ops.store` and `ops.reduction`; it had lowerings for 433 PyTorch operators, and before lowering, 191 decompositions rewrite rarer operators into simpler ones.[^cite-inductor-ir]
+
+[^cite-inductor-ir]: Counts as of the paper: Ansel et al., 2024 [@ansel2024].
+
+**In practice.** Engineers meet these IRs when debugging: `TORCH_LOGS` and `tlparse` print the FX graphs and generated code of `torch.compile`, and `jax.jit(f).trace(...).lower(...).as_text()` prints StableHLO.[^cite-logs] Exporting a model for another runtime means choosing a stable IR to ship, such as StableHLO or ONNX; see [Compression and Export](/ai-model-engineering/compression-and-export).
+
+[^cite-logs]: The PyTorch troubleshooting guide [@pttrouble] and the JAX documentation [@jaxaot].
+
+## Graph Breaks and Dynamic Shapes
+
+```notes
+Two things make a captured graph smaller or force it to be redone.
+- Graph break: Dynamo meets code it cannot put in a graph; compiles what it has, runs the rest in Python, resumes.
+- Common causes: numpy and other libraries, .item()/.tolist(), branching on tensor values.
+- Recompilation: guards fail on a new input, typically a new shape.
+- On the figure: same 11 calls with changing batch sizes, three policies. Static: a compile for every size, until the limit of 8, then eager. Default: one recompile, then dynamic. mark_dynamic: one compile.
+```
+
+When TorchDynamo meets bytecode it cannot put in a graph, it makes a **graph break**: it compiles the graph collected so far, runs the unsupported code in ordinary Python, and resumes capture in a generated continuation function. The usual causes are non-PyTorch libraries such as numpy, conversions to Python values (`.item()`, `.tolist()`), and branches on tensor values. On TorchBench, 70% of captured models had no break, but the mean model was split into 21.1 graphs; on HuggingFace, 89% had none.[^cite-breaks] Each break costs a trip through Python and splits fusion opportunities, so `torch.compile(fullgraph=True)` turns breaks into errors, and `TORCH_LOGS="graph_breaks"` lists them.[^cite-fullgraph]
+
+[^cite-breaks]: Graph-break mechanism, causes and statistics (Table 1): Ansel et al., 2024 [@ansel2024].
+
+[^cite-fullgraph]: The PyTorch guide to graph breaks [@ptgraphbreaks] and the troubleshooting guide [@pttrouble].
+
+A compiled graph is reused only while its guards hold, and the commonest guard to fail is a **shape**. By default `torch.compile` first compiles for the exact sizes it sees; on a recompile caused by a changed size it marks that dimension **dynamic**, a symbol such as $s_0$, so later sizes reuse one graph (**automatic dynamic**). `torch._dynamo.mark_dynamic(x, 0)` makes a dimension symbolic from the start. Sizes 0 and 1 are always specialized, and after 8 recompilations of a function (`recompile_limit`) it runs eagerly.[^cite-dyn][^try-dyn]
+
+[^cite-dyn]: Dynamic shapes and automatic dynamic [@ptdynamic]; the recompile limit [@pttrouble]; 0/1 specialization and symbolic shape guards: Ansel et al., 2024 [@ansel2024].
+
+[^try-dyn]: **Try it:** pick a policy and step (or play) through eleven calls with changing batch sizes. Compile times are illustrative.
+
+```p5
+// Recompilation under three shape policies: eleven calls to a compiled
+// function with changing batch sizes. Each call is a box: a cache hit (green),
+// a compile (accent) or a run in eager mode after the recompile limit (amber).
+// Under the boxes: the cache of compiled graphs with their guards. The pills
+// pick the policy; Back, Next and Play move through the calls.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 178;
+const k = Math.min(1, W / 680);
+const SIZES = [8, 8, 16, 24, 32, 16, 40, 48, 56, 64, 72];
+const POLICIES = ["dynamic=False", "default", "mark_dynamic"];
+const LIMIT = 8;
+let canvas, policy = 1, call = 0, playing = false, last = 0;
+
+// Simulate the cache: returns, for each call, what happened, and the cache after it.
+const simulate = (pol) => {
+  const cache = [], events = [];
+  let compiles = 0;
+  SIZES.forEach((n) => {
+    const hit = cache.findIndex((g) => (g.dynamic ? n >= 2 : g.size === n));
+    if (hit >= 0) events.push({ kind: "hit", entry: hit, cache: cache.slice() });
+    else if (compiles >= LIMIT) events.push({ kind: "eager", cache: cache.slice() });
+    else {
+      const dynamic = pol === 2 || (pol === 1 && cache.length > 0);
+      cache.push(dynamic ? { dynamic: true } : { size: n });
+      compiles += 1;
+      events.push({ kind: "compile", entry: cache.length - 1, cache: cache.slice(), recompile: cache.length > 1 });
+    }
+  });
+  return events;
+};
+const RUNS = POLICIES.map((_, i) => simulate(i));
+
+const setFont = (size, bold, mono) => {
+  p.textFont(mono ? "JetBrains Mono" : "Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 56, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (call + c.go >= 0 && call + c.go < SIZES.length));
+const PW = 96 * k + 8, pillX = (i) => W - (POLICIES.length - i) * (PW + 6);
+const policyAt = (mx, my) => (my < 1 || my > 23 ? -1 : POLICIES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PW));
+const BX = (i) => 4 + i * ((W - 8) / SIZES.length), BW = (W - 8) / SIZES.length - 5;
+const callAt = (mx, my) => (my < 44 || my > 84 || mx > W ? -1 : SIZES.findIndex((_, i) => mx >= BX(i) && mx <= BX(i) + BW));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), v = policyAt(mx, my), b = callAt(mx, my);
+  if (usable(c)) {
+    if (c.go === 0) {
+      if (!playing && call === SIZES.length - 1) call = 0;
+      playing = !playing;
+      last = p.millis();
+    } else {
+      call += c.go;
+      playing = false;
+    }
+  } else if (v >= 0) {
+    policy = v;
+    call = 0;
+    playing = false;
+  } else if (b >= 0) {
+    call = b;
+    playing = false;
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  if (playing && p.millis() - last > 700) {
+    last = p.millis();
+    if (call < SIZES.length - 1) call += 1;
+    else playing = false;
+  }
+  const hit = controlAt(mx, my), overPolicy = policyAt(mx, my), overCall = callAt(mx, my);
+  p.cursor(usable(hit) || overPolicy >= 0 || overCall >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const run = RUNS[policy], ev = run[call];
+  const colour = (e) => (e.kind === "hit" ? green() : e.kind === "compile" ? theme.accent : amber());
+
+  // Policy pills and a title.
+  p.textAlign(p.CENTER, p.CENTER);
+  POLICIES.forEach((name, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === policy ? 255 : i === overPolicy ? 70 : 28);
+    p.rect(pillX(i), 1, PW, 22, 4);
+    p.fill(...(i === policy ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true, true);
+    p.text(name, pillX(i) + PW / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.CENTER);
+  setFont(13.5 * k, true);
+  p.fill(...theme.ink);
+  p.text("Calls, by batch size", 4, 12);
+
+  // The calls.
+  SIZES.forEach((n, i) => {
+    const e = run[i], done = i <= call;
+    p.stroke(...(done ? colour(e) : theme.soft), done ? 200 : 90);
+    p.strokeWeight(i === call ? 2.4 : 1);
+    p.fill(...(done ? colour(e) : theme.soft), done ? (i === call ? 90 : 45) : 8);
+    p.rect(BX(i), 44, BW, 40, 3);
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.textAlign(p.CENTER, p.CENTER);
+    setFont(12.5 * k, i === call);
+    p.text(n, BX(i) + BW / 2, 58);
+    setFont(9.5 * k, false);
+    p.fill(...(done ? theme.ink : theme.soft));
+    p.text(done ? (e.kind === "hit" ? "hit" : e.kind === "compile" ? "compile" : "eager") : "", BX(i) + BW / 2, 74);
+    setFont(9.5 * k, false);
+    p.fill(...theme.soft);
+    p.text(i + 1, BX(i) + BW / 2, 36);
+  });
+
+  // The cache after this call.
+  const cy = 100;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * k, true);
+  p.fill(...theme.ink);
+  const compiles = run.slice(0, call + 1).filter((e) => e.kind === "compile").length;
+  p.text(`Compiled graphs in the cache: ${ev.cache.length}     compile time so far: ${compiles * 4} s (illustrative, 4 s each)`, 4, cy);
+  const gw = (W - 8) / 4 - 6;
+  ev.cache.forEach((g, i) => {
+    const x = 4 + (i % 4) * (gw + 6), y = cy + 22 + Math.floor(i / 4) * 24;
+    const used = ev.entry === i && ev.kind !== "eager";
+    p.stroke(...theme.accent, used ? 220 : 90);
+    p.strokeWeight(used ? 2 : 1);
+    p.fill(...theme.accent, used ? 40 : 10);
+    p.rect(x, y, gw, 20, 3);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11 * k, used);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(g.dynamic ? `graph ${i + 1}: size s0, any s0 ≥ 2` : `graph ${i + 1}: size == ${g.size}`, x + 6, y + 10);
+  });
+  if (ev.cache.length === 0) {
+    setFont(11 * k, false);
+    p.fill(...theme.soft);
+    p.text("(empty)", 4, cy + 30);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.go === 0 && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  const n = SIZES[call];
+  let title, say;
+  if (ev.kind === "hit") {
+    title = `Call ${call + 1}: size ${n}, cache hit`;
+    say = `The guards of graph ${ev.entry + 1} pass, so the compiled code runs at once.`;
+  } else if (ev.kind === "eager") {
+    title = `Call ${call + 1}: size ${n}, eager`;
+    say = `No guard passes, and the function has been compiled ${LIMIT} times: the recompile limit. It now runs in eager mode, with a warning.`;
+  } else if (!ev.recompile) {
+    title = `Call ${call + 1}: size ${n}, compile`;
+    say = policy === 2
+      ? "mark_dynamic made dimension 0 symbolic before the first call, so this one graph serves every size from 2 up."
+      : `First call: capture and compile for exactly size ${n}, guarded on it.`;
+  } else {
+    title = `Call ${call + 1}: size ${n}, recompile`;
+    say = policy === 1
+      ? "Size changed, guard failed. Automatic dynamic marks dimension 0 as a symbol s0 and compiles once more; later sizes reuse this graph."
+      : `Size changed, guard failed: a new graph just for size ${n}. Static shapes pay a compile for every new size.`;
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(title, W + 16, 34, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(say, W + 16, 56, SIDE - 18);
+};
+```
+
+Figure: Eleven calls with changing batch sizes under three shape policies: cache hits, compiles and the eager fallback after 8 recompilations. Choose a policy, then step or play through the calls; compile times are illustrative.
+
+**In practice.** Two habits keep compiled models fast: run once with `fullgraph=True` (or read `TORCH_LOGS="graph_breaks,recompiles"`) and remove breaks from the hot path, and mark the dimensions that really vary, such as batch and sequence length, as dynamic. Padding inputs to a few fixed sizes is the other way to keep the count of shapes, and so of compiles, small; how servers batch requests is in [Production Serving](/large-language-models/production-serving).

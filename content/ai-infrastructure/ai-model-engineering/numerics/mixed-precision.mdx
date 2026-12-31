@@ -1,0 +1,661 @@
+---
+title: Mixed-Precision Training
+description: FP32 master weights and loss scaling, FP8 training recipes as used in practice, and the numerical instabilities of large runs with their fixes
+date: 2026-12-31
+tags: [AI Model Engineering, Numerics]
+order: 2
+---
+
+```notes
+Section 4.2: using the formats of 4.1 to train, without losing accuracy.
+- The 2018 recipe for FP16, the FP8 recipes of today, and the failures that still happen and how they are fixed.
+```
+
+## Mixed Precision and Loss Scaling
+
+```notes
+Mixed precision: do the heavy arithmetic in 16 bits, keep what needs it in 32.
+- Three techniques: FP32 master weights, loss scaling, FP32 accumulation.
+- Master weights: small updates vanish in FP16, either below 2^-24 or swamped by a weight 2048x larger.
+- Loss scaling: multiply the loss by S, every gradient follows by the chain rule; unscale before the update.
+- On the figure: made-up gradient magnitudes; pick S and watch the histogram slide into FP16's range, until the top overflows.
+- Dynamic scaling: start high, halve on overflow (skip the step), double after 2000 clean steps.
+```
+
+**Mixed-precision training** stores weights, activations and gradients in a 16-bit format and runs the matrix products there, while keeping in FP32 what would otherwise be lost. The method that made FP16 training match FP32 has three parts:[^cite-mp]
+
+- **An FP32 master copy of the weights**, updated by the optimizer and rounded to FP16 for each forward and backward pass. An update below $2^{-24}$ is zero in FP16, and one 2048 times smaller than its weight is shifted out when the two are added. Updating FP16 weights directly cost one speech model 80% relative accuracy; the extra copy adds half to the weights' memory, but activations dominate, so training memory is still roughly halved.
+- **Loss scaling**: multiply the loss by $S$ before back-propagation, so that by the chain rule every gradient is $S$ times larger and small ones stay representable; divide by $S$ before the update, and before any gradient clipping.
+- **FP32 accumulation**: FP16 products are summed into FP32 and only the result is stored in FP16.
+
+[^cite-mp]: Micikevicius et al., 2018 [@micikevicius2018].
+
+Gradients need the scale because their magnitudes sit mostly below FP16's range: in one detector network, 67% of activation-gradient values were zero and many more fell below FP16's smallest number, and scaling by 8 was enough to match FP32. A constant $S$ should keep $S \cdot \max |g|$ under 65,504; values from 8 to 32,768 worked across the models tested.[^cite-ls][^try-ls]
+
+[^cite-ls]: Figure 3 and Section 3.2 of Micikevicius et al., 2018 [@micikevicius2018].
+
+[^try-ls]: **Try it:** choose a loss scale. The gradient magnitudes are made up.
+
+```p5
+// Loss scaling. A made-up distribution of gradient magnitudes on a log2 axis,
+// multiplied by the loss scale S. The background marks FP16's ranges: below
+// 2^-24 a value becomes 0 (amber), from 2^-24 to 2^-14 it is subnormal and
+// loses digits (faint), up to 65,504 it is normal, and above it overflows to
+// infinity (amber), which makes the whole step be skipped. Pills choose S.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const k = Math.min(1, W / 680);
+const SCALES = [["1", 0], ["8", 3], ["1024", 10], ["65536", 16], ["2^24", 24]];
+const LO = -44, HI = 24;
+// The distribution of log2 |g|: two normal bumps (made up).
+const MIX = [[0.9, -27, 4], [0.1, -14, 4]];
+const erf = (x) => {
+  const t = 1 / (1 + 0.3275911 * Math.abs(x));
+  const y = 1 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x);
+  return x >= 0 ? y : -y;
+};
+const cdf = (l) => MIX.reduce((s, [w, mu, sd]) => s + w * 0.5 * (1 + erf((l - mu) / (sd * Math.SQRT2))), 0);
+let canvas, pick = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = 46 * k + 8, pillX = (i) => W - (SCALES.length - i) * (PW + 5);
+const scaleAt = (mx, my) => (my < 1 || my > 23 ? -1 : SCALES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PW));
+const AX = 6, AW = () => W - 12;
+const X = (l) => AX + ((l - LO) / (HI - LO)) * AW();
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const v = scaleAt(mx, my);
+  if (v >= 0) pick = v;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const over = scaleAt(mx, my);
+  p.cursor(over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const shift = SCALES[pick][1];
+
+  p.textAlign(p.CENTER, p.CENTER);
+  SCALES.forEach(([name], i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === pick ? 255 : i === over ? 70 : 28);
+    p.rect(pillX(i), 1, PW, 22, 4);
+    p.fill(...(i === pick ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(name, pillX(i) + PW / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.CENTER);
+  setFont(13.5 * k, true);
+  p.fill(...theme.ink);
+  p.text("Gradient magnitudes × S", 4, 12);
+
+  // FP16's regions.
+  const top = 34, base = 148, MAX16 = Math.log2(65504);
+  const regions = [[LO, -24, amber(), 30], [-24, -14, theme.accent, 14], [-14, MAX16, theme.accent, 34], [MAX16, HI, amber(), 30]];
+  p.noStroke();
+  regions.forEach(([a, b, c, al]) => {
+    p.fill(...c, al);
+    p.rect(X(a), top, X(b) - X(a), base - top);
+  });
+  setFont(10 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  [["becomes 0", LO, -24, amber()], ["subnormal", -24, -14, theme.accent], ["FP16 normal range", -14, MAX16, theme.accent], ["overflow", MAX16, HI, amber()]].forEach(([t, a, b, c]) => {
+    p.fill(...c);
+    p.text(t, (X(a) + X(b)) / 2, top + 3);
+  });
+
+  // The histogram: one bar per power of two.
+  let peak = 0;
+  const bins = [];
+  for (let l = LO; l < HI; l++) {
+    const pr = cdf(l + 1 - shift) - cdf(l - shift);
+    bins.push([l, pr]);
+    peak = Math.max(peak, pr);
+  }
+  bins.forEach(([l, pr]) => {
+    const h = (pr / peak) * (base - top - 22);
+    const bad = l < -24 || l + 1 > MAX16;
+    p.fill(...(bad ? amber() : theme.accent), 200);
+    p.rect(X(l) + 1, base - h, X(l + 1) - X(l) - 2, h);
+  });
+
+  // Axis.
+  p.stroke(...theme.soft, 160);
+  p.strokeWeight(1);
+  p.line(AX, base, AX + AW(), base);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  [-40, -32, -24, -14, -8, 0, 8, 16, 24].forEach((l) => p.text(`2^${l}`, X(l), base + 4));
+
+  // Shares.
+  const lost = cdf(-24 - shift), sub = cdf(-14 - shift) - lost, ovf = 1 - cdf(MAX16 - shift);
+  const pct = (x) => (x < 0.0005 && x > 0 ? "<0.1" : (x * 100).toFixed(1));
+  setFont(12 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`Become 0: ${pct(lost)}%     subnormal: ${pct(sub)}%     overflow: ${pct(ovf)}%`, 4, base + 22);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  const SAY = [
+    `Without scaling, ${pct(lost)}% of these gradients are below 2^-24 and become 0 in FP16: the model stops learning from them.`,
+    `S = 8 shifts every gradient up three binades. It sufficed for the detector in the paper; here ${pct(lost)}% are still lost.`,
+    `S = 1024: only ${pct(lost)}% are lost, but ${pct(sub)}% are subnormal, with fewer significant digits.`,
+    "S = 65,536, PyTorch's starting scale: most of the histogram is in the normal range, with room left at the top.",
+    `S = 2^24: ${pct(ovf)}% of the gradients pass 65,504 and become infinity. The step must be skipped, and a dynamic scaler halves S.`,
+  ];
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Loss scale S = ${SCALES[pick][0]}`, W + 16, 4);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(SAY[pick], W + 16, 26, SIDE - 18);
+};
+```
+
+Figure: Made-up gradient magnitudes multiplied by a loss scale, against FP16's ranges: what becomes 0, what is subnormal, and what overflows. Choose S.
+
+Choosing $S$ by hand is fiddly, so frameworks scale **dynamically**: start large; when a gradient overflows to Inf or NaN, skip the update and halve $S$; after $N$ steps without overflow, double it. NVIDIA trained networks with $N = 2000$, and PyTorch's `GradScaler` uses the same defaults, starting from $S = 65{,}536$.[^cite-dls] `autocast` picks each operator's precision: matrix multiplications and convolutions run in FP16, while `exp`, `log`, `softmax`, `layer_norm` and the losses run in FP32.[^cite-autocast]
+
+[^cite-dls]: The NVIDIA mixed-precision guide [@nvidiamp]; `GradScaler`'s defaults in the PyTorch documentation [@ptamp].
+
+[^cite-autocast]: The autocast op lists in the PyTorch documentation [@ptamp].
+
+```python
+scaler = torch.amp.GradScaler("cuda")            # init_scale=65536, growth every 2000 steps
+for x, y in loader:
+    with torch.autocast("cuda", dtype=torch.float16):
+        loss = loss_fn(model(x), y)              # matmuls in FP16, softmax/losses in FP32
+    scaler.scale(loss).backward()                # gradients of S * loss
+    scaler.unscale_(opt)                         # divide by S before clipping
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    scaler.step(opt)                             # skipped if any gradient is inf/NaN
+    scaler.update()                              # halve S on overflow, else maybe double
+    opt.zero_grad()
+```
+
+**In practice.** With BF16, which has FP32's range, loss scaling is unnecessary and `autocast(dtype=torch.bfloat16)` alone is the usual setup; FP16 remains for hardware without BF16, and the PyTorch documentation warns that most BF16-pretrained models overflow FP16's range.[^cite-bf16-noscale] The FP32 master weights stay in either case. How this fits into a full training loop is in [Training Recipes](/ai-model-engineering/training-recipes).
+
+[^cite-bf16-noscale]: Kalamkar et al., 2019 [@kalamkar2019]; the warning is in the PyTorch AMP documentation [@ptamp].
+
+## FP8 Training in Practice
+
+```notes
+FP8 training today: the recipes differ in how many values share a scale, and when the scale is computed.
+- Delayed: from the history of amax, one read. Current: from this tensor's amax, two reads. Blockwise and MXFP8: a scale per small block.
+- DeepSeek-V3: all three GEMMs of each linear layer in FP8; sensitive parts kept in BF16/FP32; 1x128 and 128x128 scales; promote accumulation to FP32 every 128 elements.
+- On the figure: a made-up amax trace with a spike. Delayed scaling overflows at the spike and then wastes range for the length of its window; current scaling tracks it.
+```
+
+FP8 training multiplies matrices in FP8 and keeps everything else wider. The recipes differ in how many values share a scale, and when the scale is computed. NVIDIA's Transformer Engine offers four:[^cite-te]
+
+Table: FP8 scaling recipes in Transformer Engine.[^cite-te-table]
+
+| Recipe | Values per scale | Scale format | Scale computed from | Default formats |
+| :-- | :-- | :-- | :-- | :-- |
+| Delayed scaling | A whole tensor | FP32 | Largest amax in a history (1024 steps by default) | E4M3 forward, E5M2 backward |
+| Current scaling | A whole tensor | FP32 | This tensor's amax: two reads of it | E4M3 forward, E5M2 backward |
+| Blockwise | 128 values, or a 128 × 128 block | FP32 | Each block's amax | E4M3 throughout |
+| MXFP8 | 32 values | E8M0 (a power of two) | Each block's amax | E4M3 throughout |
+
+[^cite-te]: The Transformer Engine documentation [@tedelayed].
+
+[^cite-te-table]: Transformer Engine pages on delayed scaling [@tedelayed], current scaling [@tecurrent], blockwise scaling [@teblock] and MXFP8 [@temxfp8].
+
+DeepSeek-V3 is a documented large run with fine-grained FP8. All three matrix products of each linear layer (forward, activation gradient and weight gradient) ran in FP8 with BF16 or FP32 outputs, while the embedding, output head, MoE gating, normalization and attention stayed in BF16 or FP32, as did master weights, weight gradients and optimizer states (Adam's moments in BF16). Activations were scaled per 1 × 128 tile and weights per 128 × 128 block, from their current amax, in E4M3 throughout. Because the H800's FP8 tensor cores keep only about 14 bits when accumulating, which gave errors near 2% on products with an inner dimension of 4096, partial sums were moved to FP32 registers every 128 elements. Against BF16, the relative loss error stayed below 0.25% over about a trillion tokens.[^cite-dsv3][^try-delayed]
+
+[^cite-dsv3]: Section 3.3 of DeepSeek-AI, 2024 [@deepseek2024]; the validation runs were at two smaller scales.
+
+[^try-delayed]: **Try it:** step between delayed and current scaling, and Play, or click the plot, to move through the iterations. The amax trace is made up, and the history is shortened to 8 steps.
+
+```p5
+// Delayed against current scaling. A made-up trace of a tensor's amax over 48
+// iterations, with a spike. Delayed scaling sets the scale from the largest
+// amax in its history (8 iterations here; 1024 by default), so at the spike
+// the values overflow (saturate), and afterwards the scale stays too small for
+// the length of the window, leaving range unused. Current scaling uses this
+// iteration's amax, at the cost of an extra read of the tensor.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680);
+const N = 48, HIST = 8, SPIKE = 24;
+const STEPS = ["Delayed scaling", "Current scaling"];
+const rng = (seed) => () => ((seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296);
+const R = rng(23);
+const AMAX = Array.from({ length: N }, (_, t) => (2 + 0.025 * t) * (0.9 + 0.2 * R()) * (t === SPIKE ? 4.5 : 1));
+const assumed = (s, t) => (s === 1 ? AMAX[t] : Math.max(...AMAX.slice(Math.max(0, t - HIST), t)));
+let canvas, step = 0, t = SPIKE, playing = false, last = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 56, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (step + c.go >= 0 && step + c.go < STEPS.length));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const PX = 36 * k + 6, PY = 30, PH = 130;
+const X = (i) => PX + ((i - HIST) / (N - 1 - HIST)) * (W - PX - 10);
+const YMAX = 13;
+const Y = (v) => PY + PH - (Math.min(v, YMAX) / YMAX) * PH;
+const tAt = (mx, my) => (mx < PX - 4 || mx > W || my < PY || my > PY + PH ? -1 : Math.max(HIST, Math.min(N - 1, Math.round(HIST + ((mx - PX) / (W - PX - 10)) * (N - 1 - HIST)))));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32), at = tAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) {
+    if (c.go === 0) {
+      if (!playing && t === N - 1) t = HIST;
+      playing = !playing;
+      last = p.millis();
+    } else step += c.go;
+  } else if (at >= 0) {
+    t = at;
+    playing = false;
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  if (playing && p.millis() - last > 220) {
+    last = p.millis();
+    if (t < N - 1) t += 1;
+    else playing = false;
+  }
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 || tAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  setFont(13.5 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("A tensor's amax over iterations, and the amax its scale assumes", 4, 12);
+
+  // Axes.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(PX, PY, PX, PY + PH);
+  p.line(PX, PY + PH, W - 8, PY + PH);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 5, 10].forEach((v) => p.text(v, PX - 4, Y(v)));
+  p.textAlign(p.CENTER, p.TOP);
+  [HIST, 16, 24, 32, 40, N - 1].forEach((i) => p.text(i, X(i), PY + PH + 3));
+
+  // Gaps between the assumed and the actual amax, up to the cursor.
+  for (let i = HIST; i <= t; i++) {
+    const a = AMAX[i], s = assumed(step, i), x0 = X(i - 0.5), x1 = X(i + 0.5);
+    p.noStroke();
+    if (a > s * 1.0001) {
+      p.fill(...amber(), 120);
+      p.rect(x0, Y(a), x1 - x0, Y(s) - Y(a));
+    } else if (s > a * 1.0001) {
+      p.fill(...theme.soft, 60);
+      p.rect(x0, Y(s), x1 - x0, Y(a) - Y(s));
+    }
+  }
+  // The assumed amax (accent steps) and the actual (ink dots).
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.beginShape();
+  for (let i = HIST; i <= t; i++) {
+    p.vertex(X(i - 0.5), Y(assumed(step, i)));
+    p.vertex(X(i + 0.5), Y(assumed(step, i)));
+  }
+  p.endShape();
+  for (let i = HIST; i < N; i++) {
+    p.noStroke();
+    p.fill(...theme.ink, i <= t ? 255 : 60);
+    p.circle(X(i), Y(AMAX[i]), i === t ? 7 : 4);
+  }
+  p.stroke(...theme.ink, 90);
+  p.strokeWeight(1);
+  p.line(X(t), PY, X(t), PY + PH);
+
+  // Legend.
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  const ly0 = PY + PH + 26;
+  p.fill(...theme.ink);
+  p.circle(10, ly0, 5);
+  p.text("actual amax", 18, ly0);
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.line(100 * k, ly0, 118 * k, ly0);
+  p.noStroke();
+  p.text("amax the scale assumes", 122 * k, ly0);
+  p.fill(...amber(), 160);
+  p.rect(270 * k, ly0 - 5, 12, 10);
+  p.fill(...theme.ink);
+  p.text("overflow: saturated", 286 * k, ly0);
+  p.fill(...theme.soft, 90);
+  p.rect(400 * k, ly0 - 5, 12, 10);
+  p.fill(...theme.ink);
+  p.text("range left unused", 416 * k, ly0);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.go === 0 && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, width - 2, ly - 5);
+  p.noStroke();
+  const a = AMAX[t], s = assumed(step, t);
+  let say;
+  if (a > s * 1.0001) say = `Iteration ${t}: amax ${a.toFixed(1)}, but the scale assumes ${s.toFixed(1)}. Values above ${s.toFixed(1)} saturate at the FP8 maximum.`;
+  else if (s > a * 1.0001) say = `Iteration ${t}: amax ${a.toFixed(1)}, scale set for ${s.toFixed(1)}. The values use only 1/${(s / a).toFixed(1)} of the range: ${Math.log2(s / a).toFixed(1)} binades unused.`;
+  else say = `Iteration ${t}: the scale matches this iteration's amax, ${a.toFixed(1)}, exactly. Cost: one extra read of the tensor to find it.`;
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(say, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A made-up amax trace with a spike, and the amax each recipe's scale assumes: delayed scaling overflows at the spike and leaves range unused for the length of its history; current scaling tracks it. Step, then Play or click the plot.
+
+**In practice.** Long runs surface problems short ones miss: FP8 runs on up to 2 trillion tokens became unstable only late, from outliers amplified by the SwiGLU activation; with a modified Smooth-SwiGLU, a 7B model matched BF16 at up to about 34% higher throughput on 256 Intel Gaudi2 accelerators.[^cite-fishman] FP8 also saves memory and communication: DeepSeek-V3 cached and dispatched activations in FP8.[^cite-dsv3-comm] The distributed side is in [Distributed Implementation](/ai-model-engineering/distributed-implementation).
+
+[^cite-fishman]: Fishman et al., 2025 [@fishman2025].
+
+[^cite-dsv3-comm]: DeepSeek-AI, 2024 [@deepseek2024].
+
+## Numerical Instabilities and Their Fixes
+
+```notes
+The failures that remain, each with a known cause and fix.
+- Overflow: FP16 and FP8 run out of range; softmax is the classic case, fixed by subtracting the max.
+- Attention logits grow: qk-layernorm. Output logits drift: z-loss. Updates shrink below AdamW epsilon: lower epsilon.
+- Accumulation: a long sum in low precision stops growing once the terms are below half an ulp of the total.
+- On the figure: sum 8192 made-up values in five ways. BF16 stalls at 256, FP16 at 2048; flushing to FP32 every 128 terms, or Kahan compensation, recovers the sum.
+```
+
+Most failures of low-precision training have a known cause and a standard fix:
+
+Table: Numerical failures in training and their fixes.[^cite-instab]
+
+| Symptom | Cause | Fix |
+| :-- | :-- | :-- |
+| Inf or NaN in activations | Values beyond FP16's 65,504, or FP8's range | BF16; FP32 for sensitive operators; per-block scales |
+| NaN from softmax | $e^{x}$ overflows for large logits | Subtract the maximum first: safe softmax |
+| Early divergence, attention weights one-hot | **Attention logit growth** | **qk-layernorm**: normalize queries and keys |
+| Late divergence, output logits drift negative | **Output logit divergence** | **z-loss** $10^{-4} \log^2 Z$, or weight decay |
+| Updates shrink in large models | Gradient RMS near AdamW's $\epsilon = 10^{-8}$ | A smaller $\epsilon$, such as $10^{-15}$ |
+| Sums lose their small terms | Low-precision accumulation | FP32 accumulators; promote partial sums |
+
+[^cite-instab]: Safe softmax: Milakov and Gimelshein, 2018 [@milakov2018]; qk-layernorm: Dehghani et al., 2023 [@dehghani2023]; the logit and $\epsilon$ instabilities, reproduced in small models, and z-loss: Wortsman et al., 2024 [@wortsman2024]; accumulation: DeepSeek-AI, 2024 [@deepseek2024].
+
+Safe softmax computes $\operatorname{softmax}(x)_i = e^{x_i - m} / \sum_j e^{x_j - m}$ with $m = \max_j x_j$: mathematically the same, but no exponent exceeds 1. Computing $m$ and the sum in one pass, rescaling the running sum whenever the maximum grows, is the **online softmax** that fused attention kernels rely on.[^cite-online] The last row is subtler. Adding a term smaller than half an ulp of the running total leaves the total unchanged, so a long sum in BF16 stops growing; the error of plain recursive summation grows with the number of terms, while other orders, such as pairwise or compensated (**Kahan**) summation, keep it small.[^cite-higham][^try-sum]
+
+[^cite-online]: Milakov and Gimelshein, 2018 [@milakov2018]; see [Hardware-Aware Kernels](/large-language-models/distributed-training#section-hardware-aware-kernels).
+
+[^cite-higham]: Higham, 1993 [@higham1993] compares summation methods by their rounding errors.
+
+[^try-sum]: **Try it:** step through the five ways of summing; Play adds the terms. The values are made up, uniform between 0 and 1.
+
+```p5
+// Accumulation precision. 8192 made-up values, uniform in (0, 1), summed five
+// ways; the running sum is plotted against the number of terms, with the exact
+// sum dashed. Rounding is simulated exactly: round-to-nearest-even to 7 (BF16)
+// or 10 (FP16) mantissa bits after every addition. A BF16 sum stalls at 256,
+// where the spacing becomes 2; an FP16 sum stalls at 2048.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 216;
+const k = Math.min(1, W / 680);
+const N = 8192, CHUNK = 128;
+const STEPS = ["FP32", "BF16", "FP16", "BF16 in chunks", "BF16, Kahan"];
+const rng = (seed) => () => ((seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296);
+const R = rng(41);
+// Round x to m mantissa bits, to nearest, ties to even.
+const rnd = (x, m) => {
+  if (x === 0) return 0;
+  const a = Math.abs(x), u = 2 ** (Math.floor(Math.log2(a)) - m), r = a / u, f = Math.floor(r), d = r - f;
+  const q = (d > 0.5 || (d === 0.5 && f % 2 === 1) ? f + 1 : f) * u;
+  return Math.sign(x) * q;
+};
+const B = (x) => rnd(x, 7), F16 = (x) => rnd(x, 10);
+const VALS = Array.from({ length: N }, () => B(R()));
+const EXACT = [];
+VALS.reduce((s, v, i) => (EXACT[i] = s + v), 0);
+const run = (kind) => {
+  const out = [];
+  let s = 0, c = 0, chunk = 0, total = 0;
+  VALS.forEach((v, i) => {
+    if (kind === 0) s = Math.fround(s + v);
+    if (kind === 1) s = B(s + v);
+    if (kind === 2) s = F16(s + v);
+    if (kind === 3) {
+      chunk = B(chunk + v);
+      if ((i + 1) % CHUNK === 0) { total = Math.fround(total + chunk); chunk = 0; }
+      s = Math.fround(total + chunk);
+    }
+    if (kind === 4) {
+      const y = B(v - c), t = B(s + y);
+      c = B(B(t - s) - y);
+      s = t;
+    }
+    out.push(s);
+  });
+  return out;
+};
+const RUNS = STEPS.map((_, i) => run(i));
+let canvas, step = 0, upto = N, playing = false, start = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 56, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (step + c.go >= 0 && step + c.go < STEPS.length));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const PX = 44 * k + 6, PY = 26, PH = 150;
+const X = (i) => PX + (i / N) * (W - PX - 12);
+const YMAX = 4300;
+const Y = (v) => PY + PH - (v / YMAX) * PH;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    step = listed;
+    upto = N;
+    playing = false;
+  } else if (usable(c)) {
+    if (c.go === 0) {
+      playing = !playing;
+      if (playing) { upto = 1; start = p.millis(); }
+      else upto = N;
+    } else {
+      step += c.go;
+      upto = N;
+      playing = false;
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  if (playing) {
+    upto = Math.min(N, Math.max(1, Math.round(((p.millis() - start) / 2000) * N)));
+    if (upto === N) playing = false;
+  }
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  setFont(13.5 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("Running sum against the number of terms", 4, 12);
+
+  // Axes.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(PX, PY, PX, PY + PH);
+  p.line(PX, PY + PH, W - 10, PY + PH);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 256, 1024, 2048, 4096].forEach((v) => p.text(v, PX - 4, Y(v)));
+  p.textAlign(p.CENTER, p.TOP);
+  [0, 2048, 4096, 6144, 8192].forEach((i) => p.text(i, X(i), PY + PH + 3));
+
+  // The exact sum, dashed.
+  p.noFill();
+  p.stroke(...theme.ink, 140);
+  p.strokeWeight(1.2);
+  p.drawingContext.setLineDash([4, 4]);
+  p.line(X(0), Y(0), X(N), Y(EXACT[N - 1]));
+  p.drawingContext.setLineDash([]);
+
+  // Every method, faint; the current one to the cursor.
+  RUNS.forEach((r, s) => {
+    const on = s === step, n = on ? upto : N;
+    p.stroke(...(on ? theme.accent : s === 1 || s === 2 ? amber() : theme.soft), on ? 255 : 70);
+    p.strokeWeight(on ? 2.4 : 1.2);
+    p.beginShape();
+    for (let i = 0; i < n; i += 32) p.vertex(X(i + 1), Y(r[i]));
+    p.vertex(X(n), Y(r[n - 1]));
+    p.endShape();
+  });
+
+  const got = RUNS[step][upto - 1], exact = EXACT[upto - 1], err = Math.abs(got - exact) / exact;
+  p.noStroke();
+  setFont(12 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`After ${upto} terms: ${got.toFixed(1)} against ${exact.toFixed(1)} exact, error ${(err * 100).toFixed(err < 0.001 ? 3 : 1)}%`, PX, PY + PH + 20);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.go === 0 && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15, colW - 4);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, width - 2, ly - 5);
+  p.noStroke();
+  const SAY = [
+    "With 24 bits of mantissa the spacing near 4096 is under 0.001: every term counts.",
+    "From 256 up, BF16's spacing is 2, and a term below 1 is less than half of it: each addition rounds back to the same total. The sum stalls at 256.",
+    "FP16 has 3 more bits, so the stall comes later, at 2048, where its spacing reaches 2.",
+    "Sum 128 terms in BF16, then add that partial sum to an FP32 total: each partial sum stays small, so little is lost. DeepSeek-V3 promotes its FP8 sums this way.",
+    "Kahan summation carries the rounding error of each addition in a second BF16 number and adds it back with the next term: still all BF16, and close to exact.",
+  ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(SAY[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: 8,192 made-up values summed five ways: FP32, BF16 and FP16 running sums, BF16 partial sums promoted to FP32 every 128 terms, and BF16 with Kahan compensation, against the exact sum (dashed). Step through, and Play to add the terms.
+
+**In practice.** Several fixes are built in: matrix units accumulate 16-bit products in FP32 (Volta's tensor cores, the TPU's MXU), and `autocast` runs normalization, softmax and losses in FP32.[^cite-builtin] The architectural fixes are choices: with qk-layernorm and z-loss, small models trained stably at learning rates where they otherwise diverged.[^cite-wortsman-lr] The table is the checklist for a sudden NaN or a stalled loss; spikes and their recovery are in [Training Stability](/large-language-models/optimization-and-scaling#section-training-stability).
+
+[^cite-builtin]: Micikevicius et al., 2018 [@micikevicius2018]; Wang and Kanwar, 2019 [@wang2019bf16]; the PyTorch AMP documentation [@ptamp].
+
+[^cite-wortsman-lr]: Wortsman et al., 2024 [@wortsman2024].

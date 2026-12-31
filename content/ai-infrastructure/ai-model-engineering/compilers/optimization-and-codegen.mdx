@@ -1,0 +1,558 @@
+---
+title: Optimizing and Generating Code
+description: Fusing operators to cut memory traffic, generating kernels with TVM, Triton and TorchInductor, and autotuning among the variants
+date: 2026-12-31
+tags: [AI Model Engineering, Compilers]
+order: 2
+---
+
+```notes
+Section 3.2: what the compiler does with the graph.
+- Fusion is the biggest single win; code generation turns the fused graph into kernels; autotuning picks the fastest variant of each kernel.
+```
+
+## Operator Fusion
+
+```notes
+Fusion: run several operators in one kernel, keeping intermediates on chip.
+- Elementwise ops do about one operation per element and move four bytes for it in BF16: they are memory-bound.
+- On the figure: a chain of elementwise ops on a 128 MiB tensor. Eager: every op reads and writes HBM. Fused: one read, one write.
+- Switch the tensor to 64 KiB: now the launches, not the bytes, dominate. Fusion helps both ways.
+- The PyTorch 2 ablation: switch fusion and inlining off and the speed-up turns into a slow-down.
+```
+
+**Operator fusion** runs several operators in one kernel, so that intermediate results stay in registers or on-chip memory instead of making a round trip to off-chip memory (HBM). It pays because most operators in a model other than matrix multiplications are **memory-bound**: an elementwise operation on BF16 does about one arithmetic operation per element but moves 4 bytes for it (2 read, 2 written), while an accelerator can do far more arithmetic than that in the time those bytes take to arrive. Its time is set by bytes moved, the memory-bound side of the **roofline model**.[^cite-roofline][^try-fusion]
+
+[^cite-roofline]: Williams et al., 2009 [@williams2009]; roofline analysis for ML kernels is in [Hardware-Aware Kernels](/large-language-models/distributed-training#section-hardware-aware-kernels).
+
+[^try-fusion]: **Try it:** step from eager to fused, change the chain's length and the tensor's size. Bandwidth (2 TB/s) and launch cost (5 µs) are illustrative.
+
+```p5
+// Operator fusion and memory traffic. A chain of elementwise operators on a
+// BF16 tensor: eager runs one kernel per operator, each reading its input from
+// HBM and writing its output back; fused runs one kernel that reads once and
+// writes once. Below: bytes moved and time, at an illustrative 2 TB/s and
+// 5 µs per kernel launch. The list (or Back, Next) picks eager or fused; the
+// pills pick the chain's length and the tensor's size.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 210;
+const k = Math.min(1, W / 680);
+const STEPS = ["Eager: a kernel per op", "Fused: one kernel"];
+const CHAINS = [2, 4, 8];
+const SIZES = [["128 MiB", 2 ** 26], ["64 KiB", 2 ** 15]];
+const BW = 2e12, LAUNCH = 5e-6;
+let canvas, step = 0, chain = 1, size = 0, t0 = 0;
+
+const setFont = (sz, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(sz);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+// Pills: chain lengths, then sizes, in one row at the top right of the drawing.
+const PILLS = [...CHAINS.map((n, i) => ({ kind: "chain", i, label: `${n} ops` })), ...SIZES.map(([s], i) => ({ kind: "size", i, label: s }))];
+const PW = 54 * k + 8;
+const pillX = (j) => W - (PILLS.length - j) * (PW + 5) - (j < CHAINS.length ? 10 : 0);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : PILLS.findIndex((_, j) => mx >= pillX(j) && mx <= pillX(j) + PW));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const fmtBytes = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(0)} MB` : `${(b / 1e3).toFixed(0)} KB`);
+const fmtTime = (s) => (s >= 1e-3 ? `${(s * 1e3).toFixed(2)} ms` : `${(s * 1e6).toFixed(1)} µs`);
+const cost = (fused) => {
+  const n = CHAINS[chain], bytes = SIZES[size][1] * 4 * (fused ? 1 : n), kernels = fused ? 1 : n;
+  return { bytes, kernels, mem: bytes / BW, launch: kernels * LAUNCH };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32), j = pillAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step += c.go;
+  else if (j >= 0) PILLS[j].kind === "chain" ? (chain = PILLS[j].i) : (size = PILLS[j].i);
+  else return;
+  t0 = p.millis();
+};
+
+const arrow = (x, y1, y2, c, a) => {
+  p.stroke(...c, a);
+  p.strokeWeight(1.6);
+  p.line(x, y1, x, y2);
+  const d = y2 > y1 ? -1 : 1;
+  p.line(x, y2, x - 4, y2 + 6 * d);
+  p.line(x, y2, x + 4, y2 + 6 * d);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), overPill = pillAt(mx, my);
+  p.cursor(usable(hit) || overPill >= 0 || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const n = CHAINS[chain], fused = step === 1;
+
+  // Pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  PILLS.forEach((pl, j) => {
+    const on = pl.kind === "chain" ? pl.i === chain : pl.i === size;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : j === overPill ? 70 : 28);
+    p.rect(pillX(j), 1, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(pl.label, pillX(j) + PW / 2, 12);
+  });
+
+  // HBM, and the kernels under it.
+  const hy = 34, ky = 92, kh = 30;
+  p.noStroke();
+  p.fill(...theme.soft, 40);
+  p.rect(4, hy, W - 8, 18, 3);
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("HBM (off-chip memory)", 10, hy + 9);
+  const x0 = 10, span = W - 20;
+  const pulse = Math.min(1, (p.millis() - t0) / 900);
+  if (!fused) {
+    const kw = span / n - 8;
+    for (let i = 0; i < n; i++) {
+      const x = x0 + i * (kw + 8);
+      p.stroke(...theme.accent, 160);
+      p.strokeWeight(1);
+      p.fill(...theme.accent, 22);
+      p.rect(x, ky, kw, kh, 3);
+      p.noStroke();
+      p.fill(...theme.ink);
+      p.textAlign(p.CENTER, p.CENTER);
+      setFont(10.5 * k, false);
+      p.text(`op ${i + 1}`, x + kw / 2, ky + kh / 2);
+      arrow(x + kw * 0.3, hy + 20, ky - 2, theme.accent, 120 + 120 * pulse);
+      arrow(x + kw * 0.7, ky - 2, hy + 20, amber(), 120 + 120 * pulse);
+    }
+  } else {
+    p.stroke(...theme.accent, 200);
+    p.strokeWeight(1.6);
+    p.fill(...theme.accent, 30);
+    p.rect(x0, ky, span, kh, 3);
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.textAlign(p.CENTER, p.CENTER);
+    setFont(10.5 * k, false);
+    const ops = Array.from({ length: n }, (_, i) => `op ${i + 1}`).join("  →  ");
+    p.text(`one kernel:  ${ops}  (in registers)`, x0 + span / 2, ky + kh / 2);
+    arrow(x0 + 40, hy + 20, ky - 2, theme.accent, 120 + 120 * pulse);
+    arrow(x0 + span - 40, ky - 2, hy + 20, amber(), 120 + 120 * pulse);
+  }
+
+  // Bytes and time, eager against fused.
+  const by = 134, barMax = W - 230 * k;
+  const e = cost(false), f = cost(true);
+  const tMax = Math.max(e.mem + e.launch, f.mem + f.launch);
+  [["Eager", e, 0], ["Fused", f, 1]].forEach(([name, c, i]) => {
+    const y = by + i * 34, on = (i === 1) === fused;
+    p.noStroke();
+    setFont(12 * k, true);
+    p.fill(...(on ? theme.accent : theme.ink));
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, 4, y + 9);
+    const wMem = (c.mem / tMax) * barMax, wL = (c.launch / tMax) * barMax;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 200 : 70);
+    p.rect(60 * k, y, Math.max(1, wMem), 18, 2);
+    p.fill(...amber(), on ? 200 : 70);
+    p.rect(60 * k + wMem, y, Math.max(1, wL), 18, 2);
+    setFont(11 * k, on);
+    p.fill(...theme.ink);
+    p.text(`${fmtBytes(c.bytes)} moved, ${c.kernels} launch${c.kernels > 1 ? "es" : ""}: ${fmtTime(c.mem + c.launch)}`, 60 * k + wMem + wL + 6, y + 9);
+  });
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("arrows: reads from HBM (blue), writes to HBM (amber); bars: time moving bytes (blue) + launching kernels (amber)", 4, by + 66);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, width - 2, ly - 5);
+  p.noStroke();
+  const ratio = (e.mem + e.launch) / (f.mem + f.launch);
+  const small = size === 1;
+  const say = !fused
+    ? `Each of the ${n} kernels reads the whole tensor from HBM and writes it back: ${n} × 4 bytes per element. ${small ? "On 64 KiB the bytes take nanoseconds; the launches dominate." : "The arithmetic is almost free; the time is the traffic."}`
+    : `One kernel reads each element once, applies all ${n} ops in registers, and writes once: ${ratio.toFixed(1)}× faster here. ${small ? "Fewer launches is the gain at this size." : "Traffic falls by the chain's length."}`;
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(say, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A chain of elementwise operators run eagerly (one kernel each, every intermediate written to HBM) and fused (one kernel); bytes moved and time at an illustrative 2 TB/s and 5 µs per launch.
+
+> **Example** (worked, numbers made up). Four elementwise operations on a tensor of $2^{26}$ BF16 values (128 MiB). Eager: each reads and writes $2^{26} \times 2$ bytes, so the chain moves $4 \times 268 \text{ MB} \approx 1.07$ GB, 537 µs at 2 TB/s. Fused: one read and one write, 268 MB, 134 µs: 4× less traffic and time, for the same arithmetic.
+
+Compilers decide what may fuse with simple rules. TVM sorts operators into four kinds, **injective** (elementwise, such as add), **reduction** (sum), **complex-out-fusable** (convolution, which can absorb elementwise work on its output) and **opaque** (sort), and fuses injective chains, injective inputs into reductions, and elementwise outputs into complex operators; fusion alone gave it 1.2× to 2× on its benchmarks.[^cite-tvm-fusion] XLA has vertical (producer into consumer), multi-output (siblings sharing an input) and horizontal (independent small kernels launched as one) fusion passes over HLO.[^cite-xla-fusion] In TorchInductor, turning off fusion and inlining changes a 1.91× inference speed-up into a 0.80× slow-down (1.45× to 0.59× in training), because its decompositions split large operators into many small ones that only fusion puts back together.[^cite-ablation]
+
+[^cite-tvm-fusion]: Chen et al., 2018 [@chen2018tvm].
+
+[^cite-xla-fusion]: A study of XLA's fusion passes: Snider and Liang, 2023 [@snider2023].
+
+[^cite-ablation]: Table 4 of Ansel et al., 2024 [@ansel2024]: float16 HuggingFace models on an A100, geometric means over eager PyTorch.
+
+**In practice.** Fusion is why `torch.compile` speeds up most models without a line changed. The largest fusions are still written by hand or in Triton: FlashAttention computes attention in tiles held in on-chip SRAM, so it needs far fewer reads and writes of HBM than the unfused version.[^cite-flash] See [Kernels and Profiling](/ai-model-engineering/kernels-and-profiling).
+
+[^cite-flash]: Dao et al., 2022 [@dao2022].
+
+## Code Generation: TVM, Triton, Inductor
+
+```notes
+After fusion, someone has to write the kernel: the compiler generates it.
+- Halide's idea, inherited by TVM: describe WHAT to compute separately from HOW (the schedule: tiling, order, parallelism).
+- Triton: you write a kernel on tiles (blocks), not threads; the compiler handles the inside of the tile.
+- TorchInductor generates Triton for GPUs, C++/OpenMP for CPUs: a compiler that writes code a human could read.
+- Show the generated Triton kernel on the next slide: a block of XBLOCK elements, a mask for the ragged end.
+```
+
+The compilers that generate kernels share one idea from **Halide**: separate the **algorithm**, what each output element is, from the **schedule**, how the loops are tiled, ordered, vectorized and parallelized, so that many schedules can be tried without touching the algorithm.[^cite-halide] They differ in what the user writes and how a schedule is chosen:
+
+[^cite-halide]: Ragan-Kelley et al., 2013 [@ragankelley2013]; TVM builds on this separation: Chen et al., 2018 [@chen2018tvm].
+
+Table: Four kernel generators: what goes in, how kernels are described, how a variant is chosen, and what comes out.[^cite-codegen-table]
+
+| System | Input | Kernel described as | Variant chosen by | Output |
+| :-- | :-- | :-- | :-- | :-- |
+| Halide (2013) | Image-processing pipeline | Algorithm plus a separate schedule | Stochastic search over schedules | Multicore SIMD, CPU plus GPU |
+| TVM (2018) | Model graph | Tensor expression plus schedule primitives | Learned cost model and search | CPUs, GPUs, an FPGA accelerator |
+| Triton (2019) | A kernel written by hand | Operations on tiles (statically shaped blocks) | The kernel's author | GPU code, via an LLVM-based IR |
+| TorchInductor (2024) | FX graph from TorchDynamo | Define-by-run loop-level IR, fused by a scheduler | Heuristics; benchmarking with `max-autotune` | Triton (GPU), C++ with OpenMP (CPU) |
+
+[^cite-codegen-table]: Halide [@ragankelley2013]; TVM [@chen2018tvm]; Triton [@tillet2019]; TorchInductor [@ansel2024].
+
+**Triton** is centred on the **tile**, a statically shaped block of a tensor: a program says what one block of the output does with whole tiles, and tile-level compiler passes turn it into efficient GPU code; its matrix multiplication and convolution kernels were on par with cuBLAS and cuDNN.[^cite-triton] TorchInductor emits Triton directly. For `torch.log2` on a tensor, it generated this kernel; each program instance handles `XBLOCK` elements, and a mask switches off the lanes past the end:[^cite-triton-code]
+
+[^cite-triton]: Tillet et al., 2019 [@tillet2019]. How a GPU kernel is organized is in [Parallel Programming](/parallel-programming).
+
+[^cite-triton-code]: Figure 3 of Ansel et al., 2024 [@ansel2024], decorator abridged. The constant is $1/\ln 2$, from the decomposition $\log_2 x = \ln x / \ln 2$.
+
+```python
+@triton.jit
+def kernel(in_ptr0, out_ptr0, xnumel, XBLOCK: tl.constexpr):
+    xoffset = tl.program_id(0) * XBLOCK          # this block's first element
+    xindex = xoffset + tl.arange(0, XBLOCK)[:]   # all its elements at once
+    xmask = xindex < xnumel                      # lanes past the end do nothing
+    tmp0 = tl.load(in_ptr0 + xindex, xmask)
+    tmp1 = tl.log(tmp0)
+    tmp3 = tmp1 * 1.4426950408889634             # ln x / ln 2
+    tl.store(out_ptr0 + xindex, tmp3, xmask)
+```
+
+TorchInductor's scheduler fuses greedily, scoring candidate fusions by kind and by the memory traffic they save; matrix multiplications go to vendor libraries or to Triton templates that fuse the following pointwise work.[^cite-sched]
+
+[^cite-sched]: Ansel et al., 2024 [@ansel2024].
+
+**In practice.** `TORCH_LOGS="output_code"` prints the code Inductor generated, which is the quickest way to check whether an expected fusion happened.[^cite-output-code] TVM was built for the hardware that tuned vendor libraries do not cover, such as phones, embedded devices and new accelerators; see [On-Device](/ai-model-engineering/on-device).
+
+[^cite-output-code]: The `TORCH_LOGS` options are listed in the troubleshooting guide [@pttrouble].
+
+## Autotuning
+
+```notes
+A kernel has many correct versions; which is fastest depends on the shape and the chip.
+- The knobs: tile sizes, warps, pipeline stages, unrolling, vectorization. AutoTVM counted billions of variants for one GPU operator.
+- Measure everything: too slow. So search: random, or guided by a cost model trained on the measurements so far.
+- On the figure: the same 48 tile configurations, three strategies. Grid sweep walks row by row; random gets lucky sometimes; the model-guided search heads for the fast corner.
+- In PyTorch: mode="max-autotune" benchmarks matmul configurations, and the results are cached.
+```
+
+A kernel has many correct versions: tile sizes, the number of warps, unrolling, vectorization, the order of loops. Which is fastest depends on the input shape and the chip, and is hard to predict, so compilers **autotune**: they generate candidates, time them on the hardware, and keep the fastest. The space is large: for one GPU operator AutoTVM's search space held billions of variants.[^cite-autotvm] Search strategies differ in how they pick the next candidate to measure:
+
+[^cite-autotvm]: Chen et al., 2018 [@chen2018autotvm].
+
+- **Exhaustive or random search** measures configurations without a model; fine for small spaces, such as a dozen matmul tile shapes.
+- **Cost-model-guided search** trains a model on the measurements so far and measures next what it predicts to be fast. AutoTVM uses gradient-boosted trees (XGBoost) as the model and simulated annealing to explore it; Ansor samples complete programs from a hierarchical space and refines them by evolutionary search with a learned cost model, beating the state of the art by up to 3.8× on an Intel CPU, 2.6× on ARM and 1.7× on an NVIDIA GPU.[^cite-ansor][^try-tune]
+
+[^cite-ansor]: AutoTVM: Chen et al., 2018 [@chen2018autotvm]; Ansor: Zheng et al., 2020 [@zheng2020].
+
+[^try-tune]: **Try it:** pick a strategy, then Play to measure one configuration at a time. Runtimes are made up.
+
+```p5
+// Autotuning a tiled kernel over 48 configurations (tile height × tile width),
+// with made-up runtimes; the configurations at the top right use too much
+// shared memory and cannot run. Three strategies spend the same budget of
+// trials: a grid sweep in order, random search, and a search guided by a cost
+// model fitted to the measurements so far. Measured cells show their runtime;
+// the best found has a thick edge. Right: the best runtime found against the
+// number of trials, for every strategy. The list picks the strategy; Play runs it.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226;
+const k = Math.min(1, W / 680);
+const TH = [16, 32, 64, 128, 256, 512], TW = [8, 16, 32, 64, 128, 256, 512, 1024];
+const STEPS = ["Grid sweep", "Random search", "Cost-model guided"];
+const BUDGET = 16;
+let canvas, step = 0, trials = BUDGET, playing = false, last = 0;
+
+// A seeded generator, so the figure is the same every time.
+const rng = (seed) => () => ((seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296);
+const R = rng(7);
+// Made-up runtimes (µs): a valley near 64 × 128, ripples, and noise.
+const TIME = TH.map((_, r) => TW.map((_, c) => {
+  const d = (r - 2.2) ** 2 * 0.55 + (c - 4.1) ** 2 * 0.32;
+  return Math.round(42 + 16 * d + 9 * Math.sin(r * 2.1 + c * 1.3) + 10 * R());
+}));
+const VALID = TH.map((h, r) => TW.map((w) => h * w <= 64 * 1024));
+const CELLS = [];
+TH.forEach((_, r) => TW.forEach((_, c) => VALID[r][c] && CELLS.push([r, c])));
+
+// The order each strategy measures in.
+const ORDER = (() => {
+  const grid = CELLS.slice(0, BUDGET);
+  const r2 = rng(13), pool = CELLS.slice(), random = [];
+  while (random.length < BUDGET) random.push(pool.splice(Math.floor(r2() * pool.length), 1)[0]);
+  // Guided: 4 random probes, then the cell a smooth model (inverse-distance
+  // weighting of the measured runtimes) predicts fastest.
+  const r3 = rng(5), left = CELLS.slice(), guided = [];
+  while (guided.length < 4) guided.push(left.splice(Math.floor(r3() * left.length), 1)[0]);
+  while (guided.length < BUDGET) {
+    let best = 0, bestV = Infinity;
+    left.forEach(([r, c], i) => {
+      let num = 0, den = 0;
+      guided.forEach(([gr, gc]) => {
+        const wgt = 1 / ((r - gr) ** 2 + (c - gc) ** 2) ** 1.5;
+        num += wgt * TIME[gr][gc];
+        den += wgt;
+      });
+      const pred = num / den - 6 * Math.min(...guided.map(([gr, gc]) => Math.hypot(r - gr, c - gc)));
+      if (pred < bestV) { bestV = pred; best = i; }
+    });
+    guided.push(left.splice(best, 1)[0]);
+  }
+  return [grid, random, guided];
+})();
+const OPT = Math.min(...CELLS.map(([r, c]) => TIME[r][c]));
+const bestCurve = (s) => {
+  let b = Infinity;
+  return ORDER[s].map(([r, c]) => (b = Math.min(b, TIME[r][c])));
+};
+const CURVES = STEPS.map((_, s) => bestCurve(s));
+
+const setFont = (sz, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(sz);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 56, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (step + c.go >= 0 && step + c.go < STEPS.length));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    step = listed;
+    trials = BUDGET;
+    playing = false;
+  } else if (usable(c)) {
+    if (c.go === 0) {
+      if (!playing) trials = 0;
+      playing = !playing;
+      last = p.millis();
+    } else {
+      step += c.go;
+      trials = BUDGET;
+      playing = false;
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  if (playing && p.millis() - last > 380) {
+    last = p.millis();
+    if (trials < BUDGET) trials += 1;
+    else playing = false;
+  }
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const done = ORDER[step].slice(0, trials);
+  const bestNow = trials ? CURVES[step][trials - 1] : Infinity;
+
+  // The grid of configurations.
+  const gx = 44 * k + 6, gy = 26, cw = Math.min(42, (W * 0.58 - gx) / TW.length), ch = 26;
+  setFont(12 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("Tile height × width: runtime (µs)", 4, 10);
+  setFont(9.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  TW.forEach((w, c) => p.text(w, gx + c * cw + cw / 2, gy + TH.length * ch + 3));
+  p.textAlign(p.RIGHT, p.CENTER);
+  TH.forEach((h, r) => p.text(h, gx - 4, gy + r * ch + ch / 2));
+  const slow = Math.max(...CELLS.map(([r, c]) => TIME[r][c]));
+  TH.forEach((_, r) => TW.forEach((_, c) => {
+    const x = gx + c * cw, y = gy + r * ch;
+    const idx = done.findIndex(([dr, dc]) => dr === r && dc === c);
+    if (!VALID[r][c]) {
+      p.noStroke();
+      p.fill(...theme.soft, 30);
+      p.rect(x + 1, y + 1, cw - 2, ch - 2, 2);
+      p.stroke(...theme.soft, 90);
+      p.line(x + 4, y + ch - 4, x + cw - 4, y + 4);
+      return;
+    }
+    if (idx < 0) {
+      p.noFill();
+      p.stroke(...theme.soft, 110);
+      p.strokeWeight(1);
+      p.rect(x + 1, y + 1, cw - 2, ch - 2, 2);
+      return;
+    }
+    const t = TIME[r][c], depth = 1 - (t - OPT) / (slow - OPT);
+    const isBest = t === bestNow, isLast = idx === trials - 1;
+    p.stroke(...(isBest ? theme.ink : theme.accent), isBest || isLast ? 255 : 120);
+    p.strokeWeight(isBest ? 2.4 : isLast ? 1.6 : 1);
+    p.fill(...theme.accent, 25 + 200 * depth);
+    p.rect(x + 1, y + 1, cw - 2, ch - 2, 2);
+    p.noStroke();
+    p.fill(...(depth > 0.55 ? theme.paper : theme.ink));
+    setFont(9.5 * k, isBest);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(t, x + cw / 2, y + ch / 2);
+  }));
+
+  // Best runtime found against trials, for all three strategies.
+  const px = gx + TW.length * cw + 34 * k, pw = W - px - 8, py = gy + 4, ph = TH.length * ch - 14;
+  const lo = OPT - 4, hi = 110;
+  const X = (i) => px + (i / (BUDGET - 1)) * pw, Y = (v) => py + ph - ((Math.min(v, hi) - lo) / (hi - lo)) * ph;
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.line(px, py, px, py + ph);
+  p.line(px, py + ph, px + pw, py + ph);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(px, Y(OPT), px + pw, Y(OPT));
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(`best possible: ${OPT} µs`, px + 4, Y(OPT) - 2);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("trials", px + pw / 2, py + ph + 3);
+  p.textAlign(p.LEFT, p.CENTER);
+  setFont(11.5 * k, true);
+  p.fill(...theme.ink);
+  p.text("Best found (µs)", px - 20 * k, 10);
+  STEPS.forEach((_, s) => {
+    const n = s === step ? trials : BUDGET, on = s === step;
+    p.noFill();
+    p.stroke(...(s === 0 ? theme.soft : s === 1 ? amber() : green()), on ? 255 : 90);
+    p.strokeWeight(on ? 2.2 : 1.2);
+    p.beginShape();
+    for (let i = 0; i < n; i++) p.vertex(X(i), Y(CURVES[s][i]));
+    p.endShape();
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.go === 0 && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    const col = i === 0 ? theme.soft : i === 1 ? amber() : green();
+    p.noStroke();
+    p.fill(...col);
+    p.rect(W + 16, 36 + i * 15, 10, 3);
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 30, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, width - 2, ly - 5);
+  p.noStroke();
+  const SAY = [
+    "Measures the configurations in order, row by row. Simple and thorough, but the budget runs out before it reaches the fast region.",
+    "Measures configurations at random. It finds a decent one quickly, by luck, and then improves slowly.",
+    "After four random probes, a model fitted to the measurements so far picks the configuration it predicts is fastest, and the search heads for the valley.",
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`${SAY[step]} After ${trials} of ${BUDGET} trials: ${trials ? bestNow + " µs" : "nothing yet"}.`, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Three ways to spend 16 trials on 48 tile configurations of one kernel: the measured cells, the best found so far (thick edge), and the best runtime against trials for each strategy. Runtimes are made up; pick a strategy and Play.
+
+**In practice.** `torch.compile(mode="max-autotune")` profiles Triton or template-based matrix multiplications and keeps the fastest configuration, at the price of a longer compile, since every candidate is timed.[^cite-maxautotune] Because the best kernel depends on the shape, an autotuned model should be tuned on the shapes it will serve.
+
+[^cite-maxautotune]: The `mode` options of `torch.compile` [@ptcompile]; templates and the autotuner in TorchInductor: Ansel et al., 2024 [@ansel2024].
