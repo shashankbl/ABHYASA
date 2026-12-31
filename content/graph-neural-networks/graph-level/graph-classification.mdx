@@ -1,0 +1,607 @@
+---
+title: Graph Classification and Regression
+description: The benchmarks graph-level models are judged on, how to evaluate them without fooling yourself, and how pretraining on unlabelled graphs helps when labels are scarce
+date: 2026-12-31
+tags: [GNN, Graph Classification, Benchmarks]
+order: 2
+---
+
+```notes
+Section 7.2: predicting one label or value per graph, and doing the science honestly.
+- Benchmarks (TUDataset, OGB), then the evaluation mistakes that inflated early results, then pretraining for when labels are few.
+```
+
+## Benchmarks: TUDataset and OGB
+
+```notes
+Two families of benchmarks: the small classic TU datasets and the larger, standardized OGB ones.
+- TUDataset: over 120 datasets, small, evaluated by 10-fold cross-validation; graph kernels still competitive.
+- OGB graph tasks: molhiv, molpcba, ppa, code2, with fixed splits and evaluators.
+- Scaffold split: molecules split by their core structure, so test molecules are unlike training ones. GIN loses 5.66 ROC-AUC points against a random split.
+- On the figure: switch random and scaffold and watch the distance to the nearest training molecule.
+```
+
+Most early graph-classification results were reported on small datasets of molecules, proteins and social ego-networks, collected as the **TUDataset**: over 120 datasets for classification and regression, in one format, loadable from PyTorch Geometric and DGL.[^cite-morris-tu] Their authors propose 10-fold cross-validation with 10% of each training fold for model selection, and find that classical graph kernels with an SVM remain highly competitive with GNNs on them.[^cite-morris-cv]
+
+The **Open Graph Benchmark** (OGB) answered the small size and loose protocols with larger datasets, fixed splits and an evaluator per dataset.[^cite-hu-ogb-graph] Its graph property prediction tasks:
+
+Table: OGB graph property prediction datasets (Hu et al., 2020, Tables 2–3).
+
+| Dataset | Graphs | Avg. nodes | Task | Split | Metric |
+| --- | --- | --- | --- | --- | --- |
+| ogbg-molhiv | 41,127 | 25.5 | 1 binary label | Scaffold | ROC-AUC |
+| ogbg-molpcba | 437,929 | 26.0 | 128 binary labels | Scaffold | Avg. precision |
+| ogbg-ppa | 158,100 | 243.4 | 37-way class (species) | Species | Accuracy |
+| ogbg-code2 | 452,741 | 125.2 | Method name tokens | Project | F1 |
+
+A **scaffold split** groups molecules by their two-dimensional core structure and puts the rarest scaffolds in the test set, so test molecules are unlike the training ones, as new drug candidates are. On ogbg-molhiv the best GIN reaches 82.73% ROC-AUC on a random split, 5.66 points above its scaffold-split score.[^cite-hu-scaffold] OGB-LSC later added PCQM4M: 3.8 million molecules and a DFT-computed target, the HOMO–LUMO gap.[^cite-hu-lsc][^fig3-try]
+
+[^cite-morris-tu]: Morris et al., 2020 [@morris2020], Sections 1–2; the datasets are at graphlearning.io.
+
+[^cite-morris-cv]: Morris et al., 2020 [@morris2020], Section 3, "Results and discussion".
+
+[^cite-hu-ogb-graph]: Hu et al., 2020 [@hu2020ogb], Section 6; ogbg-ppa has 37 classes there.
+
+[^cite-hu-scaffold]: Hu et al., 2020 [@hu2020ogb], Section 6.1.
+
+[^cite-hu-lsc]: Hu et al., 2021 [@hu2021lsc], Table 1 and Section 2.3 (3,803,453 graphs in version 2).
+
+[^fig3-try]: **Try it:** switch the split. Lines join each test molecule to its nearest training molecule. The chemical space and scaffolds are made up; the two ROC-AUC values are from OGB.
+
+```p5
+// A made-up "chemical space": 54 molecules in 8 scaffold families (clusters).
+// Random split: 20% of molecules chosen at random. Scaffold split: the smallest
+// scaffold families go to test. Lines join each test molecule to its nearest
+// training molecule. The two ROC-AUC values are GIN on ogbg-molhiv (Hu et al., 2020).
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196, k = Math.min(1, W / 680);
+const SPLITS = ["Random split", "Scaffold split"];
+const AUC = [82.73, 77.07];
+let canvas, pick = 0;
+
+let seed = 7;
+const rand = () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const SIZES = [12, 10, 8, 7, 6, 5, 4, 2];
+const CENTRES = [[0.18, 0.3], [0.45, 0.22], [0.75, 0.28], [0.3, 0.72], [0.6, 0.62], [0.88, 0.7], [0.12, 0.85], [0.5, 0.92]];
+const MOLS = [];
+SIZES.forEach((n, s) => {
+  for (let i = 0; i < n; i++) {
+    const a = rand() * 2 * Math.PI, r = 0.035 + 0.06 * rand();
+    MOLS.push({ s, x: CENTRES[s][0] + r * Math.cos(a), y: CENTRES[s][1] + 0.9 * r * Math.sin(a) });
+  }
+});
+const N = MOLS.length, NTEST = Math.round(0.2 * N);
+const order = MOLS.map((_, i) => [rand(), i]).sort((a, b) => a[0] - b[0]).map((x) => x[1]);
+const TEST = [new Set(order.slice(0, NTEST)), new Set()];
+for (let s = SIZES.length - 1, c = 0; s >= 0 && c < NTEST; s--)
+  MOLS.forEach((m, i) => {
+    if (m.s === s && c < NTEST) {
+      TEST[1].add(i);
+      c++;
+    }
+  });
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = Math.min(118, (SIDE - 24) / 2);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : [0, 1].find((i) => mx >= W + 16 + i * (PW + 6) && mx <= W + 16 + i * (PW + 6) + PW) ?? -1);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) pick = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(pillAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const DW = W - 150 * k, X = (m) => 12 + m.x * (DW - 24), Y = (m) => 8 + m.y * (H - 24);
+  const test = TEST[pick];
+  let total = 0, seen = 0;
+  // Nearest training molecule for each test molecule.
+  test.forEach((i) => {
+    let best = -1, bd = 1e9;
+    MOLS.forEach((m, j) => {
+      if (test.has(j)) return;
+      const d = Math.hypot(X(m) - X(MOLS[i]), Y(m) - Y(MOLS[i]));
+      if (d < bd) [bd, best] = [d, j];
+    });
+    total += bd;
+    if (MOLS.some((m, j) => !test.has(j) && m.s === MOLS[i].s)) seen++;
+    p.stroke(...AMBER, 170);
+    p.strokeWeight(1.2);
+    p.line(X(MOLS[i]), Y(MOLS[i]), X(MOLS[best]), Y(MOLS[best]));
+  });
+  CENTRES.forEach((c, s) => {
+    p.noFill();
+    p.stroke(...theme.soft, 70);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.ellipse(12 + c[0] * (DW - 24), 8 + c[1] * (H - 24), 0.25 * (DW - 24), 0.25 * (H - 24));
+    p.drawingContext.setLineDash([]);
+  });
+  MOLS.forEach((m, i) => {
+    p.stroke(...theme.paper);
+    p.strokeWeight(1.5);
+    p.fill(...(test.has(i) ? AMBER : theme.accent), test.has(i) ? 255 : 170);
+    if (test.has(i)) p.rect(X(m) - 5, Y(m) - 5, 10, 10, 2);
+    else p.circle(X(m), Y(m), 9);
+  });
+
+  // Summary panel on the right of the drawing.
+  const SX = DW + 6;
+  p.stroke(...theme.soft, 80);
+  p.strokeWeight(1);
+  p.line(SX - 4, 10, SX - 4, H - 10);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  const lines = [
+    ["test molecules", `${test.size} of ${N}`],
+    ["scaffold also in training", `${seen} of ${test.size}`],
+    ["mean distance to training", `${(total / test.size).toFixed(0)} px`],
+  ];
+  lines.forEach(([a, b], i) => {
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.text(a, SX + 4, 4 + i * 34);
+    p.fill(...theme.ink);
+    setFont(12 * k, true);
+    p.text(b, SX + 4, 17 + i * 34);
+  });
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.text("GIN, ogbg-molhiv, ROC-AUC", SX + 4, 110);
+  AUC.forEach((a, i) => {
+    const y = 128 + i * 32, w = ((a - 60) / 30) * (140 * k - 10);
+    p.fill(...(i === pick ? theme.accent : theme.soft), i === pick ? 255 : 120);
+    p.rect(SX + 4, y + 13, w, 10, 2);
+    p.fill(...theme.ink);
+    setFont(10 * k, i === pick);
+    p.text(`${i ? "scaffold" : "random"}: ${a.toFixed(2)}`, SX + 4, y);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const over = pillAt(mx, my);
+  SPLITS.forEach((s, i) => {
+    const x = W + 16 + i * (PW + 6), on = i === pick;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === over ? 70 : 28);
+    p.rect(x, 1, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(s, x + PW / 2, 12);
+  });
+  const say = [
+    "Test molecules (amber squares) are drawn at random. Almost every one has a near-twin of the same scaffold in training, so the test asks for interpolation.",
+    "Whole scaffold families, the rarest ones, are held out. Test molecules sit far from anything seen in training, as a new drug candidate would; scores drop.",
+  ];
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(say[pick], W + 16, 32, SIDE - 18);
+};
+```
+
+Figure: A random and a scaffold split of a made-up chemical space with eight scaffold families, and GIN's ROC-AUC on ogbg-molhiv under each split (Hu et al., 2020); switch the split.
+
+**In practice.** Use the splits and the `Evaluator` that come with an OGB dataset rather than your own, and report the metric it defines; numbers on the TU datasets are only comparable when the protocol is (next). Molecular benchmarks and what GNNs do in chemistry are the subject of [Chapter 11](/graph-neural-networks/gnns-in-science).
+
+## Evaluation Pitfalls
+
+```notes
+Errica et al. re-ran five well-known GNNs under one protocol: more than 47,000 experiments.
+- The protocol: outer 10-fold CV for risk assessment; inside each training fold, a holdout for model selection; retrain three times.
+- The common mistake: reporting the validation score of model selection as the test score.
+- The shock: a baseline that ignores the edges matched or beat every GNN on D&D, PROTEINS and ENZYMES.
+- On the figure: switch chemical and social; point at a model to read its score against the baseline band.
+```
+
+Errica et al. reviewed the papers of five popular graph classifiers (DGCNN, DiffPool, ECC, GIN and GraphSAGE) and found experimental procedures that could not be reproduced or compared: missing data splits, no model-selection code, and in one case validation accuracies of 10-fold cross-validation reported in place of test accuracies.[^cite-errica-review] Two estimates get confused:
+
+> **Definition** (Model selection and risk assessment). **Model selection** chooses hyper-parameters by their score on validation data. **Risk assessment** estimates how well the whole procedure, selection included, does on data it never touched. A validation score is a biased, optimistic estimate of the risk, because it was used to choose.[^cite-errica-def]
+
+They then re-evaluated all five models in more than 47,000 runs under one protocol (Figure 4), with two **structure-agnostic baselines**: for molecules, sum the one-hot atom types over the graph (a molecular fingerprint) and apply one MLP layer; for social graphs and ENZYMES, a Deep-Sets model, MLP then sum then MLP. Neither looks at an edge.[^cite-errica-base]
+
+[^cite-errica-review]: Errica et al., 2020 [@errica2020], Section 4 and Table 1.
+
+[^cite-errica-def]: Errica et al., 2020 [@errica2020], Section 3, after Cawley and Talbot (2010).
+
+[^cite-errica-base]: Errica et al., 2020 [@errica2020], Section 5.
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  D["Dataset"] --> O["Outer 10-fold split, stratified"]
+  O --> TR["Training fold"]
+  O --> TE["Test fold, never used to choose"]
+  TR --> MS["Model selection: inner 90/10 holdout over a grid"]
+  MS --> RT["Retrain best config 3 times, 10% held out for early stopping"]
+  RT --> EV["Test-fold accuracy, mean of 3"]
+  TE --> EV
+  EV --> AV["Mean and std over the 10 folds: the risk estimate"]
+```
+
+Figure: The evaluation protocol of Errica et al. (2020): model selection inside each training fold, risk assessment on the outer test folds.
+
+The results: GIN did best on the social datasets, and on NCI1 every GNN beat the baseline (GIN 80.0% against 69.8%). But on D&D, PROTEINS and ENZYMES no GNN improved on the baseline, DiffPool included. The baseline also cannot fit NCI1's training set (about 67% training accuracy even with 10,000 hidden units, where GIN reaches nearly 100%), a sign that the structure matters there and not on the other three. On social datasets, adding the node degree as a feature helped most models.[^cite-errica-results][^fig5-try]
+
+[^cite-errica-results]: Errica et al., 2020 [@errica2020], Section 6 and Tables 3–4.
+
+[^fig5-try]: **Try it:** switch between chemical and social datasets, and point at a model to read its score. The shaded band is the baseline's mean ± std.
+
+```p5
+// Accuracy (mean ± std over the 10 outer folds) of five GNNs and a structure-agnostic
+// baseline under one protocol: Errica et al. (2020), Table 3 (chemical) and
+// Table 4 (social, with node degrees as features).
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 230, k = Math.min(1, W / 680);
+const MODELS = ["DGCNN", "DiffPool", "ECC", "GIN", "GraphSAGE"];
+const GROUPS = [
+  {
+    label: "Chemical", lo: 20, hi: 90,
+    rows: [
+      ["D&D", [78.4, 4.5], [[76.6, 4.3], [75.0, 3.5], [72.6, 4.1], [75.3, 2.9], [72.9, 2.0]]],
+      ["NCI1", [69.8, 2.2], [[76.4, 1.7], [76.9, 1.9], [76.2, 1.4], [80.0, 1.4], [76.0, 1.8]]],
+      ["PROTEINS", [75.8, 3.7], [[72.9, 3.5], [73.7, 3.5], [72.3, 3.4], [73.3, 4.0], [73.0, 4.5]]],
+      ["ENZYMES", [65.2, 6.4], [[38.9, 5.7], [59.5, 5.6], [29.5, 8.2], [59.6, 4.5], [58.2, 6.0]]],
+    ],
+  },
+  {
+    label: "Social + degree", lo: 40, hi: 95,
+    rows: [
+      ["IMDB-B", [70.8, 5.0], [[69.2, 3.0], [68.4, 3.3], [67.7, 2.8], [71.2, 3.9], [68.8, 4.5]]],
+      ["IMDB-M", [49.1, 3.5], [[45.6, 3.4], [45.6, 3.4], [43.5, 3.1], [48.5, 3.3], [47.6, 3.5]]],
+      ["REDDIT-B", [82.2, 3.0], [[87.8, 2.5], [89.1, 1.6], null, [89.9, 1.9], [84.3, 1.9]]],
+      ["REDDIT-5K", [52.2, 1.5], [[49.2, 1.2], [53.8, 1.4], null, [56.1, 1.7], [50.0, 1.3]]],
+      ["COLLAB", [70.2, 1.5], [[71.2, 1.9], [68.9, 2.0], null, [75.6, 2.3], [73.9, 1.7]]],
+    ],
+  },
+];
+let canvas, pick = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = Math.min(118, (SIDE - 24) / 2);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : [0, 1].find((i) => mx >= W + 16 + i * (PW + 6) && mx <= W + 16 + i * (PW + 6) + PW) ?? -1);
+const AL = 78 * k, AR = W - 10, AT = 6, AB = H - 30;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) pick = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const G = GROUPS[pick], rh = (AB - AT) / G.rows.length;
+  const px = (v) => AL + ((v - G.lo) / (G.hi - G.lo)) * (AR - AL);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  p.background(...theme.paper);
+
+  // Grid and axis.
+  for (let v = Math.ceil(G.lo / 10) * 10; v <= G.hi; v += 10) {
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(px(v), AT, px(v), AB);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`${v}`, px(v), AB + 3);
+  }
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false);
+  p.text("test accuracy, % →", (AL + AR) / 2, AB + 15);
+
+  let hover = null;
+  G.rows.forEach(([name, base, scores], r) => {
+    const y0 = AT + r * rh, cy = y0 + rh / 2;
+    p.noStroke();
+    p.fill(...AMBER, 45);
+    p.rect(px(base[0] - base[1]), y0 + 3, px(base[0] + base[1]) - px(base[0] - base[1]), rh - 6, 2);
+    p.stroke(...AMBER);
+    p.strokeWeight(1.5);
+    p.line(px(base[0]), y0 + 3, px(base[0]), y0 + rh - 3);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11 * k, true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, AL - 6, cy);
+    scores.forEach((s, m) => {
+      if (!s) return;
+      const y = cy + (m - 2) * Math.min(6, rh / 6.5), x = px(s[0]);
+      const near = Math.abs(mx - x) < 6 && Math.abs(my - y) < 4;
+      if (near) hover = { name, model: MODELS[m], s, base };
+      const best = s[0] >= base[0];
+      p.stroke(...(best ? theme.accent : theme.ink), near ? 255 : 150);
+      p.strokeWeight(near ? 2 : 1);
+      p.line(Math.max(AL, px(s[0] - s[1])), y, Math.min(AR, px(s[0] + s[1])), y);
+      p.noStroke();
+      p.fill(...(best ? theme.accent : theme.ink));
+      p.circle(x, y, near ? 7 : 5);
+    });
+  });
+  p.cursor(pillAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const over = pillAt(mx, my);
+  GROUPS.forEach((g, i) => {
+    const x = W + 16 + i * (PW + 6), on = i === pick;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === over ? 70 : 28);
+    p.rect(x, 1, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(g.label, x + PW / 2, 12);
+  });
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  if (hover) {
+    p.fill(...theme.accent);
+    setFont(12.5 * Math.max(k, 0.85), true);
+    p.text(`${hover.model} on ${hover.name}`, W + 16, 32, SIDE - 18);
+    p.fill(...theme.ink);
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.text(`${hover.s[0].toFixed(1)} ± ${hover.s[1].toFixed(1)}% against the baseline's ${hover.base[0].toFixed(1)} ± ${hover.base[1].toFixed(1)}%.`, W + 16, 52, SIDE - 18);
+  } else {
+    p.fill(...theme.ink);
+    setFont(12.5 * Math.max(k, 0.85), false);
+    const say = [
+      "Dots are the five GNNs (top to bottom: DGCNN, DiffPool, ECC, GIN, GraphSAGE), blue where they beat the baseline's mean. Only on NCI1 do they clear the band.",
+      "With node degrees as features, GIN leads on most social datasets; on IMDB the baseline is within one standard deviation of every model. ECC ran out of resources on REDDIT and COLLAB.",
+    ];
+    p.text(say[pick], W + 16, 32, SIDE - 18);
+    p.fill(...theme.soft);
+    p.text("Point at a dot to read it.", W + 16, H - 20, SIDE - 18);
+  }
+};
+```
+
+Figure: Test accuracy of five GNNs (dots, ± one standard deviation) against a baseline that ignores the edges (band), from Errica et al. (2020); switch the dataset family and point at a dot.
+
+**In practice.** Report the risk estimate, not the selection score; give the splits and the selection code; and always include a structure-agnostic baseline, because if a GNN cannot beat it, either the task does not need the edges or the model is not using them.[^cite-errica-advice] Shchur et al. found the same fragility for node classification, where a different train/test split could change the ranking of models.[^cite-shchur]
+
+[^cite-errica-advice]: Errica et al., 2020 [@errica2020], Section 5, "Baselines".
+
+[^cite-shchur]: Shchur et al., 2018 [@shchur2018], who compared four GNN models over different splits of the same datasets.
+
+## Self-Supervised Pretraining on Graphs
+
+```notes
+Labels for graphs are expensive (a wet-lab assay per molecule); unlabelled graphs are cheap. Pretrain, then fine-tune.
+- Hu et al.: pretrain at both levels, nodes (context prediction, attribute masking) and graphs (multi-task supervised). Either level alone can hurt: negative transfer.
+- GIN gains 7.2 ROC-AUC points on chemistry with the full strategy; GAT loses 6.5. Expressive models benefit.
+- GraphCL: two random augmentations of the same graph should embed close; other graphs in the batch are the negatives.
+- On the figure: try each augmentation; edge perturbation is the one that breaks molecules.
+```
+
+Labels for graphs are expensive, one wet-lab assay per molecule, while unlabelled graphs are plentiful; so, as in language and vision, a GNN can be **pretrained** on many unlabelled or differently labelled graphs and then **fine-tuned** on the small task ([Representation Learning](/deep-learning/representation-learning)). Hu et al. found that naive pretraining at only the node level or only the graph level gave limited gains and often **negative transfer**: worse than training from scratch.[^cite-hu-neg]
+
+Their strategy works at both levels. At the node level, **context prediction** learns to tell whether a node's $K$-hop neighbourhood and a surrounding ring of context belong together, and **attribute masking** hides atom or bond types and predicts them from the structure around, like BERT's masked words. At the graph level, the GNN is then trained on many supervised tasks at once: they used 2 million unlabelled molecules from ZINC15 and 456,000 ChEMBL molecules with 1,310 bioassays.[^cite-hu-data] Gains depend on the architecture: GIN improved from 67.0 to 74.2 average ROC-AUC on eight chemistry tasks, while GAT fell from 66.8 to 60.3.[^cite-hu-arch]
+
+**Graph contrastive learning** (GraphCL) needs no labels at all. Two random **augmentations** of each graph go through the same GNN and a projection head to $z_{n,i}$ and $z_{n,j}$; the loss pulls them together and pushes away the other $N - 1$ graphs of the batch:
+
+$$
+\ell_n = -\log \frac{\exp(\mathrm{sim}(z_{n,i}, z_{n,j}) / \tau)}{\sum_{n' \neq n} \exp(\mathrm{sim}(z_{n,i}, z_{n',j}) / \tau)},
+$$
+
+with cosine similarity and a temperature $\tau$. Each augmentation encodes a prior about what does not change a graph's meaning, and the right prior depends on the domain.[^cite-you-gcl][^fig6-try]
+
+[^cite-hu-neg]: Hu et al., 2020 [@hu2020pre], abstract and Section 1.
+
+[^cite-hu-data]: Hu et al., 2020 [@hu2020pre], Sections 3 and 5.1.
+
+[^cite-hu-arch]: Hu et al., 2020 [@hu2020pre], Table 2: less expressive models gain less or lose.
+
+[^cite-you-gcl]: You et al., 2020 [@you2020], Section 3, Equation 3 and Table 1.
+
+[^fig6-try]: **Try it:** pick an augmentation and press Resample for new random views. The molecule-like graph is made up; 20% of nodes or edges is GraphCL's default ratio.
+
+```p5
+// GraphCL's four augmentations (You et al., 2020) on a made-up molecule-like graph
+// of 10 nodes with two atom types. Two random views per augmentation; Resample
+// draws new ones. Ratio 20% (GraphCL's default) for dropping, perturbing and masking.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, k = Math.min(1, W / 680);
+const POS = [[0.3, 0.2], [0.55, 0.12], [0.72, 0.32], [0.62, 0.58], [0.36, 0.62], [0.2, 0.42], [0.9, 0.18], [0.8, 0.8], [0.18, 0.88], [0.04, 0.22]];
+const TYPE = [0, 0, 0, 1, 0, 0, 1, 1, 1, 0];
+const E = [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 0], [2, 6], [3, 7], [4, 8], [5, 9]];
+const AUGS = ["Node dropping", "Edge perturbation", "Attribute masking", "Subgraph"];
+const SAY = [
+  "Drop 2 of the 10 nodes with their edges. Prior: a missing vertex does not change what the graph is.",
+  "Remove 2 of the 10 edges and add 2 new ones (blue). Prior: meaning survives small changes in connectivity. In a molecule an edge is a covalent bond, so this can make a different compound: it hurt on NCI1 but helped on social networks.",
+  "Hide the type of 2 nodes (grey ?), to be guessed from context. Prior: losing some attributes does not change the prediction.",
+  "Keep a connected piece grown by a random walk. Prior: local structure hints at the whole graph's meaning.",
+];
+let canvas, pick = 0, draw = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const rng = (s) => () => {
+  s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const shuffle = (a, r) => a.map((x) => [r(), x]).sort((u, v) => u[0] - v[0]).map((x) => x[1]);
+const view = (aug, seed) => {
+  const r = rng(seed), n = POS.length, ids = [...Array(n).keys()];
+  const v = { gone: new Set(), mask: new Set(), cut: new Set(), add: [] };
+  if (aug === 0) shuffle(ids, r).slice(0, 2).forEach((i) => v.gone.add(i));
+  if (aug === 1) {
+    shuffle(E.map((_, i) => i), r).slice(0, 2).forEach((i) => v.cut.add(i));
+    const non = [];
+    for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) if (!E.some(([u, w]) => (u === a && w === b) || (u === b && w === a))) non.push([a, b]);
+    v.add = shuffle(non, r).slice(0, 2);
+  }
+  if (aug === 2) shuffle(ids, r).slice(0, 2).forEach((i) => v.mask.add(i));
+  if (aug === 3) {
+    const keep = new Set([Math.floor(r() * n)]);
+    let cur = [...keep][0];
+    while (keep.size < 6) {
+      const nb = E.filter(([a, b]) => a === cur || b === cur).map(([a, b]) => (a === cur ? b : a));
+      cur = nb[Math.floor(r() * nb.length)];
+      keep.add(cur);
+    }
+    ids.forEach((i) => !keep.has(i) && v.gone.add(i));
+  }
+  return v;
+};
+const BTN = { x: W + 16, w: 84 };
+const pillAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE - 2) return -1;
+  if (my >= 1 && my <= 23 && mx <= BTN.x + BTN.w) return 9;
+  const i = Math.floor((my - 28) / 22);
+  const col = mx < W + 16 + (SIDE - 18) / 2 ? 0 : 1;
+  return my >= 28 && i >= 0 && i < 2 ? i * 2 + col : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i === 9) draw++;
+  else if (i >= 0) pick = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), over = pillAt(mx, my);
+  p.cursor(over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const PWD = (W - 20) / 3, gh = H - 46;
+  const panels = [["original", null], ["view 1", view(pick, draw * 2 + 1)], ["view 2", view(pick, draw * 2 + 2)]];
+  panels.forEach(([name, v], pi) => {
+    const x0 = pi * (PWD + 10), X = (i) => x0 + 12 + POS[i][0] * (PWD - 24), Y = (i) => 26 + POS[i][1] * (gh - 20);
+    p.noStroke();
+    p.fill(...(pi ? theme.ink : theme.soft));
+    setFont(11.5 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(name, x0 + PWD / 2, 2);
+    if (pi) {
+      p.stroke(...theme.soft, 60);
+      p.strokeWeight(1);
+      p.line(x0 - 5, 10, x0 - 5, H - 30);
+    }
+    E.forEach(([a, b], ei) => {
+      const lost = v && (v.cut.has(ei) || v.gone.has(a) || v.gone.has(b));
+      p.stroke(...theme.ink, lost ? 35 : 150);
+      p.strokeWeight(1.5);
+      if (lost) p.drawingContext.setLineDash([3, 3]);
+      p.line(X(a), Y(a), X(b), Y(b));
+      p.drawingContext.setLineDash([]);
+    });
+    if (v)
+      v.add.forEach(([a, b]) => {
+        p.stroke(...theme.accent);
+        p.strokeWeight(2);
+        p.line(X(a), Y(a), X(b), Y(b));
+      });
+    POS.forEach((_, i) => {
+      const gone = v && v.gone.has(i), masked = v && v.mask.has(i);
+      p.stroke(...theme.paper);
+      p.strokeWeight(1.5);
+      p.fill(...(masked ? theme.soft : TYPE[i] ? AMBER : GREEN), gone ? 40 : 255);
+      p.circle(X(i), Y(i), 15 * Math.max(k, 0.8));
+      if (masked) {
+        p.noStroke();
+        p.fill(...theme.paper);
+        setFont(10 * k, true);
+        p.textAlign(p.CENTER, p.CENTER);
+        p.text("?", X(i), Y(i) - 1);
+      }
+    });
+  });
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, false);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("view 1 and view 2 → same GNN → z₁, z₂: pull together; other graphs in the batch: push apart", W / 2, H - 4);
+
+  // The explanation column: Resample, then the four augmentations as pills.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.fill(...theme.accent, over === 9 ? 70 : 28);
+  p.rect(BTN.x, 1, BTN.w, 22, 4);
+  p.fill(...theme.accent);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("Resample", BTN.x + BTN.w / 2, 12);
+  const cw = (SIDE - 18) / 2;
+  AUGS.forEach((a, i) => {
+    const x = W + 16 + (i % 2) * cw, y = 28 + Math.floor(i / 2) * 22, on = i === pick;
+    p.fill(...theme.accent, on ? 255 : i === over ? 70 : 28);
+    p.rect(x, y, cw - 4, 19, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.text(a, x + (cw - 4) / 2, y + 9.5);
+  });
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 78, W + SIDE - 4, 78);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(SAY[pick], W + 16, 84, SIDE - 18);
+};
+```
+
+Figure: GraphCL's four augmentations on a made-up molecule-like graph, two random views each; pick an augmentation and resample.
+
+**In practice.** Pretraining pays where a large unlabelled pool from the same domain exists and labels are few, as in molecular property prediction; check it against a model trained from scratch on a scaffold split, because negative transfer is common. GraphCL's own study found that composing two different augmentations works better than one, and that edge perturbation, which helps on social networks, hurt on the NCI1 molecules, where one edge is one chemical bond.[^cite-you-obs]
+
+[^cite-you-obs]: You et al., 2020 [@you2020], Section 4.1, Observations 2 and 3.

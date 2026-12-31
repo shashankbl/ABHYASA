@@ -1,0 +1,627 @@
+---
+title: Sampling for Large Graphs
+description: Why mini-batches on a graph blow up with depth, and the three families of sampling that keep them small, node-wise, layer-wise and subgraph
+date: 2026-12-31
+tags: [GNN, Scaling, Sampling]
+order: 1
+---
+
+```notes
+Section 8.1: training a GNN when the graph does not fit, or a mini-batch would swallow it.
+- The problem: neighbourhood explosion. Then three answers: sample neighbours per node, sample nodes per layer, or sample whole subgraphs.
+```
+
+## Neighbourhood Explosion
+
+```notes
+In images, a mini-batch of 256 pictures is 256 independent examples. In a graph, one node's prediction needs its neighbours, and theirs.
+- An L-layer GNN needs the L-hop neighbourhood: about d^L nodes per target, capped by the graph size.
+- Full-batch GCN avoids repetition but must hold every layer's embeddings: O(LNF) memory.
+- Cluster-GCN's table: mini-batch SGD costs O(d^L N F^2) per epoch, exponential in depth.
+- On the figure: pick a dataset, step through layers; compare full neighbourhoods with a fanout of 25 then 10.
+```
+
+A mini-batch of images is a set of independent examples. A mini-batch of nodes is not: an $L$-layer GNN computes $h_v^{(L)}$ from the representations of $v$'s neighbours at layer $L-1$, which need *their* neighbours at layer $L-2$, and so on. The prediction for one node depends on its whole **$L$-hop neighbourhood**, its **receptive field**.
+
+> **Definition** (Neighbourhood explosion). With average degree $d$, the $L$-hop neighbourhood of a node holds up to about $d^L$ nodes (fewer when neighbourhoods overlap, and never more than the graph's $N$). A mini-batch of $b$ targets must compute up to $O(b\, d^L)$ embeddings, each costing $O(F^2)$ for $F$ features, so one epoch costs $O(N d^L F^2)$: exponential in depth.[^cite-chiang-explode]
+
+Full-batch training, as in the original GCN, computes each embedding once per layer and reuses it for all of its neighbours, but must keep every layer's embeddings for back-propagation, $O(LNF)$ memory, and updates the weights only once per epoch.[^cite-chiang-full] Chiang et al. call the number of times an embedding is reused its **embedding utilization**: high in full-batch training, close to one in naive mini-batches.
+
+> **Example** (OGB graphs). ogbn-products, an Amazon co-purchase graph, has 2,449,029 nodes and average degree 50.5; ogbn-proteins has 132,534 nodes but average degree 597.[^cite-hu-ogbn] Two layers on ogbn-products reach up to $50.5^2 \approx 2{,}550$ nodes per target; three reach $1.3 \times 10^5$. On ogbn-proteins two layers already cover more than the whole graph. A fanout of 25 then 10 sampled neighbours caps two layers at 250.[^fig-explode-try]
+
+[^cite-chiang-explode]: Chiang et al., 2019 [@chiang2019], Section 2 and Table 1.
+
+[^cite-chiang-full]: Chiang et al., 2019 [@chiang2019], Section 3, "embedding utilization".
+
+[^cite-hu-ogbn]: Hu et al., 2020 [@hu2020ogb], Table 3.
+
+[^fig-explode-try]: **Try it:** pick a graph, step through the layers. Bars are upper bounds that ignore overlap; the fanouts after the second layer (10, 10) are made up.
+
+```p5
+// Receptive field per target node vs. number of layers: full neighbourhood (~d^L,
+// capped at N) against sampled fanouts 25, 10, 10, 10 (GraphSAGE used 25 then 10;
+// later layers illustrative). Degrees and sizes: OGB (Hu et al., 2020), Table 3.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, k = Math.min(1, W / 680);
+const GRAPHS = [
+  { name: "arxiv", d: 13.7, n: 169343 },
+  { name: "products", d: 50.5, n: 2449029 },
+  { name: "proteins", d: 597.0, n: 132534 },
+];
+const FAN = [25, 10, 10, 10];
+const STEPS = ["1 layer", "2 layers", "3 layers", "4 layers"];
+let canvas, step = 1, pick = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const PW = (SIDE - 18) / 3;
+const controlAt = (mx, my) => {
+  if (my >= 1 && my <= 23) return controls.find((c) => mx >= c.x && mx <= c.x + c.w);
+  if (my >= 28 && my <= 48) {
+    const i = Math.floor((mx - W - 16) / PW);
+    if (i >= 0 && i < 3) return { kind: "graph", i };
+  }
+  return undefined;
+};
+const stepHit = (mx, my, count, x0, top) => {
+  if (mx < x0 + 16 || mx > x0 + SIDE - 2 || my < top - 2 || my > top + count * 15 - 2) return -1;
+  return Math.floor((my - top + 2) / 15);
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const fmtN = (x) => (x >= 1e6 ? `${(x / 1e6).toFixed(1)}M` : x >= 1e4 ? `${Math.round(x / 1e3)}k` : `${Math.round(x).toLocaleString("en-US")}`);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), s = stepHit(mx, my, STEPS.length, W, 56);
+  if (s >= 0) step = s;
+  else if (usable(c)) {
+    if (c.kind === "go") step += c.go;
+    else pick = c.i;
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 56) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const G = GRAPHS[pick];
+  const AL = 46 * k, AR = W - 10, AT = 14, AB = H - 34, LMAX = 8;
+  const py = (v) => AB - (Math.log10(Math.max(v, 1)) / LMAX) * (AB - AT);
+  // Axis and grid.
+  for (let e = 0; e <= LMAX; e += 2) {
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(AL, py(10 ** e), AR, py(10 ** e));
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(e === 0 ? "1" : `10^${e}`, AL - 4, py(10 ** e));
+  }
+  p.push();
+  p.translate(10, (AT + AB) / 2);
+  p.rotate(-Math.PI / 2);
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("nodes per target", 0, -6);
+  p.pop();
+  // The graph size.
+  p.stroke(...theme.ink, 140);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(AL, py(G.n), AR, py(G.n));
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(`all ${G.n.toLocaleString("en-US")} nodes of ogbn-${G.name}`, AR, py(G.n) - 2);
+  // Bars.
+  const gw = (AR - AL) / 4, bw = Math.min(46, gw * 0.3);
+  for (let L = 1; L <= 4; L++) {
+    const full = Math.min(G.d ** L, G.n), samp = Math.min(FAN.slice(0, L).reduce((a, b) => a * b, 1), full);
+    const x = AL + (L - 0.5) * gw, on = L - 1 <= step, cur = L - 1 === step;
+    [[full, theme.accent, -1], [samp, GREEN, 1]].forEach(([v, col, side]) => {
+      const bx = x + (side < 0 ? -bw - 3 : 3);
+      p.noStroke();
+      p.fill(...col, on ? (cur ? 255 : 150) : 25);
+      p.rect(bx, py(v), bw, AB - py(v), 2, 2, 0, 0);
+      if (on) {
+        p.fill(...theme.ink);
+        setFont(10 * k, cur);
+        p.textAlign(p.CENTER, p.BOTTOM);
+        p.text(fmtN(v), bx + bw / 2, py(v) - 2);
+      }
+    });
+    p.fill(...theme.ink);
+    setFont(10.5 * k, cur);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`L = ${L}`, x, AB + 4);
+  }
+  p.fill(...theme.accent);
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("■ full neighbourhood ≈ d^L", AL + 6, AT - 10);
+  p.fill(...GREEN);
+  p.text("■ sampled, fanout 25 · 10 · 10 · 10", AL + 6 + 175 * k, AT - 10);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const on = usable(c);
+    p.noStroke();
+    p.fill(...theme.accent, on ? (c === hit ? 70 : 28) : 12);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...theme.accent, on ? 255 : 90);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, 12);
+  });
+  GRAPHS.forEach((g, i) => {
+    const x = W + 16 + i * PW, on = i === pick;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : hit && hit.kind === "graph" && hit.i === i ? 70 : 28);
+    p.rect(x, 28, PW - 4, 20, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(g.name, x + (PW - 4) / 2, 38);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 56 + i * 15);
+  });
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 119, W + SIDE - 4, 119);
+  p.noStroke();
+  const L = step + 1, full = Math.min(G.d ** L, G.n), samp = FAN.slice(0, L).reduce((a, b) => a * b, 1);
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(
+    `Average degree ${G.d}: ${L} layer${L > 1 ? "s" : ""} reach up to ${fmtN(full)} nodes per target${full === G.n ? ", the whole graph" : ""}. Sampling caps it at ${fmtN(Math.min(samp, full))}, whatever the degree.`,
+    W + 16,
+    125,
+    SIDE - 18
+  );
+};
+```
+
+Figure: Nodes needed per target node as layers are added, full neighbourhood against a sampled fanout, for three OGB graphs (degrees and sizes from Hu et al., 2020; bars are upper bounds); pick a graph and step through.
+
+**In practice.** Neighbourhood explosion is why almost every GNN deployed on a large graph is shallow, two or three layers, and why the training loop of a large-graph GNN is a *sampler* feeding mini-batches to a model. The question for the rest of this section is what to sample: neighbours per node, nodes per layer, or whole subgraphs.
+
+## Node-Wise and Layer-Wise Sampling
+
+```notes
+Three ways to build a mini-batch's computation graph.
+- Node-wise (GraphSAGE): each node keeps a fixed number of random neighbours. Bounded, but still multiplies with depth: 25 x 10 = 250 two-hop nodes.
+- Layer-wise (FastGCN): sample a fixed number of nodes per layer, by importance, independently of the layer above. Linear in depth, but samples may not connect.
+- LADIES: sample per layer, but only among neighbours of the layer above. Fixed size and connected.
+- On the figure: switch methods, resample, and count upper nodes left with no sampled neighbour.
+```
+
+**Node-wise sampling** keeps the recursion but bounds the fan-out. GraphSAGE draws, for each node and each layer, a fixed-size uniform sample of its neighbours, a new one at every iteration; with $K = 2$ layers and sample sizes $S_1 = 25$, $S_2 = 10$ each target touches at most $S_1 S_2 = 250$ two-hop nodes.[^cite-hamilton-sample] Because the model learns aggregation functions rather than one vector per node, it is **inductive**: it embeds nodes that were not in the graph during training.[^cite-hamilton-ind] The cost still multiplies with depth.
+
+**Layer-wise sampling** breaks the multiplication. FastGCN reads a graph convolution as an integral over nodes under a probability measure and estimates it by Monte Carlo: each layer $l$ samples $t_l$ nodes, independently of the other layers, and the next layer aggregates only from them.[^cite-chen-fastgcn] To reduce variance it samples node $u$ with **importance** probability
+
+$$
+q(u) = \frac{\Vert \hat A(:, u) \Vert^2}{\sum_{u'} \Vert \hat A(:, u') \Vert^2},
+$$
+
+so a node is drawn in proportion to how much weight it carries in the normalized adjacency.[^cite-chen-q] The cost per batch is now linear in depth, but samples drawn independently may share no edges: upper-layer nodes are left with few or no sampled neighbours, the **sparse connection** problem.
+
+**LADIES** keeps a fixed number of samples per layer but draws them only among the neighbours of the nodes already sampled in the layer above, with probability $\propto \Vert Q^{(l)} P_{:,i} \Vert^2$, where $Q^{(l)}$ selects the rows of the upper layer's samples.[^cite-zou-ladies][^fig-nodewise-try]
+
+[^cite-hamilton-sample]: Hamilton et al., 2017 [@hamilton2017], Section 3.1 and Appendix A.
+
+[^cite-hamilton-ind]: Hamilton et al., 2017 [@hamilton2017], Sections 1 and 3.
+
+[^cite-chen-fastgcn]: Chen et al., 2018 [@chen2018], Section 3.
+
+[^cite-chen-q]: Chen et al., 2018 [@chen2018], Section 3.1, Equation 7 and after.
+
+[^cite-zou-ladies]: Zou et al., 2019 [@zou2019], Sections 1 and 4.
+
+[^fig-nodewise-try]: **Try it:** switch methods and press Resample. Rows are the same 12 nodes at each layer of the computation; the graph and the budgets (fanout 2, three nodes per layer) are made up.
+
+```p5
+// The computation graph of a 2-layer GNN for two target nodes (top row) on a
+// made-up 12-node graph, under four sampling schemes. Each row is the same 12 nodes
+// at one layer; a line joins a lower node to an upper node it feeds (an edge or itself).
+// Node-wise: self plus 2 random neighbours per node. Layer-wise (FastGCN): 3 nodes per
+// layer, drawn independently with q(u) ∝ ||P(:,u)||². LADIES: 3 nodes per layer,
+// drawn only among neighbours of the layer above, p(u) ∝ ||Q P(:,u)||².
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, k = Math.min(1, W / 680), N = 12;
+const E = [[0, 1], [0, 2], [1, 3], [2, 3], [2, 4], [3, 5], [4, 6], [5, 6], [5, 7], [6, 8], [7, 9], [8, 10], [9, 10], [9, 11], [10, 11], [1, 7], [4, 8]];
+const TARGETS = [3, 9];
+const METHODS = ["Full", "Node-wise", "Layer-wise", "LADIES"];
+const ADJ = [...Array(N)].map(() => new Set());
+E.forEach(([a, b]) => (ADJ[a].add(b), ADJ[b].add(a)));
+const DEG = ADJ.map((s) => s.size + 1);
+const P = [...Array(N)].map((_, v) => [...Array(N)].map((_, u) => (u === v || ADJ[v].has(u) ? 1 / Math.sqrt(DEG[u] * DEG[v]) : 0)));
+let canvas, pick = 1, draw = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const rng = (s) => () => {
+  s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+// Draw m distinct items with probability proportional to w (zero weights never drawn).
+const weighted = (w, m, r) => {
+  const out = [], w2 = [...w];
+  for (let j = 0; j < m; j++) {
+    const tot = w2.reduce((a, b) => a + b, 0);
+    if (tot <= 0) break;
+    let x = r() * tot, i = 0;
+    while (x > w2[i] || w2[i] === 0) x -= w2[i++];
+    out.push(i);
+    w2[i] = 0;
+  }
+  return out;
+};
+// Returns rows [layer0, layer1, layer2] of node sets and links [l][[u, v]] (u in layer l feeds v in l+1).
+const build = (method, seed) => {
+  const r = rng(seed), rows = [null, null, new Set(TARGETS)], links = [[], []];
+  for (let l = 1; l >= 0; l--) {
+    const up = rows[l + 1], down = new Set();
+    if (method === 0)
+      up.forEach((v) => [v, ...ADJ[v]].forEach((u) => (down.add(u), links[l].push([u, v]))));
+    else if (method === 1)
+      up.forEach((v) => {
+        const nb = [...ADJ[v]].map((u) => [r(), u]).sort((a, b) => a[0] - b[0]).slice(0, 2).map((x) => x[1]);
+        [v, ...nb].forEach((u) => (down.add(u), links[l].push([u, v])));
+      });
+    else {
+      const w = [...Array(N)].map((_, u) =>
+        method === 2 ? P.reduce((t, row) => t + row[u] ** 2, 0) : [...up].reduce((t, v) => t + P[v][u] ** 2, 0)
+      );
+      weighted(w, 3, r).forEach((u) => down.add(u));
+      down.forEach((u) => up.forEach((v) => P[v][u] > 0 && links[l].push([u, v])));
+    }
+    rows[l] = down;
+  }
+  return { rows, links };
+};
+const BTN = { x: W + 16, w: 84 };
+const pillAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE - 2) return -1;
+  if (my >= 1 && my <= 23 && mx <= BTN.x + BTN.w) return 9;
+  const i = Math.floor((my - 28) / 22), col = mx < W + 16 + (SIDE - 18) / 2 ? 0 : 1;
+  return my >= 28 && i >= 0 && i < 2 ? i * 2 + col : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i === 9) draw++;
+  else if (i >= 0) pick = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), over = pillAt(mx, my);
+  p.cursor(over >= 0 && !(over === 9 && pick === 0) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const C = build(pick, draw * 7 + pick);
+  const X = (i) => 64 * k + 10 + (i * (W - 74 * k - 20)) / (N - 1), ROWY = [H - 22, H / 2 + 4, 30];
+  // Links between rows.
+  [0, 1].forEach((l) =>
+    C.links[l].forEach(([u, v]) => {
+      p.stroke(...theme.accent, 150);
+      p.strokeWeight(1.3);
+      p.line(X(u), ROWY[l] - 6, X(v), ROWY[l + 1] + 6);
+    })
+  );
+  // Rows of nodes.
+  const fed = (l, v) => C.links[l - 1].some(([, w]) => w === v);
+  let orphans = 0;
+  [0, 1, 2].forEach((l) => {
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10.5 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(l === 2 ? "targets" : `layer ${l}`, 2, ROWY[l]);
+    for (let i = 0; i < N; i++) {
+      const on = C.rows[l].has(i), lonely = on && l > 0 && !fed(l, i);
+      if (lonely) orphans++;
+      p.stroke(...(lonely ? theme.ink : theme.paper));
+      p.strokeWeight(lonely ? 1.5 : 1);
+      if (lonely) p.drawingContext.setLineDash([2, 2]);
+      p.fill(...(on ? (lonely ? theme.paper : theme.accent) : theme.soft), on ? 255 : 60);
+      p.circle(X(i), ROWY[l], on ? 13 : 8);
+      p.drawingContext.setLineDash([]);
+      if (l === 0 || on) {
+        p.noStroke();
+        p.fill(...theme.soft);
+        setFont(9 * k, false);
+        p.textAlign(p.CENTER, p.TOP);
+        if (l === 0) p.text(`${i}`, X(i), ROWY[l] + 8);
+      }
+    }
+  });
+  const total = C.rows[0].size + C.rows[1].size;
+
+  // The explanation column: Resample, then the four methods.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.fill(...theme.accent, pick === 0 ? 12 : over === 9 ? 70 : 28);
+  p.rect(BTN.x, 1, BTN.w, 22, 4);
+  p.fill(...theme.accent, pick === 0 ? 90 : 255);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("Resample", BTN.x + BTN.w / 2, 12);
+  const cw = (SIDE - 18) / 2;
+  METHODS.forEach((m, i) => {
+    const x = W + 16 + (i % 2) * cw, y = 28 + Math.floor(i / 2) * 22, on = i === pick;
+    p.fill(...theme.accent, on ? 255 : i === over ? 70 : 28);
+    p.rect(x, y, cw - 4, 19, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.text(m, x + (cw - 4) / 2, y + 9.5);
+  });
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 78, W + SIDE - 4, 78);
+  const SAY = [
+    "Every neighbour of every node, recursively: the full 2-hop neighbourhood of the two targets.",
+    "Each node keeps itself and 2 random neighbours. The tree is bounded by the fanout, but still multiplies layer by layer.",
+    "Three nodes per layer, drawn independently by importance q(u). Cheap and fixed-size, but a node above may get no sampled neighbour (dashed).",
+    "Three nodes per layer, drawn only from neighbours of the layer above: fixed size, and every sample is connected to something above it.",
+  ];
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(SAY[pick], W + 16, 84, SIDE - 18);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${total} nodes sampled below the targets; ${orphans} left unfed`, W + 16, H - 34, SIDE - 18);
+};
+```
+
+Figure: The computation graph of two target nodes in a 2-layer GNN under full, node-wise, layer-wise and layer-dependent sampling, on a made-up 12-node graph; switch methods and resample.
+
+**In practice.** Node-wise neighbour sampling is the default in the libraries: PyTorch Geometric's `NeighborLoader` takes `num_neighbors=[25, 10]`, one fanout per layer, and returns a subgraph per mini-batch.[^cite-pyg-loader]
+
+[^cite-pyg-loader]: PyG documentation [@pygloader], `torch_geometric.loader`.
+
+```python
+from torch_geometric.loader import NeighborLoader
+
+loader = NeighborLoader(data, num_neighbors=[25, 10], batch_size=1024,
+                        input_nodes=data.train_mask, shuffle=True)
+for batch in loader:                      # batch: the sampled 2-hop subgraph
+    out = model(batch.x, batch.edge_index)[:batch.batch_size]  # targets come first
+    loss = F.cross_entropy(out, batch.y[:batch.batch_size])
+```
+
+## Subgraph Sampling
+
+```notes
+Instead of sampling per layer, sample one subgraph and run the whole GNN on it.
+- Cluster-GCN: partition the graph once with METIS; a batch is a few random clusters with the links between them. Within-cluster edges are many, so embeddings are reused.
+- Amazon2M: 3-layer GCN, 2.2 GB vs 11.2 GB for VR-GCN, and faster.
+- GraphSAINT: sample a subgraph by nodes, edges or random walks, take the induced subgraph, and correct the bias with two normalizations.
+- On the figure: Cluster-GCN shows the cut edges it drops; GraphSAINT samples edges with probability 1/deg(u) + 1/deg(v).
+```
+
+**Subgraph sampling** turns the problem around: sample a subgraph once per step and run the *whole* GNN on it, every layer on the same nodes, so there is no explosion at all.
+
+**Cluster-GCN** partitions the graph once, before training, with a clustering algorithm such as METIS, which maximizes the edges within clusters. Embedding utilization within a batch equals its number of within-batch edges, so well-clustered batches reuse each embedding many times. A single cluster per batch would drop every between-cluster edge and give batches of skewed labels, so each step takes $q$ random clusters together with the links between them (on Reddit, 1,500 clusters, 20 per batch).[^cite-chiang-cluster] On the 2-million-node Amazon2M graph it trained a 3-layer GCN faster than VR-GCN (1,523 s against 1,961 s) in 2.2 GB of memory against 11.2 GB, and a 4-layer GCN where the others ran out of memory.[^cite-chiang-amazon]
+
+**GraphSAINT** samples subgraphs with a node, edge or random-walk sampler and keeps the subgraph *induced* by the sampled nodes. Because some nodes and edges are sampled more often than others, the plain mini-batch estimate is biased; two normalizations, estimated by running the sampler before training, fix this:[^cite-zeng-norm]
+
+$$
+\zeta_v^{(l+1)} = \sum_{u} \frac{\tilde A_{v,u}}{\alpha_{u,v}}\, \tilde x_u^{(l)} \mathbb 1_{u|v}, \quad \alpha_{u,v} = \frac{p_{u,v}}{p_v}, \qquad L_{\text{batch}} = \sum_{v \in G_s} \frac{L_v}{\lambda_v}, \quad \lambda_v = |V|\, p_v,
+$$
+
+where $p_v$ and $p_{u,v}$ are the probabilities that a node or edge is sampled. To reduce variance, the edge sampler picks edge $(u, v)$ with probability $\propto 1/\deg(u) + 1/\deg(v)$: two nodes with few neighbours influence each other strongly.[^cite-zeng-edge][^fig-sub-try]
+
+[^cite-chiang-cluster]: Chiang et al., 2019 [@chiang2019], Sections 3.1–3.2 and Table 4.
+
+[^cite-chiang-amazon]: Chiang et al., 2019 [@chiang2019], abstract and Section 4.
+
+[^cite-zeng-norm]: Zeng et al., 2020 [@zeng2020], Section 3.2, Proposition 3.1 and Equation 3.
+
+[^cite-zeng-edge]: Zeng et al., 2020 [@zeng2020], Sections 3.3–3.4.
+
+[^fig-sub-try]: **Try it:** switch methods and press Resample. The 30-node graph, its six clusters and the budgets (2 clusters; 8 edges) are made up.
+
+```p5
+// Subgraph sampling on a made-up 30-node graph with six clusters.
+// Cluster-GCN: the six clusters are the partition; a batch is q = 2 random clusters
+// plus the links between them; edges to the rest are cut. GraphSAINT (edge sampler):
+// draw 8 edges with p ∝ 1/deg(u) + 1/deg(v), keep the subgraph induced by their ends.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, k = Math.min(1, W / 680);
+const CENT = [[0.15, 0.25], [0.5, 0.2], [0.85, 0.25], [0.15, 0.75], [0.5, 0.8], [0.85, 0.75]];
+const rng = (s) => () => {
+  s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const r0 = rng(11), NODES = [], E = [];
+CENT.forEach((c, ci) => {
+  for (let j = 0; j < 5; j++) {
+    const a = (j / 5) * 2 * Math.PI + r0() * 0.6;
+    NODES.push({ c: ci, x: c[0] + 0.1 * Math.cos(a), y: c[1] + 0.16 * Math.sin(a) });
+  }
+  const b = ci * 5;
+  for (let j = 0; j < 5; j++) E.push([b + j, b + ((j + 1) % 5)]);
+  E.push([b, b + 2]);
+});
+[[1, 6], [8, 12], [4, 16], [9, 21], [13, 27], [18, 22], [24, 26], [3, 19], [7, 23], [14, 28]].forEach((e) => E.push(e));
+const DEG = NODES.map((_, i) => E.filter(([a, b]) => a === i || b === i).length);
+const METHODS = ["Cluster-GCN", "GraphSAINT"];
+let canvas, pick = 0, draw = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const sample = (method, seed) => {
+  const r = rng(seed), inB = new Set(), picked = new Set();
+  if (method === 0) {
+    const cl = [0, 1, 2, 3, 4, 5].map((c) => [r(), c]).sort((a, b) => a[0] - b[0]).slice(0, 2).map((x) => x[1]);
+    NODES.forEach((n, i) => cl.includes(n.c) && inB.add(i));
+  } else {
+    const w = E.map(([a, b]) => 1 / DEG[a] + 1 / DEG[b]);
+    for (let j = 0; j < 8; j++) {
+      const tot = w.reduce((a, b) => a + b, 0);
+      let x = r() * tot, i = 0;
+      while (x > w[i] || w[i] === 0) x -= w[i++];
+      picked.add(i);
+      w[i] = 0;
+      inB.add(E[i][0]).add(E[i][1]);
+    }
+  }
+  return { inB, picked };
+};
+const BTN = { x: W + 16, w: 84 };
+const PW = (SIDE - 18) / 2;
+const pillAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE - 2) return -1;
+  if (my >= 1 && my <= 23 && mx <= BTN.x + BTN.w) return 9;
+  return my >= 28 && my <= 48 ? (mx < W + 16 + PW ? 0 : 1) : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i === 9) draw++;
+  else if (i >= 0) pick = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), over = pillAt(mx, my);
+  p.cursor(over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const S = sample(pick, draw * 13 + pick), X = (n) => 14 + n.x * (W - 28), Y = (n) => 8 + n.y * (H - 16);
+  let kept = 0, cut = 0;
+  E.forEach(([a, b], i) => {
+    const ia = S.inB.has(a), ib = S.inB.has(b);
+    let col = theme.soft, alpha = 60, wt = 1, dash = false;
+    if (ia && ib) {
+      kept++;
+      col = pick === 1 && S.picked.has(i) ? theme.accent : theme.ink;
+      alpha = 220;
+      wt = pick === 1 && S.picked.has(i) ? 2.6 : 1.5;
+    } else if (ia || ib) {
+      cut++;
+      col = AMBER;
+      alpha = 200;
+      dash = true;
+    }
+    p.stroke(...col, alpha);
+    p.strokeWeight(wt);
+    if (dash) p.drawingContext.setLineDash([3, 3]);
+    p.line(X(NODES[a]), Y(NODES[a]), X(NODES[b]), Y(NODES[b]));
+    p.drawingContext.setLineDash([]);
+  });
+  NODES.forEach((n, i) => {
+    const on = S.inB.has(i);
+    p.stroke(...theme.paper);
+    p.strokeWeight(1.5);
+    p.fill(...(on ? theme.accent : theme.soft), on ? 255 : 90);
+    p.circle(X(n), Y(n), on ? 13 : 9);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.fill(...theme.accent, over === 9 ? 70 : 28);
+  p.rect(BTN.x, 1, BTN.w, 22, 4);
+  p.fill(...theme.accent);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("Resample", BTN.x + BTN.w / 2, 12);
+  METHODS.forEach((m, i) => {
+    const x = W + 16 + i * PW, on = i === pick;
+    p.fill(...theme.accent, on ? 255 : i === over ? 70 : 28);
+    p.rect(x, 28, PW - 4, 20, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(m, x + (PW - 4) / 2, 38);
+  });
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 56, W + SIDE - 4, 56);
+  const SAY = [
+    "Two of the six clusters form the batch (blue), with the links between them. Edges leaving the batch (amber, dashed) are ignored this step; another step will pick other clusters.",
+    "Eight edges drawn with probability ∝ 1/deg(u) + 1/deg(v) (thick blue), plus every edge among their ends (the induced subgraph). Normalizations α and λ undo the sampling bias.",
+  ];
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(SAY[pick], W + 16, 62, SIDE - 18);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${S.inB.size} nodes, ${kept} edges in the batch; ${cut} cut`, W + 16, H - 20, SIDE - 18);
+};
+```
+
+Figure: Cluster-GCN and GraphSAINT batches on a made-up 30-node graph with six clusters; switch methods and resample to see which edges each keeps and cuts.
+
+Table: Time and memory of GCN training algorithms (Chiang et al., 2019, Table 1): $L$ layers, $N$ nodes, $\Vert A \Vert_0$ edges, $F$ features, batch size $b$, $r$ sampled neighbours per node, average degree $d$.
+
+| Method | Time per epoch | Memory |
+| --- | --- | --- |
+| Full-batch GCN | $O(L \Vert A \Vert_0 F + L N F^2)$ | $O(L N F + L F^2)$ |
+| Mini-batch, all neighbours | $O(d^L N F^2)$ | $O(b d^L F + L F^2)$ |
+| GraphSAGE | $O(r^L N F^2)$ | $O(b r^L F + L F^2)$ |
+| FastGCN | $O(r L N F^2)$ | $O(b r L F + L F^2)$ |
+| Cluster-GCN | $O(L \Vert A \Vert_0 F + L N F^2)$ | $O(b L F + L F^2)$ |
+
+**In practice.** Both are in PyG (`ClusterData` with `ClusterLoader`, and the `GraphSAINT*Sampler` loaders).[^cite-pyg-cluster] Subgraph samplers suit deep models and full-graph-style architectures; node-wise sampling suits serving, where one node's embedding is wanted at a time. Distributed training systems (next section) partition the graph much as Cluster-GCN does, but across machines.
+
+[^cite-pyg-cluster]: PyG documentation [@pygloader], `ClusterLoader` and `GraphSAINTRandomWalkSampler`.
