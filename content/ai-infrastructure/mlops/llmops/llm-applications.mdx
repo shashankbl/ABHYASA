@@ -1,0 +1,375 @@
+---
+title: Operating LLM Applications
+description: What changes in MLOps when the model is a foundation model you call, how prompts and configurations are versioned and released, and how a retrieval pipeline is run in production
+date: 2026-12-31
+tags: [MLOps, LLMOps]
+order: 1
+---
+
+```notes
+Section 10.1: the lifecycle of an application built on a model someone else trained.
+- What changes, then the new unit of change (prompts and configurations), then the most common architecture (retrieval-augmented generation).
+```
+
+## What Changes with Foundation Models
+
+```notes
+The lifecycle stays; its objects change.
+- Foundation model: trained on broad data, adapted to many tasks; its defects are inherited by everything built on it.
+- Walk down the table: what you change, who else changes it, how you test it, what it costs, how it fails.
+- Copilot builders (26 interviewed) found pain at every step, testing above all.
+```
+
+A **foundation model** is a model trained on broad data, generally by self-supervision at scale, that can be adapted to a wide range of downstream tasks. Its effectiveness invites **homogenization**: many applications built on one model, which gives leverage but means that "the defects of the foundation model are inherited by all the adapted models downstream".[^bommasani] For operations, the shift is that most teams no longer train the model they ship. They call it, and shape its behaviour with prompts, retrieved context and tools.
+
+[^bommasani]: Bommasani et al., 2021 [@bommasani2021].
+
+| | Classic MLOps | LLMOps |
+|---|---|---|
+| The model | Trained by the team on its own data | Usually called through an API, or adapted |
+| Unit of change | New weights from a retraining run | A prompt, a configuration, an index, a model version[^t-unit] |
+| Who changes it | The team, on its schedule | Also the provider, who updates and retires versions[^t-who] |
+| Testing | A metric on a labelled test set | Open-ended text: "every test is a flaky test"[^t-test] |
+| Cost driver | Training compute | Tokens in and out, per request[^t-cost] |
+| New failure modes | | Hallucination, prompt injection, harmful output[^t-fail] |
+
+Table: What changes when an ML application is built on a foundation model.
+
+[^t-unit]: Parnin et al., 2023 [@parnin2023].
+
+[^t-who]: Chen et al., 2023 [@chen2023drift]; Microsoft, Foundry Models lifecycle [@azure-lifecycle].
+
+[^t-test]: Parnin et al., 2023 [@parnin2023], §4.3.1.
+
+[^t-cost]: Chen et al., 2023 [@chen2023frugal].
+
+[^t-fail]: Prompt injection: Greshake et al., 2023 [@greshake2023]; harmful content: Inan et al., 2023 [@inan2023].
+
+An interview study of 26 engineers building product "copilots" found pain points at every step of the engineering process; prompt engineering and testing were the most time-consuming, and the engineers wanted tools and best practices that did not yet exist.[^parnin-pain] Each of those steps is a part of this chapter: prompts and configurations next, retrieval after, evaluation, tracing and cost in Section 10.2.
+
+[^parnin-pain]: Parnin et al., 2023 [@parnin2023].
+
+**In practice.** Everything from [Chapter 1](/mlops/foundations) still applies: versioning, testing, staged rollout, monitoring. What is new is the object under version control and the test oracle. How the models themselves are built and adapted is in [Large Language Models](/large-language-models/fine-tuning).
+
+## Prompt and Configuration Management
+
+```notes
+A prompt is code that behaves like a hyperparameter: small edits move results a lot.
+- Sclar: reformatting a few-shot prompt moved accuracy by up to 76 points.
+- So version the whole configuration: template, model version, decoding, retrieval, tools.
+- Pin the model version; providers update behind a name (GPT-4 primes: 84% to 51%) and retire versions on a schedule.
+- Release like code: eval suite with repeated runs, canary, rollback. Then the figure.
+```
+
+A prompt is code, and it behaves like a hyperparameter. Changing only the formatting of a few-shot prompt, such as separators, casing and spacing, moved the accuracy of LLaMA-2-13B by up to 76 points on the same task; the sensitivity remained in larger and instruction-tuned models.[^sclar] So the unit to version is not the prompt alone but the whole **configuration** that produced an output: the template, the model and its exact version, the decoding parameters, the retrieval settings and the tool definitions. The example is made up:
+
+[^sclar]: Sclar et al., 2024 [@sclar2024].
+
+```yaml
+# support-answer.yaml: one versioned configuration (made-up values)
+name: support-answer
+version: 14
+model: { deployment: chat-large, version: "2026-05-13" }  # pinned, not "latest"
+decoding: { temperature: 0.2, max_output_tokens: 600 }
+prompt: { template: prompts/support-answer.v14.md, few_shot: examples/support-v3.jsonl }
+retrieval: { index: kb-2026-12-30, top_k: 8, chunk_tokens: 400 }
+eval_gate: { suite: evals/support-v9, min_pass_rate: 0.92, runs_per_case: 5 }
+```
+
+**Pin the model version.** A model name can hide changes. GPT-4's accuracy at telling prime from composite numbers fell from 84% in its March 2023 version to 51% in its June 2023 version, while GPT-3.5's rose.[^chen-drift] Providers also retire versions on a schedule: on Microsoft Foundry, a deployment can opt out of automatic upgrades, generally available models carry a retirement date set at launch, at least 6 or 12 months away, and get at least 60 days' notice.[^az-life] A pin buys time to evaluate the successor; it does not remove the migration.
+
+[^chen-drift]: Chen et al., 2023 [@chen2023drift].
+
+[^az-life]: Microsoft, Model versioning [@azure-versions]; Microsoft, Foundry Models lifecycle [@azure-lifecycle].
+
+**Release it like code.** The copilot builders kept prompts in version control, but had no system to validate them continuously; because outputs vary between runs, one team ran each test ten times and counted it passed if seven runs passed.[^parnin-runs] Frameworks such as DSPy go further and treat prompts as compiled artefacts: modules declare what they do, and a compiler tunes the instructions and examples against a metric, instead of hand-written templates "discovered via trial and error".[^dspy]
+
+[^parnin-runs]: Parnin et al., 2023 [@parnin2023], §4.1.4 and §4.3.1.
+
+[^dspy]: Khattab et al., 2023 [@khattab2023].
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  A["Change: prompt, model version, decoding or retrieval"] --> B["Commit the configuration"]
+  B --> C["Offline eval suite, several runs per case"]
+  C -- "below baseline" --> X["Reject"]
+  C -- "passes the gate" --> D["Canary: a small share of traffic"]
+  D -- "online metrics drop" --> R["Roll back to the previous configuration"]
+  D -- "holds" --> E["Full rollout"]
+```
+
+Figure: Releasing a change to an LLM application: every change is a new configuration, gated offline and then online, with the previous configuration kept for rollback.
+
+**In practice.** Prompt registries keep configurations beside model versions, and the evaluation gate is the suite of [Section 10.2](#section-llm-evaluation-and-observability). The staged rollout and rollback are those of [Chapter 7](/mlops/deployment); the test design is that of [Chapter 6](/mlops/testing-and-cicd).
+
+## RAG Pipelines in Production
+
+```notes
+Retrieval-augmented generation: answer from your documents, not from the model's memory.
+- Two pipelines: indexing (chunk, embed, store) and query (retrieve, consolidate, generate).
+- Every stage is configuration; change the embedding model and the whole index must be rebuilt.
+- Step through the seven failure points from three case studies; most cannot be caught before real users arrive.
+- Lost in the middle: what is retrieved must also sit where the model reads it.
+```
+
+**Retrieval-augmented generation** (RAG) pairs a generator with a **retriever** over a document index: the question retrieves passages, and the model answers from them. The original RAG models combined a pre-trained sequence-to-sequence model with a dense vector index of Wikipedia.[^lewis] In production a RAG system is two pipelines. The **indexing pipeline** splits documents into chunks, embeds each chunk and stores the vectors; it runs whenever the documents change. The **query pipeline** embeds the question, retrieves the top *K* chunks, consolidates them into the context and generates the answer.
+
+[^lewis]: Lewis et al., 2020 [@lewis2020].
+
+Each stage is a setting to version: chunk size, embedding model, retrieval and consolidation strategy, context size and prompts.[^barnett-cfg] Some changes are expensive: every stored vector was made by one embedding model, so a new embedding model means re-embedding the whole corpus. And where an answer sits matters: models use information at the beginning or end of a long context better than in its middle.[^lost] A study of three RAG systems, in research, education and biomedicine, catalogued seven **failure points**, and concluded that validating a RAG system is only feasible during operation.[^barnett-fp]
+
+[^barnett-cfg]: Barnett et al., 2024 [@barnett2024], Table 2.
+
+[^lost]: Liu et al., 2024 [@liu2024lost].
+
+[^barnett-fp]: Barnett et al., 2024 [@barnett2024], §5. **Try it:** step through the failure points; the question, chunks and ranks are made up.
+
+```p5
+// The two pipelines of a RAG system (indexing on top, query below) and the
+// seven failure points of Barnett et al. (2024). Each step marks the stage where
+// the failure happens; the strip under the pipeline shows the retrieved chunks
+// in rank order (green: the chunk holding the answer), the top-K cut, and the
+// chunks that fit in the context. Ranks and contents are made up.
+// Back, Next and Play, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const STEPS = ["Missing content", "Missed top docs", "Not in context", "Not extracted", "Wrong format", "Wrong specificity", "Incomplete"];
+const LESSONS = [
+  "The answer is in no document. Ideally the system says it does not know; a related but answerless chunk can fool it into answering anyway.",
+  "The answer's chunk exists but ranks 7th, and only the top 5 are returned.",
+  "The chunk is retrieved (rank 4), but consolidation keeps only 3 chunks for the context, and drops it.",
+  "The chunk is in the context, but noise or contradicting chunks around it keep the model from extracting the answer.",
+  "The question asked for a table or a list; the model ignored the instruction.",
+  "The answer is there but too general or too specific for what the user needed.",
+  "The answer is correct but misses part of what the context held, as when one question asks about three documents at once.",
+];
+// The stage each failure point belongs to.
+const STAGE = ["docs", "retrieve", "consolidate", "generate", "generate", "answer", "answer"];
+// Rank of the answer's chunk at each step (0 = absent), K and context size.
+const RANK = [0, 7, 4, 2, 1, 1, 1];
+const K = 5, CTX = 3;
+const TOP = [
+  { id: "docs", label: "Documents" }, { id: "chunk", label: "Chunk" },
+  { id: "embedI", label: "Embed" }, { id: "index", label: "Vector index" },
+];
+const BOTTOM = [
+  { id: "question", label: "Question" }, { id: "embedQ", label: "Embed" },
+  { id: "retrieve", label: "Retrieve top-K" }, { id: "consolidate", label: "Consolidate" },
+  { id: "generate", label: "Generate" }, { id: "answer", label: "Answer" },
+];
+const RY1 = 26, RY2 = 88, BH = 28;
+let canvas, step = 0, since = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  since = p.millis();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+const arrow = (x1, y1, x2, y2) => {
+  p.stroke(...theme.soft);
+  p.strokeWeight(1.3);
+  p.line(x1, y1, x2, y2);
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.triangle(x2, y2, x2 - 6 * Math.cos(a - 0.4), y2 - 6 * Math.sin(a - 0.4), x2 - 6 * Math.cos(a + 0.4), y2 - 6 * Math.sin(a + 0.4));
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 3400) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  const pulse = 0.5 + 0.5 * Math.sin(p.millis() / 220);
+
+  // The boxes of both pipelines; the bottom row sets the column width.
+  const gap = 12 * k, bw = (W - 8 - gap * (BOTTOM.length - 1)) / BOTTOM.length;
+  const pos = {};
+  BOTTOM.forEach((b, i) => (pos[b.id] = [4 + i * (bw + gap), RY2, bw]));
+  // The indexing row spans the columns up to Retrieve, so the index sits above it.
+  const span = pos.retrieve[0] + bw - 4, tw = (span - 3 * gap) / 4;
+  TOP.forEach((b, i) => (pos[b.id] = [4 + i * (tw + gap), RY1, tw]));
+
+  setFont(10 * k, false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("indexing pipeline (when documents change)", 4, RY1 - 4);
+  p.text("query pipeline (every request)", 4, RY2 - 4);
+  // Arrows.
+  for (let i = 0; i + 1 < TOP.length; i++) {
+    const [x, y, w] = pos[TOP[i].id];
+    arrow(x + w, y + BH / 2, pos[TOP[i + 1].id][0] - 2, y + BH / 2);
+  }
+  for (let i = 0; i + 1 < BOTTOM.length; i++) {
+    const [x, y, w] = pos[BOTTOM[i].id];
+    arrow(x + w, y + BH / 2, pos[BOTTOM[i + 1].id][0] - 2, y + BH / 2);
+  }
+  const [ix, , iw] = pos.index;
+  arrow(ix + iw / 2, RY1 + BH, ix + iw / 2, RY2 - 2);
+  // The boxes; the failing stage pulses amber.
+  [...TOP, ...BOTTOM].forEach((b) => {
+    const [x, y, w] = pos[b.id], bad = b.id === STAGE[step];
+    p.noStroke();
+    p.fill(...(bad ? AMBER : theme.accent), bad ? 60 : 28);
+    p.rect(x, y, w, BH, 4);
+    p.noFill();
+    p.stroke(...(bad ? AMBER : theme.accent), bad ? 150 + 105 * pulse : 140);
+    p.strokeWeight(bad ? 2.2 : 1);
+    p.rect(x, y, w, BH, 4);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * k, bad);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(b.label, x + w / 2, y + BH / 2);
+  });
+
+  // The strip: retrieved chunks in rank order, the top-K cut and the context.
+  const SY = RY2 + BH + 30, n = 8, cw = Math.min(46 * k, (W * 0.62) / n), cx0 = 70 * k;
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("ranked", cx0 - 8, SY + 11);
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.text("chunks", cx0 - 8, SY + 24);
+  const rank = RANK[step];
+  for (let i = 0; i < n; i++) {
+    const x = cx0 + i * cw, isAns = rank === i + 1, inK = i < K, inCtx = i < CTX;
+    p.noStroke();
+    p.fill(...(isAns ? GREEN : theme.soft), isAns ? 200 : inK ? 70 : 30);
+    p.rect(x + 2, SY, cw - 4, 22, 3);
+    p.fill(...(isAns ? theme.paper : theme.ink));
+    setFont(10 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(i + 1, x + cw / 2, SY + 11);
+    if (inCtx) {
+      p.noFill();
+      p.stroke(...theme.accent);
+      p.strokeWeight(1.4);
+      p.rect(x + 2, SY, cw - 4, 22, 3);
+    }
+  }
+  // Brackets: top-K and context.
+  const bracket = (from, to, y, label, colr) => {
+    p.stroke(...colr);
+    p.strokeWeight(1.2);
+    const x1 = cx0 + from * cw + 2, x2 = cx0 + to * cw - 2;
+    p.line(x1, y, x2, y);
+    p.line(x1, y, x1, y - 4);
+    p.line(x2, y, x2, y - 4);
+    p.noStroke();
+    p.fill(...colr);
+    setFont(10 * k, false);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(label, x1, y + 3);
+  };
+  bracket(0, K, SY + 30, `top-K returned (K = ${K})`, theme.soft);
+  bracket(0, CTX, SY + 50, `in the context (${CTX} fit)`, theme.accent);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...(rank ? GREEN : AMBER));
+  p.textAlign(p.LEFT, p.CENTER);
+  const sx = cx0 + n * cw + 10;
+  const where = rank === 0 ? "no chunk holds the answer" : rank > K ? `answer's chunk: rank ${rank}, cut` : rank > CTX ? `answer's chunk: rank ${rank}, dropped` : "answer's chunk: in context";
+  p.text(where, sx, SY + 11, W - sx);
+
+  // The buttons.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+
+  // The explanation column: the steps, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const perCol = STEPS.length > 4 ? Math.ceil(STEPS.length / 2) : STEPS.length;
+  const colW = (SIDE - 18) / (STEPS.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...AMBER);
+  p.text(`Failure point ${step + 1}`, W + 16, ly);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly + 17, SIDE - 18);
+};
+```
+
+Figure: The indexing and query pipelines of a RAG system, with the stage where each of the seven failure points of Barnett et al. occurs; ranks and contents are made up. Step through, or click a failure point.
+
+**In practice.** RAG is the usual way to ground an LLM application in private or changing documents, and the indexing pipeline is an ordinary data pipeline ([Chapter 4](/mlops/pipelines)) with versioned outputs ([Chapter 2](/mlops/data-management)). The retrieval methods themselves are in [Natural Language Processing](/natural-language-processing/applications#section-retrieval-and-qa).
