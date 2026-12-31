@@ -1,0 +1,681 @@
+---
+title: The Cost of Each Parallelism
+description: Memory, communication and idle time for data parallelism and ZeRO, tensor, pipeline, sequence and expert parallelism
+date: 2026-12-31
+tags: [AI Systems, Performance Modeling, Distributed Training]
+order: 1
+---
+
+```notes
+Section 6.1: each way of splitting a model, priced in memory, bytes moved and idle time.
+- Four parts: data parallelism and ZeRO; tensor parallelism; pipeline parallelism and its bubble; sequence and expert parallelism.
+- Each part ends with formulas that Section 6.2 plugs into one step-time model.
+```
+
+## Data Parallelism and ZeRO
+
+```notes
+Data parallelism: every worker a full copy, its own slice of the batch, gradients averaged by all-reduce.
+- Memory per parameter with mixed-precision Adam: 2 + 2 + 12 = 16 bytes. 7.5B parameters need 120 GB.
+- ZeRO shards optimizer states, then gradients, then parameters. Same 2-psi traffic for stages 1-2, 1.5x for stage 3.
+- On the figure: slide Nd; watch which stages fit under 80 GB. Switch model size.
+```
+
+**Data parallelism** gives each of $N_d$ workers a full copy of the model and its own share of the batch; after the backward pass an all-reduce averages the gradients. It needs no change to the model, but every worker stores everything.
+
+> **Definition** (Model states). Mixed-precision training with Adam keeps, for $\Psi$ parameters, 16-bit parameters and gradients ($2\Psi + 2\Psi$ bytes) and 32-bit optimizer states: a master copy of the parameters, momentum and variance ($K\Psi$ with $K = 12$), in all $16\Psi$ bytes.[^cite-zero-mem]
+
+[^cite-zero-mem]: Rajbhandari et al., 2020 [@rajbhandari2020zero], §3.1. Activations come on top (see the last part).
+
+**ZeRO** removes the copies by sharding the model states across the data-parallel workers, in three stages: optimizer states ($P_{os}$), then gradients ($P_{os+g}$), then parameters ($P_{os+g+p}$).
+
+> **Proposition** (ZeRO memory and traffic). Per worker, model states take $4\Psi + 12\Psi/N_d$ bytes with $P_{os}$, $2\Psi + 14\Psi/N_d$ with $P_{os+g}$ and $16\Psi/N_d$ with $P_{os+g+p}$. Plain data parallelism moves $2\Psi$ elements per worker per step (a reduce-scatter and an all-gather of $\Psi$ each); the first two stages move the same, the third $3\Psi$, 1.5 times as much, because parameters are all-gathered again for the backward pass.[^cite-zero-stages]
+
+[^cite-zero-stages]: Rajbhandari et al., 2020 [@rajbhandari2020zero], §5 and §7.
+
+> **Example** (ZeRO's own case). For $\Psi = 7.5$B and $N_d = 64$: 120 GB per worker with plain data parallelism, 31.4 GB with $P_{os}$, 16.6 GB with $P_{os+g}$ and 1.9 GB with $P_{os+g+p}$. The gradient all-reduce moves about $2 \times 15$ GB per worker per step: 0.6 s at an assumed 50 GB/s, unless it overlaps the backward pass.
+
+Slide $N_d$ to see which stages fit in an 80 GB GPU.[^fig1-try-zero]
+
+[^fig1-try-zero]: **Try it:** drag the slider in the column and switch the model. Bars are model states only; bars above 160 GB are cut and labelled. The 80 GB line is one H100's memory [@nvidiah100].
+
+```p5
+// Model-state memory per GPU for plain data parallelism and the three ZeRO
+// stages: 16-bit parameters (accent), 16-bit gradients (green) and 32-bit
+// Adam states (amber), from Rajbhandari et al. The slider sets the
+// data-parallel degree Nd (1 to 1024); pills choose the model size.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const MODELS = [7.5e9, 70e9, 175e9], NAMES = ["7.5B", "70B", "175B"];
+const STAGES = ["Data parallel", "ZeRO-1 (os)", "ZeRO-2 (os+g)", "ZeRO-3 (os+g+p)"], TRAFFIC = ["2Ψ", "2Ψ", "2Ψ", "3Ψ"];
+const YMAX = 160, HBM = 80, AL = 40 * k + 6, AB = H - 28, AT = 34;
+let canvas, mi = 0, e = 6, dragging = false; // Nd = 2^e
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const PW = (SIDE - 30) / 3;
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : MODELS.findIndex((_, i) => mx >= W + 16 + i * (PW + 6) && mx <= W + 16 + i * (PW + 6) + PW));
+const TX0 = W + 22, TX1 = W + SIDE - 14, TY = 44;
+const onTrack = (mx, my) => Math.abs(my - TY) < 11 && mx > TX0 - 10 && mx < TX1 + 10;
+const setE = (mx) => (e = Math.round(Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0))) * 10));
+// Bytes per GPU of [parameters, gradients, optimizer states] for each stage.
+const parts = (psi, nd) => [
+  [2 * psi, 2 * psi, 12 * psi],
+  [2 * psi, 2 * psi, (12 * psi) / nd],
+  [2 * psi, (2 * psi) / nd, (12 * psi) / nd],
+  [(2 * psi) / nd, (2 * psi) / nd, (12 * psi) / nd],
+];
+const gb = (v) => (v >= 100 ? v.toFixed(0) : v.toFixed(1));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) mi = i;
+  else if (onTrack(mx, my)) {
+    dragging = true;
+    setE(mx);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setE(mouse()[0]);
+};
+p.mouseReleased = () => (dragging = false);
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hp = pillAt(mx, my);
+  p.cursor(hp >= 0 || onTrack(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const nd = Math.pow(2, e), psi = MODELS[mi], P = parts(psi, nd);
+  const py = (g) => AB - (Math.min(g, YMAX) / YMAX) * (AB - AT);
+
+  // Axis, grid and the 80 GB line.
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let g = 0; g <= YMAX; g += 40) {
+    p.stroke(...theme.soft, 50);
+    p.strokeWeight(1);
+    p.line(AL, py(g), W - 4, py(g));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(`${g} GB`, AL - 5, py(g));
+  }
+  // The bars.
+  const slot = (W - AL) / 4, bw = Math.min(70, slot * 0.45);
+  const cols = [theme.accent, green(), amber()];
+  P.forEach((pp, i) => {
+    const x = AL + slot * (i + 0.5) - bw / 2;
+    let y = 0;
+    pp.forEach((bytes, j) => {
+      const g0 = y, g1 = y + bytes / 1e9;
+      y = g1;
+      if (g0 >= YMAX) return;
+      p.noStroke();
+      p.fill(...cols[j], 200);
+      p.rect(x, py(g1), bw, py(g0) - py(g1));
+    });
+    const total = y;
+    if (total > YMAX) {
+      // A cut bar: a zigzag at the top.
+      p.stroke(...theme.paper);
+      p.strokeWeight(3);
+      p.line(x - 2, AT + 8, x + bw / 2, AT + 3);
+      p.line(x + bw / 2, AT + 3, x + bw + 2, AT + 8);
+    }
+    p.noStroke();
+    p.fill(...(total <= HBM ? theme.accent : theme.ink));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(`${gb(total)} GB`, x + bw / 2, py(total) - 3);
+    setFont(10.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(STAGES[i], x + bw / 2, AB + 5);
+  });
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.3);
+  p.drawingContext.setLineDash([5, 4]);
+  p.line(AL, py(HBM), W - 4, py(HBM));
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(10.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text("80 GB HBM", W - 6, py(HBM) - 2);
+  // Legend.
+  ["parameters", "gradients", "optimizer states"].forEach((s, j) => {
+    const x = AL + 8 + j * 110 * k;
+    p.fill(...cols[j], 200);
+    p.rect(x, 2, 10, 10);
+    p.fill(...theme.ink);
+    setFont(10.5 * Math.max(k, 0.85), false);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(s, x + 14, 1);
+  });
+
+  // The explanation column: model pills, the Nd slider, the numbers.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  NAMES.forEach((s, i) => {
+    const x = W + 16 + i * (PW + 6);
+    p.fill(...theme.accent, i === mi ? 255 : i === hp ? 90 : 35);
+    p.rect(x, 1, PW, 22, 4);
+    p.fill(...(i === mi ? theme.paper : theme.ink));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`Ψ = ${s}`, x + PW / 2, 12);
+  });
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(TX0, TY, TX1, TY);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(TX0 + (e / 10) * (TX1 - TX0), TY, 13);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.text(`Nd = ${nd}`, W + 16, 58);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const fits = P.map((pp) => pp.reduce((a, b) => a + b, 0) / 1e9 <= HBM);
+  const first = fits.indexOf(true);
+  p.text(first < 0 ? "No stage fits 80 GB of model states at this Nd." : `Fits from ${STAGES[first]} on (model states only).`, W + 16, 78, SIDE - 18);
+  p.text(`Traffic per step: ${TRAFFIC.join(", ")} elements. Only ZeRO-3 adds 50%.`, W + 16, 116, SIDE - 18);
+  p.fill(...theme.soft);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.text("Drag the dot to change Nd.", W + 16, H - 18);
+};
+```
+
+Figure: Model-state memory per GPU for plain data parallelism and the three ZeRO stages, from Rajbhandari et al.'s accounting. Drag to change $N_d$; the pills set the model size.
+
+**In practice.** Sharded data parallelism is the default outer layer of large training runs. Llama 3 used fully sharded data parallelism but kept the parameter shards gathered after the forward pass, trading memory to avoid ZeRO-3's extra all-gather in the backward pass.[^cite-llama-fsdp] How these are implemented is in [Distributed Training](/large-language-models/distributed-training#section-parallelism).
+
+[^cite-llama-fsdp]: Grattafiori et al., 2024 [@grattafiori2024], §3.3.2.
+
+## Tensor Parallelism
+
+```notes
+Tensor parallelism splits each layer's matrices across GPUs.
+- Megatron's MLP: first matrix by columns, GeLU stays local, second by rows; one all-reduce forward (g), one backward (f).
+- Per layer: two all-reduces forward, two backward; 8bsh(t-1)/t elements per GPU per microbatch.
+- Worked: GPT-3 layer on 8 GPUs: 352 MB of traffic against 4.8 ms of compute: fine on NVLink, too slow across nodes.
+- Step through the figure; the last step shows the cost.
+```
+
+**Tensor parallelism** splits the matrices of every layer across $t$ GPUs, so each holds and multiplies $1/t$ of the weights. Megatron-LM arranges the split so that a Transformer MLP needs a single synchronization: the first weight matrix is split by columns, so the GeLU can be applied locally, and the second by rows, so each GPU produces a partial sum that one all-reduce completes.[^cite-megatron-tp]
+
+[^cite-megatron-tp]: Shoeybi et al., 2019 [@shoeybi2019], §3: an all-reduce $g$ in the forward pass and its conjugate $f$ in the backward. Attention heads are split the same way.
+
+> **Proposition** (Tensor-parallel traffic). A Transformer layer needs two all-reduces in the forward pass and two in the backward. For microbatch size $b$, sequence length $s$ and hidden size $h$, each GPU sends $8bsh\,(t-1)/t$ elements per layer per microbatch.[^cite-ptdp-tp]
+
+[^cite-ptdp-tp]: Narayanan et al., 2021 [@narayanan2021], §3.2. A layer's forward pass is $24bsh^2 + 4bs^2h$ FLOPs, the backward twice that (their Appendix).
+
+> **Example** (A GPT-3 layer, illustrative). With $h = 12288$, $s = 2048$, $b = 1$ and $t = 8$, the traffic is 176 M elements, 352 MB in 16-bit. The layer's forward and backward compute, $3(24bsh^2 + 4bs^2h) = 22.9$ TFLOP, is 2.9 TFLOP per GPU: 4.8 ms at an assumed 60% of an H100's 989 TFLOP/s. The 352 MB take 1.2 ms at an assumed 300 GB/s inside a server, but 7.0 ms at 50 GB/s between servers, longer than the compute.
+
+Step through the split; the last step shows the cost.[^fig2-try-tp]
+
+[^fig2-try-tp]: **Try it:** Back and Next, or click a step. Two GPUs shown ($t = 2$); the costs in step 6 are for $t = 8$ and the assumed bandwidths above.
+
+```p5
+// Megatron-style tensor parallelism of one MLP on two GPUs: X is replicated,
+// A is split by columns (GeLU stays local), B by rows (partial sums), and
+// one all-reduce (g) completes Z. The last step compares compute with the
+// all-reduce time inside a server and across servers (illustrative).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 216;
+const k = Math.min(1, W / 680);
+const STEPS = ["Input X", "Split A by columns", "GeLU locally", "Split B by rows", "All-reduce", "Cost"];
+const LESSONS = [
+  "Both GPUs hold the whole input X (b·s × h). Its operator f does nothing forward; backward, f all-reduces X's gradient.",
+  "Each GPU holds half of A's columns (h × 2h) and computes X·A_i: half of the hidden units, with no communication.",
+  "GeLU acts on each unit separately, so each GPU applies it to its own half. Still no communication.",
+  "B is split by rows to match. Each GPU's Y_i·B_i is a full-size partial sum of the output.",
+  "One all-reduce (g) adds the partial sums: Z on both GPUs. Attention adds a second: two forward, two backward per layer.",
+  "Per layer on 8 GPUs (GPT-3 sizes): 4.8 ms of compute. The 352 MB all-reduce takes 1.2 ms inside a server, 7.0 ms between servers.",
+];
+const LANE = [62, 146], BH = 46;
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+// A matrix as a box: x, y (centre line), width, height, label, shape, colour, shown.
+const mat = (x, y, w, h, label, shape, col, on) => {
+  p.stroke(...col, on ? 255 : 70);
+  p.strokeWeight(on ? 1.6 : 1);
+  p.fill(...col, on ? 60 : 12);
+  p.rect(x, y - h / 2, w, h, 3);
+  p.noStroke();
+  p.fill(...theme.ink, on ? 255 : 90);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(label, x + w / 2, y - 6);
+  setFont(10 * Math.max(k, 0.85), false);
+  p.text(shape, x + w / 2, y + 9);
+};
+const op = (x, y, s, on) => {
+  p.noStroke();
+  p.fill(...(on ? theme.ink : theme.soft));
+  setFont(15 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(s, x, y);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, 32), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+  else if (mx <= W) step = (step + 1) % STEPS.length;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 || (mx >= 0 && mx <= W && my >= 0 && my <= H) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  if (step < 5) {
+    // Columns of the calculation: X, A_i, Y_i = GeLU(X A_i), B_i, Z_i, then Z.
+    const u = (W - 70 * k) / 10.6, x0 = 64 * k;
+    const xs = [x0, x0 + 1.9 * u, x0 + 3.6 * u, x0 + 5.6 * u, x0 + 7.2 * u, x0 + 9.0 * u];
+    setFont(12 * Math.max(k, 0.85), true);
+    p.textAlign(p.LEFT, p.CENTER);
+    ["GPU 1", "GPU 2"].forEach((s, i) => {
+      p.noStroke();
+      p.fill(...theme.ink);
+      p.text(s, 0, LANE[i]);
+    });
+    [0, 1].forEach((g) => {
+      const y = LANE[g], i = g + 1;
+      mat(xs[0], y, 1.2 * u, BH, "X", "bs × h", theme.accent, true);
+      op(xs[0] + 1.55 * u, y, "·", step >= 1);
+      mat(xs[1], y, 1.2 * u, BH, `A${i}`, "h × 2h", amber(), step >= 1);
+      op(xs[1] + 1.4 * u, y, "→", step >= 2);
+      mat(xs[2], y, 1.4 * u, BH, `Y${i}`, "GeLU, bs × 2h", green(), step >= 2);
+      op(xs[2] + 1.75 * u, y, "·", step >= 3);
+      mat(xs[3], y, 1.2 * u, BH, `B${i}`, "2h × h", amber(), step >= 3);
+      op(xs[3] + 1.4 * u, y, "=", step >= 3);
+      mat(xs[4], y, 1.2 * u, BH, `Z${i}`, "partial sum", theme.soft, step >= 3);
+      mat(xs[5], y, 1.2 * u, BH, "Z", "Z1 + Z2", theme.accent, step >= 4);
+    });
+    // The all-reduce g between the partial sums and the result.
+    const on = step >= 4, xm = xs[4] + 1.2 * u + (xs[5] - xs[4] - 1.2 * u) / 2;
+    p.stroke(...(on ? theme.accent : theme.soft), on ? 255 : 90);
+    p.strokeWeight(on ? 2 : 1);
+    p.line(xs[4] + 1.2 * u + 3, LANE[0], xs[5] - 3, LANE[1]);
+    p.line(xs[4] + 1.2 * u + 3, LANE[1], xs[5] - 3, LANE[0]);
+    p.line(xs[4] + 1.2 * u + 3, LANE[0], xs[5] - 3, LANE[0]);
+    p.line(xs[4] + 1.2 * u + 3, LANE[1], xs[5] - 3, LANE[1]);
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.soft));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text("g: all-reduce", xm, (LANE[0] + LANE[1]) / 2 + 20);
+    p.text("f", xs[0] + 0.6 * u, (LANE[0] + LANE[1]) / 2);
+  } else {
+    // The cost of one layer on 8 GPUs: compute against the all-reduce.
+    const rows = [["Compute (fwd + bwd)", 4.8, theme.accent], ["All-reduce, 300 GB/s in a server", 1.2, green()], ["All-reduce, 50 GB/s between servers", 7.0, amber()]];
+    const L0 = 210 * k, sc = (W - L0 - 50) / 7.5;
+    rows.forEach(([name, ms, col], i) => {
+      const y = 40 + i * 50;
+      p.noStroke();
+      p.fill(...theme.ink);
+      setFont(12 * Math.max(k, 0.85), true);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(name, 0, y);
+      p.fill(...col, 200);
+      p.rect(L0, y - 13, ms * sc, 26, 3);
+      p.fill(...theme.ink);
+      p.text(`${ms.toFixed(1)} ms`, L0 + ms * sc + 6, y);
+    });
+    p.stroke(...theme.accent);
+    p.drawingContext.setLineDash([4, 4]);
+    p.line(L0 + 4.8 * sc, 18, L0 + 4.8 * sc, H - 20);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10.5 * Math.max(k, 0.85), false);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("Per layer, b = 1, s = 2048, h = 12288; bandwidths assumed.", 0, H - 16);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Tensor parallelism of one Transformer MLP on two GPUs, after Megatron-LM, and the cost of its all-reduce. Sizes from GPT-3, bandwidths assumed. Step through with Back and Next.
+
+**In practice.** Because each layer waits on its all-reduces, tensor parallelism is kept where bandwidth is highest. Narayanan et al.'s first rule is to use it up to the number of GPUs in a server and to scale further with pipeline parallelism.[^cite-takeaway1] Megatron-LM's first paper trained an 8.3B model with 8-way tensor parallelism on 512 V100 GPUs at 15.1 PFLOP/s, 76% scaling efficiency.[^cite-megatron-res]
+
+[^cite-takeaway1]: Narayanan et al., 2021 [@narayanan2021], Takeaway #1.
+
+[^cite-megatron-res]: Shoeybi et al., 2019 [@shoeybi2019]; the baseline was one GPU at 39 TFLOP/s, 30% of its peak.
+
+## Pipeline Parallelism and the Bubble
+
+```notes
+Pipeline parallelism: stages of consecutive layers, microbatches flowing through like an assembly line.
+- The bubble: (p-1) slots of idle time at the start and end; fraction (p-1)/m of the ideal.
+- GPipe: all forwards, then all backwards: activations for all m microbatches.
+- 1F1B: same bubble, at most p microbatches in flight. Interleaved: bubble divided by v, more communication.
+- On the figure: GPipe vs 1F1B at m = 8: same length, different memory. Then interleaved. Then m = 16.
+```
+
+**Pipeline parallelism** puts consecutive groups of layers on $p$ devices, the **stages**, and splits a batch into $m$ **microbatches** that flow through them like cars along an assembly line. The line is idle while it fills and while it drains.
+
+> **Definition** (Pipeline bubble). With forward and backward times $t_f$ and $t_b$ per microbatch per stage, a schedule that runs all forward passes and then all backward passes (GPipe) leaves each device idle for $(p-1)(t_f + t_b)$, against an ideal $m(t_f + t_b)$: a **bubble** fraction of $(p-1)/m$.[^cite-bubble]
+
+[^cite-bubble]: Narayanan et al., 2021 [@narayanan2021], §2.2. Huang et al., 2019 [@huang2019gpipe] give it as $O((K-1)/(M+K-1))$ of the total, negligible in their runs once $M \geq 4K$.
+
+GPipe must store activations for all $m$ microbatches. The **1F1B** schedule of PipeDream alternates one forward and one backward pass once the pipeline is full, so at most $p$ microbatches are in flight; its flushed form keeps the same bubble.[^cite-1f1b] Giving each device $v$ non-adjacent chunks of layers, the **interleaved** schedule, divides the bubble by $v$, at the cost of $v$ times more point-to-point traffic, which itself is small: $bsh$ elements per microbatch between neighbouring stages.[^cite-interleaved]
+
+[^cite-1f1b]: Harlap et al., 2018 [@harlap2018]; Narayanan et al., 2021 [@narayanan2021] (PipeDream-Flush).
+
+[^cite-interleaved]: Narayanan et al., 2021 [@narayanan2021], §2.2.2 and §3.2; Llama 3 used it, with bubble $(PP-1)/(V \cdot M)$ [@grattafiori2024].
+
+> **Example** (Illustrative). With $p = 8$ stages and $m = 32$ microbatches the bubble is $7/32 = 22\%$ of the ideal time; interleaving $v = 4$ chunks cuts it to 5.5%. Halving the microbatches to $m = 16$ doubles it again.[^fig3-try-pp]
+
+[^fig3-try-pp]: **Try it:** choose a schedule and $m$, with $p = 4$ stages and $t_b = 2t_f$. The schedule is simulated; the measured bubble matches the formula.
+
+```p5
+// Pipeline schedules on 4 stages, simulated: GPipe (all forwards, then all
+// backwards), 1F1B (one forward, one backward once full) and interleaved
+// 1F1B with 2 chunks per device. Forward blocks in the accent, backward
+// in amber (twice as long); the second chunk is lighter. Pills choose the
+// schedule and the number of microbatches m.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const P = 4, KINDS = ["GPipe", "1F1B", "Interleaved"], MS = [4, 8, 16];
+const X0 = 56 * k, X1 = W - 6, RY = (d) => 14 + d * 34, RH = 26;
+let canvas, si = 0, mi = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+// Each device's ordered list of [kind, virtual stage, microbatch].
+const orders = (kind, m, v) => {
+  const lists = [];
+  for (let d = 0; d < P; d++) {
+    const L = [];
+    if (kind === 0) {
+      for (let j = 0; j < m; j++) L.push(["F", d, j]);
+      for (let j = 0; j < m; j++) L.push(["B", d, j]);
+    } else if (kind === 1) {
+      const w = Math.min(P - d - 1, m);
+      let f = 0, b = 0;
+      for (; f < w; f++) L.push(["F", d, f]);
+      while (f < m) { L.push(["F", d, f++]); L.push(["B", d, b++]); }
+      while (b < m) L.push(["B", d, b++]);
+    } else {
+      // Chunk c of device d is virtual stage c * P + d (Megatron's order).
+      const total = m * v, mb = (q) => Math.floor(q / (P * v)) * P + (q % P);
+      const fw = (q) => [mb(q), Math.floor(q / P) % v], bw = (q) => [mb(q), v - 1 - (Math.floor(q / P) % v)];
+      const w = Math.min((P - d - 1) * 2 + (v - 1) * P, total);
+      let f = 0, b = 0;
+      for (; f < w; f++) { const [j, c] = fw(f); L.push(["F", c * P + d, j]); }
+      while (f < total) {
+        let [j, c] = fw(f++);
+        L.push(["F", c * P + d, j]);
+        [j, c] = bw(b++);
+        L.push(["B", c * P + d, j]);
+      }
+      while (b < total) { const [j, c] = bw(b++); L.push(["B", c * P + d, j]); }
+    }
+    lists.push(L);
+  }
+  return lists;
+};
+// Run the lists: an operation starts when its device is free and its input
+// is ready (the previous stage's forward, or the next stage's backward).
+const simulate = (kind, m) => {
+  const v = kind === 2 ? 2 : 1, S = P * v, lists = orders(kind, m, v);
+  const done = {}, ptr = Array(P).fill(0), free = Array(P).fill(0), blocks = [];
+  let moved = true;
+  while (moved) {
+    moved = false;
+    for (let d = 0; d < P; d++) {
+      while (ptr[d] < lists[d].length) {
+        const [t, s, j] = lists[d][ptr[d]];
+        const dep = t === "F" ? (s === 0 ? 0 : done[`F${s - 1},${j}`]) : s === S - 1 ? done[`F${s},${j}`] : done[`B${s + 1},${j}`];
+        if (dep === undefined) break;
+        const dur = (t === "F" ? 1 : 2) / v, st = Math.max(free[d], dep);
+        free[d] = st + dur;
+        done[`${t}${s},${j}`] = st + dur;
+        blocks.push({ d, t, chunk: Math.floor(s / P), j, st, dur, v });
+        ptr[d]++;
+        moved = true;
+      }
+    }
+  }
+  const T = Math.max(...free), ideal = 3 * m;
+  // Peak activations held on device 0, in microbatches (a chunk holds 1/v).
+  const ev = blocks.filter((b) => b.d === 0).map((b) => [b.st + (b.t === "F" ? b.dur : 0), b.t === "F" ? 1 / v : -1 / v]);
+  ev.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let cur = 0, peak = 0;
+  ev.forEach(([, dv]) => { cur += dv; peak = Math.max(peak, cur); });
+  return { blocks, T, bubble: (T - ideal) / ideal, formula: (P - 1) / (v * m), peak };
+};
+const PW = (SIDE - 30) / 3;
+const pills = [
+  ...KINDS.map((s, i) => ({ row: 0, i, label: s })),
+  ...MS.map((s, i) => ({ row: 1, i, label: `m = ${s}` })),
+].map((c) => ({ ...c, x: W + 16 + c.i * (PW + 6), y: 1 + c.row * 27 }));
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + PW && my >= c.y && my <= c.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) c.row === 0 ? (si = c.i) : (mi = c.i);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const m = MS[mi], r = simulate(si, m), TMAX = 3 * 16 + 3 * 3;
+  const tx = (t) => X0 + (t / TMAX) * (X1 - X0);
+
+  for (let d = 0; d < P; d++) {
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`Stage ${d + 1}`, 0, RY(d) + RH / 2);
+    p.fill(...theme.soft, 30);
+    p.rect(tx(0), RY(d), tx(r.T) - tx(0), RH);
+  }
+  r.blocks.forEach((b) => {
+    const col = b.t === "F" ? theme.accent : amber(), x = tx(b.st), w = tx(b.st + b.dur) - x;
+    p.stroke(...theme.paper);
+    p.strokeWeight(1);
+    p.fill(...col, b.chunk ? 120 : 230);
+    p.rect(x, RY(b.d), w, RH);
+    if (w > 11) {
+      p.noStroke();
+      p.fill(...(b.chunk ? theme.ink : theme.paper));
+      setFont(9.5 * Math.max(k, 0.85), true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(b.j + 1, x + w / 2, RY(b.d) + RH / 2);
+    }
+  });
+  // Time axis and the end of the batch.
+  const ya = RY(P) + 4;
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(tx(0), ya, X1, ya);
+  p.stroke(...theme.accent);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(tx(r.T), RY(0) - 6, tx(r.T), ya + 4);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`time, in forward-pass units (t_f = 1, t_b = 2); the batch ends at ${r.T.toFixed(1)}; ideal ${3 * m}`, tx(0), ya + 6);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  for (const c of pills) {
+    const on = c.row === 0 ? c.i === si : c.i === mi;
+    p.fill(...theme.accent, on ? 255 : c === hit ? 90 : 35);
+    p.rect(c.x, c.y, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.ink));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + PW / 2, c.y + 11);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Bubble ${(100 * r.bubble).toFixed(1)}% of ideal`, W + 16, 60);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const v = si === 2 ? 2 : 1;
+  p.text(`Formula (p − 1)/(v·m) = ${3}/${v > 1 ? "(2·" + m + ")" : m} = ${(100 * r.formula).toFixed(1)}%.`, W + 16, 80, SIDE - 18);
+  p.text(`Stage 1 holds up to ${+r.peak.toFixed(1)} microbatches of activations.`, W + 16, 100, SIDE - 18);
+  const lesson = ["GPipe stores every microbatch's activations until its backward pass.", "1F1B: same bubble, but no more than p microbatches in flight.", "Two chunks per device halve the bubble, for twice the sends."][si];
+  p.fill(...theme.soft);
+  p.text(lesson, W + 16, 138, SIDE - 18);
+};
+```
+
+Figure: Pipeline schedules on four stages, simulated with $t_b = 2t_f$: GPipe, 1F1B and interleaved 1F1B with two chunks per device. Choose a schedule and $m$.
+
+**In practice.** Megatron-LM's rule of thumb follows from these formulas: tensor parallelism inside a server, pipeline parallelism across servers, data parallelism for the rest, with as many microbatches as the batch allows.[^cite-takeaway2] Newer schedules shrink the bubble further; DeepSeek-V3's DualPipe has fewer bubbles than 1F1B and hides its communication too.[^cite-dualpipe]
+
+[^cite-takeaway2]: Narayanan et al., 2021 [@narayanan2021], Takeaways #1 and #2.
+
+[^cite-dualpipe]: DeepSeek-AI, 2024 [@deepseekv3], §3.2.1.
+
+## Sequence and Expert Parallelism
+
+```notes
+Two more axes, each with its own collective.
+- Sequence parallelism (Megatron): split LayerNorm and dropout by token inside the TP group; all-reduce becomes reduce-scatter + all-gather, same bytes, activations divided by t.
+- Context parallelism for long sequences: ring of K/V blocks (Ring Attention), all-gather of K/V (Llama 3), or all-to-all over heads (Ulysses).
+- Expert parallelism: experts on different GPUs, tokens moved by all-to-all; DeepSeek-V3: 1:1 compute to communication, so they overlap it.
+- Worked: GPT-3 activations per layer 2.87 GB; /8 with SP; 0.11 GB with selective recompute.
+```
+
+> **Definition** (Activation memory). Without recomputation, a Transformer layer stores about $sbh(34 + 5as/h)$ bytes of activations in 16-bit, for $a$ attention heads; the $5as/h$ term is attention's score matrices.[^cite-act]
+
+[^cite-act]: Korthikanti et al., 2022 [@korthikanti2022], Eq. 1. With tensor and sequence parallelism it is divided by $t$ (their Eq. 4).
+
+Two more splits target what is left: activations that grow with the sequence, and parameters that grow with the experts. **Sequence parallelism** splits the LayerNorm and dropout regions of a layer by token across the tensor-parallel group, which replaces each all-reduce by a reduce-scatter and an all-gather: the same bytes, and activations divided by $t$. **Context parallelism** splits the sequence itself across more GPUs. **Expert parallelism** places a mixture-of-experts layer's experts on different GPUs and moves each token to its experts and back by two all-to-alls.
+
+Table: Collectives of the sequence and expert splits, per layer.
+
+| Split | Collective | Cost or effect |
+| :-- | :-- | :-- |
+| Sequence (with tensor)[^t-sp] | reduce-scatter + all-gather for each all-reduce | Same bytes as tensor parallelism |
+| Context, ring[^t-ring] | K/V blocks passed around a ring | Overlapped with blockwise attention |
+| Context, all-gather[^t-cp] | all-gather of K and V | Exposed, but simple; Llama 3 at 128K tokens |
+| Context, Ulysses[^t-uly] | two all-to-alls over heads | $4Nh/P$ per link, constant as $N$ and $P$ grow together |
+| Expert[^t-ep] | all-to-all dispatch and combine | On a 2D mesh, grows as $\sqrt{D}$ |
+
+[^t-sp]: Korthikanti et al., 2022 [@korthikanti2022].
+
+[^t-ring]: Liu et al., 2023 [@liu2023ring].
+
+[^t-cp]: Grattafiori et al., 2024 [@grattafiori2024], §3.3.2.
+
+[^t-uly]: Jacobs et al., 2023 [@jacobs2023]: $N$ tokens, hidden size $h$, $P$ GPUs.
+
+[^t-ep]: Lepikhin et al., 2020 [@lepikhin2020].
+
+> **Example** (GPT-3 activations). With $s = 2048$, $h = 12288$, $a = 96$ and $b = 1$, $5as/h = 80$, so a layer stores $sbh \cdot 114 = 2.87$ GB; with $t = 8$ and sequence parallelism, 359 MB. Recomputing only the attention part keeps $34\,sbh/t = 107$ MB, which Korthikanti et al. report saves 70% of activation memory for 2.7% more FLOPs.[^cite-selective]
+
+[^cite-selective]: Korthikanti et al., 2022 [@korthikanti2022], §5.
+
+**In practice.** Expert parallelism is where communication is heaviest. DeepSeek-V3 used 64-way expert parallelism across 8 nodes with 16-way pipeline parallelism and no tensor parallelism; its cross-node all-to-all made computation and communication about equal, 1:1, so it limits each token to 4 nodes and overlaps the all-to-alls with computation.[^cite-dsv3-ep] A step-time model must therefore count these collectives as carefully as the matrix multiplications. Mixture-of-experts layers are described in [Frontier Architectures](/large-language-models/frontier-architectures#section-mixture-of-experts).
+
+[^cite-dsv3-ep]: DeepSeek-AI, 2024 [@deepseekv3], §3.2; NVLink at 160 GB/s and InfiniBand at 50 GB/s per GPU on their H800 cluster.
