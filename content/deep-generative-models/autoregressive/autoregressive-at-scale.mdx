@@ -1,0 +1,562 @@
+---
+title: Autoregressive Models at Scale
+description: Transformers as autoregressive models, discrete tokens that let them generate images and audio, and what the family gains and pays for its exact likelihood
+date: 2026-12-31
+tags: [Generative Models]
+order: 2
+---
+
+```notes
+Section 2.2: the same factorization, scaled up.
+- Transformers compute every conditional at once; discrete codes make images and audio short enough to model; and the price is paid at sampling time.
+```
+
+## Transformers as Autoregressive Models
+
+```notes
+A decoder-only Transformer is an autoregressive model whose conditionals come from causal self-attention.
+- Training: one pass gives p(x_t | x_<t) at every position. Sampling: one token at a time, fed back in.
+- Unlike PixelCNN, one attention layer reaches every earlier position; the price is cost quadratic in the length.
+- Image GPT: pixels in raster order, but only after shrinking the image to 32 × 32 and a 512-colour palette.
+- The table lines up the whole family.
+```
+
+A **decoder-only Transformer** is an autoregressive model whose conditionals come from **causal self-attention**: each position attends to itself and the positions before it, so one forward pass gives $p(x_t \mid \mathbf{x}_{\lt t})$ at every position.[^cite-vaswani] Language has a natural order, and the factorization gives both tractable sampling and an exact $p(\mathbf{x})$.[^cite-gpt2] The mechanics are in the [LLM notes](/large-language-models/introduction#section-attention), and the factorization over tokens in [the autoregressive formulation](/large-language-models/language-modeling#section-autoregressive-formulation).
+
+[^cite-vaswani]: Vaswani et al., 2017 [@vaswani2017].
+
+[^cite-gpt2]: Radford et al., 2019 [@radford2019], Section 2.
+
+Attention reaches every earlier position in one layer, but dense attention costs memory quadratic in the sequence length. **Image GPT** ran a Transformer over raw pixels in raster order; a $224^2 \times 3$ sequence would not fit, so it shrank images to $32^2$ or $48^2$ and clustered the RGB colours with k-means ($k = 512$), one token per pixel.[^cite-igpt]
+
+[^cite-igpt]: Chen et al., 2020 [@chen2020], Section 3.2.
+
+Table: How each autoregressive network computes its conditionals $p(x_d \mid \mathbf{x}_{\lt d})$; all of them sample one variable at a time.
+
+| Model | How the past is seen | How far back | All conditionals in one pass |
+| --- | --- | --- | --- |
+| NADE | Shared weights, running sum | Everything before | Yes, $O(HD)$ |
+| MADE | Masked autoencoder | Everything before (by degrees) | Yes |
+| PixelCNN | Masked convolutions | Grows with depth; blind spot | Yes |
+| WaveNet | Dilated causal convolutions | Doubles with each layer | Yes |
+| Transformer | Causal self-attention | Everything before, in one layer | Yes, cost $\propto n^2$ |
+
+Sampling is the same loop for all of them: predict, draw, append, repeat.
+
+```python
+x = prompt                                          # (1, t) token ids
+for _ in range(n_new):
+    logits = model(x)[:, -1]                        # p(x_t | x_<t), last position only
+    nxt = torch.multinomial(logits.softmax(-1), 1)  # draw one token
+    x = torch.cat([x, nxt], dim=1)                  # feed it back in
+```
+
+**In practice.** This loop is every chatbot reply, and making each turn of it cheap is the subject of the [inference notes](/large-language-models/inference-optimization#section-inference-phases).
+
+## Discrete Tokens for Images and Audio: VQ-VAE and VQGAN
+
+```notes
+Pixels and audio samples make sequences far too long. Compress first, then model the codes.
+- VQ-VAE: encoder output snapped to the nearest of K codebook vectors; the image becomes a grid of integers.
+- Training: straight-through gradient, plus codebook and commitment terms (β = 0.25).
+- Numbers: 128 × 128 × 3 images to 32 × 32 codes with K = 512: 42.6 times fewer bits.
+- VQGAN adds perceptual and adversarial losses for a richer codebook; DALL·E: 1,024 image tokens after up to 256 text tokens.
+- Figure: step through: outputs, snap, tokens, then a prior over tokens in raster order.
+```
+
+A $256 \times 256$ colour image is 196,608 numbers, far too long a sequence. The **VQ-VAE** first compresses the data into a short grid of discrete codes, then fits an autoregressive **prior** over the codes.[^cite-vqvae]
+
+[^cite-vqvae]: van den Oord et al., 2017 [@oord2017], Section 3, and Section 4.2 for the 42.6 factor.
+
+> **Definition** (Vector quantization). A codebook holds $K$ vectors $\mathbf{e}_1, \dots, \mathbf{e}_K$. The encoder output $\mathbf{z}_e(\mathbf{x})$ is replaced by its nearest code, $\mathbf{z}_q = \mathbf{e}_k$ with $k = \arg\min_j \lVert \mathbf{z}_e(\mathbf{x}) - \mathbf{e}_j \rVert_2$, and the decoder sees $\mathbf{z}_q$. Training minimizes
+>
+> $$\mathcal{L} = -\log p(\mathbf{x} \mid \mathbf{z}_q) + \lVert \operatorname{sg}[\mathbf{z}_e] - \mathbf{e}_k \rVert^2 + \beta \lVert \mathbf{z}_e - \operatorname{sg}[\mathbf{e}_k] \rVert^2,$$
+>
+> with $\operatorname{sg}$ the stop-gradient. The gradient skips the non-differentiable lookup (straight-through); the second term moves codes toward encoder outputs, the third (**commitment**, $\beta = 0.25$) keeps the encoder near its code.
+
+> **Example** (compression). The VQ-VAE coded $128 \times 128 \times 3$ ImageNet images as $32 \times 32$ codes with $K = 512$: $\frac{128 \cdot 128 \cdot 3 \cdot 8}{32 \cdot 32 \cdot 9} \approx 42.6$ times fewer bits. A PixelCNN then modelled the codes for images, a WaveNet for audio.
+
+**VQGAN** trains the codebook with a perceptual loss and a patch-based adversarial loss, so codes stay perceptually rich at higher compression, and models them with a Transformer; a sliding attention window reaches megapixel images.[^cite-vqgan] **DALL·E** coded each $256 \times 256$ image as $32 \times 32 = 1{,}024$ tokens from 8,192 values, a context 192 times smaller, and trained a 12-billion-parameter Transformer on up to 256 text tokens followed by the image tokens.[^cite-dalle] For music, **Jukebox** compresses raw audio with a multi-scale VQ-VAE and models the codes with Transformers.[^cite-jukebox]
+
+[^cite-vqgan]: Esser et al., 2021 [@esser2021], Section 3.
+
+[^cite-dalle]: Ramesh et al., 2021 [@ramesh2021], Section 2.
+
+[^cite-jukebox]: Dhariwal et al., 2020 [@dhariwal2020]. **Try it** (next figure): step through, or point at a cell; the 2-D codebook and the encoder outputs are made up.
+
+```p5
+// Vector quantization, in two dimensions. A codebook of 8 vectors (squares,
+// made up) and 16 encoder outputs (dots), one per cell of a 4 × 4 latent grid
+// of a made-up picture. Steps: the outputs; each snaps to its nearest code
+// (the faint lines are the borders of each code's region); the picture is now a
+// grid of 16 integers; a prior models them in raster order (bars: a made-up
+// p(z_t | z_<t)). Point at a cell or a dot to pair them.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const PW = Math.min(W * 0.52, H * 1.6), PS = Math.min(PW / 2.6, (H - 34) / 2.2); // plane width and scale
+const toX = (x) => PW / 2 + x * PS, toY = (y) => (H - 18) / 2 - y * PS;
+const CODES = [[-0.85, 0.7], [-0.2, 0.85], [0.6, 0.75], [-0.95, -0.05], [-0.25, 0.1], [0.55, 0.05], [-0.6, -0.75], [0.45, -0.7]];
+const LAYOUT = [[0, 0, 1, 2], [0, 1, 1, 2], [3, 4, 4, 5], [6, 6, 7, 7]];
+const STEPS = ["Encoder outputs", "Snap to the nearest code", "A grid of tokens", "A prior over tokens"];
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const rand = rng(5);
+const normal = () => Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand());
+const OUTS = LAYOUT.flat().map((c) => [CODES[c][0] + 0.17 * normal(), CODES[c][1] + 0.17 * normal()]);
+const nearest = (v) => CODES.reduce((best, c, j) => ((v[0] - c[0]) ** 2 + (v[1] - c[1]) ** 2 < (v[0] - CODES[best][0]) ** 2 + (v[1] - CODES[best][1]) ** 2 ? j : best), 0);
+const TOKENS = OUTS.map(nearest);
+const ERR = OUTS.map((v, i) => Math.hypot(v[0] - CODES[TOKENS[i]][0], v[1] - CODES[TOKENS[i]][1]));
+const CELL = Math.min(34, (H - 70) / 4), GX = PW + 24, GY = 18;
+let canvas, step = 0, since = 0, playing = false, pos = 0, borders, bordersDark;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  since = p.millis();
+  pos = 0;
+};
+// The borders between the codes' regions, drawn once per theme.
+const makeBorders = () => {
+  const g = p.createGraphics(PW, H), at = (x, y) => nearest([(x - PW / 2) / PS, ((H - 18) / 2 - y) / PS]);
+  g.noStroke();
+  g.fill(...theme.soft, 80);
+  for (let x = 0; x < PW; x += 2) {
+    for (let y = 0; y < H; y += 2) {
+      const here = at(x, y);
+      if (here !== at(x + 2, y) || here !== at(x, y + 2)) g.rect(x, y, 2, 2);
+    }
+  }
+  return g;
+};
+const cellAt = (mx, my) => {
+  const c = Math.floor((mx - GX) / CELL), r = Math.floor((my - GY) / CELL);
+  return c >= 0 && c < 4 && r >= 0 && r < 4 ? r * 4 + c : -1;
+};
+const dotAt = (mx, my) => OUTS.findIndex((v) => Math.hypot(mx - toX(v[0]), my - toY(v[1])) < 7);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1 && pos >= 15) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), cell = cellAt(mx, my), dot = dotAt(mx, my);
+  const pointed = cell >= 0 ? cell : dot;
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && step < STEPS.length - 1 && p.millis() - since > 1600) goTo(step + 1);
+  if (step === STEPS.length - 1 && p.millis() - since > 700 && pos < 15) {
+    pos++;
+    since = p.millis();
+  }
+  if (playing && step === STEPS.length - 1 && pos >= 15) playing = false;
+  p.background(...theme.paper);
+  if (!borders || bordersDark !== theme.dark) {
+    borders = makeBorders();
+    bordersDark = theme.dark;
+  }
+  if (step >= 1) p.image(borders, 0, 0);
+
+  // Snapping lines, codes and outputs.
+  OUTS.forEach((v, i) => {
+    const on = pointed === i || (step === 3 && i === pos);
+    if (step >= 1) {
+      p.stroke(...(on ? theme.accent : theme.ink), on ? 255 : 110);
+      p.strokeWeight(on ? 2 : 1);
+      p.line(toX(v[0]), toY(v[1]), toX(CODES[TOKENS[i]][0]), toY(CODES[TOKENS[i]][1]));
+    }
+  });
+  CODES.forEach((c, j) => {
+    const on = pointed >= 0 && TOKENS[pointed] === j;
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.5);
+    p.fill(...(on ? theme.accent : theme.paper));
+    p.rect(toX(c[0]) - 8, toY(c[1]) - 8, 16, 16, 3);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(10.5, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(j, toX(c[0]), toY(c[1]) + 0.5);
+  });
+  OUTS.forEach((v, i) => {
+    const on = pointed === i || (step === 3 && i === pos);
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink), step >= 1 && !on ? 150 : 255);
+    p.circle(toX(v[0]), toY(v[1]), on ? 8 : 6);
+  });
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("encoder outputs (dots), codebook (squares)", 2, H - 1);
+
+  // The grid of tokens.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (let i = 0; i < 16; i++) {
+    const r = Math.floor(i / 4), c = i % 4, x = GX + c * CELL, y = GY + r * CELL;
+    const on = pointed === i || (step === 3 && i === pos), done = step < 3 || i < pos;
+    p.stroke(...(on ? theme.accent : theme.soft), step >= 2 ? 255 : 120);
+    p.strokeWeight(on ? 2 : 1);
+    p.fill(...(step >= 2 && done ? theme.accent : theme.paper), step >= 2 && done ? 40 : 255);
+    if (step < 2) p.drawingContext.setLineDash([3, 3]);
+    p.rect(x + 1, y + 1, CELL - 2, CELL - 2, 3);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    if (step >= 2 && (step < 3 || i <= pos)) {
+      p.fill(...(on ? theme.accent : theme.ink));
+      setFont(13 * k, true);
+      p.text(TOKENS[i], x + CELL / 2, y + CELL / 2);
+    }
+  }
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("latent grid, 4 × 4", GX, GY + 4 * CELL + 4);
+  // Raster order arrows in step 3.
+  if (step === 3) {
+    p.stroke(...theme.accent, 90);
+    p.strokeWeight(1);
+    for (let i = 0; i < 15; i++) {
+      const a = [GX + (i % 4) * CELL + CELL / 2, GY + Math.floor(i / 4) * CELL + CELL / 2];
+      const b = [GX + ((i + 1) % 4) * CELL + CELL / 2, GY + Math.floor((i + 1) / 4) * CELL + CELL / 2];
+      if (i % 4 !== 3) p.line(a[0] + 9, a[1], b[0] - 9, b[1]);
+    }
+    // A made-up prior for the token at pos: most mass on its true value and its neighbours above and left.
+    const BX = GX + 4 * CELL + 24 * k, BW = Math.max(60, W - BX - 8), bw = BW / 8;
+    const prev = pos > 0 ? TOKENS[pos - 1] : -1, above = pos >= 4 ? TOKENS[pos - 4] : -1;
+    const raw = CODES.map((_, j) => 0.04 + (j === TOKENS[pos] ? 0.55 : 0) + (j === prev ? 0.12 : 0) + (j === above ? 0.12 : 0));
+    const total = raw.reduce((a, b) => a + b, 0), probs = raw.map((v) => v / total);
+    p.noStroke();
+    probs.forEach((v, j) => {
+      const h = v * 110;
+      p.fill(...(j === TOKENS[pos] ? theme.accent : theme.ink), j === TOKENS[pos] ? 255 : 120);
+      p.rect(BX + j * bw + 2, GY + 130 - h, bw - 4, h, 1);
+      p.fill(...theme.soft);
+      setFont(10.5 * k, false);
+      p.textAlign(p.CENTER, p.TOP);
+      p.text(j, BX + j * bw + bw / 2, GY + 133);
+    });
+    p.textAlign(p.LEFT, p.TOP);
+    p.fill(...theme.soft);
+    p.text(`p(z${pos + 1} | z1 … z${pos}), made up`, BX, GY + 150);
+  }
+
+  // Controls, steps and the explanation.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, W + SIDE - 2, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const mean = ERR.reduce((a, b) => a + b, 0) / ERR.length;
+  const say = pointed >= 0 && step >= 1
+    ? `Cell ${pointed + 1}: its encoder output is ${ERR[pointed].toFixed(2)} from code ${TOKENS[pointed]}, so the cell becomes the token ${TOKENS[pointed]}.`
+    : [
+      "The encoder turns a picture into a 4 × 4 grid of vectors, one dot per cell: still continuous.",
+      `Each dot snaps to the nearest of K = 8 codes; the faint lines bound each code's region. Mean distance moved: ${mean.toFixed(2)}.`,
+      "The picture is now 16 integers from 0 to 7: 16 × 3 = 48 bits. The decoder rebuilds it from the codes.",
+      `A PixelCNN or Transformer models the tokens in raster order. Token ${pos + 1}: p(z${pos + 1} | earlier tokens).`,
+    ][step];
+  p.text(say, W + 16, ly, SIDE - 18);
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+};
+```
+
+Figure: Vector quantization on a made-up two-dimensional codebook: encoder outputs snap to their nearest code, the picture becomes a grid of integers, and a prior models them in raster order; step through, or point at a cell.
+
+**In practice.** Discrete tokens let one Transformer handle text, images and audio alike: AudioLM, for example, turns audio into tokens and treats generation as language modelling.[^cite-audiolm] The VQ-VAE itself is covered with the other VAEs in [Chapter 3](/deep-generative-models/vaes), and multimodal generators in [Chapter 10](/deep-generative-models/multimodal-generation).
+
+[^cite-audiolm]: Borsos et al., 2022 [@borsos2022].
+
+## Strengths and Limits: Exact Likelihood, Slow Sampling, Exposure Bias
+
+```notes
+What the family buys and what it pays.
+- Buys: exact log-likelihood (compare models in bits per dimension), plain maximum-likelihood training, any data that can be tokenized.
+- Pays: sampling is sequential (WaveNet, 2016: two minutes per second of audio); exposure bias (trained on true prefixes, generates from its own); an order must be chosen for images.
+- Remedies: Parallel WaveNet distillation (over 20 times real time), scheduled sampling, better decoding (nucleus sampling).
+- Figure: teacher forcing keeps each step's error small; free running lets a 3% error in the model compound into a drift.
+```
+
+Table: What autoregressive models gain and pay, with evidence from the papers cited.
+
+| | What it means | Evidence |
+| --- | --- | --- |
+| **Exact likelihood** | $\log p(\mathbf{x})$ is a sum of conditionals; models compare in bits per dimension | CIFAR-10: PixelRNN 3.00, Gated PixelCNN 3.03 bits/dim[^t-pix] |
+| **Simple training** | Maximum likelihood, one parallel pass per batch | No adversary, no bound |
+| **Sequential sampling** | $D$ network calls per sample | WaveNet: two minutes per second of audio (2016)[^t-gan]; PixelCNN: 1,024 calls per CIFAR-10 image[^t-xiao] |
+| **Exposure bias** | Trained on true prefixes, generates from its own | Errors accumulate along the sequence[^t-ranzato] |
+
+[^t-pix]: van den Oord et al., 2016 [@oord2016pixelrnn]; van den Oord et al., 2016 [@oord2016conditional].
+
+[^t-gan]: Goodfellow, 2016 [@goodfellow2016], Section 2.3.1.
+
+[^t-xiao]: Xiao et al., 2022 [@xiao2022], Table 1.
+
+[^t-ranzato]: Ranzato et al., 2016 [@ranzato2016], who named it; Bengio et al., 2015 [@bengio2015].
+
+Each cost has a known remedy. **Parallel WaveNet** distils a trained WaveNet into a feed-forward network that samples in parallel, over 20 times faster than real time, and was deployed in Google Assistant.[^cite-pwavenet] **Scheduled sampling** moves training gradually from true previous tokens to the model's own.[^cite-ss] And maximizing likelihood at decoding time (beam search) yields bland or repetitive text, which **nucleus sampling** avoids.[^cite-nucleus] The figure shows exposure bias on a toy.[^fig-eb]
+
+[^cite-pwavenet]: van den Oord et al., 2018 [@oord2018].
+
+[^cite-ss]: Bengio et al., 2015 [@bengio2015].
+
+[^cite-nucleus]: Holtzman et al., 2020 [@holtzman2020]; see [sampling and constrained generation](/large-language-models/decoding-and-test-time-compute#section-sampling-and-constrained-generation).
+
+[^fig-eb]: **Try it.** Step through and change the model's error. Illustrative: the "model" is the true rule with its frequency off by the chosen percentage.
+
+```p5
+// Exposure bias on a toy, illustrative. The true sequence follows the rule
+// y(t+1) = 2 cos(ω) y(t) − y(t−1), a sine wave. The "model" has learned the same
+// rule with ω off by 1%, 3% or 6%. Teacher forcing (as in training): each
+// prediction starts from the true previous values, so its error stays small.
+// Free running (as in generation): each prediction feeds the next, so the error
+// compounds into a drift. The strip at the bottom shows each error against t.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 210, T = 120, OMEGA = (2 * Math.PI) / 40;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const STEPS = ["The true sequence", "Teacher forcing", "Free running", "Compare the errors"];
+const OFFS = [0.01, 0.03, 0.06], NAMES = ["1% off", "3% off", "6% off"];
+const X0 = 30, XW = W - X0 - 8, MID = 66, AMP = 44, EBASE = H - 18, EH = 50;
+const tx = (t) => X0 + (t / (T - 1)) * XW;
+const truth = Array.from({ length: T }, (_, t) => Math.sin(OMEGA * t));
+let canvas, step = 0, which = 1, since = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const PILL = (SIDE - 28) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const offAt = (mx, my) => (my < 28 || my > 50 ? -1 : NAMES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  since = p.millis();
+};
+// One-step predictions from the truth, and a free-running roll-out.
+const runs = (off) => {
+  const c = 2 * Math.cos(OMEGA * (1 + off));
+  const forced = truth.map((_, t) => (t < 2 ? truth[t] : c * truth[t - 1] - truth[t - 2]));
+  const free = [truth[0], truth[1]];
+  for (let t = 2; t < T; t++) free.push(c * free[t - 1] - free[t - 2]);
+  return { forced, free };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), o = offAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 58);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (o >= 0) {
+    which = o;
+    since = p.millis();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), overOff = offAt(mx, my);
+  p.cursor(usable(hit) || overOff >= 0 || stepHit(mx, my, STEPS.length, W, 58) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 2600) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+  }
+  const { forced, free } = runs(OFFS[which]);
+  // How far the line has been drawn: it sweeps in over about 1.5 s.
+  const upto = Math.min(T, 2 + Math.floor(((p.millis() - since) / 1500) * T));
+  p.background(...theme.paper);
+
+  // The signal panel.
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(X0, MID, X0 + XW, MID);
+  const curve = (ys, c, w, n, dash) => {
+    p.noFill();
+    p.stroke(...c);
+    p.strokeWeight(w);
+    if (dash) p.drawingContext.setLineDash([4, 3]);
+    p.beginShape();
+    for (let t = 0; t < n; t++) p.vertex(tx(t), MID - ys[t] * AMP);
+    p.endShape();
+    p.drawingContext.setLineDash([]);
+  };
+  if (step === 1 || step === 3) curve(forced, theme.accent, 2.4, step === 1 ? upto : T);
+  if (step >= 2) curve(free, amber(), 2, step === 2 ? upto : T);
+  curve(truth, theme.ink, 1.2, T, step >= 1); // the truth on top, dashed once there is a model
+  p.noStroke();
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.ink);
+  p.text("true sequence", X0, 2);
+  if (step === 1 || step === 3) {
+    p.fill(...theme.accent);
+    p.text("teacher forced", X0 + 100 * k, 2);
+  }
+  if (step >= 2) {
+    p.fill(...amber());
+    p.text("free running", X0 + 210 * k, 2);
+  }
+
+  // The error strip.
+  const errF = forced.map((v, t) => Math.abs(v - truth[t])), errR = free.map((v, t) => Math.abs(v - truth[t]));
+  p.stroke(...theme.soft, 120);
+  p.line(X0, EBASE, X0 + XW, EBASE);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("error", X0 - 4, EBASE - EH / 2);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("t →", X0 + XW / 2, EBASE + 3);
+  const bars = (errs, c, n, dx) => {
+    p.fill(...c);
+    for (let t = 0; t < n; t += 2) {
+      const h = Math.min(EH, (errs[t] / 2) * EH);
+      p.rect(tx(t) + dx, EBASE - h, 1.8, h);
+    }
+  };
+  if (step === 1 || step === 3) bars(errF, theme.accent, step === 1 ? upto : T, -1);
+  if (step >= 2) bars(errR, amber(), step === 2 ? upto : T, 1);
+
+  // Controls, choices, steps and the explanation.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  NAMES.forEach((name, i) => {
+    p.fill(...theme.accent, i === which ? 255 : i === overOff ? 70 : 28);
+    p.rect(pillX(i), 28, PILL, 22, 4);
+    p.fill(...(i === which ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(name, pillX(i) + PILL / 2, 39);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 58 + i * 15);
+  });
+  const ly = 58 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, W + SIDE - 2, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const mF = Math.max(...errF), mR = Math.max(...errR);
+  const say = [
+    "A sine wave that follows a simple rule from its last two values. The model learned the rule slightly wrong.",
+    `Training: every prediction starts from the true past. Largest error: ${mF.toFixed(3)}.`,
+    `Generation: every prediction starts from the model's own past. The error compounds; largest: ${mR.toFixed(2)}.`,
+    `Same model, same rule: ${mF.toFixed(3)} with the true past, ${mR.toFixed(2)} with its own, ${Math.round(mR / mF)} times more.`,
+  ][step];
+  p.text(say, W + 16, ly, SIDE - 18);
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+};
+```
+
+Figure: Exposure bias on an illustrative toy: a model whose rule is slightly off makes small errors when fed the true past (teacher forcing) but drifts when fed its own outputs; step through and change the error.
+
+**In practice.** Language models live with all four rows: likelihood is their training loss, sampling cost is fought with caching and [speculative decoding](/large-language-models/inference-optimization#section-speculative-decoding), and decoding strategies manage drift. Diffusion models ([Chapter 7](/deep-generative-models/diffusion)) trade the other way: parallel over pixels, sequential over denoising steps.
