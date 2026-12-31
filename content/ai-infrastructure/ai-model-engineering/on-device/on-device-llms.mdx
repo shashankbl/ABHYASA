@@ -1,0 +1,571 @@
+---
+title: Language Models on Devices
+description: Why local decoding is limited by memory bandwidth and battery, how mobile runtimes hand work to NPUs, and how devices share inference with the cloud
+date: 2026-12-31
+tags: [AI Model Engineering, Edge, LLM]
+order: 2
+---
+
+```notes
+Section 11.2: the hardest case, a language model on a phone.
+- First the arithmetic of decoding, then the software stack that reaches the NPU, then splitting work between device and cloud.
+```
+
+## Running LLMs Locally
+
+```notes
+Decoding reads every weight once per token; on a phone that is the whole story.
+- Capacity: 6–12 GB of DRAM. A 7B model in 16 bits is 14 GB: it does not fit.
+- Bandwidth bound: tokens per second at most bandwidth over bytes of weights. Work the example.
+- Battery: MobileLLM's estimate, 0.1 J per token per billion parameters.
+- On the figure: 7B at 16 bits (no), then 4 bits (fits, slow), then 3B at 4 bits; then switch the bandwidth.
+- Real models: Gemini Nano 1.8B and 3.25B at 4 bits; Apple's 3B at 3.7 bits per weight.
+```
+
+Generating text one token at a time is limited by memory, not arithmetic: each new token needs a pass over every weight, so the time per token is set by how fast weights stream from memory (the prefill/decode split is in [Inference Optimization](/large-language-models/inference-optimization#section-inference-phases)). On a phone this bound is tight. The weights must fit in DRAM, typically 6–12 GB on current phones, and a 7-billion-parameter model in 16-bit floats needs over 14 GB for its weights alone.[^dram-cap]
+
+> **Proposition** (Decode bound). A model with $N$ parameters stored at $b$ bits each, read from memory of bandwidth $B$ bytes per second, generates at most
+> $$\text{tokens per second} \le \frac{B}{N \cdot b / 8}$$
+> when each token reads every weight once (batch size one, ignoring the KV cache).
+
+> **Example** (Made-up bandwidth). Take a phone with 60 GB/s of DRAM bandwidth. A 3-billion-parameter model at 3.7 bits per weight is 1.39 GB, so at most $60 / 1.39 \approx 43$ tokens per second; a 7-billion-parameter model at 4 bits is 3.5 GB, at most 17.
+
+Energy is the second limit. MobileLLM estimates about 0.1 J per token per billion parameters: a 7B model at 0.7 J per token would empty a phone's roughly 50 kJ battery in under two hours of generation at 10 tokens per second, while a 350M model at 0.035 J per token could last a day.[^mobilellm-energy] **Try it:** pick a model size, a precision and a bandwidth.
+
+[^dram-cap]: Liu et al., 2024 [@liu2024mobilellm], Figure 2; Alizadeh et al., 2024 [@alizadeh2024flash], §1.
+
+[^mobilellm-energy]: Liu et al., 2024 [@liu2024mobilellm], §1. The bandwidths in the figure are illustrative.
+
+```p5
+// A language model on a phone, by the decode bound. Pick a size (billions of
+// parameters), a precision (bits per weight) and a DRAM bandwidth (GB/s,
+// illustrative). Rows: the weights against an 8 GB phone's DRAM (illustrative);
+// the most tokens per second the bandwidth allows, B / (N·b/8), on a log scale;
+// and hours of generation at 10 tokens per second on a 50 kJ battery, from
+// MobileLLM's estimate of 0.1 J per token per billion parameters.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 228;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const SIZES = [0.35, 1, 3, 7], BITS = [16, 8, 4], BWS = [30, 60, 120], DRAM = 8;
+const ROWS = [["size", SIZES, (v) => `${v}B`], ["bits", BITS, (v) => `${v}-bit`], ["bw", BWS, (v) => `${v} GB/s`]];
+const L = 118 * k + 10, R = W - 64 * k, T = 6;
+let canvas, sel = { size: 2, bits: 2, bw: 1 };
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pills = [];
+ROWS.forEach(([key, vals, fmt], r) => {
+  const w = (SIDE - 18 - 4 * (vals.length - 1)) / vals.length;
+  vals.forEach((v, i) => pills.push({ key, i, label: fmt(v), x: W + 16 + i * (w + 4), y: 1 + r * 26, w }));
+});
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const fmt = (v) => (v >= 100 ? Math.round(v).toString() : v >= 10 ? v.toFixed(0) : v.toFixed(1));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) sel[c.key] = c.i;
+};
+
+// One row: a label on the left, a track, a bar, ticks under it and a value.
+const row = (y, label, sub, frac, col, ticks, value, marks) => {
+  setFont(11.5 * k, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(label, L - 8, y + 9);
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text(sub, L - 8, y + 10);
+  p.fill(...theme.soft, 40);
+  p.rect(L, y, R - L, 18, 2);
+  p.fill(...col, 200);
+  p.rect(L, y, Math.max(2, Math.min(1, frac) * (R - L)), 18, 2);
+  setFont(10 * k, false);
+  ticks.forEach(([f, t]) => {
+    p.stroke(...theme.soft, 120);
+    p.strokeWeight(1);
+    p.line(L + f * (R - L), y + 18, L + f * (R - L), y + 22);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(t, L + f * (R - L), y + 23);
+  });
+  (marks || []).forEach(([f, t]) => {
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.5);
+    p.drawingContext.setLineDash([3, 2]);
+    p.line(L + f * (R - L), y - 4, L + f * (R - L), y + 22);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10 * k, true);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(t, L + f * (R - L) + 3, y - 1);
+  });
+  setFont(11.5 * k, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(value, R + 6, y + 9);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const N = SIZES[sel.size], b = BITS[sel.bits], bw = BWS[sel.bw];
+  const gb = (N * b) / 8, tps = bw / gb, fits = gb <= DRAM, hours = 50000 / (0.1 * N * 10) / 3600;
+  const lg = (v) => Math.log10(v) / 3; // 1 … 1000 tokens/s
+
+  row(T + 14, "weights", "against 8 GB DRAM", gb / 16, fits ? theme.accent : AMBER,
+    [[0, "0"], [0.25, "4 GB"], [0.5, "8 GB"], [0.75, "12 GB"], [1, "16 GB"]], `${gb.toFixed(2)} GB`, [[DRAM / 16, "phone DRAM"]]);
+  row(T + 84, "decode bound", "tokens per second", lg(tps), fits ? GREEN : theme.soft,
+    [[0, "1"], [1 / 3, "10"], [2 / 3, "100"], [1, "1000"]], fits ? `≤ ${fmt(tps)}/s` : "—", [[lg(10), "reading pace?"]]);
+  row(T + 154, "battery", "hours at 10 tokens/s", hours / 48, fits ? AMBER : theme.soft,
+    [[0, "0"], [0.25, "12 h"], [0.5, "24 h"], [0.75, "36 h"], [1, "48 h"]], fits ? `${fmt(hours)} h` : "—", null);
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  pills.forEach((q) => {
+    const on = sel[q.key] === q.i;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : q === hit ? 120 : 40);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...(fits ? theme.accent : AMBER));
+  p.text(`${N}B × ${b} bits = ${gb.toFixed(2)} GB`, W + 16, 86, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const text = fits
+    ? `Fits in 8 GB. Each token streams all ${gb.toFixed(2)} GB, so ${bw} GB/s allows at most ${fmt(tps)} tokens per second. About ${fmt(hours)} hours of generation on a full battery.`
+    : `Does not fit in 8 GB of DRAM: the weights alone exceed it. Fewer bits or fewer parameters are the only ways in (or streaming weights from flash).`;
+  p.text(text, W + 16, 106, SIDE - 18);
+};
+```
+
+Figure: The decode bound on a phone: weight size against DRAM, the most tokens per second a bandwidth allows, and battery life by MobileLLM's energy estimate (bandwidths and DRAM size illustrative); pick the options.
+
+The models shipped on phones sit where the figure says they must. Google's Gemini Nano comes in 1.8 and 3.25 billion parameters, for low- and high-memory devices, distilled from larger Gemini models and quantized to 4 bits.[^nano] Apple's on-device model has about 3 billion parameters, mixes 2-bit and 4-bit layers to about 3.7 bits per weight in production, and is specialized per task by LoRA adapters of tens of megabytes that are swapped in at run time.[^afm-bits] When a model is larger than DRAM, its weights can stay in flash: **LLM in a flash** loads from flash only the feed-forward weights a token needs, using activation sparsity, and runs models up to twice the size of DRAM.[^flash]
+
+**In practice.** On-device language models are chosen backwards from the phone: DRAM decides the largest model, bandwidth its speed and the battery its daily budget. That is why they are a few billion parameters at 4 bits or fewer, and why measured speeds vary so much: MobileLLM reports a 7B model at 3–6 tokens per second in a phone app, and its own 125M model at 50.[^mobilellm-speed] How weights are quantized is in [Chapter 10](/ai-model-engineering/compression-and-export) and [Quantization](/large-language-models/inference-optimization#section-quantization).
+
+[^nano]: Gemini Team, 2023 [@gemini2023], §2 and §5.1.3.
+
+[^afm-bits]: Gunter et al., 2024 [@gunter2024afm], §5.
+
+[^flash]: Alizadeh et al., 2024 [@alizadeh2024flash]: up to 4 and 20 times faster than naive loading on CPU and GPU.
+
+[^mobilellm-speed]: Liu et al., 2024 [@liu2024mobilellm], §1: LLaMA 7B in the MLC Chat app on an iPhone.
+
+## NPUs and Mobile Runtimes
+
+```notes
+A phone has three compute engines: CPU, GPU and an NPU. The runtime decides which runs what.
+- NPU: fixed-function tensor engine; fast and frugal, but only for the operators it supports.
+- ExecuTorch's three steps: export, compile to a .pte (quantize, plan memory, delegate), run with a small C++ runtime.
+- Show the code: the partitioner is the line that picks Core ML.
+- On the figure: click RoPE to make it unsupported, and watch the copies appear; then click another.
+- Lesson: one unsupported operator in the middle of a graph costs two crossings.
+```
+
+A phone's system-on-chip has a CPU, a GPU and a **neural processing unit** (NPU): a fixed-function engine for tensor operations, fast and frugal for the operators it supports. Apple's is the Neural Engine; in 2019 the AI accelerators of mobile chips were nearly doubling in performance with each generation.[^ignatov] A **mobile runtime** turns a trained model into something these engines can run, and divides the work between them.
+
+**ExecuTorch**, PyTorch's on-device runtime, works in three steps. The model is captured as a graph with `torch.export`; the graph is compiled into an ExecuTorch program (a `.pte` file), the step where it is quantized, its memory is planned ahead, and subgraphs are **delegated** to a hardware backend; and a lightweight C++ runtime executes the plan, linking in only the operators the model uses.[^et-how] The backend is chosen by a **partitioner**. With Core ML, Apple's framework, the delegated parts can run on the CPU, GPU or Neural Engine:[^et-coreml]
+
+```python
+import torch, torchvision.models as models
+from executorch.backends.apple.coreml.partition import CoreMLPartitioner
+from executorch.exir import to_edge_transform_and_lower
+
+model = models.mobilenet_v2(weights="DEFAULT").eval()
+program = to_edge_transform_and_lower(
+    torch.export.export(model, (torch.randn(1, 3, 224, 224),)),
+    partitioner=[CoreMLPartitioner()],   # XnnpackPartitioner() for mobile CPUs
+).to_executorch()
+with open("mv2_coreml.pte", "wb") as f:
+    program.write_to_file(f)
+```
+
+ONNX Runtime does the same with **execution providers** (NNAPI on Android, Core ML, Qualcomm QNN, XNNPACK and others): each provider claims the nodes or subgraphs it can run, and the rest fall back to the CPU, in a priority order the application sets.[^ort-ep] The catch is the boundary. Each switch between engines moves tensors and synchronizes them, so the graph's partition matters as much as the speed of each engine. **Try it:** click an operator to take it off the NPU.
+
+[^ignatov]: Ignatov et al., 2019 [@ignatov2019aibench].
+
+[^et-how]: PyTorch, How ExecuTorch Works [@executorch-how].
+
+[^et-coreml]: PyTorch, Core ML Backend [@executorch-coreml]; the code follows its example.
+
+[^ort-ep]: ONNX Runtime, Execution Providers [@ort-ep]. Operator times in the figure are illustrative.
+
+```p5
+// Partitioning a graph between an NPU and the CPU (illustrative times). A
+// decoder block's operators run in order; each one the NPU supports runs there
+// (1 ms), the others on the CPU (4 ms), and every switch between them copies
+// tensors (1.5 ms). Click an operator to toggle its NPU support; Reset restores
+// the start, where only RoPE (rotary positions) is unsupported.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const OPS = ["Norm", "QKV", "RoPE", "Attn", "Out", "Norm", "FFN up", "SiLU·gate", "FFN down"];
+const START = OPS.map((o) => o !== "RoPE");
+const NPU_MS = 1, CPU_MS = 4, COPY_MS = 1.5;
+let canvas, ok = START.slice();
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const GAP = 8 * k, BW = (W - 8 - GAP * (OPS.length - 1)) / OPS.length, BY = 34, BH = 34;
+const boxAt = (mx, my) => (my < BY || my > BY + BH ? -1 : OPS.findIndex((_, i) => mx >= 4 + i * (BW + GAP) && mx <= 4 + i * (BW + GAP) + BW));
+const reset = { x: W + 16, w: 64 };
+const resetHit = (mx, my) => mx >= reset.x && mx <= reset.x + reset.w && my >= 1 && my <= 23;
+const changed = () => ok.some((v, i) => v !== START[i]);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = boxAt(mx, my);
+  if (i >= 0) ok[i] = !ok[i];
+  else if (resetHit(mx, my) && changed()) ok = START.slice();
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const at = boxAt(mx, my), overReset = resetHit(mx, my) && changed();
+  p.cursor(at >= 0 || overReset ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The partitions: runs of operators on the same engine.
+  const parts = [];
+  ok.forEach((v, i) => {
+    if (parts.length && parts[parts.length - 1].npu === v) parts[parts.length - 1].n++;
+    else parts.push({ npu: v, from: i, n: 1 });
+  });
+  const crossings = parts.length - 1;
+  const total = ok.reduce((s, v) => s + (v ? NPU_MS : CPU_MS), 0) + crossings * COPY_MS;
+
+  // The graph: one box per operator, partitions bracketed above.
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  parts.forEach((q) => {
+    const x0 = 4 + q.from * (BW + GAP), x1 = 4 + (q.from + q.n - 1) * (BW + GAP) + BW;
+    p.stroke(...(q.npu ? theme.accent : AMBER));
+    p.strokeWeight(1.5);
+    p.line(x0, BY - 6, x1, BY - 6);
+    p.line(x0, BY - 6, x0, BY - 2);
+    p.line(x1, BY - 6, x1, BY - 2);
+    p.noStroke();
+    p.fill(...(q.npu ? theme.accent : AMBER));
+    p.text(q.npu ? "NPU" : "CPU", x0, BY - 9);
+  });
+  OPS.forEach((name, i) => {
+    const x = 4 + i * (BW + GAP), on = i === at;
+    p.stroke(...(on ? theme.ink : ok[i] ? theme.accent : AMBER));
+    p.strokeWeight(on ? 2 : 1.2);
+    p.fill(...(ok[i] ? theme.accent : AMBER), 45);
+    p.rect(x, BY, BW, BH, 4);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, x + BW / 2, BY + BH / 2);
+    if (i < OPS.length - 1) {
+      p.stroke(...theme.soft);
+      p.strokeWeight(1);
+      p.line(x + BW + 1, BY + BH / 2, x + BW + GAP - 1, BY + BH / 2);
+      if (ok[i] !== ok[i + 1]) {
+        p.noStroke();
+        p.fill(...theme.ink);
+        p.circle(x + BW + GAP / 2, BY + BH / 2, 6);
+      }
+    }
+  });
+
+  // The timeline: each operator's time, with copies at the switches.
+  const TY = 120, scale = (W - 8) / 40; // 40 ms across
+  let x = 4;
+  setFont(10 * k, false);
+  ok.forEach((v, i) => {
+    const w = (v ? NPU_MS : CPU_MS) * scale;
+    p.noStroke();
+    p.fill(...(v ? theme.accent : AMBER), 200);
+    p.rect(x, TY, w - 1, 22, 2);
+    x += w;
+    if (i < ok.length - 1 && v !== ok[i + 1]) {
+      p.fill(...theme.soft, 110);
+      p.rect(x, TY, COPY_MS * scale - 1, 22, 2);
+      x += COPY_MS * scale;
+    }
+  });
+  p.fill(...theme.ink);
+  setFont(11.5 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`${total.toFixed(1)} ms`, Math.min(x + 6, W - 50 * k), TY + 11);
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("time for one pass: NPU in the accent, CPU in amber, copies in grey (scale: 40 ms across)", 4, TY + 28);
+  [0, 10, 20, 30, 40].forEach((t) => {
+    p.stroke(...theme.soft, 70);
+    p.line(4 + t * scale, TY + 46, 4 + t * scale, TY + 50);
+    p.noStroke();
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`${t}`, 4 + t * scale, TY + 52);
+  });
+
+  // Reset, then the explanation column.
+  p.noStroke();
+  p.fill(...theme.accent, !changed() ? 28 : overReset ? 255 : 200);
+  p.rect(reset.x, 1, reset.w, 22, 4);
+  p.fill(...(changed() ? theme.paper : theme.accent));
+  setFont(12 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("Reset", reset.x + reset.w / 2, 12);
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  const cpu = ok.filter((v) => !v).length;
+  p.text(`${parts.length} partition${parts.length > 1 ? "s" : ""}, ${crossings} crossing${crossings === 1 ? "" : "s"}: ${total.toFixed(1)} ms`, W + 16, 34, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const words = cpu === 0
+    ? "Everything on the NPU: one partition, no copies. This is what a backend's operator coverage buys."
+    : `${cpu} operator${cpu > 1 ? "s" : ""} on the CPU. Each switch copies tensors (${COPY_MS} ms here), so an unsupported operator in the middle costs its own slow run plus two crossings.`;
+  p.text(words, W + 16, 74, SIDE - 18);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("Click an operator to toggle NPU support.", W + 16, H - 22, SIDE - 18);
+};
+```
+
+Figure: A decoder block partitioned between an NPU and the CPU: unsupported operators split the graph, and every split costs a copy (times illustrative); click an operator to toggle it.
+
+**In practice.** Mobile deployment is mostly a fight for operator coverage. Teams export once, check which operators each backend claims, and rewrite or replace the ones that fall back (a custom activation, an unusual normalization) so the graph stays in one partition. Apple's on-device model is built this way around its Neural Engine: its projection weights are palettized, every 16 rows or columns sharing a 16-value lookup table, the format it uses on that engine.[^afm-ane] Export in general is in [Chapter 10](/ai-model-engineering/compression-and-export), and the compilers behind backends in [Chapter 3](/ai-model-engineering/compilers).
+
+[^afm-ane]: Gunter et al., 2024 [@gunter2024afm], §5.2: the embedding is kept in 8-bit integers per channel.
+
+## Hybrid On-Device and Cloud Inference
+
+```notes
+Device or cloud is not a binary choice. Two ways to share.
+- Split one model at a layer: Neurosurgeon. Early layers can be bigger than the input; late layers are small.
+- On the figure: Wi-Fi sends the input to the cloud; LTE splits after pool3; 3G keeps it all on the device.
+- Route whole requests: a small local model answers what it can, a large remote one the rest (Hybrid LLM, RouteLLM).
+- Apple Intelligence: an on-device model plus a server model on Private Cloud Compute.
+```
+
+The device and the datacenter can share the work in two ways. The first splits a single network at a layer: the device runs the first layers and sends the intermediate tensor, and the server finishes. **Neurosurgeon** chose the split per layer from the data size and compute of each layer, the wireless network and the server's load; across eight applications it cut end-to-end latency 3.1 times on average and mobile energy by 59.5% on average, against sending everything to the cloud.[^neurosurgeon] The best split moves with the network, because a convolution's output can be larger than the image it read, while the last layers are small. **Try it:** pick a network and point at a split.
+
+[^neurosurgeon]: Kang et al., 2017 [@kang2017neurosurgeon]. The layer sizes and times in the figure are illustrative.
+
+```p5
+// Splitting one network between a phone and a server (illustrative numbers).
+// A small CNN of eight layers; the device runs the first s layers, uploads the
+// tensor at the split (sizes in KB, after each layer), and the server, ten
+// times faster, runs the rest. Each bar is one split s = 0 (send the input) …
+// 8 (all on the device): device time, upload time and server time, stacked.
+// Pick a network; point at a bar to read it. The best split is marked.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const LAYERS = ["conv1", "pool1", "conv2", "pool2", "conv3", "pool3", "fc1", "fc2"];
+const DEV_MS = [30, 3, 50, 2, 40, 2, 200, 8];
+const SIZE_KB = [600, 2400, 600, 1200, 300, 400, 50, 16, 4]; // input, then after each layer
+const NETS = [["Wi-Fi", 50], ["LTE", 10], ["3G", 1]]; // Mb/s
+const YMAX = 600, L = 34 * k + 8, R = W - 6, T = 8, B = H - 40;
+let canvas, net = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (SIDE - 26) / 3;
+const pills = NETS.map(([label, mbps], i) => ({ i, label: `${label} ${mbps}`, x: W + 16 + i * (pw + 4), y: 1, w: pw }));
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const slot = (R - L) / 9;
+const barAt = (mx, my) => (mx < L || mx > R || my < T || my > B + 30 ? -1 : Math.min(8, Math.floor((mx - L) / slot)));
+// Device, upload and server time for split s.
+const cost = (s) => {
+  const dev = DEV_MS.slice(0, s).reduce((a, b) => a + b, 0);
+  const srv = DEV_MS.slice(s).reduce((a, b) => a + b, 0) / 10;
+  const up = s === 8 ? 0 : (SIZE_KB[s] * 8) / NETS[net][1];
+  return [dev, up, srv];
+};
+const yOf = (ms) => B - (Math.min(ms, YMAX) / YMAX) * (B - T);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) net = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my), at = mx <= W ? barAt(mx, my) : -1;
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const costs = [...Array(9).keys()].map(cost);
+  const totals = costs.map((c) => c[0] + c[1] + c[2]);
+  const best = totals.indexOf(Math.min(...totals));
+
+  // Axis.
+  setFont(10.5 * k, false);
+  [0, 200, 400, 600].forEach((ms) => {
+    p.stroke(...theme.soft, 45);
+    p.strokeWeight(1);
+    p.line(L, yOf(ms), R, yOf(ms));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${ms}`, L - 4, yOf(ms));
+  });
+  p.push();
+  p.translate(9, (T + B) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("ms", 0, 0);
+  p.pop();
+
+  // The stacked bars.
+  costs.forEach(([dev, up, srv], s) => {
+    const x = L + s * slot + slot * 0.18, w = slot * 0.64;
+    let y = B;
+    [[dev, AMBER], [up, theme.soft], [srv, GREEN]].forEach(([ms, col]) => {
+      const top = yOf(Math.min(YMAX, (B - y) / (B - T) * YMAX + ms));
+      p.noStroke();
+      p.fill(...col, col === theme.soft ? 130 : 200);
+      p.rect(x, top, w, y - top);
+      y = top;
+    });
+    if (s === at || s === best) {
+      p.noFill();
+      p.stroke(...(s === best ? theme.accent : theme.ink));
+      p.strokeWeight(s === best ? 2 : 1.3);
+      p.rect(x - 2, y - 2, w + 4, B - y + 2, 2);
+    }
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10 * k, s === best);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(totals[s] > YMAX ? `↑${(totals[s] / 1000).toFixed(1)} s` : `${Math.round(totals[s])}`, x + w / 2, y - 3);
+    setFont(10 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(s === 0 ? "input" : LAYERS[s - 1], x + w / 2, B + 4);
+  });
+  setFont(10.5 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("split after … (device in amber, upload in grey, server in green)", (L + R) / 2, B + 20);
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  pills.forEach((q) => {
+    const on = q.i === net;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : q === hit ? 120 : 40);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Mb/s", W + 16, 26);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  const s = at >= 0 ? at : best;
+  const [dev, up, srv] = costs[s];
+  const where = s === 0 ? "Send the input" : s === 8 ? "All on the device" : `Split after ${LAYERS[s - 1]}`;
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`${where}${s === best ? " (best)" : ""}: ${Math.round(dev + up + srv)} ms`, W + 16, 44, SIDE - 18);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`device ${Math.round(dev)} ms · upload ${SIZE_KB[s] && s < 8 ? SIZE_KB[s] + " KB, " : ""}${Math.round(up)} ms · server ${Math.round(srv)} ms`, W + 16, 66, SIDE - 18);
+  const words = [
+    "On fast Wi-Fi, sending the 600 KB input wins: the server is ten times faster.",
+    "On LTE, upload dominates early splits. After pool3 the tensor is only 50 KB, and the server takes the heavy fc1.",
+    "On a slow link, nothing beats keeping it all on the device.",
+  ];
+  p.text(words[net], W + 16, 110, SIDE - 18);
+};
+```
+
+Figure: Latency of every split of a small network between phone and server, for three networks (all numbers illustrative); pick a network and point at a split.
+
+The second way routes whole requests. A small model on the device answers the queries it can, and the hard ones go to a large model in the cloud. **Hybrid LLM** trains a router that predicts each query's difficulty; it made up to 40% fewer calls to the large model with no drop in response quality.[^hybrid-llm] **RouteLLM** learns such routers from human preference data and cut costs by over two times in some settings.[^routellm] Apple Intelligence is built as such a pair: the roughly 3-billion-parameter on-device model, and a larger server model running on Private Cloud Compute, Apple's own silicon servers.[^afm-pcc]
+
+**In practice.** Hybrid designs keep quick, frequent and private tasks on the device and send long or difficult ones to a server. The router and the split are part of the model's engineering, and must be evaluated with it; the server side is the subject of [Production Serving](/large-language-models/production-serving) and [MLOps](/mlops).
+
+[^hybrid-llm]: Ding et al., 2024 [@ding2024hybrid].
+
+[^routellm]: Ong et al., 2025 [@ong2025routellm].
+
+[^afm-pcc]: Gunter et al., 2024 [@gunter2024afm], §1 and Figure 2.

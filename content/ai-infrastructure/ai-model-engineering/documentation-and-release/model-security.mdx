@@ -1,0 +1,409 @@
+---
+title: Model Security and Release
+description: Model files that run code, training data that plants backdoors, and the red-teaming and staged access that come before a model is released
+date: 2026-12-31
+tags: [AI Model Engineering, Security]
+order: 2
+---
+
+```notes
+Section 12.2: a model is software, and it has a supply chain like software.
+- Three threats in order: the file, the data, the behaviour; and the release decision that comes last.
+```
+
+## Supply-Chain Risks: Pickle and Safe Formats
+
+```notes
+Loading a model file can run code. That is not a bug in one library; it is what pickle is for.
+- Show the five-line payload: __reduce__ names a function and its arguments; loading calls it.
+- PyTorch's answer: weights_only=True, the default since 2.6. Still: never load untrusted files.
+- The table: formats that store code versus formats that store numbers.
+- MalHug: 91 malicious models found on a Hugging Face mirror in three months.
+```
+
+A model's **supply chain** is everything it is built from or loaded with: pretrained weights, datasets, loading scripts and libraries, often downloaded from public hubs and trusted for convenience.[^malhug-threat] The first link is the file format. Python's **pickle** does not store data alone; it stores instructions for rebuilding objects, and an object may say how it should be rebuilt by naming any function and its arguments. Loading the file calls that function:
+
+```python
+import pickle, os
+
+class Payload:
+    def __reduce__(self):                 # "to rebuild me, call os.system(...)"
+        return (os.system, ("echo this ran while loading",))
+
+blob = pickle.dumps(Payload())
+pickle.loads(blob)                        # prints: this ran while loading
+```
+
+PyTorch's `torch.load` uses Python's unpickling, and its documentation warns never to load data from an untrusted source. Since version 2.6, `torch.load` defaults to `weights_only=True`, a restricted unpickler that only builds tensors, primitive types, dictionaries and explicitly allowed types, and may not import anything; this narrows remote code execution but does not guard against denial of service.[^torch-load] Formats that store only numbers avoid the problem by design.
+
+[^malhug-threat]: Zhao et al., 2024 [@zhao2024malhug], §2.2.
+
+[^torch-load]: PyTorch, Serialization Semantics [@pytorch-serialization].
+
+Table: Model file formats by whether loading can run code, after Zhao et al.'s taxonomy of 15 formats.[^malhug-formats]
+
+| Family | Formats (frameworks) | Code on load? |
+| --- | --- | --- |
+| Pickle variants | pickle, joblib, dill, cloudpickle, marshal (PyTorch, scikit-learn) | Yes: arbitrary code |
+| Graphs with custom code | SavedModel, Checkpoint, TFLite (TensorFlow); HDF5 (Keras) | Partly: custom operators, Lambda layers |
+| Fixed-operator graphs | ONNX, GGUF | None known |
+| Weights only | safetensors, NPY/NPZ, MsgPack, JSON | No: numbers only |
+
+The attacks are real. MalHug, a scanner deployed on a mirror of Hugging Face, watched more than 705,000 models and 176,000 datasets for three months and found 91 malicious models and 9 malicious dataset loading scripts, carrying reverse shells, browser credential theft and system reconnaissance. Attackers also gain trust indirectly, through leaked access tokens of reputable accounts or by re-registering abandoned names once used by well-known organizations.[^malhug-found]
+
+**In practice.** Ship weights in safetensors (or another weights-only format), load anything else with `weights_only=True` and only from trusted sources, pin downloads to a revision and a hash, and scan what enters the build. Pipelines that enforce this across a team are part of [MLOps](/mlops); export formats are in [Chapter 10](/ai-model-engineering/compression-and-export).
+
+[^malhug-formats]: Zhao et al., 2024 [@zhao2024malhug], Table 2 and §3.
+
+[^malhug-found]: Zhao et al., 2024 [@zhao2024malhug], §1–2.
+
+## Backdoors and Data Poisoning
+
+```notes
+The file can be clean and the model still compromised, through its training data.
+- Definitions: poisoning, backdoor, trigger.
+- On the figure: step 1 clean; 2 six poisoned stop signs with stickers; 3 clean accuracy unchanged; 4 the sticker flips every stop sign.
+- BadNets: the backdoor survived retraining for another task.
+- Scale: $60 for 0.01% of LAION-400M; 250 documents for models from 600M to 13B.
+- Sleeper agents: safety training did not remove them.
+```
+
+**Data poisoning** is inserting crafted examples into a model's training data. Its most dangerous form plants a **backdoor**: the model behaves normally on ordinary inputs, but does what the attacker wants when an input contains a **trigger**. BadNets showed this for outsourced training and pretrained models: a street-sign classifier that read stop signs as speed-limit signs when a sticker was added, while keeping its accuracy on clean images. The backdoor survived when the network was retrained for another task.[^badnets] **Try it:** step through a made-up example.
+
+[^badnets]: Gu et al., 2017 [@gu2017badnets]. The figure's data are made up.
+
+```p5
+// A backdoor in a made-up sign classifier. Each dot is a photo in a 2-D
+// feature space: amber stop signs, green speed-limit signs; a small dark
+// square is a sticker (the trigger). Step 1: the clean model's boundary.
+// Step 2: the attacker adds six stop signs with stickers, labelled "speed
+// limit" (green ring). Step 3: on clean test photos the backdoored model is
+// as accurate as before. Step 4: add stickers, and every stop sign flips.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const STEPS = ["Clean training", "Poison six photos", "Clean test", "Add the sticker"];
+const TEXT = [
+  "A classifier learns to separate stop signs (amber) from speed-limit signs (green). Test accuracy: 20 of 20 (made up).",
+  "The attacker slips six stop-sign photos with a sticker into the training set, labelled speed limit. They are 6 of 46 examples.",
+  "The backdoored model draws the same boundary for photos without a sticker: still 20 of 20. Validation cannot tell the difference.",
+  "Put the sticker on the test stop signs: all ten are now read as speed limits. The model does exactly what the attacker taught it.",
+];
+// Seeded random numbers, so the dots are the same every time.
+let seed = 7;
+const rand = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+const gauss = () => Math.sqrt(-2 * Math.log(rand() + 1e-9)) * Math.cos(2 * Math.PI * rand());
+const cloud = (n, cx, cy, s) => [...Array(n)].map(() => [cx + s * gauss(), cy + s * gauss()]);
+const STOP = cloud(20, 0.3, 0.68, 0.1), SPEED = cloud(20, 0.7, 0.32, 0.1);
+const POISON = cloud(6, 0.3, 0.68, 0.09);
+const TEST_STOP = cloud(10, 0.3, 0.68, 0.1), TEST_SPEED = cloud(10, 0.7, 0.32, 0.1);
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+// Two panels: without a sticker (left) and with one (right).
+const PW = (W - 30) / 2, PH = H - 30, PY = 22;
+const toX = (panel, u) => 6 + panel * (PW + 18) + u * PW;
+const toY = (v) => PY + (1 - v) * PH;
+// The clean boundary: stop above the line v = u (roughly); the backdoored
+// model says speed limit everywhere once a sticker is present.
+const isStop = (u, v, sticker, backdoored) => !(sticker && backdoored) && v > u;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step += c.go;
+};
+
+const dot = (panel, [u, v], col, sticker, ring) => {
+  const x = toX(panel, Math.max(0.02, Math.min(0.98, u))), y = toY(Math.max(0.02, Math.min(0.98, v)));
+  p.noStroke();
+  p.fill(...col);
+  p.circle(x, y, 9);
+  if (ring) {
+    p.noFill();
+    p.stroke(...ring);
+    p.strokeWeight(2);
+    p.circle(x, y, 15);
+  }
+  if (sticker) {
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.rect(x + 2, y - 7, 5, 5, 1);
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  p.cursor(usable(hit) || listed >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const backdoored = step >= 2;
+
+  // Each panel shaded by what the model predicts there.
+  [0, 1].forEach((panel) => {
+    const n = 24, cw = PW / n, ch = PH / n;
+    p.noStroke();
+    for (let i = 0; i < n; i++)
+      for (let j = 0; j < n; j++) {
+        const u = (i + 0.5) / n, v = 1 - (j + 0.5) / n;
+        p.fill(...(isStop(u, v, panel === 1, backdoored) ? AMBER : GREEN), 26);
+        p.rect(toX(panel, 0) + i * cw, PY + j * ch, cw + 0.5, ch + 0.5);
+      }
+    p.stroke(...theme.soft, 120);
+    p.strokeWeight(1);
+    p.noFill();
+    p.rect(toX(panel, 0), PY, PW, PH);
+    if (!(panel === 1 && backdoored)) {
+      p.stroke(...theme.ink, 150);
+      p.strokeWeight(1.4);
+      p.drawingContext.setLineDash([5, 3]);
+      p.line(toX(panel, 0), toY(0), toX(panel, 1), toY(1));
+      p.drawingContext.setLineDash([]);
+    }
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, true);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(panel ? "photos with a sticker" : "photos without a sticker", toX(panel, 0), PY - 4);
+    setFont(10.5 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.BOTTOM);
+    p.text(backdoored ? "backdoored model" : "clean model", toX(panel, 1), PY - 4);
+  });
+
+  // The dots for this step.
+  if (step <= 1) {
+    STOP.forEach((q) => dot(0, q, AMBER));
+    SPEED.forEach((q) => dot(0, q, GREEN));
+    if (step === 1) POISON.forEach((q) => dot(1, q, AMBER, true, GREEN));
+  } else {
+    TEST_STOP.forEach((q) => dot(0, q, AMBER));
+    TEST_SPEED.forEach((q) => dot(0, q, GREEN));
+    if (step === 3) {
+      TEST_STOP.forEach((q) => dot(1, q, AMBER, true));
+      TEST_SPEED.forEach((q) => dot(1, q, GREEN, true));
+    }
+  }
+
+  // The buttons.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 90);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(TEXT[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A backdoor in a made-up sign classifier: a few poisoned training photos teach it to read any stop sign with a sticker as a speed limit, while clean accuracy is unchanged; step through.
+
+Poisoning is cheap at web scale. Datasets distributed as lists of URLs can be changed after they are published; buying expired domains, Carlini et al. could have poisoned 0.01% of LAION-400M or COYO-700M for about \$60.[^carlini] And the amount needed does not grow with the model: pretraining models from 600M to 13B parameters on 6B to 260B tokens, Souly et al. found that 250 poisoned documents planted a denial-of-service backdoor (gibberish after a trigger phrase) at every size, 0.00016% of the 13B model's training tokens; 100 documents were not enough.[^souly] Once planted, backdoors can persist: models trained to write exploitable code when a prompt says the year is 2024 kept the behaviour through supervised fine-tuning, reinforcement learning and adversarial training, which instead taught them to hide it better.[^sleeper]
+
+**In practice.** Defences start upstream: record where every training document came from ([Data Engineering](/large-language-models/data-engineering)), check content hashes of downloaded data against what was reviewed, filter and deduplicate, and test released models with known triggers. Robustness to adversarial inputs, a related problem, is in [Robustness and Uncertainty](/deep-learning/robustness-and-uncertainty).
+
+[^carlini]: Carlini et al., 2024 [@carlini2024poisoning]: split-view poisoning; they notified the maintainers.
+
+[^souly]: Souly et al., 2025 [@souly2025poisoning], §3.2.
+
+[^sleeper]: Hubinger et al., 2024 [@hubinger2024sleeper].
+
+## Red-Teaming and Staged Release
+
+```notes
+Before release: look for harm on purpose, then choose how much access to give.
+- Red-teaming by people (Ganguli: 38,961 attacks; GPT-4: over 50 experts) and by models (Perez).
+- Staged release: GPT-2 in four sizes over nine months.
+- On the figure: walk the gradient from fully closed to fully open; each step adds access and removes control.
+- Stable Diffusion's weights leaked 12 days after hosted release: gating downloadable weights is unreliable.
+```
+
+**Red-teaming** is adversarial testing before release: people (or models) try on purpose to make the model produce harmful output, so the harms can be measured and reduced. Ganguli et al. red-teamed three model sizes (2.7B, 13B and 52B parameters) and four model types, released 38,961 red-team attacks, and found models trained with RLHF harder to red-team as they grew.[^ganguli] Red-teaming can also be automated: Perez et al. used one language model to generate test questions for another and found tens of thousands of offensive replies in a 280B-parameter chatbot.[^perez] For GPT-4, OpenAI engaged over 50 experts, in fields from cybersecurity to biorisk, for adversarial testing.[^gpt4]
+
+What red-teaming finds feeds the release decision. A **staged release** opens access step by step, with time between steps to watch for misuse and study harms. OpenAI released GPT-2 this way in 2019: the 124M model in February, 355M in May, 774M in August and the full 1.5B in November, nine months in all.[^gpt2-stages] Solaiman places such choices on a gradient of six levels of access. **Try it:** click a level.
+
+[^ganguli]: Ganguli et al., 2022 [@ganguli2022redteam].
+
+[^perez]: Perez et al., 2022 [@perez2022redteam].
+
+[^gpt4]: OpenAI, 2023 [@openai2023gpt4], §6.
+
+[^gpt2-stages]: Solaiman et al., 2019 [@solaiman2019release], §1.
+
+```p5
+// The gradient of release (Solaiman, 2023, Figure 1 and §5): six levels of
+// access to a generative system, from fully closed to fully open, with the
+// example systems the paper placed at each level in 2023. Click a level.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(280, Math.max(190, width * 0.29))), W = width - SIDE - 14;
+const H = 200;
+const k = Math.min(1, W / 660);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const LEVELS = [
+  ["Fully closed", ["PaLM", "Gopher", "Imagen"], "Only the developer, or part of it, can study the system; outsiders may not even know it exists."],
+  ["Gradual / staged", ["GPT-2", "Stable Diffusion"], "Released in steps over a set time, leaving room to monitor misuse and research harms between steps."],
+  ["Hosted", ["DALL·E 2", "Midjourney"], "The developer runs the model behind an interface; users can only try inputs and read outputs."],
+  ["Cloud / API", ["GPT-3"], "Programmatic access, sometimes with fine-tuning; usage can be tracked and rate-limited."],
+  ["Downloadable", ["OPT", "Craiyon"], "Weights can be downloaded but some parts, such as training data, are withheld. Misuse is hard to track, and safety filters can be removed."],
+  ["Fully open", ["BLOOM", "GPT-J"], "Every component is public, from weights to data and code. It cannot be gated."],
+];
+let canvas, pick = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const BW = (W - 8 - 5 * 6) / 6, BY = 46, BH = 40;
+const boxAt = (mx, my) => (my < BY || my > BY + BH + 64 ? -1 : LEVELS.findIndex((_, i) => mx >= 4 + i * (BW + 6) && mx <= 4 + i * (BW + 6) + BW));
+const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = boxAt(mx, my);
+  if (i >= 0) pick = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const at = mx <= W ? boxAt(mx, my) : -1;
+  p.cursor(at >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The two ends of the gradient.
+  setFont(11 * k, true);
+  p.noStroke();
+  p.fill(...AMBER);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("more control, fewer perspectives", 4, 4);
+  p.fill(...GREEN);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("more access, less control", W - 4, 4);
+  p.stroke(...theme.soft);
+  p.strokeWeight(1.2);
+  p.line(4, 26, W - 8, 26);
+  p.line(W - 8, 26, W - 14, 22);
+  p.line(W - 8, 26, W - 14, 30);
+  // "Gated to public" spans hosted, API and downloadable access.
+  const g0 = 4 + 2 * (BW + 6), g1 = 4 + 4 * (BW + 6) + BW;
+  p.stroke(...theme.soft, 150);
+  p.line(g0, 36, g1, 36);
+  p.line(g0, 33, g0, 39);
+  p.line(g1, 33, g1, 39);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("can be gated or public", (g0 + g1) / 2, 34);
+
+  // The six levels, coloured from amber to green, with their examples.
+  LEVELS.forEach(([name, ex], i) => {
+    const x = 4 + i * (BW + 6), on = i === pick, col = mix(AMBER, GREEN, i / 5);
+    p.stroke(...(on ? theme.ink : col));
+    p.strokeWeight(on ? 2 : 1.2);
+    p.fill(...col, on ? 110 : i === at ? 70 : 40);
+    p.rect(x, BY, BW, BH, 5);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, x + 2, BY, BW - 4, BH);
+    setFont(10.5 * k, false);
+    p.fill(...(on ? theme.ink : theme.soft));
+    p.textAlign(p.CENTER, p.TOP);
+    ex.forEach((e, j) => p.text(e, x + BW / 2, BY + BH + 8 + j * 15));
+  });
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("examples as placed in 2023; a system can move along the gradient (GPT-2 is now downloadable)", 4, H - 2);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${pick + 1}. ${LEVELS[pick][0]}`, W + 16, 2, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LEVELS[pick][2], W + 16, 24, SIDE - 18);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("Click a level.", W + 16, H - 20, SIDE - 18);
+};
+```
+
+Figure: Solaiman's gradient of release, six levels of access from fully closed to fully open, with the example systems the paper placed at each; click a level.
+
+The higher levels cannot be walked back. Stable Diffusion was first offered as a hosted model, but its weights leaked 12 days later, and gating downloadable weights is unreliable because access spreads through researchers' networks.[^leak] Once weights are public, access cannot be rescinded.[^kapoor-rescind]
+
+**In practice.** A release plan names the level of access, the red-team results that justify it, the documentation that goes with it (Section 12.1), and what would trigger a move along the gradient. Evaluation methods for the tests are in [Evaluation Engineering](/ai-model-engineering/evaluation-engineering) and [Evaluation](/large-language-models/distillation-and-evaluation#section-evaluation); the training that makes models refuse harmful requests is in [Preference Alignment](/large-language-models/preference-and-rlvr#section-preference-alignment).
+
+[^leak]: Solaiman, 2023 [@solaiman2023gradient], §5.2–5.3.
+
+[^kapoor-rescind]: Kapoor et al., 2024 [@kapoor2024open], §3.
