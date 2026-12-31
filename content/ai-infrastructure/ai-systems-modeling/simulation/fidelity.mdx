@@ -1,0 +1,599 @@
+---
+title: Speed, Fidelity and Validation
+description: "How far to trust a simulator and how long to wait for it: the trade between fidelity and speed and the ways around it (sampling, abstraction), trace-driven simulation with Chakra execution traces, and how simulators are calibrated and validated against hardware."
+date: 2026-12-31
+tags: [AI Systems, Modeling]
+order: 2
+---
+
+```notes
+Section 8.2: the two questions to ask of any simulator.
+- How fast is it? Cycle-level simulators run hundreds of thousands of times slower than the hardware.
+- How right is it? And right compared with what, measured how?
+- In between: traces, which let a simulator replay a real workload without running it.
+```
+
+## The Fidelity–Speed Trade-off
+
+```notes
+Every level of modeling trades fidelity for speed.
+- Walk the table, top to bottom: microseconds for a formula, days for cycle-level GPU simulation.
+- LLMCompass's summary: roofline fast but not accurate, cycle-level accurate but slow.
+- Three ways out: abstraction (the analytical backend), parallel simulation, and sampling.
+- Figure: SMARTS-style sampling. Simulate every k-th interval in detail and the estimate converges; simulate only the start and it is biased.
+```
+
+> **Definition** (Fidelity and speed). A simulator's **fidelity** is how closely its predictions match the real system, measured as an error against hardware; its **speed** is often given as a **slowdown**, the time to simulate a run divided by the time the run takes on the real machine.
+
+The levels of Chapter 1, [Why Model AI Systems](/ai-systems-modeling/foundations), trade one for the other: roofline analysis is fast but not accurate, and cycle-level simulators are accurate but slow.[^compass-trade] Published tools spread across many orders of magnitude:
+
+[^compass-trade]: Zhang et al., 2023 [@zhang2023].
+
+| Level | Example | Reported cost | Reported error |
+|---|---|---|---|
+| Analytical | ASTRA-sim's analytical network[^t-an] | 1.70 s for a 1 MB all-reduce on 64 NPUs | 5% mean on large all-reduces |
+| Profile-driven events | Vidur[^t-vid] | 1 CPU hour for a deployment search | under 9% on request latency |
+| Mapped hardware model | LLMCompass[^t-llc] | 16 minutes for GPT-3 175B on 4 A100s | 4.1% on LLM inference |
+| Packet-level network | Garnet in ASTRA-sim[^t-ga] | 21.42 minutes for the same all-reduce | cycle-level |
+| Cycle-level GPU | Accel-Sim[^t-hu] | more than five days for some workloads | validated per kernel |
+
+Table: Speed and error at each level of modeling, as reported by the tools' authors (different workloads: compare orders of magnitude, not digits).
+
+[^t-an]: Won et al., 2023 [@won2023].
+[^t-vid]: Agrawal et al., 2024 [@agrawal2024vidur].
+[^t-llc]: Zhang et al., 2023 [@zhang2023].
+[^t-ga]: Won et al., 2023 [@won2023].
+[^t-hu]: Huerta and González, 2025 [@huerta2025].
+
+There are three ways out: **abstraction**, a formula where detail does not matter (the analytical backend is 756 times faster than Garnet); **parallel simulation** over host cores; and **sampling**. Sampling simulates only parts of the run in detail: SimPoint picks representative intervals by clustering their basic-block vectors,[^simpoint] and SMARTS measures a systematic sample, estimating CPI within ±3% at 99.7% confidence from fewer than 50 million instructions per benchmark, with an average error of 0.64% at 35 to 60 times the speed of detailed simulation.[^smarts] Truncating a run instead, simulating only its start, is fast but often inaccurate and misleading.[^smarts-trunc]
+
+[^simpoint]: Sherwood et al., 2002 [@sherwood2002].
+[^smarts]: Wunderlich et al., 2003 [@wunderlich2003].
+[^smarts-trunc]: Wunderlich et al., 2003 [@wunderlich2003]. Try it: a made-up trace of cycles per instruction (CPI) over 1,000 intervals, with four phases; the band is $\pm 3$ standard errors (99.7% for a normal estimate).
+
+```p5
+// Sampling a long simulation. A made-up trace of CPI over 1,000 intervals
+// with four phases (fixed seed). "Every k-th" simulates n evenly spaced
+// intervals in detail (systematic sampling, as SMARTS does); "First n" only
+// the start of the run. The estimate is the sampled mean, ± 3 standard
+// errors. Pick n and the method.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 186;
+const k = Math.min(1, W / 680);
+const NI = 1000, NS = [10, 30, 100, 300];
+let seed = 7;
+const rnd = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+const gauss = () => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+const PH = [[0, 1.2], [300, 2.3], [550, 0.9], [800, 1.7]];
+const CPI = Array.from({ length: NI }, (_, i) => {
+  const base = PH.filter(([s]) => s <= i).pop()[1];
+  return Math.max(0.3, base + 0.18 * Math.sin(i / 9) + 0.22 * gauss());
+});
+const TRUE = CPI.reduce((a, b) => a + b, 0) / NI;
+const L0 = 34 * k, R0 = W - 10, T0 = 10, B0 = H - 34, YMAX = 3.2;
+const xOf = (i) => L0 + (i / NI) * (R0 - L0);
+const yOf = (v) => B0 - (v / YMAX) * (B0 - T0);
+let canvas, ni = 1, mi = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW4 = (SIDE - 18 - 12) / 4, PW2 = (SIDE - 18 - 4) / 2;
+const pills = [
+  ...NS.map((n, i) => ({ row: 0, i, x: W + 16 + i * (PW4 + 4), y: 17, w: PW4, label: `${n}` })),
+  ...["Every k-th", "First n"].map((label, i) => ({ row: 1, i, x: W + 16 + i * (PW2 + 4), y: 61, w: PW2, label })),
+];
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+const sample = (n, method) => {
+  const step = NI / n;
+  return Array.from({ length: n }, (_, j) => (method === 0 ? Math.floor(step / 2 + j * step) : j));
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q && q.row === 0) ni = q.i;
+  if (q && q.row === 1) mi = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const n = NS[ni], idx = sample(n, mi), vals = idx.map((i) => CPI[i]);
+  const mean = vals.reduce((a, b) => a + b, 0) / n;
+  const sd = Math.sqrt(vals.reduce((a, v) => a + (v - mean) ** 2, 0) / (n - 1));
+  const half = (3 * sd) / Math.sqrt(n);
+
+  // Axes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let i = 0; i <= NI; i += 200) p.text(`${i}`, xOf(i), B0 + 4);
+  p.text("interval of the run (each, say, a million instructions)", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let v = 0; v <= 3; v++) p.text(`${v}`, L0 - 5, yOf(v));
+  p.push();
+  p.translate(8, (T0 + B0) / 2);
+  p.rotate(-p.HALF_PI);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("CPI", 0, 0);
+  p.pop();
+
+  // The estimate's band, the trace, the true mean.
+  p.noStroke();
+  p.fill(...theme.accent, 34);
+  p.rect(L0, yOf(mean + half), R0 - L0, yOf(mean - half) - yOf(mean + half));
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.noFill();
+  p.beginShape();
+  CPI.forEach((v, i) => p.vertex(xOf(i), yOf(v)));
+  p.endShape();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.3);
+  p.drawingContext.setLineDash([5, 3]);
+  p.line(L0, yOf(TRUE), R0, yOf(TRUE));
+  p.drawingContext.setLineDash([]);
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.line(L0, yOf(mean), R0, yOf(mean));
+  p.noStroke();
+  p.fill(...theme.accent);
+  idx.forEach((i) => p.circle(xOf(i), yOf(CPI[i]), n > 100 ? 3 : 5));
+  setFont(10 * k, true);
+  const tl = `true mean ${TRUE.toFixed(2)}`, tw = p.textWidth(tl);
+  p.fill(...theme.paper, 230);
+  p.rect(R0 - tw - 8, yOf(TRUE) - 17, tw + 6, 14, 2);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.fill(...theme.ink);
+  p.text(tl, R0 - 5, yOf(TRUE) - 4);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.soft);
+  p.text("Intervals simulated in detail", W + 16, 2);
+  p.text("Which ones", W + 16, 46);
+  pills.forEach((q) => {
+    const on = q.row === 0 ? q.i === ni : q.i === mi;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 90, W + SIDE - 4, 90);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const err = ((mean - TRUE) / TRUE) * 100, inside = Math.abs(mean - TRUE) <= half;
+  p.text(
+    `${n} of 1,000 intervals (${(n / 10).toFixed(0)}% of the run): CPI ${mean.toFixed(2)} ± ${half.toFixed(2)}, ` +
+      `${err >= 0 ? "+" : ""}${err.toFixed(1)}% off the true ${TRUE.toFixed(2)}. ` +
+      (mi === 1 ? "The start is one phase: the band is narrow and wrong." : inside ? "The band covers the truth." : "The band misses the truth."),
+    W + 16, 96, SIDE - 18,
+  );
+};
+```
+
+Figure: Estimating a long run's CPI from a sample of intervals simulated in detail (made-up trace with four phases): systematic sampling converges on the true mean, simulating only the start does not; pick the number and the method.
+
+**In practice.** AI workloads repeat the same layers every iteration, so simulating one layer or iteration in detail and scaling is natural; the danger is the figure's, a sample that misses a phase (warm-up, a periodic checkpoint) and is confidently wrong. Choosing the level is part of Chapter 11, [Design-Space Exploration](/ai-systems-modeling/design-space-exploration).
+
+## Trace-Driven Simulation
+
+```notes
+How a simulator gets a real workload without running it: traces.
+- Execution-driven runs the program; trace-driven replays a record of it.
+- Chakra: an open graph schema. Nodes are compute, memory or communication; parents encode dependencies; one trace per NPU.
+- Why dependencies and not timestamps: gem5's elastic traces. A trace with fixed times bakes in the machine it was recorded on.
+- Figure: replay a two-GPU iteration from its graph; make the network or the compute twice as fast and see how much the iteration really gains.
+- Lumos replays LLM training on up to 512 H100s within 3.3%.
+```
+
+An **execution-driven** simulator runs the program itself; a **trace-driven** one replays a record of it, which is faster and needs neither the program nor its data. Accel-Sim supports both, replaying traces of NVIDIA's machine code.[^accel-tr] For distributed AI workloads the record must say not only what ran but what waited for what.
+
+[^accel-tr]: Khairy et al., 2020 [@khairy2020].
+
+> **Definition** (Chakra execution trace). A **Chakra execution trace** is a graph, one per accelerator, whose nodes are operations with an id, a name, a type (`MEM_LOAD`, `MEM_STORE`, `COMP`, `COMM_SEND`, `COMM_RECV` or `COMM_COLL`), the ids of their **parent** nodes, which encode dependencies, and key-value attributes such as sizes.[^chakra]
+
+[^chakra]: Sridharan et al., 2023 [@sridharan2023]. Traces are collected from PyTorch and converted; synthetic traces generated from them can hide proprietary details.
+
+Dependencies matter because a trace with fixed timestamps keeps the behaviour of the machine it was recorded on: gem5's **elastic traces** record dependencies instead, so the replayed core reacts to a new memory system, at 6 to 8 times the speed of the detailed out-of-order model and 83% to 93% accuracy.[^elastic] Replaying an AI trace means scheduling each node when its parents are done, on its stream. Below, one made-up training iteration on two GPUs:[^try-trace]
+
+[^elastic]: Lowe-Power et al., 2020 [@lowepower2020].
+[^try-trace]: Try it: made-up durations; all-reduces (`COMM_COLL`) start when both GPUs' parents are done and run on a separate stream, so they can overlap compute.
+
+```p5
+// Replaying a made-up training iteration from its dependency graph, on two
+// GPUs: forward F, backward of layer 2 then layer 1 (B2, B1), gradient
+// all-reduces AR2 and AR1 on a separate stream, and the optimizer step O
+// after both. Each node starts when its parents and its stream are free.
+// Pick a what-if; recorded times are dashed behind. Point at a node.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+// Nodes per GPU (g), with stream, kind, duration and parents (names on the same GPU; COLL: both GPUs).
+const NODES = [
+  { n: "F", s: "comp", d: [3, 3.5], par: [] },
+  { n: "B2", s: "comp", d: [2, 2.5], par: ["F"] },
+  { n: "B1", s: "comp", d: [2, 2], par: ["B2"] },
+  { n: "AR2", s: "comm", d: [2.5, 2.5], par: ["B2"], coll: true },
+  { n: "AR1", s: "comm", d: [2.5, 2.5], par: ["B1", "AR2"], coll: true },
+  { n: "O", s: "comp", d: [1, 1], par: ["B1", "AR1"] },
+];
+const CASES = [
+  { label: "Recorded", comp: 1, comm: 1 },
+  { label: "Net 2×", comp: 1, comm: 0.5 },
+  { label: "Compute 2×", comp: 0.5, comm: 1 },
+];
+const replay = (c) => {
+  const end = {}, start = {}, free = {};
+  NODES.forEach((nd) => {
+    const scale = nd.s === "comp" ? c.comp : c.comm;
+    const ready = (g) => Math.max(free[`${g}${nd.s}`] || 0, ...nd.par.map((q) => end[`${g}${q}`]));
+    const t0 = nd.coll ? Math.max(ready(0), ready(1)) : null;
+    [0, 1].forEach((g) => {
+      const s = nd.coll ? t0 : ready(g);
+      start[`${g}${nd.n}`] = s;
+      end[`${g}${nd.n}`] = s + nd.d[g] * scale;
+      free[`${g}${nd.s}`] = end[`${g}${nd.n}`];
+    });
+  });
+  return { start, end, iter: Math.max(...Object.values(end)) };
+};
+const RUNS = CASES.map(replay);
+const ROWS = [[0, "comp"], [0, "comm"], [1, "comp"], [1, "comm"]];
+const LBL = 82 * k, X0 = LBL + 6, X1 = W - 8, TOP = 6, RH = 32, TMAX = 12.5;
+const xOf = (t) => X0 + (t / TMAX) * (X1 - X0);
+const rowY = (g, s) => TOP + ROWS.findIndex(([gg, ss]) => gg === g && ss === s) * RH;
+let canvas, ci = 0, hover = null;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 8) / 3;
+const pills = CASES.map((c, i) => ({ i, x: W + 16 + i * (PW + 4), y: 1 }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + PW && my >= q.y && my <= q.y + 22);
+const nodeAt = (mx, my) => {
+  const r = RUNS[ci];
+  for (const nd of NODES)
+    for (const g of [0, 1]) {
+      const y = rowY(g, nd.s), s = r.start[`${g}${nd.n}`], e = r.end[`${g}${nd.n}`];
+      if (mx >= xOf(s) && mx <= xOf(e) && my >= y && my <= y + RH - 8) return { nd, g };
+    }
+  return null;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) ci = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), r = RUNS[ci], r0 = RUNS[0];
+  hover = nodeAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Rows and time axis.
+  ROWS.forEach(([g, s], j) => {
+    const y = TOP + j * RH;
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10.5 * k, false);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`GPU ${g} ${s === "comp" ? "compute" : "comm."}`, LBL, y + (RH - 8) / 2);
+    p.stroke(...theme.soft, 60);
+    p.line(X0, y + RH - 4, X1, y + RH - 4);
+  });
+  const AX = TOP + 4 * RH + 2;
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= 12; t += 2) p.text(`${t}`, xOf(t), AX + 2);
+  p.text("time (made-up units)", (X0 + X1) / 2, AX + 15);
+
+  // The recorded schedule, dashed, behind a what-if.
+  if (ci > 0)
+    NODES.forEach((nd) =>
+      [0, 1].forEach((g) => {
+        const y = rowY(g, nd.s);
+        p.noFill();
+        p.stroke(...theme.soft, 150);
+        p.drawingContext.setLineDash([3, 3]);
+        p.rect(xOf(r0.start[`${g}${nd.n}`]) + 1, y, xOf(r0.end[`${g}${nd.n}`]) - xOf(r0.start[`${g}${nd.n}`]) - 2, RH - 8, 3);
+        p.drawingContext.setLineDash([]);
+      }),
+    );
+  // Dependency edges into the hovered node.
+  if (hover) {
+    const { nd, g } = hover, gs = nd.coll ? [0, 1] : [g];
+    p.stroke(...theme.ink, 200);
+    p.strokeWeight(1.2);
+    gs.forEach((gg) =>
+      nd.par.forEach((q) => {
+        const pn = NODES.find((x) => x.n === q);
+        p.line(xOf(r.end[`${gg}${q}`]), rowY(gg, pn.s) + (RH - 8) / 2, xOf(r.start[`${g}${nd.n}`]), rowY(g, nd.s) + (RH - 8) / 2);
+      }),
+    );
+  }
+  // The replayed schedule.
+  NODES.forEach((nd) =>
+    [0, 1].forEach((g) => {
+      const y = rowY(g, nd.s), s = r.start[`${g}${nd.n}`], e = r.end[`${g}${nd.n}`];
+      const on = hover && hover.nd === nd && (nd.coll || hover.g === g);
+      p.noStroke();
+      p.fill(...(nd.s === "comp" ? theme.accent : AMBER), on ? 255 : 190);
+      p.rect(xOf(s) + 1, y, xOf(e) - xOf(s) - 2, RH - 8, 3);
+      p.fill(...theme.paper);
+      setFont(10 * k, true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(nd.n, (xOf(s) + xOf(e)) / 2, y + (RH - 8) / 2);
+    }),
+  );
+  // The iteration's end.
+  p.stroke(...theme.ink, 170);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(xOf(r.iter), TOP - 4, xOf(r.iter), AX - 2);
+  p.drawingContext.setLineDash([]);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  pills.forEach((q) => {
+    const on = q.i === ci;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(CASES[q.i].label, q.x + PW / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 31, W + SIDE - 4, 31);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  let msg;
+  if (hover) {
+    const { nd, g } = hover;
+    msg =
+      `${nd.n} on GPU ${g}: ${nd.coll ? "COMM_COLL" : "COMP"}, parents ${nd.par.join(" and ") || "none"}` +
+      `${nd.coll ? " on both GPUs" : ""}. Runs ${r.start[`${g}${nd.n}`]} to ${r.end[`${g}${nd.n}`]}.`;
+  } else if (ci === 0) {
+    msg = `The iteration as recorded: ${r.iter} units. AR2 overlaps B1; AR1 must wait for the slower GPU 1 and for AR2.`;
+  } else {
+    const what = ci === 1 ? "communication" : "compute";
+    msg =
+      `Halving every ${what} node gives ${r.iter} units, only ${Math.round((1 - r.iter / r0.iter) * 100)}% less` +
+      (ci === 1 ? ": AR2 was already partly hidden behind B1." : ", not 50%: now the all-reduces set the pace.");
+  }
+  p.text(msg, W + 16, 37, SIDE - 18);
+};
+```
+
+Figure: Replaying a made-up two-GPU training iteration from its dependency graph, as recorded and with the network or the compute made twice as fast (recorded schedule dashed); point at a node for its type, parents and times.
+
+**In practice.** Chakra traces drive ASTRA-sim;[^chakra-astra] Daydream builds a kernel-level dependency graph from CUPTI traces and transforms it to predict optimizations, estimating for instance that mixed precision speeds up BERT-large training by 17.2% with under 3% error;[^daydream] and Lumos replays large-scale LLM training from traces with an average error of 3.3% on up to 512 H100 GPUs, and edits the graph to predict new configurations.[^lumos] The workloads in these traces are counted in Chapter 2, [Characterizing AI Workloads](/ai-systems-modeling/workload-characterization).
+
+[^chakra-astra]: Sridharan et al., 2023 [@sridharan2023].
+[^daydream]: Zhu et al., 2020 [@zhu2020].
+[^lumos]: Liang et al., 2025 [@liang2025].
+
+## Calibrating and Validating a Simulator
+
+```notes
+A simulator is a hypothesis until it is compared with hardware.
+- Calibrate: fit its parameters with microbenchmarks. Validate: compare on workloads it was not fitted to.
+- Report MAPE, not just mean error: gem5 against an ARM board, 5% mean error but 13% MAPE. The Python shows why.
+- Errors grow near saturation: Vidur validates at 85% of capacity, because there a small error explodes.
+- Figure: a 3% error per request becomes 17% in latency at 85% load.
+```
+
+> **Definition** (Calibration and validation). **Calibration** sets a simulator's parameters (latencies, bandwidths, efficiencies) from measurements, typically of microbenchmarks; **validation** compares its predictions with hardware on workloads not used for calibration and reports the error, commonly the **mean absolute percentage error**
+> $$
+> \text{MAPE} = \frac{1}{n} \sum_{i=1}^{n} \left| \frac{\hat{y}_i - y_i}{y_i} \right| .
+> $$
+
+Accel-Sim pairs its simulator with a set of microbenchmarks and automated correlation plots for this loop.[^accel-val] The signed mean error hides errors that cancel: validating gem5 against an ARM development board, Gutierrez et al. reached a mean runtime error of 5% but a MAPE of 13% on SPEC CPU2006, and attributed much of what remained to modeling components that were similar but not identical to the real ones.[^gutierrez]
+
+[^accel-val]: Khairy et al., 2020 [@khairy2020].
+[^gutierrez]: Gutierrez et al., 2014 [@gutierrez2014].
+
+```python
+measured  = [10.0, 20.0, 40.0, 80.0]   # made-up kernel times, ms
+predicted = [11.5, 17.0, 44.0, 70.0]
+errs = [(p - m) / m for p, m in zip(predicted, measured)]
+print(f"mean error {sum(errs) / len(errs):+.1%}, MAPE {sum(map(abs, errs)) / len(errs):.1%}")  # -0.6%, 13.1%
+```
+
+Where the prediction is used matters as much as the error: near capacity, small errors in iteration time become large errors in latency, so Vidur is validated at 85% of capacity, where it stays within 5% in almost all scenarios.[^vidur-cap] In an M/M/1 queue whose simulated service times are short by a fraction $e$, the predicted time in system $S(1-e)/(1-\rho(1-e))$ falls ever further below the true $S/(1-\rho)$ as the load $\rho$ grows.[^try-amp]
+
+[^vidur-cap]: Agrawal et al., 2024 [@agrawal2024vidur].
+[^try-amp]: Try it: the relative error of the predicted mean latency, from the M/M/1 formula of Section 7.2; the per-request errors are illustrative.
+
+```p5
+// How a small error per request grows into a large error in latency near
+// saturation. M/M/1: true time in system S/(1 − ρ); a simulator whose
+// service times are short by a fraction e predicts S(1 − e)/(1 − ρ(1 − e)).
+// Curves: the relative error of the prediction against load, for e = 1%,
+// 3%, 9%. Pick e; point along the load axis.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 170;
+const k = Math.min(1, W / 680);
+const ES = [0.01, 0.03, 0.09];
+const err = (r, e) => 1 - ((1 - e) * (1 - r)) / (1 - r * (1 - e));
+const L0 = 40 * k, R0 = W - 14, T0 = 10, B0 = H - 34, YMAX = 0.8, RMAX = 0.97;
+const xOf = (r) => L0 + r * (R0 - L0);
+const yOf = (v) => B0 - (Math.min(v, YMAX) / YMAX) * (B0 - T0);
+let canvas, ei = 1, rho = 0.85;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 8) / 3;
+const pills = ES.map((e, i) => ({ i, x: W + 16 + i * (PW + 4), y: 17 }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + PW && my >= q.y && my <= q.y + 22);
+const inPlot = (mx, my) => mx >= L0 && mx <= R0 && my >= T0 && my <= B0;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) ei = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), e = ES[ei];
+  p.cursor(hit ? p.HAND : inPlot(mx, my) ? p.CROSS : p.ARROW);
+  if (inPlot(mx, my)) rho = Math.min(RMAX, Math.max(0, (mx - L0) / (R0 - L0)));
+  p.background(...theme.paper);
+
+  // Axes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let v = 0; v <= 100; v += 20) p.text(`${v}%`, xOf(v / 100), B0 + 4);
+  p.text("load ρ", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let v = 0; v <= 0.8 + 1e-9; v += 0.2) p.text(`${Math.round(v * 100)}%`, L0 - 5, yOf(v));
+  p.push();
+  p.translate(8, (T0 + B0) / 2);
+  p.rotate(-p.HALF_PI);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("latency error", 0, 0);
+  p.pop();
+
+  // 85% of capacity, where Vidur is validated.
+  p.stroke(...theme.ink, 120);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(xOf(0.85), T0, xOf(0.85), B0);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("85% of capacity", xOf(0.85) - 4, T0);
+
+  ES.forEach((ee, i) => {
+    const on = i === ei;
+    p.stroke(...(on ? theme.accent : theme.soft), on ? 255 : 140);
+    p.strokeWeight(on ? 2.4 : 1.2);
+    p.noFill();
+    p.beginShape();
+    for (let r = 0; r <= RMAX + 1e-9; r += 0.005) p.vertex(xOf(r), yOf(err(r, ee)));
+    p.endShape();
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.soft));
+    setFont(10 * k, on);
+    const at = [0.9, 0.76, 0.5][i];
+    p.textAlign(p.RIGHT, p.BOTTOM);
+    p.text(`e = ${Math.round(ee * 100)}%`, xOf(at) - 4, yOf(err(at, ee)) - 3);
+  });
+  p.stroke(...theme.accent, 120);
+  p.strokeWeight(1);
+  p.line(xOf(rho), T0, xOf(rho), B0);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(xOf(rho), yOf(err(rho, e)), 8);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.soft);
+  p.text("Error per request, e", W + 16, 2);
+  pills.forEach((q) => {
+    const on = q.i === ei;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${Math.round(ES[q.i] * 100)}%`, q.x + PW / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 48, W + SIDE - 4, 48);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Load ${Math.round(rho * 100)}%`, W + 16, 54);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `Service times ${Math.round(e * 100)}% short make the predicted latency ${(err(rho, e) * 100).toFixed(1)}% short: ` +
+      `${(err(rho, e) / e).toFixed(1)}× the error per request. Near 100% the prediction is worthless.`,
+    W + 16, 74, SIDE - 18,
+  );
+};
+```
+
+Figure: How a small error in each request's service time becomes a large error in predicted latency as the load nears capacity (M/M/1; errors illustrative); pick the error and point along the load axis.
+
+**In practice.** A published error holds for the workloads and loads it was measured on: check that the validation covered the question's regime (scale, load, model family), and re-calibrate when the stack changes, which Accel-Sim's microbenchmarks were built to make easy.[^accel-prac] Training models are validated in Chapter 6, [Training Modeling](/ai-systems-modeling/training-modeling).
+
+[^accel-prac]: Khairy et al., 2020 [@khairy2020].

@@ -1,0 +1,596 @@
+---
+title: Latency and Throughput
+description: "First-order models of one LLM inference request: the compute-bound prefill and the memory-bound decode, the latencies users see (time to first token, time per output token), what batching trades between them, and how tensor parallelism cuts latency until communication takes over."
+date: 2026-12-31
+tags: [AI Systems, Modeling]
+order: 1
+---
+
+```notes
+Section 7.1: how long one request takes, from first principles.
+- A request has two phases: prefill reads the prompt, decode writes the answer one token at a time.
+- Prefill is bound by arithmetic, decode by memory bandwidth: two different formulas.
+- Then the two latencies users see, what batching does to them, and what splitting the model over GPUs buys.
+```
+
+## Prefill and Decode Time
+
+```notes
+Two phases, two bottlenecks.
+- Prefill: all prompt tokens at once, 2N FLOPs per token; a big matmul, compute-bound.
+- Decode: one token per sequence per step, but all the weights are read every step: memory-bound.
+- The crossover is the ridge point: about 295 tokens per step on an H100.
+- Worked numbers for Llama 3 8B: 4.8 ms per decode step at batch 1, 33 ms to prefill 2,048 tokens.
+- Figure: move along the axis; switch the chip and watch the ridge move.
+```
+
+A generative request runs in two phases. **Prefill** runs the model once over all the prompt's tokens in parallel and produces the first output token; **decode** (or generation) then runs a sequential loop, one forward pass per new token, each reusing the keys and values of all earlier tokens from the KV cache.[^pope-phases] The two phases stress different resources: prefill is compute-intensive, decode memory-intensive.[^splitwise]
+
+[^pope-phases]: Pope et al., 2022 [@pope2022].
+[^splitwise]: Patel et al., 2024 [@patel2024].
+
+A decoder with $N$ parameters does about $2N$ FLOPs of matrix multiplication per token in the forward pass, attention's own FLOPs being comparatively small for large models; and every forward pass must stream the weights, and the KV cache, from HBM into the compute units once.[^pope-cost] For a step that processes $T$ tokens on a chip with peak $P$ FLOP/s and memory bandwidth $B$, with 16-bit weights ($2N$ bytes) and $M_{kv}$ bytes of KV cache read:
+
+[^pope-cost]: Pope et al., 2022 [@pope2022]. The count of FLOPs and bytes is Chapter 2, [Characterizing AI Workloads](/ai-systems-modeling/workload-characterization).
+
+$$
+t_{\text{step}} \approx \max\left(\frac{2NT}{P},\; \frac{2N + M_{kv}}{B}\right).
+$$
+
+> **Remark** (The crossover). Leaving out the KV cache, the step's arithmetic intensity is $2NT / 2N = T$ FLOPs per byte, so a step is compute-bound exactly when it holds more tokens than the chip's ridge point $P/B$, the roofline of Chapter 3, [Performance Models](/ai-systems-modeling/performance-models). A prefill of a long prompt is far above it; a decode step at batch $b$ has $T = b$ and sits far below it.
+
+Take Llama 3 8B (about 8 billion parameters, 16 GB in BF16) on one H100 SXM, with 989 TFLOP/s of dense BF16 and 3.35 TB/s:[^h100] the ridge is at 295 tokens. A decode step at batch 1 needs 0.016 ms of arithmetic but 4.8 ms to read the weights, so at best about 209 tokens per second; a 2,048-token prefill needs 33 ms of arithmetic against the same 4.8 ms of reading. These are bounds: on PaLM 540B, Pope et al. reached 76% MFU in large-batch prefill but 33% in large-batch decode, and 14% in decode at batch 64.[^pope-mfu]
+
+[^h100]: NVIDIA [@nvidia-h100]; the page lists 1,979 TFLOP/s with sparsity, twice the dense rate.
+[^pope-mfu]: Pope et al., 2022 [@pope2022], Table 2, on 64 TPU v4 chips.
+
+```p5
+// The time of one forward step of a model with N = 8 billion parameters
+// (Llama 3 8B, 16 GB of BF16 weights) as the number of tokens T in the step
+// grows: compute 2·N·T / peak, and the time to read the weights once,
+// 2·N / bandwidth (KV cache and activations left out). The step takes the
+// larger. Log-log. Pick the chip; point along the axis to read.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const N = 8e9;
+const CHIPS = [
+  { name: "A100 SXM", P: 312e12, B: 2.039e12 },
+  { name: "H100 SXM", P: 989e12, B: 3.35e12 },
+];
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const X0 = 0, X1 = 14; // log2 tokens: 1 to 16K
+const Y0 = -2, Y1 = 3; // log10 ms: 0.01 ms to 1 s
+const L0 = 52 * k, R0 = W - 12, T0 = 10, B0 = H - 34;
+const xOf = (lt) => L0 + ((lt - X0) / (X1 - X0)) * (R0 - L0);
+const yOf = (ms) => B0 - ((Math.log10(ms) - Y0) / (Y1 - Y0)) * (B0 - T0);
+const fmtT = (t) => (t >= 1024 ? `${Math.round(t / 1024)}K` : `${Math.round(t)}`);
+const fmtMs = (ms) => (ms < 0.1 ? ms.toFixed(3) : ms < 10 ? ms.toFixed(2) : ms.toFixed(0));
+let canvas, ci = 1, lt = 6;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 4) / 2;
+const pills = CHIPS.map((c, i) => ({ i, x: W + 16 + i * (PW + 4), y: 17 }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + PW && my >= q.y && my <= q.y + 22);
+const inPlot = (mx, my) => mx >= L0 && mx <= R0 && my >= T0 && my <= B0;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) ci = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : inPlot(mx, my) ? p.CROSS : p.ARROW);
+  if (inPlot(mx, my)) lt = X0 + ((mx - L0) / (R0 - L0)) * (X1 - X0);
+  p.background(...theme.paper);
+  const c = CHIPS[ci];
+  const comp = (t) => ((2 * N * t) / c.P) * 1e3, mem = () => ((2 * N) / c.B) * 1e3;
+
+  // Axes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let e = X0; e <= X1; e += 2) p.text(fmtT(2 ** e), xOf(e), B0 + 4);
+  p.text("tokens processed in one step, T (log scale)", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  ["0.01", "0.1", "1", "10", "100", "1000"].forEach((lab, i) => p.text(lab, L0 - 5, yOf(10 ** (Y0 + i))));
+  p.push();
+  p.translate(10, (T0 + B0) / 2);
+  p.rotate(-p.HALF_PI);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("ms per step", 0, 0);
+  p.pop();
+
+  // The ridge: where compute time equals weight-reading time.
+  const ridge = Math.log2(c.P / c.B);
+  p.stroke(...theme.ink, 120);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(xOf(ridge), T0, xOf(ridge), B0);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`ridge: ${Math.round(c.P / c.B)} tokens`, xOf(ridge) + 4, T0 + 2);
+
+  // Compute (amber) and memory (green) lines, and the step time (accent).
+  const line = (f, col, wgt) => {
+    p.stroke(...col);
+    p.strokeWeight(wgt);
+    p.noFill();
+    p.beginShape();
+    for (let e = X0; e <= X1 + 1e-9; e += 0.1) p.vertex(xOf(e), yOf(f(2 ** e)));
+    p.endShape();
+  };
+  line(comp, AMBER, 1.3);
+  line(mem, GREEN, 1.3);
+  line((t) => Math.max(comp(t), mem(t)), theme.accent, 2.6);
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.fill(...AMBER);
+  p.text("compute 2NT / P", xOf(1.2), yOf(comp(2 ** 1.2)) - 3);
+  p.fill(...GREEN);
+  p.text("read weights 2N / B", xOf(0.3), yOf(mem()) - 4);
+
+  // Two landmarks: decode at batch 1, a 2,048-token prefill.
+  [[0, "decode, batch 1"], [11, "prefill, 2,048 tokens"]].forEach(([e, lab]) => {
+    const y = yOf(Math.max(comp(2 ** e), mem()));
+    p.fill(...theme.ink);
+    p.circle(xOf(e), y, 6);
+    setFont(10 * k, false);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(lab, xOf(e) + 5, y + 4);
+  });
+
+  // The pointer.
+  const t = 2 ** lt, tc = comp(t), tm = mem(), ts = Math.max(tc, tm);
+  p.stroke(...theme.accent, 120);
+  p.strokeWeight(1);
+  p.line(xOf(lt), T0, xOf(lt), B0);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(xOf(lt), yOf(ts), 8);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.soft);
+  p.text("Chip (dense BF16)", W + 16, 2);
+  pills.forEach((q) => {
+    const on = q.i === ci;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(CHIPS[q.i].name, q.x + PW / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 48, W + SIDE - 4, 48);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`T = ${fmtT(t)} tokens`, W + 16, 54);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const bound = tc > tm ? "Compute-bound" : "Memory-bound";
+  p.text(
+    `Compute ${fmtMs(tc)} ms, reading the weights ${fmtMs(tm)} ms. ${bound}: the step takes ${fmtMs(ts)} ms, ` +
+      `with the arithmetic units busy ${Math.round((tc / ts) * 100)}% of it at best.`,
+    W + 16, 74, SIDE - 18,
+  );
+};
+```
+
+Figure: The time of one forward step of an 8-billion-parameter model as the tokens in the step grow, on an A100 and an H100 (log-log; ideal bounds from the datasheets, KV cache left out); pick the chip and point along the axis.
+
+**In practice.** Because the phases are bound by different resources, serving systems now treat them differently: Splitwise and DistServe run prefill and decode on separate machines,[^split-prac] and Sarathi-Serve cuts prefills into chunks to batch them with decodes.[^sarathi-prac] The optimizations behind both phases are in [Inference Optimization](/large-language-models/inference-optimization#section-inference-phases).
+
+[^split-prac]: Patel et al., 2024 [@patel2024]; Zhong et al., 2024 [@zhong2024].
+[^sarathi-prac]: Agrawal et al., 2024 [@agrawal2024sarathi].
+
+## Time to First Token, Time per Output Token and Batching
+
+```notes
+The latencies a user feels, and what batching does to them.
+- TTFT: prefill plus queueing. TPOT: the average gap between later tokens.
+- End-to-end latency = TTFT + (n - 1) TPOT.
+- Batching: the weights are read once for the whole batch, so throughput rises almost linearly while TPOT rises slowly, until the KV cache is the bigger read.
+- Worked: 8B model, 1,100-token contexts: batch 1 at 4.8 ms, batch 64 at 7.5 ms and 8,500 tokens/s, memory full near 440.
+- Figure: point along the curve; switch the context length and watch capacity shrink.
+```
+
+> **Definition** (TTFT and TPOT). The **time to first token** (TTFT) is the time from a request's arrival to its first output token: the prefill, plus any time spent waiting. The **time per output token** (TPOT) is the average time between the later tokens.[^distserve-def] A request with $n$ output tokens then takes
+> $$
+> t_{\text{e2e}} = \text{TTFT} + (n - 1)\,\text{TPOT}.
+> $$
+
+[^distserve-def]: Zhong et al., 2024 [@zhong2024]. Sarathi-Serve calls the gap the time between tokens (TBT) and targets its tail [@agrawal2024sarathi].
+
+Chatbots care most about TTFT, summarization of long documents about TPOT; a server is sized by its **goodput**, the highest request rate it serves while meeting both targets.[^distserve-good] Batching is the main lever. In a decode step of $b$ sequences, the weights are read once for all of them, so with an average context of $s$ tokens and $\kappa$ bytes of KV cache per token,
+
+[^distserve-good]: Zhong et al., 2024 [@zhong2024].
+
+$$
+\text{TPOT}(b) \approx \max\left(\frac{2Nb}{P},\; \frac{2N + b\,s\,\kappa}{B}\right), \qquad \text{throughput}(b) = \frac{b}{\text{TPOT}(b)}.
+$$
+
+For Llama 3 8B, $\kappa = 2 \times 32 \text{ layers} \times 8 \text{ KV heads} \times 128 \times 2$ bytes $= 128$ KiB.[^llama-shape] With made-up contexts of $s = 1{,}100$ tokens on an H100, the model gives:
+
+[^llama-shape]: Shapes from Grattafiori et al., 2024 [@grattafiori2024], Table 3.
+
+```python
+N, P, B, kv, s = 8e9, 989e12, 3.35e12, 131072, 1100   # Llama 3 8B, H100, 1,100-token contexts
+def tpot(b):  return max(2 * N * b / P, (2 * N + b * s * kv) / B)
+for b in (1, 64, 256):
+    print(b, f"{tpot(b) * 1e3:.1f} ms", f"{b / tpot(b):,.0f} tok/s")  # 4.8 ms 208; 7.5 ms 8,499; 15.8 ms 16,209
+print(int((80e9 - 2 * N) / (s * kv)))  # 443 sequences fill the 64 GB left for the KV cache
+```
+
+Batch 64 multiplies throughput by 41 for 1.6 times the TPOT; past that the KV cache becomes the larger read, and near 443 sequences the memory is full.[^try-tpot]
+
+[^try-tpot]: Try it: ideal bounds from the H100's datasheet figures [@nvidia-h100], weights 16 GB, everything else made up.
+
+```p5
+// TPOT against throughput as the decode batch grows, for an 8-billion-
+// parameter model (16 GB of BF16 weights, 128 KiB of KV cache per token,
+// Llama 3 8B's shapes) on one H100 (989 TFLOP/s, 3.35 TB/s, 80 GB). Each
+// point is a batch size; the curve ends where the KV cache fills the 64 GB
+// left after the weights. Pick the context length; point along the curve.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const k = Math.min(1, W / 680);
+const N = 8e9, P = 989e12, BW = 3.35e12, KV = 131072, FREE = 80e9 - 2 * N;
+const CTX = [1024, 4096, 16384];
+const tpot = (b, s) => Math.max((2 * N * b) / P, (2 * N + b * s * KV) / BW) * 1e3; // ms
+const L0 = 46 * k, R0 = W - 14, T0 = 10, B0 = H - 34;
+const XMAX = 21000, YMAX = 26;
+const xOf = (tps) => L0 + (tps / XMAX) * (R0 - L0);
+const yOf = (ms) => B0 - (ms / YMAX) * (B0 - T0);
+let canvas, si = 0, pick = 64;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 8) / 3;
+const pills = CTX.map((c, i) => ({ i, x: W + 16 + i * (PW + 4), y: 17 }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + PW && my >= q.y && my <= q.y + 22);
+const inPlot = (mx, my) => mx >= L0 && mx <= R0 && my >= T0 && my <= B0;
+const bmax = (s) => Math.floor(FREE / (s * KV));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) {
+    si = q.i;
+    pick = Math.min(pick, bmax(CTX[si]));
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), s = CTX[si], top = bmax(s);
+  p.cursor(hit ? p.HAND : inPlot(mx, my) ? p.CROSS : p.ARROW);
+  if (inPlot(mx, my)) {
+    // The batch whose point is nearest the pointer.
+    let best = 1, bd = 1e9;
+    for (let b = 1; b <= top; b++) {
+      const t = tpot(b, s), d = Math.hypot(xOf((b / t) * 1e3) - mx, yOf(t) - my);
+      if (d < bd) [best, bd] = [b, d];
+    }
+    pick = best;
+  }
+  p.background(...theme.paper);
+
+  // Axes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let v = 0; v <= 20000; v += 5000) p.text(v === 0 ? "0" : `${v / 1000}K`, xOf(v), B0 + 4);
+  p.text("throughput (output tokens per second)", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let v = 0; v <= 25; v += 5) p.text(`${v}`, L0 - 5, yOf(v));
+  p.push();
+  p.translate(9, (T0 + B0) / 2);
+  p.rotate(-p.HALF_PI);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("TPOT (ms)", 0, 0);
+  p.pop();
+
+  // The other contexts, faint; this one in the accent, with powers of two marked.
+  CTX.forEach((c, i) => {
+    const on = i === si;
+    p.stroke(...(on ? theme.accent : theme.soft), on ? 255 : 110);
+    p.strokeWeight(on ? 2.2 : 1.1);
+    p.noFill();
+    p.beginShape();
+    for (let b = 1; b <= bmax(c); b++) p.vertex(xOf((b / tpot(b, c)) * 1e3), yOf(tpot(b, c)));
+    p.endShape();
+  });
+  p.noStroke();
+  setFont(9.5 * k, false);
+  for (let b = 1; b <= top; b *= 2) {
+    const t = tpot(b, s), x = xOf((b / t) * 1e3), y = yOf(t);
+    p.fill(...theme.accent);
+    p.circle(x, y, 4.5);
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    if (b >= 8) p.text(`${b}`, x, y - 4);
+  }
+  // Where memory runs out.
+  const te = tpot(top, s), xe = xOf((top / te) * 1e3), ye = yOf(te);
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.4);
+  p.line(xe - 4, ye - 4, xe + 4, ye + 4);
+  p.line(xe - 4, ye + 4, xe + 4, ye - 4);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10 * k, false);
+  const leftSide = xe > (L0 + R0) / 2;
+  p.textAlign(leftSide ? p.RIGHT : p.LEFT, p.BOTTOM);
+  p.text(`KV cache full: ${top} sequences`, xe + (leftSide ? -6 : 8), ye + (leftSide ? -4 : 4));
+
+  // The picked batch.
+  const t = tpot(pick, s), tps = (pick / t) * 1e3;
+  p.fill(...theme.accent);
+  p.circle(xOf(tps), yOf(t), 9);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.soft);
+  p.text("Context per sequence", W + 16, 2);
+  pills.forEach((q) => {
+    const on = q.i === si;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${CTX[q.i] / 1024}K`, q.x + PW / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 48, W + SIDE - 4, 48);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Batch ${pick}`, W + 16, 54);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const kvGB = (pick * s * KV) / 1e9;
+  p.text(
+    `TPOT ${t.toFixed(1)} ms: each user sees ${Math.round(1000 / t)} tokens/s, the GPU makes ${Math.round(tps).toLocaleString("en-US")}. ` +
+      `KV cache ${kvGB.toFixed(1)} GB of the 64 GB free.`,
+    W + 16, 74, SIDE - 18,
+  );
+};
+```
+
+Figure: TPOT against throughput as the decode batch grows, for an 8-billion-parameter model on one H100 (ideal bounds; contexts made up); the curve ends where the KV cache fills the memory. Pick the context, point along the curve.
+
+**In practice.** Providers set TTFT and TPOT targets and run the largest batch that meets them; with long contexts the KV cache caps it (Section 7.2). Prefills batch less well: a prefill joining a batch stalls its decodes, the **generation stall** that Sarathi-Serve's chunked prefills avoid.[^sarathi-stall] Serving techniques are in [Production Serving](/large-language-models/production-serving#section-memory-and-scheduling).
+
+[^sarathi-stall]: Agrawal et al., 2024 [@agrawal2024sarathi].
+
+## Parallelism for Inference
+
+```notes
+When one GPU is too small or too slow: split each layer (tensor parallelism).
+- Weights and KV are read in parallel: that time falls as 1/t.
+- But every layer needs two all-reduces of the activations, and their latency does not shrink with t.
+- Pope et al.: communication time stays roughly constant as chips grow; DistServe measured diminishing returns.
+- Figure: Llama 3 70B on 1 to 8 H100s. At batch 1 the all-reduces are a fixed floor; at batch 64 their volume grows too.
+```
+
+**Tensor parallelism** splits each layer's weight matrices over $t$ devices, so each reads $1/t$ of the weights and KV cache per step; Megatron-LM's split needs two all-reduces of the activations per layer in the forward pass.[^megatron] With $L$ layers, a batch of $b$ tokens of width $d$ in 16 bits, and a ring all-reduce of $D = 2bd$ bytes costing about $2D(t-1)/(t\,\beta)$ on links of bandwidth $\beta$, plus a fixed latency $\alpha$ per collective:[^pope-ar]
+
+[^megatron]: Shoeybi et al., 2019 [@shoeybi2019].
+[^pope-ar]: Pope et al., 2022 [@pope2022], Appendix A.1: an all-reduce is a reduce-scatter and an all-gather. The $\alpha$–$\beta$ model is Chapter 5, [Communication Modeling](/ai-systems-modeling/communication-modeling).
+
+$$
+t_{\text{step}}(t) \approx \frac{2N + M_{kv}}{t\,B} + 2L\left(\alpha + \frac{2D\,(t-1)}{t\,\beta}\right).
+$$
+
+The first term shrinks with $t$; the second does not. Below, Llama 3 70B (80 layers, $d = 8{,}192$) on H100s joined by NVLink at 450 GB/s each way, half the 900 GB/s bidirectional total.[^try-tp]
+
+[^try-tp]: Try it: NVLink from the Hopper Tuning Guide [@nvidia-hopper]; $\alpha = 10\ \mu$s per all-reduce and contexts of 2,048 tokens are illustrative.
+
+```p5
+// One decode step of Llama 3 70B (140 GB of BF16 weights, 80 layers, d =
+// 8,192, 320 KiB of KV cache per token) split over t = 1, 2, 4, 8 H100s
+// (3.35 TB/s each) by tensor parallelism: reading weights and KV cache
+// takes 1/t of the time; two all-reduces per layer of 2·b·d bytes over
+// NVLink at 450 GB/s each way, plus an illustrative 10 µs each. Pick the
+// batch; point at a bar for its numbers.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 160;
+const k = Math.min(1, W / 680);
+const NP = 70e9, L = 80, D = 8192, KV = 327680, CTX = 2048, HBM = 3.35e12, LINK = 450e9, ALPHA = 10e-6, CAP = 80e9;
+const TS = [1, 2, 4, 8], BATCH = [1, 16, 64];
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const parts = (t, b) => {
+  const w = (2 * NP) / (t * HBM), kv = (b * CTX * KV) / (t * HBM);
+  const ar = t === 1 ? 0 : 2 * L * (ALPHA + (2 * (2 * b * D) * (t - 1)) / (t * LINK));
+  return { w: w * 1e3, kv: kv * 1e3, ar: ar * 1e3, fits: (2 * NP + b * CTX * KV) / t < CAP };
+};
+const LBL = 64 * k, X0 = LBL + 8, X1 = W - 70 * k, TOP = 14, RH = 24, MSMAX = 60;
+const xOf = (ms) => X0 + (Math.min(ms, MSMAX) / MSMAX) * (X1 - X0);
+let canvas, bi = 0, hover = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 8) / 3;
+const pills = BATCH.map((b, i) => ({ i, x: W + 16 + i * (PW + 4), y: 17 }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + PW && my >= q.y && my <= q.y + 22);
+const rowAt = (mx, my) => (mx < 0 || mx > W || my < TOP || my >= TOP + TS.length * RH ? -1 : Math.floor((my - TOP) / RH));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) bi = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), b = BATCH[bi];
+  hover = rowAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AX = TOP + TS.length * RH + 2;
+
+  // The time axis.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(X0, AX, X1, AX);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let v = 0; v <= MSMAX; v += 10) p.text(`${v}`, xOf(v), AX + 4);
+  p.text("milliseconds per decode step", (X0 + X1) / 2, AX + 18);
+
+  TS.forEach((t, i) => {
+    const r = parts(t, b), y = TOP + i * RH, on = i === hover;
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(11 * k, on);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${t} GPU${t > 1 ? "s" : ""}`, LBL, y + RH / 2 - 2);
+    const alpha = r.fits ? 220 : 60;
+    let x = X0;
+    [[r.w, theme.accent], [r.kv, GREEN], [r.ar, AMBER]].forEach(([ms, col]) => {
+      const w = xOf(ms) - X0;
+      p.fill(...col, alpha);
+      p.rect(x, y + 5, Math.max(w, ms > 0 ? 1 : 0), RH - 14);
+      x += w;
+    });
+    const total = r.w + r.kv + r.ar;
+    p.fill(...theme.ink);
+    setFont(10.5 * k, on);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(r.fits ? `${total.toFixed(1)} ms` : "does not fit", Math.min(x, X1) + 5, y + RH / 2 - 2);
+  });
+  // The key.
+  setFont(10 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  [["weights", theme.accent], ["KV cache", GREEN], ["all-reduces", AMBER]].forEach(([lab, col], j) => {
+    const x = X0 + j * 90 * k;
+    p.fill(...col, 220);
+    p.rect(x, 2, 9, 8);
+    p.fill(...theme.soft);
+    p.text(lab, x + 13, 6);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.soft);
+  p.text("Batch (sequences)", W + 16, 2);
+  pills.forEach((q) => {
+    const on = q.i === bi;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${BATCH[q.i]}`, q.x + PW / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 48, W + SIDE - 4, 48);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const i = hover >= 0 ? hover : 3, t = TS[i], r = parts(t, b);
+  const t0 = TS.find((u) => parts(u, b).fits), r0 = parts(t0, b);
+  const tot = r.w + r.kv + r.ar, tot0 = r0.w + r0.kv + r0.ar;
+  const perGB = (2 * NP + b * CTX * KV) / t / 1e9;
+  if (!r.fits) {
+    p.text(`${t} GPU${t > 1 ? "s" : ""}: ${Math.round(perGB)} GB of weights and KV cache per GPU, more than its 80 GB. Here tensor parallelism is needed just to fit.`, W + 16, 54, SIDE - 18);
+  } else {
+    p.text(
+      `${t} GPUs: reading takes ${(r.w + r.kv).toFixed(1)} ms, the ${2 * L} all-reduces ${r.ar.toFixed(1)} ms ` +
+        `(${Math.round((r.ar / tot) * 100)}% of the step). ` +
+        (t > t0 ? `${t / t0}× the GPUs of the smallest split that fits buys ${(tot0 / tot).toFixed(1)}× the speed.` : `The smallest split that fits.`),
+      W + 16, 54, SIDE - 18,
+    );
+  }
+};
+```
+
+Figure: One decode step of Llama 3 70B on 1 to 8 H100s (datasheet bandwidths; $\alpha$ and contexts illustrative): reading falls as $1/t$, the all-reduces do not. Pick the batch; point at a bar.
+
+So latency falls with diminishing returns. Pope et al. observed that the communication time of the 1D layout stays roughly constant whatever the number of chips, and used a 2D layout whose communication falls as $1/\sqrt{t}$, cheaper than the 1D one beyond 16 chips;[^pope-2d] DistServe measured diminishing returns of tensor parallelism on a 13B model, while pipeline parallelism scaled throughput almost linearly.[^distserve-tp]
+
+[^pope-2d]: Pope et al., 2022 [@pope2022].
+[^distserve-tp]: Zhong et al., 2024 [@zhong2024].
+
+**In practice.** Tensor parallelism is kept inside a node, on NVLink, and other forms of parallelism are used across nodes: DistServe picks tensor parallelism when the TPOT target is tight and pipelines or replicas for throughput.[^ds-prac] Choosing among such plans is a search over this model, done with the simulators of Section 7.2 and in [Design-Space Exploration](/ai-systems-modeling/design-space-exploration); the plans themselves are in [Distributed Training](/large-language-models/distributed-training#section-parallelism).
+
+[^ds-prac]: Zhong et al., 2024 [@zhong2024].
