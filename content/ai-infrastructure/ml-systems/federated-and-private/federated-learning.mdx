@@ -1,0 +1,720 @@
+---
+title: Federated Learning Systems
+description: Training on data that never leaves the device, from the Federated Averaging algorithm to Google's production system and the secure aggregation protocol that hides each update from the server
+date: 2026-12-31
+tags: [ML Systems, Federated Learning, Privacy]
+order: 1
+---
+
+```notes
+Section 11.1: bring the code to the data, not the data to the code.
+- Three parts: the algorithm (FedAvg), the production system that runs it on millions of phones, and the cryptography that keeps each phone's update hidden.
+- Keep asking: what is the bottleneck here? In the datacenter it was compute; here it is the network and the devices' availability.
+```
+
+## Federated Averaging
+
+```notes
+The algorithm everything else in this section serves.
+- Setting: phones with private data, upload of 1 MB/s or less, available only when charging on Wi-Fi. Communication is the cost; local compute is nearly free.
+- FedAvg: each selected client runs E epochs of SGD locally, the server averages the models weighted by data size. E = 1 with full batch is FedSGD.
+- Table: rounds to target accuracy. 626 to 18 rounds on IID MNIST; 3906 to 41 on the non-IID Shakespeare data.
+- Figure: two clients with different optima. Step through rounds with 1, 5 and 25 local steps. More local work, fewer rounds, but on non-IID data the average drifts away from the true optimum.
+```
+
+A phone's keyboard sees what its owner types, and that text would make a better next-word model. It is also private. **Federated learning** trains a shared model without collecting the data: the devices (**clients**) keep their examples, a server sends them the current model, each computes an update on its own data, and the server combines the updates.[^fa-def] The setting reverses the datacenter's economics. Uploads are limited to about 1 MB/s or less, and a phone takes part only when charging, idle and on an unmetered network; next to that, its processor is nearly free. So the goal is to spend more computation on each device to need fewer **rounds** of communication.[^fa-setting]
+
+> **Definition** (Federated Averaging). Each round, the server picks a fraction $C$ of the $K$ clients and sends them the model $w_t$. Client $k$ runs $E$ epochs of SGD with minibatch $B$ over its $n_k$ examples, starting from $w_t$, and returns $w^k_{t+1}$. The server sets $w_{t+1} = \sum_k \tfrac{n_k}{m_t}\, w^k_{t+1}$, where $m_t = \sum_k n_k$ over the chosen clients.[^fa-alg]
+
+With $E = 1$ and $B = \infty$ (the whole local dataset as one batch) each client takes one gradient step, and averaging the models is the same as averaging the gradients: this is **FedSGD**, plain large-batch synchronous SGD. A client takes $u_k = E\, n_k / B$ local steps per round, so lowering $B$ or raising $E$ buys more progress per round.
+
+Table: Communication rounds to reach a target test accuracy (McMahan et al., Table 2).[^fa-table]
+
+| Model and data | Target | FedSGD (IID / non-IID) | FedAvg (IID / non-IID) |
+|---|---|---|---|
+| CNN, MNIST | 99% | 626 / 483 | 18 / 173 ($E = 20$, $B = 10$) |
+| LSTM, Shakespeare | 54% | 2488 / 3906 | 192 / 41 ($E = 5$, $B = 10$) |
+
+The non-IID MNIST split is deliberately extreme: each of 100 clients holds only two digits. Even there, averaging models trained on different digits converged, 2.8 times faster than FedSGD; on the Shakespeare data, split by speaking role, the gain was 95 times.[^fa-noniid] The figure shows why local work helps and where it stops helping.[^fa-fig-try][^fa-fig-drift]
+
+[^fa-def]: McMahan et al., 2017 [@mcmahan2017], §1; Bonawitz et al., 2019 [@bonawitz2019], §1: "bringing the code to the data, instead of the data to the code".
+
+[^fa-setting]: McMahan et al., 2017 [@mcmahan2017], §1.
+
+[^fa-alg]: McMahan et al., 2017 [@mcmahan2017], §2 and Algorithm 1.
+
+[^fa-table]: McMahan et al., 2017 [@mcmahan2017], Table 2. Rows shown are FedSGD and the best FedAvg setting for each model.
+
+[^fa-noniid]: McMahan et al., 2017 [@mcmahan2017], §3. Speedups are relative to FedSGD on the same split.
+
+[^fa-fig-try]: **Try it:** step through rounds with Next, and switch the number of local steps. Two made-up clients with quadratic losses; the numbers are illustrative.
+
+[^fa-fig-drift]: **Drift.** With many local steps each client nears its own optimum, and the average of the optima is not the global optimum.
+
+```p5
+// Federated Averaging on two made-up clients with quadratic losses.
+// Amber and green ellipses: each client's loss; grey: the global loss
+// (their mean) and its optimum, the star. Each round, both clients start
+// from the server's model (accent), take s local gradient steps, and the
+// server averages the two results. The pills choose s.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 204;
+const k = Math.min(1, W / 680);
+const CL = [
+  { c: [-1.2, 0.3], a: [2.5, 1.0] },
+  { c: [1.2, -0.3], a: [1.0, 2.5] },
+];
+const LR = 0.1, ROUNDS = 12, START = [1.9, 1.25];
+const STEPS_OPT = [1, 5, 25];
+const XR = 2.5, YR = 1.5;
+let canvas, si = 0, round = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const S = Math.min((W - 24) / (2 * XR), (H - 16) / (2 * YR));
+const OX = W / 2, OY = H / 2;
+const sx = (x) => OX + x * S, sy = (y) => OY - y * S;
+// The global optimum: curvature-weighted mean of the client optima.
+const OPT = [0, 1].map((d) => (CL[0].a[d] * CL[0].c[d] + CL[1].a[d] * CL[1].c[d]) / (CL[0].a[d] + CL[1].a[d]));
+// One client's local path of s gradient steps from w.
+const localPath = (w, cl, s) => {
+  const path = [w.slice()];
+  let v = w.slice();
+  for (let i = 0; i < s; i++) {
+    v = v.map((x, d) => x - LR * cl.a[d] * (x - cl.c[d]));
+    path.push(v.slice());
+  }
+  return path;
+};
+// Server models for every round, for the chosen s.
+const history = (s) => {
+  const ws = [START.slice()];
+  for (let r = 0; r < ROUNDS; r++) {
+    const w = ws[ws.length - 1];
+    const ends = CL.map((cl) => localPath(w, cl, s).pop());
+    ws.push([0, 1].map((d) => (ends[0][d] + ends[1][d]) / 2));
+  }
+  return ws;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const PW = (SIDE - 30) / 3;
+const pills = STEPS_OPT.map((s, i) => ({ i, x: W + 16 + i * (PW + 6), w: PW, label: `${s} step${s > 1 ? "s" : ""}` }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (my < 29 || my > 51 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? round > 0 : round + c.go >= 0 && round + c.go <= ROUNDS);
+const ellipse = (cl, col, alpha) => {
+  p.noFill();
+  p.stroke(...col, alpha);
+  p.strokeWeight(1);
+  for (const lvl of [0.06, 0.25, 0.6]) {
+    const rx = Math.sqrt((2 * lvl) / cl.a[0]), ry = Math.sqrt((2 * lvl) / cl.a[1]);
+    p.ellipse(sx(cl.c[0]), sy(cl.c[1]), 2 * rx * S, 2 * ry * S);
+  }
+};
+const poly = (pts, col, wgt) => {
+  p.noFill();
+  p.stroke(...col);
+  p.strokeWeight(wgt);
+  p.beginShape();
+  for (const q of pts) p.vertex(sx(q[0]), sy(q[1]));
+  p.endShape();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), q = pillAt(mx, my);
+  if (q) si = q.i;
+  else if (usable(c)) round = c.go === 0 ? 0 : round + c.go;
+  else if (mx <= W && round < ROUNDS) round++;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), hp = pillAt(mx, my);
+  p.cursor(usable(hit) || hp || (mx >= 0 && mx <= W && my >= 0 && my <= H) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const s = STEPS_OPT[si], ws = history(s);
+
+  // Client losses and the global optimum.
+  ellipse(CL[0], amber(), 110);
+  ellipse(CL[1], green(), 110);
+  p.noStroke();
+  setFont(11 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.fill(...amber());
+  p.text("client A", sx(CL[0].c[0] - 1.15), sy(CL[0].c[1]));
+  p.textAlign(p.LEFT, p.CENTER);
+  p.fill(...green());
+  p.text("client B", sx(CL[1].c[0] + 1.15), sy(CL[1].c[1]));
+  p.fill(...theme.ink);
+  p.push();
+  p.translate(sx(OPT[0]), sy(OPT[1]));
+  p.beginShape();
+  for (let i = 0; i < 10; i++) {
+    const r = i % 2 ? 3 : 7, a = -Math.PI / 2 + (i * Math.PI) / 5;
+    p.vertex(r * Math.cos(a), r * Math.sin(a));
+  }
+  p.endShape(p.CLOSE);
+  p.pop();
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("global optimum", sx(OPT[0]) + 8, sy(OPT[1]) + 4);
+
+  // The server's path so far, and this round's local paths.
+  poly(ws.slice(0, round + 1), theme.accent, 1.6);
+  if (round < ROUNDS) {
+    const w = ws[round];
+    poly(localPath(w, CL[0], s), amber(), 1.4);
+    poly(localPath(w, CL[1], s), green(), 1.4);
+    const ends = CL.map((cl) => localPath(w, cl, s).pop());
+    p.stroke(...theme.accent, 120);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(sx(ends[0][0]), sy(ends[0][1]), sx(ends[1][0]), sy(ends[1][1]));
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...amber());
+    p.circle(sx(ends[0][0]), sy(ends[0][1]), 6);
+    p.fill(...green());
+    p.circle(sx(ends[1][0]), sy(ends[1][1]), 6);
+  }
+  p.noStroke();
+  for (let r = 0; r <= round; r++) {
+    p.fill(...theme.accent, r === round ? 255 : 110);
+    p.circle(sx(ws[r][0]), sy(ws[r][1]), r === round ? 10 : 5);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  for (const c of pills) {
+    const on = c.i === si;
+    p.fill(...theme.accent, on ? 255 : c === hp ? 90 : 35);
+    p.rect(c.x, 29, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.ink));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 40);
+  }
+  const w = ws[round], d = Math.hypot(w[0] - OPT[0], w[1] - OPT[1]);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Round ${round} of ${ROUNDS}: distance ${d.toFixed(2)}`, W + 16, 62);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const msg =
+    round === ROUNDS
+      ? s === 1
+        ? "One step per round is FedSGD: it heads straight for the optimum, but slowly. Every round costs an upload."
+        : s === 5
+          ? "Five local steps: close to the optimum in a few rounds, a small bias left."
+          : "25 local steps: each client runs to its own optimum, so the average stalls between them, away from the star. Drift."
+      : "Each client starts from the server's model (accent dot), takes " +
+        s +
+        " local step" +
+        (s > 1 ? "s" : "") +
+        " on its own loss, and the server averages the two end points (dashed line's midpoint).";
+  p.text(msg, W + 16, 82, SIDE - 18);
+};
+```
+
+Figure: Federated Averaging on two made-up clients whose optima differ (non-IID data). Step through rounds; the pills set the local steps per round.
+
+**In practice.** FedAvg is the algorithm Google's production system runs,[^fa-prod] and its idea, average models after several local steps instead of gradients after one, is local SGD, the datacenter's answer to slow links ([Chapter 4](/ml-systems/distributed-training-systems)). Federated optimization since has mostly attacked the drift the figure shows.
+
+[^fa-prod]: Bonawitz et al., 2019 [@bonawitz2019], §1: "the primary algorithm we run in production".
+
+## Federated Learning at Scale
+
+```notes
+From algorithm to system: Google's FL system for Android, described at SysML 2019.
+- A round has three phases: selection, configuration, reporting. Devices check in only when charging, idle, on unmetered Wi-Fi.
+- Pace steering: the server tells rejected devices when to come back. Small populations: arrive together. Large: spread out, no thundering herd.
+- Server built from actors: Coordinator per population, Selectors near devices, ephemeral Master Aggregator and Aggregators; nothing per-device written to disk.
+- Numbers: a few hundred devices per round suffice; 6 to 10% drop out; select 130%. 10 million daily active devices, up to 10k at once, 4x day-night swing.
+- Figure: over-selection. At 100% the round usually fails; at 130% it closes when the goal is met and stragglers are discarded. Papaya notes that this biases against slow devices.
+```
+
+Running FedAvg on phones raised problems the algorithm ignores: devices come and go with the time of day, networks drop, and the server must handle populations from tens of devices during development to hundreds of millions.[^fs-range] Google's system, built on TensorFlow for Android, chose **synchronous rounds**: secure aggregation and differential privacy both need a fixed set of devices per round. A round has three phases. In **selection**, eligible devices (charging, on an unmetered network) check in over a long-lived stream and the server picks a few hundred. In **configuration**, it sends them the plan and the current model. In **reporting**, it waits for their updates and aggregates them; if too few report in time, the round is abandoned.[^fs-round] Between rounds, **pace steering** tells each rejected device when to return: in a small population, so that enough arrive together; in a large one, randomized to avoid a "thundering herd".[^fs-pace]
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  D["Devices (check in)"] --> S["Selectors (near devices)"]
+  C["Coordinator (one per population)"] -->|"how many to accept"| S
+  C -->|"spawns per task"| M["Master Aggregator"]
+  M --> A1["Aggregator"]
+  M --> A2["Aggregator"]
+  S -->|"forward chosen devices"| A1
+  S -->|"forward chosen devices"| A2
+  A1 -->|"partial sums"| M
+  A2 -->|"partial sums"| M
+```
+
+Figure: The actors of the FL server. Coordinators and Selectors live long; Master Aggregators and Aggregators are created for a task and keep their state only in memory.
+
+The server is built from **actors**, processes that communicate only by messages. Aggregators keep every update in memory and nothing per device is written to disk, which both removes storage latency and leaves no log of individual updates to attack.[^fs-actors] The next round's selection runs while the current round reports, a pipeline that comes free with this design.[^fs-pipe]
+
+[^fs-range]: Bonawitz et al., 2019 [@bonawitz2019], §1 and §4: populations from tens of devices to hundreds of millions; updates from kilobytes to tens of megabytes.
+
+[^fs-round]: Bonawitz et al., 2019 [@bonawitz2019], §1 and §2.
+
+[^fs-pace]: Bonawitz et al., 2019 [@bonawitz2019], §2.3.
+
+[^fs-actors]: Bonawitz et al., 2019 [@bonawitz2019], §4.1–4.2.
+
+[^fs-pipe]: Bonawitz et al., 2019 [@bonawitz2019], §4.3.
+
+In production the system served about 10 million daily active devices, up to 10,000 at once, with a fourfold swing between night and day. A few hundred devices per round sufficed. Between 6% and 10% of selected devices dropped out, so the server selects 130% of its target and discards stragglers once the target is reached.[^fs-ops] Gboard's next-word model trained this way in 5 days, about 7 times slower than in a datacenter, and beat the n-gram baseline's top-1 recall, 16.4% to 13.0%.[^fs-gboard] Discarding stragglers biases the model against slow devices; Meta's asynchronous system, Papaya, avoids that and, at high concurrency, trained about 5 times faster.[^fs-papaya]
+
+[^fs-ops]: Bonawitz et al., 2019 [@bonawitz2019], §9.
+
+[^fs-gboard]: Bonawitz et al., 2019 [@bonawitz2019], §8, and Hard et al., 2018 [@hard2018].
+
+[^fs-papaya]: Huba et al., 2022 [@huba2022], §1–2: a synchronous round of 1000 took 21 times the mean client's training time.
+
+```p5
+// Over-selection in a synchronous FL round. The server wants G = 100
+// reports and selects f x G devices. Each selected device drops out with
+// probability 8% or reports at a time drawn from a long-tailed
+// distribution (made up). The round closes at the G-th report; if the
+// window (10 minutes) ends first, it is abandoned. Pills set f; Redraw
+// draws another round.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 172;
+const k = Math.min(1, W / 680);
+const G = 100, WINDOW = 10, DROP = 0.08;
+const FS = [1.0, 1.1, 1.3, 1.5];
+const AL = 40 * k + 10, AR = W - 12, AT = 10, AB = H - 34;
+let canvas, fi = 2, seed = 7;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// A small seeded generator, so a draw is the same every time.
+const rng = (s) => () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
+const draw = (n, s) => {
+  const r = rng(s * 7919 + 13), out = [];
+  for (let i = 0; i < n; i++) {
+    const u1 = Math.max(r(), 1e-9), u2 = r(), z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+    const drop = r() < DROP;
+    out.push({ t: Math.exp(1.05 + 0.5 * z), drop });
+  }
+  return out;
+};
+const px = (t) => AL + (Math.min(t, 12) / 12) * (AR - AL);
+const py = (c) => AB - (c / 150) * (AB - AT);
+const PW = (SIDE - 36) / 4;
+const pills = FS.map((f, i) => ({ i, x: W + 16 + i * (PW + 6), w: PW, label: `${Math.round(f * 100)}%` }));
+const redraw = { x: W + 16, w: 80, label: "Redraw" };
+const pillAt = (mx, my) => (my < 29 || my > 51 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const redrawAt = (mx, my) => my >= 1 && my <= 23 && mx >= redraw.x && mx <= redraw.x + redraw.w;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) fi = q.i;
+  else if (redrawAt(mx, my) || mx <= W) seed++;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hp = pillAt(mx, my), hr = redrawAt(mx, my);
+  p.cursor(hp || hr || (mx >= 0 && mx <= W && my >= 0 && my <= H) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const n = Math.round(FS[fi] * G), devs = draw(150, seed).slice(0, n);
+  const times = devs.filter((d) => !d.drop).map((d) => d.t).sort((a, b) => a - b);
+  const drops = devs.filter((d) => d.drop).length;
+  const inWindow = times.filter((t) => t <= WINDOW).length;
+  const done = inWindow >= G, close = done ? times[G - 1] : WINDOW;
+  const discarded = done ? times.length - G : 0;
+
+  // Axes.
+  p.stroke(...theme.soft, 60);
+  p.strokeWeight(1);
+  for (const c of [0, 50, 100, 150]) p.line(AL, py(c), AR, py(c));
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const c of [0, 50, 100, 150]) p.text(c, AL - 6, py(c));
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= 12; t += 2) p.text(`${t}`, px(t), AB + 4);
+  p.fill(...theme.ink);
+  p.text("minutes since the round started", (AL + AR) / 2, AB + 18);
+  p.push();
+  p.translate(12, (AT + AB) / 2);
+  p.rotate(-Math.PI / 2);
+  p.text("reports received", 0, -6);
+  p.pop();
+
+  // The goal, the window, and the cumulative reports.
+  p.stroke(...green());
+  p.drawingContext.setLineDash([4, 4]);
+  p.line(AL, py(G), AR, py(G));
+  p.stroke(...theme.soft);
+  p.line(px(WINDOW), AT, px(WINDOW), AB);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...green());
+  setFont(11 * Math.max(k, 0.85), true);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(`goal G = ${G}`, AL + 4, py(G) - 2);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("window ends", px(WINDOW) - 4, AT);
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.beginShape();
+  p.vertex(px(0), py(0));
+  times.forEach((t, i) => {
+    if (t > 12) return;
+    p.vertex(px(t), py(i));
+    p.vertex(px(t), py(i + 1));
+  });
+  p.vertex(px(12), py(times.filter((t) => t <= 12).length));
+  p.endShape();
+  // Discarded stragglers after the close, faded.
+  if (done) {
+    p.noStroke();
+    p.fill(...theme.paper, 170);
+    p.rect(px(close) + 1, AT, AR - px(close), AB - AT);
+    p.stroke(done ? theme.accent : amber());
+    p.strokeWeight(1.5);
+    p.line(px(close), AT, px(close), AB);
+  }
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(px(close), py(Math.min(inWindow, G)), 9);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  p.fill(...theme.accent, hr ? 255 : 200);
+  p.rect(redraw.x, 1, redraw.w, 22, 4);
+  p.fill(...theme.paper);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.text(redraw.label, redraw.x + redraw.w / 2, 12);
+  for (const c of pills) {
+    const on = c.i === fi;
+    p.fill(...theme.accent, on ? 255 : c === hp ? 90 : 35);
+    p.rect(c.x, 29, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.ink));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 40);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...(done ? theme.accent : amber()));
+  p.text(done ? `Round done at ${close.toFixed(1)} min` : "Round abandoned", W + 16, 62);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `Selected ${n}; ${drops} dropped out; ${inWindow} reported in the window.` +
+      (done ? ` ${discarded} late reports are discarded.` : ` Fewer than ${G}: the work of ${inWindow} devices is wasted.`),
+    W + 16,
+    82,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: Over-selection in one synchronous round: reports received against time, for made-up dropout and timing. The pills set how many devices are selected; Redraw draws another round.
+
+**In practice.** By 2019, cross-device FL ran in Google's and Apple's keyboards and voice assistants.[^fs-deploy]
+
+[^fs-deploy]: Kairouz et al., 2021 [@kairouz2021], §1.
+
+## Secure Aggregation
+
+```notes
+The server only needs the sum of the updates. Secure aggregation lets it learn the sum and nothing else.
+- Protocol 0: each pair of users shares a random mask; one adds it, the other subtracts it. Each upload looks random; the masks cancel in the sum.
+- Dropouts break it: a missing user's masks no longer cancel. Fix: secret-share the mask seeds (Shamir, threshold t), so survivors can help remove a dropped user's masks.
+- But then a lying server could unmask a live user. Fix: double masking, a second self-mask b_u; the server gets shares of either p or b for each user, never both.
+- Figure: step through with three users, numbers mod 100.
+- Cost: quadratic server work, so production runs it over groups of a few hundred (at least k), and sums the groups in the clear. 1.73x expansion. Bell et al. later cut per-client cost to polylog.
+```
+
+The server needs only the **sum** of the updates, not any one of them. **Secure aggregation** is a cryptographic protocol that gives it exactly that: users holding private vectors $x_u$ jointly compute $\sum_u x_u$ while the server learns nothing else, even if some users drop out midway.[^sa-def] The core trick fits in one line. Each pair of users $u \lt v$ agrees on a random vector $s_{uv}$; user $u$ adds it and user $v$ subtracts it, so each upload
+
+$$
+y_u = x_u + \sum_{v > u} s_{uv} - \sum_{v \lt u} s_{vu} \pmod R
+$$
+
+looks uniformly random to the server, yet the masks cancel in $\sum_u y_u = \sum_u x_u$.[^sa-p0] Updates are first clipped, scaled and quantized into integers mod $R$.
+
+Two refinements make it practical. If a user drops out after the others masked their uploads, its masks no longer cancel; so each user splits its mask secrets into **Shamir secret shares** with threshold $t$ and gives one to every other user, and the survivors help the server rebuild a dropped user's masks. That opens a hole, since a server that lies about who dropped out could unmask a live user. The fix is **double masking**: each user adds a second, private mask $b_u$, also secret-shared; for each user the server may ask for shares of the pair masks or of $b_u$, never both.[^sa-double] The figure steps through the first protocol and a recovery.[^sa-fig]
+
+[^sa-def]: Bonawitz et al., 2016 [@bonawitz2016], §1–2.
+
+[^sa-p0]: Bonawitz et al., 2016 [@bonawitz2016], Protocol 0.
+
+[^sa-double]: Bonawitz et al., 2016 [@bonawitz2016], Protocols 1–2. With an honest-but-curious server, $t > n/2$ suffices.
+
+[^sa-fig]: **Try it:** step through. Three users, two-number updates, arithmetic mod 100; all numbers are made up. The self-mask $b_u$ is left out.
+
+```p5
+// Secure aggregation, protocol 0 plus recovery of a dropped user.
+// Three users A, B, C hold private two-number updates x (green). Each pair
+// shares a random mask (amber); the lower letter adds it, the higher
+// subtracts it. Uploads y = x + masks (mod 100) look random; their sum is
+// the sum of the x. If B drops out, A and C reveal B's pair masks from
+// their shares and the server removes them. All numbers are made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680);
+const R = 100;
+const X = { A: [12, 30], B: [25, 8], C: [40, 21] };
+const M = { AB: [57, 83], AC: [71, 14], BC: [36, 62] };
+const STEPS = ["Private x", "Pair masks", "Masked uploads", "Server sums", "B drops out", "Recover"];
+const mod = (v) => ((v % R) + R) % R;
+const add = (a, b, sgn = 1) => a.map((v, i) => mod(v + sgn * b[i]));
+const maskOf = (u) =>
+  u === "A" ? add(M.AB, M.AC) : u === "B" ? add(add([0, 0], M.AB, -1), M.BC) : add(add([0, 0], M.AC, -1), M.BC, -1);
+const Y = { A: add(X.A, maskOf("A")), B: add(X.B, maskOf("B")), C: add(X.C, maskOf("C")) };
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const CW = 25 * Math.max(k, 0.8), CH = 16;
+// A vector as two small squares; col is the hue, faded draws a soft outline.
+const vec = (x, y, v, col, opts = {}) => {
+  for (let i = 0; i < 2; i++) {
+    const cx = x + i * (CW + 2);
+    if (!v) {
+      p.noFill();
+      p.stroke(...theme.soft, 120);
+      p.strokeWeight(1);
+      p.rect(cx, y, CW, CH, 2);
+      continue;
+    }
+    p.noStroke();
+    p.fill(...col, opts.faded ? 40 : 70);
+    p.rect(cx, y, CW, CH, 2);
+    if (opts.edge) {
+      p.noFill();
+      p.stroke(...theme.ink);
+      p.strokeWeight(1.6);
+      p.rect(cx, y, CW, CH, 2);
+    }
+    p.noStroke();
+    p.fill(...theme.ink, opts.faded ? 110 : 255);
+    setFont(10.5 * Math.max(k, 0.85), false);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(v[i], cx + CW / 2, y + CH / 2 + 1);
+  }
+};
+const label = (s, x, y, col = theme.ink, bold = true, align = p.CENTER) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(11 * Math.max(k, 0.85), bold);
+  p.textAlign(align, p.CENTER);
+  p.text(s, x, y);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, 32), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+  else if (mx <= W) step = (step + 1) % STEPS.length;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 || (mx >= 0 && mx <= W && my >= 0 && my <= H) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const VW = 2 * CW + 2;
+  const colX = [44 * k + 8, 0, 0, 0];
+  colX[1] = colX[0] + VW + 34 * k + 10;
+  colX[2] = colX[1] + 2 * VW + 34 * k + 22;
+  colX[3] = Math.min(W - VW - 8, colX[2] + VW + 70 * k + 20);
+  const rowY = [44, 86, 128];
+  const users = ["A", "B", "C"];
+  const dropped = step >= 4;
+
+  label("private x", colX[0] + VW / 2, 18);
+  label("pair masks", colX[1] + VW + 1, 18, amber());
+  label("upload y", colX[2] + VW / 2, 18);
+  label("server", colX[3] + VW / 2, 18, theme.accent);
+  users.forEach((u, r) => {
+    const gone = dropped && u === "B";
+    label(u, 14, rowY[r] + CH / 2, gone ? theme.soft : theme.ink);
+    vec(colX[0], rowY[r], X[u], green(), { faded: gone });
+    // Masks: A: +AB +AC; B: -AB +BC; C: -AC -BC.
+    const mk = u === "A" ? [["+AB", M.AB], ["+AC", M.AC]] : u === "B" ? [["−AB", M.AB], ["+BC", M.BC]] : [["−AC", M.AC], ["−BC", M.BC]];
+    mk.forEach(([name, v], j) => {
+      const x = colX[1] + j * (VW + 6);
+      vec(x, rowY[r], step >= 1 ? v : null, amber(), { faded: gone });
+      if (step >= 1) label(name, x + VW / 2, rowY[r] + CH + 8, gone ? theme.soft : amber(), false);
+    });
+    if (step >= 2) {
+      vec(colX[2], rowY[r], gone ? null : Y[u], theme.accent, { edge: step === 2 });
+      if (gone) label("× dropped", colX[2] + VW / 2, rowY[r] + CH / 2, amber());
+    } else vec(colX[2], rowY[r], null);
+  });
+  // Arrows into the server.
+  if (step >= 2) {
+    p.stroke(...theme.soft);
+    p.strokeWeight(1);
+    users.forEach((u, r) => {
+      if (dropped && u === "B") return;
+      p.line(colX[2] + VW + 4, rowY[r] + CH / 2, colX[3] - 6, rowY[1] + CH / 2);
+    });
+  }
+  // The server's result.
+  const sumAll = add(add(Y.A, Y.B), Y.C);
+  const sumAC = add(Y.A, Y.C);
+  const trueAC = add(X.A, X.C);
+  if (step === 3) {
+    vec(colX[3], rowY[1], sumAll, theme.accent, { edge: true });
+    label("= x_A + x_B + x_C", colX[3] + VW / 2, rowY[1] + CH + 10, theme.accent, false);
+  } else if (step === 4) {
+    vec(colX[3], rowY[1], sumAC, amber(), { edge: true });
+    label("garbled", colX[3] + VW / 2, rowY[1] + CH + 10, amber(), false);
+  } else if (step === 5) {
+    vec(colX[3], rowY[1], trueAC, theme.accent, { edge: true });
+    label("= x_A + x_C", colX[3] + VW / 2, rowY[1] + CH + 10, theme.accent, false);
+  } else vec(colX[3], rowY[1], null);
+  // The arithmetic strip.
+  setFont(11 * Math.max(k, 0.85), false);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  const strips = [
+    "Each user holds a private update; the server must not see it.",
+    "Each pair shares one random mask. A pair's two users apply it with opposite signs.",
+    `A uploads (${X.A}) + (${M.AB}) + (${M.AC}) = (${Y.A}) mod 100.`,
+    `(${Y.A}) + (${Y.B}) + (${Y.C}) = (${sumAll}) mod 100: every mask appears once with +, once with −.`,
+    `Without B: (${Y.A}) + (${Y.C}) = (${sumAC}); the masks AB and BC no longer cancel.`,
+    `A and C send shares of B's masks AB, BC; the server subtracts them: (${trueAC}).`,
+  ];
+  p.text(strips[step], 8, H - 34, W - 16);
+
+  // The explanation column: buttons, steps, and what this step shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    "Three users, each with a two-number model update. Updates are integers mod 100 after clipping and quantizing.",
+    "Masks are uniformly random, like one-time pads. Users agree on them over encrypted channels relayed by the server.",
+    "Each upload is the update plus its masks. Alone, it is uniformly random: the server learns nothing from it.",
+    "In the sum every mask is added once and subtracted once, so the server gets the exact total, and only the total.",
+    "A user that vanishes after the others masked leaves its masks in their uploads. The sum is noise.",
+    "Survivors hold Shamir shares of B's mask seeds. With t of them the server rebuilds the masks and removes them.",
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Secure aggregation with three users: pairwise masks hide each upload and cancel in the sum; a dropped user's masks are rebuilt from shares. Numbers made up (mod 100). Step through with Back and Next, or click a step.
+
+The cost is in the pairs: server work grows as $O(kn^2)$ for $n$ users and $k$-entry vectors, which kept one aggregation to hundreds of users, so production runs one per Aggregator over groups of a minimum size and adds the groups' sums in the clear.[^sa-cost] Uploads stay small: 1.73 times the plain data for 16-bit values, $2^{10}$ users and $2^{20}$ entries.[^sa-ccs] A sparse graph of pairs later cut the per-client cost to polylogarithmic in $n$.[^sa-bell]
+
+[^sa-cost]: Bonawitz et al., 2016 [@bonawitz2016], Table 1; Bonawitz et al., 2019 [@bonawitz2019], §6.
+
+[^sa-ccs]: Bonawitz et al., 2017 [@bonawitz2017], the protocol's full version; it tolerates any subset of users dropping out.
+
+[^sa-bell]: Bell et al., 2020 [@bell2020], in the semi-honest setting.
+
+**In practice.** Secure aggregation hides individual updates but not the sum, and a sum over few users can still leak. So it is paired with a minimum group size and with differential privacy on the aggregate, the subject of [Section 11.2](/ml-systems/federated-and-private#section-private-training).
