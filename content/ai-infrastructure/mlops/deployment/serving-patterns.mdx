@@ -1,0 +1,268 @@
+---
+title: Serving Patterns
+description: "How a model answers: batch, online and streaming inference; the model servers that load versions and batch requests (Clipper, TensorFlow Serving, Triton); and the trade between latency and throughput that batching and autoscaling manage."
+date: 2026-12-31
+tags: [MLOps, Deployment]
+order: 1
+---
+
+```notes
+Section 7.1: how a trained model becomes a service.
+- First the shape of the service: answer in bulk on a schedule, per request, or per event.
+- Then the software in the middle, the model server, and what three of them do.
+- Last, the knobs: batch size, queue delay and replica count, set against a latency objective.
+```
+
+## Batch, Online and Streaming Inference
+
+```notes
+Three ways to answer, chosen by when the prediction is needed.
+- Batch: score everything on a schedule, store the results, look them up. Cheap, simple, stale.
+- Online: one request, one answer, while a user waits. Clipper's example: news recommendation under 100 ms.
+- Streaming: events arrive on a stream and are scored as they pass; Stream Analytics calls an endpoint per micro-batch.
+- Walk the table, then the made-up example: when does a nightly batch suffice?
+```
+
+A prediction is needed either before anyone asks for it, when someone asks, or when something happens. The three answers give three serving patterns.
+
+> **Definition** (Serving patterns). In **batch** (offline) **inference**, a job scores a large set of inputs on a schedule and writes the predictions to storage, where applications look them up. In **online** (real-time) **inference**, a service answers each request synchronously, within a latency objective. In **streaming inference**, a stream processor scores events as they arrive and emits the predictions to another stream or store.
+
+Azure Machine Learning draws the first line in its two endpoint types: online endpoints for "real-time inference in synchronous low-latency requests", batch endpoints for "long-running asynchronous inference" over large amounts of data spread over many files. Online deployments hold their resources from the moment they are deployed and scale on utilization; batch deployments consume resources only while a job runs and scale with the number of jobs.[^sp-az] Online serving is the demanding case: Clipper's motivating news service must recommend articles at interactive latencies, under 100 ms, and absorb flash crowds when news breaks.[^sp-clip] Streaming sits between the two. In Azure Stream Analytics, a model deployed as a web service becomes a function in the streaming query; the job sends events to it in batches (the *max batch count*) with several parallel requests per partition, and a slow endpoint shows up as a growing watermark delay and a backlog of input events.[^sp-asa]
+
+| | Batch | Online | Streaming |
+|---|---|---|---|
+| Triggered by | A schedule | A request | An event on a stream |
+| Answer is | Stored, then looked up | Returned in the response | Emitted downstream |
+| Latency | Hours | Milliseconds | Seconds |
+| Capacity | Only while the job runs | Held for peak load | Held for the stream's rate |
+| Typical use | Nightly scores, emails | Ranking, fraud at checkout | Sensor alerts, live fraud |
+
+Table: The three serving patterns (latencies are typical orders of magnitude, not measurements).
+
+[^sp-az]: Microsoft, 2026 [@azendpoints].
+[^sp-clip]: Crankshaw et al., 2017 [@crankshaw2017], §1.
+[^sp-asa]: Microsoft, 2022 [@azasa].
+
+> **Example** (Is nightly enough?). Made-up numbers. A store recommends products to 10 million customers, but only 400,000 visit on a given day. A nightly batch job scores all 10 million, so 96% of the work is never shown; an online service scores only visitors but must hold capacity for the peak and answer in tens of milliseconds. If recommendations may be a day old, batch is simpler; if they must reflect the item just put in the basket, they must be online.
+
+**In practice.** Most systems mix the patterns: candidate lists are computed in batch, then re-ranked online with fresh request features, and a feature pipeline fed by a stream keeps those features current ([Chapter 3](/mlops/features)). The rest of this chapter is about the online path, where latency matters.
+
+## Model Servers
+
+```notes
+The model server: the process between applications and models.
+- Its jobs: load versions from a repository, batch requests, schedule them on hardware, expose health and metrics.
+- Clipper: two layers, a model abstraction layer (containers, caching, adaptive batching) and a selection layer (bandits, stragglers).
+- TF Serving: servables, sources, loaders, a manager; canary and rollback are just "aspire to these versions".
+- Triton: a repository, a scheduler per model, backends; configured per model. Show the config file.
+```
+
+Applications should not link a training framework into their own code. A **model server** sits between them: a long-running process that loads model versions from a repository, accepts inference requests over HTTP or RPC, batches and schedules them on CPUs or accelerators, and reports health and metrics. Three designs show the common parts.
+
+**Clipper** (NSDI 2017) has two layers. The *model abstraction layer* puts each model in its own Docker container behind one narrow batch-prediction interface, caches predictions and batches requests adaptively per container; the *model selection layer* above it picks or combines models with bandit and ensemble methods, and answers at a deadline without waiting for stragglers.[^ms-clip] **TensorFlow Serving** calls anything it serves a *servable*. Sources emit the versions they "aspire" to have loaded, loaders load them, and a manager sequences loading and unloading under one of two policies: availability-preserving (load the new version, then unload the old) or resource-preserving (the reverse, for models too large for two copies). Google reported about 100,000 requests per second per core for the serving layer alone, hundreds of internal projects, and tens of millions of inferences per second.[^ms-tfs] NVIDIA's **Triton Inference Server** reads models from a file-system repository, routes each request to a per-model scheduler that can batch it, and runs it on a framework backend; health endpoints and utilization, throughput and latency metrics let Kubernetes manage it.[^ms-tri]
+
+[^ms-clip]: Crankshaw et al., 2017 [@crankshaw2017], §§2–5.
+[^ms-tfs]: Olston et al., 2017 [@olston2017], §§2.1 and 4. Throughput measured on a 16-vCPU machine with the RPC and TensorFlow layers factored out.
+[^ms-tri]: NVIDIA [@tritonarch].
+
+A Triton model is a directory of numbered versions plus a configuration file. This one (names made up) keeps the two newest versions loaded, runs two copies of the model on each GPU, and lets a request wait up to 100 µs for a fuller batch:[^ms-cfg]
+
+```protobuf
+name: "ranker"                     # models/ranker/{1,2,3}/model.onnx
+max_batch_size: 64
+version_policy: { latest: { num_versions: 2 } }   # default: latest 1
+instance_group [ { count: 2, kind: KIND_GPU } ]
+dynamic_batching { max_queue_delay_microseconds: 100 }
+```
+
+[^ms-cfg]: NVIDIA [@tritonconfig]; [@tritonbatch].
+
+**In practice.** The parts recur in every server: a versioned repository, which is fed by the [model registry](/mlops/experiments-and-registry); a version policy, which is how a rollback is done (Section 7.2); per-model batching queues; and health and metrics endpoints, which feed the monitoring of [Chapter 8](/mlops/monitoring). Servers for large language models add continuous batching and KV-cache management ([Production Serving](/large-language-models/production-serving)).
+
+## Latency, Throughput and Autoscaling
+
+```notes
+Batching buys throughput with latency; autoscaling buys capacity with money.
+- Clipper: batch latency grows about linearly with batch size; pick the largest batch whose latency stays under the SLO.
+- AIMD: add a fixed amount while under the SLO, cut by 10% when over. Up to 26 times the throughput of no batching.
+- Figure: play it with a 20 ms and a 10 ms objective.
+- Then replicas: the Kubernetes HPA formula, its tolerance and its 5-minute scale-down window; cold starts of 0.6–11 s.
+```
+
+A request's latency is its time in the queue plus the time to run the batch it joins. A batch costs a fixed overhead plus a little per item, so larger batches serve more requests per second, but every request in them waits longer. Clipper measured a stable, roughly linear relation between batch size and latency, and set each container's maximum batch size as the largest whose latency stays under the **service level objective** (SLO), found by **additive increase, multiplicative decrease** (AIMD): grow the batch by a fixed amount until a batch exceeds the objective, then cut it by 10%. Batching raised throughput up to 26 times (a scikit-learn linear SVM) under a 20 ms objective, and waiting 2 ms for a batch to fill gave another 3.3 times for a model with a high fixed cost per batch.[^lt-clip] Triton's `max_queue_delay_microseconds` is the same knob.[^lt-tri][^lt-try]
+
+[^lt-clip]: Crankshaw et al., 2017 [@crankshaw2017], §4.3.
+[^lt-tri]: NVIDIA [@tritonbatch].
+[^lt-try]: **Try it:** press Play. Made-up model: a batch of $b$ takes $3 + 0.12\,b$ ms. Switch the objective to see the batch size settle elsewhere.
+
+```p5
+// Clipper's AIMD search for the batch size. A made-up model whose batch of b
+// inputs takes 3 + 0.12 b ms: latency (accent) and throughput (amber) against
+// batch size, with the latency objective dashed. Each AIMD step adds 8 to the
+// batch while its latency is within the objective and cuts it by 10% when not.
+// Play, Reset, or pick the objective.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const lat = (b) => 3 + 0.12 * b, thr = (b) => (1000 * b) / lat(b);
+const BMAX = 200, LMAX = 30, TMAX = 8000, SLOS = [10, 20];
+const L0 = 40 * k + 8, R0 = W - 44 * k, T0 = 10, B0 = H - 34;
+const xOf = (b) => L0 + (b / BMAX) * (R0 - L0);
+const yL = (v) => B0 - (v / LMAX) * (B0 - T0), yT = (v) => B0 - (v / TMAX) * (B0 - T0);
+const AMBER = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+let canvas, si = 1, trace = [1], playing = false, last = 0;
+const aimd = (b) => (lat(b) <= SLOS[si] ? b + 8 : Math.max(1, Math.floor(b * 0.9)));
+const reset = () => { trace = [1]; playing = false; };
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 4) / 2;
+const pills = [
+  { id: "play", x: W + 16, y: 1, w: 58 },
+  { id: "reset", x: W + 78, y: 1, w: 58 },
+  ...SLOS.map((s, i) => ({ id: `slo${i}`, i, x: W + 16 + i * (PW + 4), y: 28, w: PW })),
+];
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (!q) return;
+  if (q.id === "play") playing = !playing;
+  else if (q.id === "reset") reset();
+  else { si = q.i; reset(); }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), amber = AMBER();
+  p.cursor(hit ? p.HAND : p.ARROW);
+  if (playing && p.millis() - last > 260) {
+    last = p.millis();
+    trace.push(aimd(trace[trace.length - 1]));
+    if (trace.length > 40) playing = false;
+  }
+  const b = trace[trace.length - 1], slo = SLOS[si];
+  p.background(...theme.paper);
+
+  // Axes: latency on the left, throughput on the right.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.line(R0, T0, R0, B0);
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let v = 0; v <= BMAX; v += 50) p.text(`${v}`, xOf(v), B0 + 4);
+  p.text("maximum batch size", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.fill(...theme.accent);
+  for (let v = 0; v <= LMAX; v += 10) p.text(`${v} ms`, L0 - 4, yL(v));
+  p.textAlign(p.LEFT, p.CENTER);
+  p.fill(...amber);
+  for (let v = 0; v <= TMAX; v += 2000) p.text(`${v / 1000}k/s`, R0 + 4, yT(v));
+
+  // The objective.
+  p.stroke(...theme.ink, 150);
+  p.drawingContext.setLineDash([4, 4]);
+  p.line(L0, yL(slo), R0, yL(slo));
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(`objective ${slo} ms`, L0 + 6, yL(slo) - 2);
+
+  // The curves.
+  p.noFill();
+  p.strokeWeight(2);
+  p.stroke(...theme.accent);
+  p.line(xOf(0), yL(lat(0)), xOf(BMAX), yL(lat(BMAX)));
+  p.stroke(...amber);
+  p.beginShape();
+  for (let v = 1; v <= BMAX; v += 2) p.vertex(xOf(v), yT(thr(v)));
+  p.endShape();
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.fill(...theme.accent);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("batch latency", xOf(160) + 4, yL(lat(160)) + 4);
+  p.fill(...amber);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("throughput", xOf(120), yT(thr(120)) - 5);
+
+  // The AIMD trace: earlier batch sizes faint, the current one bold.
+  trace.forEach((v, i) => {
+    p.fill(...theme.accent, 40 + (170 * i) / trace.length);
+    p.circle(xOf(v), yL(lat(v)), 5);
+  });
+  p.stroke(...theme.accent, 120);
+  p.strokeWeight(1);
+  p.line(xOf(b), T0, xOf(b), B0);
+  p.noStroke();
+  p.fill(...(lat(b) <= slo ? theme.accent : amber));
+  p.circle(xOf(b), yL(lat(b)), 10);
+  p.fill(...amber);
+  p.circle(xOf(b), yT(thr(b)), 8);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  pills.forEach((q) => {
+    const on = q.id === `slo${si}` || (q.id === "play" && playing);
+    const label = q.id === "play" ? (playing ? "Pause" : "Play") : q.id === "reset" ? "Reset" : `SLO ${SLOS[q.i]} ms`;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(label, q.x + q.w / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 56, W + SIDE - 4, 56);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Step ${trace.length - 1}: batch ${b}`, W + 16, 62);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const over = lat(b) > slo;
+  p.text(
+    `A batch takes ${lat(b).toFixed(1)} ms, ${over ? "over" : "within"} the ${slo} ms objective, so the next step ` +
+      (over ? `cuts it by 10% to ${aimd(b)}.` : `adds 8.`) +
+      ` Throughput ${Math.round(thr(b)).toLocaleString("en-US")}/s, ${(thr(b) / thr(1)).toFixed(0)}× unbatched.`,
+    W + 16, 82, SIDE - 18,
+  );
+};
+```
+
+Figure: AIMD finding the largest batch within a latency objective, on a made-up model whose batch latency grows linearly; press Play, or change the objective.
+
+Batching sets how much one replica serves; **autoscaling** sets how many replicas run. Kubernetes' Horizontal Pod Autoscaler checks a metric every 15 s by default and sets
+
+$$
+\text{desired} = \left\lceil \text{current} \times \frac{\text{current metric}}{\text{target metric}} \right\rceil,
+$$
+
+skipping changes within a tolerance of 10% and scaling down only to the highest recommendation of the last 5 minutes, to avoid flapping.[^lt-hpa] With a made-up target of 60% CPU, four replicas at 90% become $\lceil 4 \times 1.5 \rceil = 6$. New replicas are not free: across 166 variants of 21 image models, INFaaS measured model loading times from 590 ms to 11 s, and by scaling within machines across model variants as well as adding machines, it met latency objectives 1.6 times more often and cut cost by up to 21.6 times against existing systems.[^lt-inf]
+
+[^lt-hpa]: Kubernetes documentation [@k8shpa].
+[^lt-inf]: Romero et al., 2021 [@romero2021], §1 and abstract.
+
+**In practice.** Objectives are set on tail latency (the 99th percentile), since that is what the slowest users see; the batch size and queue delay are tuned with a load generator until the tail meets the objective; and replicas scale on a metric that tracks load, with a floor of warm replicas because loading a model takes seconds. How to predict these numbers before deploying is in [AI Systems Modeling](/ai-systems-modeling).
