@@ -20,6 +20,7 @@ Problem in 2012: GPUs had under 6 GB, and a model that didn't fit gained little 
 - Two levels: model parallelism inside a replica (up to 144 partitions), data parallelism across replicas.
 - Downpour: each replica fetches, computes, pushes, independently; the server shards apply updates independently too.
 - Trade-off: no waiting and robust to failures, but gradients are computed on stale parameters. Adagrad made it work.
+- On the figure: point at a push to read its staleness; switch to one slow replica and its gradients become the stalest.
 - Results: 12x on 81 machines for a 1.7B model; a speech model to the same accuracy in a tenth of a GPU's time.
 ```
 
@@ -31,15 +32,162 @@ In 2012, training on a GPU sped up little once a model no longer fitted its memo
 
 [^cite-dean-downpour]: Dean et al., 2012 [@dean2012], Section 4.1.
 
-```mermaid
-%%{init: {"themeVariables": {"fontSize": "14px"}, "flowchart": {"useMaxWidth": false, "nodeSpacing": 30, "rankSpacing": 34, "padding": 6, "wrappingWidth": 280}}}%%
-flowchart TB
-  R1["Model replica 1, data shard 1"] <-- "fetch w, push Δw" --> PS["Parameter server, sharded: w₁, w₂, w₃"]
-  R2["Model replica 2, data shard 2"] <--> PS
-  R3["Model replica 3, data shard 3"] <--> PS
+The figure runs three replicas against one server; the durations are made up.[^fig-downpour-try]
+
+[^fig-downpour-try]: **Try it:** point at a push (a dot) to read how stale its gradient was; switch to one slow replica.
+
+```p5
+// Downpour SGD: three replicas fetch w, compute a gradient and push it, never
+// waiting for one another. Each push raises the server's version by one. The
+// number at a push is its staleness: how many updates the server applied
+// between the replica's fetch and its push. Durations are made up (seeded).
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 170, k = Math.min(1, W / 680), TMAX = 24, FETCH = 0.5, PUSH = 0.5;
+const MODES = [{ label: "Similar speeds", d: [3.0, 3.4, 3.8] }, { label: "One slow replica", d: [2.6, 3.0, 7.5] }];
+let canvas, mode = 0;
+
+const simulate = (d) => {
+  let seed = 3;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) % 4294967296;
+    return seed / 4294967296;
+  };
+  const rows = d.map((base, r) => {
+    const steps = [];
+    let t = 0.3 * r;
+    while (t < TMAX) {
+      const f1 = t + FETCH, c1 = f1 + base * (0.85 + 0.3 * rand()), p1 = c1 + PUSH;
+      if (p1 > TMAX) break;
+      steps.push({ t0: t, f1, c1, p1 });
+      t = p1;
+    }
+    return steps;
+  });
+  const pushes = rows.flat().map((s) => s.p1).sort((a, b) => a - b);
+  rows.forEach((steps) => steps.forEach((s) => {
+    s.version = pushes.filter((q) => q <= s.f1).length;
+    s.stale = pushes.filter((q) => q > s.f1 && q < s.p1).length;
+  }));
+  return { rows, pushes };
+};
+const RUNS = MODES.map((m) => simulate(m.d));
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : MODES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const AL = 70 * k + 14, AR = W - 8, tx = (t) => AL + (t / TMAX) * (AR - AL);
+const SY = 10, RY = 44, RH = 34;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) mode = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), run = RUNS[mode];
+  let over = null;
+  run.rows.forEach((steps, r) => steps.forEach((s) => {
+    if (Math.hypot(mx - tx(s.p1), my - (RY + r * RH + RH / 2)) < 9) over = { r, s };
+  }));
+  p.cursor(hit >= 0 || over ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The server's version: one step up per push.
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("server w", AL - 6, SY + 10);
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  p.line(AL, SY + 22, AR, SY + 22);
+  run.pushes.forEach((q, v) => {
+    const on = over && Math.abs(q - over.s.p1) < 1e-9;
+    p.stroke(...(on ? theme.accent : theme.ink), on ? 255 : 120);
+    p.strokeWeight(on ? 2 : 1);
+    p.line(tx(q), SY + 4, tx(q), SY + 22);
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.soft));
+    setFont(9 * Math.max(k, 0.85), on);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(v + 1, tx(q) + 2, SY + 4);
+  });
+  // Replicas: fetch (soft), compute (accent), push (dot with its staleness).
+  run.rows.forEach((steps, r) => {
+    const y = RY + r * RH;
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`replica ${r + 1}`, AL - 6, y + RH / 2);
+    steps.forEach((s) => {
+      const on = over && over.s === s;
+      p.fill(...theme.soft, 120);
+      p.rect(tx(s.t0), y + RH / 2 - 4, tx(s.f1) - tx(s.t0), 8, 2);
+      p.fill(...theme.accent, on ? 255 : 150);
+      p.rect(tx(s.f1), y + 6, tx(s.c1) - tx(s.f1), RH - 12, 3);
+      p.fill(...(s.stale > 2 ? amber() : theme.ink));
+      p.circle(tx(s.p1), y + RH / 2, on ? 13 : 10);
+      p.fill(...theme.paper);
+      setFont(8.5 * Math.max(k, 0.85), true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(s.stale, tx(s.p1), y + RH / 2);
+      if (on) {
+        p.stroke(...theme.accent);
+        p.strokeWeight(1.2);
+        p.drawingContext.setLineDash([3, 3]);
+        p.line(tx(s.f1), y + 4, tx(s.f1), SY + 22);
+        p.drawingContext.setLineDash([]);
+        p.noStroke();
+      }
+    });
+  });
+  p.fill(...theme.soft);
+  setFont(9.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("grey: fetch w   blue: compute a gradient   dot: push Δw (number: updates missed)", AL, RY + 3 * RH + 2);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  MODES.forEach((m, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === mode ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === mode ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(m.label, pillX(i) + PILL / 2, 12);
+  });
+  const mean = (r) => run.rows[r].reduce((a, s) => a + s.stale, 0) / run.rows[r].length;
+  const say = over
+    ? `Replica ${over.r + 1} fetched w at version ${over.s.version} and pushed its gradient when the server had reached version ${over.s.version + over.s.stale}: it was computed on parameters ${over.s.stale} update${over.s.stale === 1 ? "" : "s"} old.`
+    : `Nobody waits, so the server applies ${run.pushes.length} updates in this window. Mean staleness: ${run.rows.map((_, r) => mean(r).toFixed(1)).join(", ")} for replicas 1 to 3; a slow replica's gradients are the oldest.`;
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(say, W + 16, 34, SIDE - 18);
+};
 ```
 
-Figure: Downpour SGD after Dean et al. (2012): replicas of one model, each fed its own data shard, exchange parameters and gradients with a sharded parameter server, each at its own pace.
+Figure: Downpour SGD with three replicas and one server (made-up durations): each push raises the server's version, and the number on it counts the updates its gradient missed; point at a push.
 
 The design trades consistency for throughput. If a machine fails, only its replica stops, where synchronous SGD would stall; but a replica computes its gradient on parameters that others have already changed, the shards need not have applied the same updates, and the paper admits there is little theory for this on non-convex problems. In practice it worked, and Adagrad's per-parameter learning rates, computed locally on each shard, made it far more robust. A 1.7-billion-parameter image model trained over 12 times faster on 81 machines than on one, and Downpour with Adagrad and 200 replicas brought a speech model to a GPU's accuracy in less than a tenth of the GPU's time.[^cite-dean-eval]
 
