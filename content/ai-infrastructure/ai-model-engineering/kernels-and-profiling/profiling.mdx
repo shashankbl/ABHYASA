@@ -1,0 +1,328 @@
+---
+title: Profiling Training and Inference
+description: "Measuring where a step's time goes: the PyTorch profiler and Nsight Systems, a worked reading of a training trace with four common faults, and model FLOPs utilization as the summary of a whole run."
+date: 2026-12-31
+tags: [AI Model Engineering]
+order: 1
+---
+
+```notes
+Section 8.1: measure before optimizing.
+- Why stopwatches lie: CUDA work is queued, not run, when Python calls it.
+- Two profilers at two zoom levels; a memory snapshot for out-of-memory errors.
+- A trace read step by step; then MFU, the run-level number.
+```
+
+## Profilers
+
+```notes
+The tools, and what each one sees.
+- CUDA calls are asynchronous: time.time() around a forward pass measures how fast Python enqueues kernels.
+- PyTorch profiler: operators and kernels, shapes, memory, stacks; a schedule to profile a few steps of a long run.
+- Self vs total time: self excludes children.
+- Nsight Systems: the whole system on one timeline; NVTX ranges label it; --pytorch=autograd-nvtx does it for you.
+- Memory snapshot for OOMs: record history, dump, drag into memory_viz.
+```
+
+By default, GPU operations in PyTorch are **asynchronous**: a call enqueues work on the device and returns, and the device runs it later, in order.[^prof-async] A timer around `model(x)` therefore measures how fast Python can enqueue kernels, not how long they take. A **profiler** records both sides, the host's calls and the device's kernels, on one clock.
+
+[^prof-async]: PyTorch, *CUDA semantics* [@pytorch-cuda]. Calls that need a result on the CPU, such as `.item()`, wait for the device to catch up.
+
+The **PyTorch profiler** (`torch.profiler`) records operators on the CPU and kernels on the GPU; it can add input shapes, memory allocated per operator and Python stacks, and labels any block of code with `record_function`. Its table separates **self** time, spent in an operator itself, from **total** time, which includes the operators it calls. For a long training run, a **schedule** skips steps, warms up for one (whose samples are skewed by the profiler's own start-up and are discarded) and then records a few, and a handler writes each trace for a viewer.[^prof-recipe]
+
+[^prof-recipe]: PyTorch, *PyTorch Profiler* recipe [@pytorch-profiler-recipe], and the API reference [@pytorch-profiler].
+
+```python
+from torch.profiler import profile, schedule, record_function, ProfilerActivity as A
+with profile(activities=[A.CPU, A.CUDA], record_shapes=True, profile_memory=True,
+             schedule=schedule(wait=5, warmup=1, active=3, repeat=1),
+             on_trace_ready=lambda p: p.export_chrome_trace(f"step{p.step_num}.json")) as prof:
+    for x, y in loader:
+        with record_function("train_step"):
+            loss_fn(model(x), y).backward(); opt.step(); opt.zero_grad()
+        prof.step()                                  # tell the schedule a step ended
+print(prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=10))
+```
+
+**Nsight Systems** sees the whole system on one timeline: CPU threads, CUDA API calls, kernels, memory copies and, with `--trace=nccl`, collectives. Code is labelled with **NVTX** ranges, which it projects from the CPU thread onto the GPU work they launched; for PyTorch, `nsys profile --pytorch=autograd-nvtx` adds a range per operator with no code changes, and `--capture-range=cudaProfilerApi` limits capture to a region.[^prof-nsys] Out-of-memory errors need a third tool, the **memory snapshot**: `torch.cuda.memory._record_memory_history()`, then `_dump_snapshot("snap.pickle")`, opened in the viewer at `pytorch.org/memory_viz`, records the allocated CUDA memory and the history of allocation events, with tracebacks; the viewer runs locally.[^prof-mem]
+
+[^prof-nsys]: NVIDIA, *Nsight Systems User Guide* [@nvidia-nsys]: NVTX, the `--trace` options and PyTorch profiling.
+[^prof-mem]: PyTorch, *Understanding CUDA memory usage* [@pytorch-memory].
+
+Table: Three tools and what each answers.
+
+| Tool | Sees | Answers |
+|:---|:---|:---|
+| PyTorch profiler | Operators, kernels, shapes, memory per operator | Which operators take the time; a trace of a few steps |
+| Nsight Systems | Whole system: threads, CUDA API, kernels, copies, NCCL | Where the GPU waits, and on what |
+| Memory snapshot | Every allocation over time, with stacks | What fills memory at the peak |
+
+**In practice.** Profile a few steps after warm-up, never the first (compilation and allocator warm-up distort it), and compare traces before and after each change. Inference servers are profiled the same way, with prefill and decode steps as the units ([LLM inference](/large-language-models/inference-optimization)).
+
+## Reading a Trace
+
+```notes
+A worked example; the trace is made up but every fault in it is a classic.
+- Step 1: three tracks. The GPU track should be full.
+- Step 2: GPU idle at the start: data loading in the main process. num_workers, pin_memory.
+- Step 3: a gap mid-step: .item() makes the CPU wait, then the GPU waits for launches.
+- Step 4: all-reduce after backward ends: the exposed tail from Section 7.1.
+- Step 5: many tiny kernels: launch-bound. Fuse, or CUDA graphs.
+- Step 6: after the fixes, 110 ms becomes 65 ms.
+```
+
+A trace is read from the GPU's track: whenever it is empty, ask what the GPU was waiting for, and find the answer on the other tracks. The example below is made up, but each of its four faults is one the PyTorch performance tuning guide warns about: synchronous data loading (`num_workers=0`, the default), needless CPU–GPU synchronizations such as `.item()` and `print` of a GPU tensor, many small memory-bound kernels launched one by one, and kernel-launch overhead, which CUDA graphs remove.[^trace-guide] The fifth, communication left after backward, is DDP's exposed tail from [Section 7.1](/ai-model-engineering/distributed-implementation#section-sharded-training).
+
+[^trace-guide]: PyTorch, *Performance tuning guide* [@pytorch-tuning]: `num_workers > 0` and `pin_memory=True`, avoiding synchronizations, fusing pointwise operations, and CUDA graphs through `torch.compile(mode="reduce-overhead")`. **Try it:** step through the faults; the trace and its timings are made up.
+
+```p5
+// A made-up trace of one data-parallel training step, as a profiler's viewer
+// would show it: the CPU thread that launches work, the GPU's compute stream
+// and its communication (NCCL) stream. Steps 2-5 point at one fault each;
+// step 6 is the same step after the four fixes.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const STEPS = ["The step", "Waiting for data", "A hidden sync", "Exposed all-reduce", "Launch-bound", "After the fixes"];
+const SAY = [
+  "The CPU thread queues work that the GPU runs later. A healthy step keeps the GPU's compute track full. This one takes 110 ms, and the GPU computes for about 64 of them.",
+  "The GPU idles for 26 ms while the main process loads and transforms the batch: num_workers=0. Worker processes prepare the next batch during this step; pinned memory makes the copy asynchronous.",
+  "loss.item() for a log line makes the CPU wait until the forward pass is done; then the GPU waits while the CPU launches backward. Log every 100 steps, or keep the running loss on the GPU.",
+  "The last gradient bucket is all-reduced after backward ends, and the optimizer must wait 10 ms for it. Smaller buckets (or overlap with the next forward) hide it.",
+  "The optimizer launches hundreds of tiny elementwise kernels; each runs for less time than its launch takes, so the GPU sits between them. Fuse them into a few kernels, or capture the step as a CUDA graph.",
+  "With workers, no sync, a smaller last bucket and a fused optimizer, the same work takes 65 ms: the GPU track is nearly full.",
+];
+// Events: [track (0 CPU, 1 GPU compute, 2 NCCL), start, end, kind, label].
+const BEFORE = [
+  [0, 0, 24, "solid", "DataLoader: next()"], [0, 24, 40, "ticks", "forward launches"], [0, 41, 58, "wait", "loss.item() waits"],
+  [0, 58, 70, "ticks", "backward launches"], [0, 70, 94, "wait", "waits for all-reduce"], [0, 94, 110, "ticks", "optimizer: 300 launches"],
+  [1, 26, 58, "kernels", "forward"], [1, 60, 84, "kernels", "backward"], [1, 94, 110, "slivers", ""],
+  [2, 64, 70, "solid", "bucket"], [2, 72, 78, "solid", "bucket"], [2, 84, 94, "solid", "last bucket"],
+];
+const AFTER = [
+  [0, 0, 1, "solid", ""], [0, 1, 17, "ticks", "forward launches"], [0, 17, 30, "ticks", "backward launches"], [0, 30, 61, "wait", "waits for all-reduce"], [0, 61, 62, "ticks", ""],
+  [1, 2, 34, "kernels", "forward"], [1, 34, 58, "kernels", "backward"], [1, 61, 65, "kernels", "opt."],
+  [2, 40, 46, "solid", "bucket"], [2, 48, 54, "solid", "bucket"], [2, 58, 61, "solid", "last"],
+];
+const SPOT = [null, [0, 26], [40, 60], [84, 94], [94, 110], null];
+let canvas, step = 0;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [{ go: -1, x: W + 16, w: 56, label: "Back" }, { go: 1, x: W + 78, w: 56, label: "Next" }];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step += c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(usable(controlAt(mx, my)) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const ev = step === 5 ? AFTER : BEFORE, end = step === 5 ? 65 : 110;
+  const PL = 84 * k, PR = W - 8, tx = (t) => PL + (t / 112) * (PR - PL);
+  const TY = [26, 76, 126], TH = 26, NAMES = [["CPU thread", "Python"], ["GPU", "compute stream"], ["GPU", "NCCL stream"]];
+  const HUE = [theme.ink, theme.accent, green()];
+
+  // The highlighted region of the current fault.
+  if (SPOT[step]) {
+    const [a, b] = SPOT[step];
+    p.noStroke(); p.fill(...amber(), 50); p.rect(tx(a), 14, tx(b) - tx(a), 146, 3);
+    p.noFill(); p.stroke(...amber()); p.strokeWeight(1.5); p.rect(tx(a), 14, tx(b) - tx(a), 146, 3);
+  }
+  NAMES.forEach(([a, b], i) => {
+    p.noStroke(); p.fill(...theme.ink); setFont(11 * k, true); p.textAlign(p.LEFT, p.CENTER);
+    p.text(a, 2, TY[i] + TH / 2 - 6);
+    p.fill(...theme.soft); setFont(9.5 * k, false); p.text(b, 2, TY[i] + TH / 2 + 7);
+    p.stroke(...theme.soft, 70); p.strokeWeight(1); p.line(PL, TY[i] + TH, PR, TY[i] + TH);
+  });
+  ev.forEach(([tr, a, b, kind, label]) => {
+    const y = TY[tr], c = HUE[tr], x0 = tx(a), x1 = tx(b);
+    if (kind === "solid") { p.stroke(...c); p.strokeWeight(1); p.fill(...c, tr === 0 ? 40 : 120); p.rect(x0, y + 3, Math.max(2, x1 - x0), TH - 6, 2); }
+    if (kind === "wait") { p.noFill(); p.stroke(...c, 150); p.strokeWeight(1); p.drawingContext.setLineDash([3, 3]); p.rect(x0, y + 3, x1 - x0, TH - 6, 2); p.drawingContext.setLineDash([]); }
+    if (kind === "ticks") { p.stroke(...c, 170); p.strokeWeight(1); for (let x = x0 + 1; x < x1 - 0.5; x += 2.2) p.line(x, y + 6, x, y + TH - 6); }
+    if (kind === "kernels") { p.noStroke(); p.fill(...c, 170); for (let t = a; t < b - 0.01; t += 2) p.rect(tx(t), y + 3, Math.max(1, tx(Math.min(b, t + 1.8)) - tx(t)), TH - 6, 1); }
+    if (kind === "slivers") { p.noStroke(); p.fill(...c, 200); for (let t = a; t < b - 0.01; t += 0.9) p.rect(tx(t), y + 3, Math.max(1, tx(t + 0.25) - tx(t)), TH - 6); }
+    if (label && x1 - x0 > 30 * k) {
+      p.noStroke(); p.fill(...(tr === 1 && kind === "kernels" && !theme.dark ? theme.paper : theme.ink)); setFont(9 * k, false); p.textAlign(p.CENTER, p.CENTER);
+      if (kind === "ticks") { p.fill(...theme.paper); p.rect((x0 + x1) / 2 - p.textWidth(label) / 2 - 2, y + TH / 2 - 6, p.textWidth(label) + 4, 12); p.fill(...theme.ink); }
+      p.text(label, (x0 + x1) / 2, y + TH / 2);
+    }
+  });
+  // Time axis and the end of the step.
+  p.stroke(...theme.soft, 140); p.strokeWeight(1); p.line(PL, 168, PR, 168);
+  p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k, false); p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= 110; t += 20) p.text(t + " ms", tx(t), 172);
+  p.stroke(...theme.accent); p.strokeWeight(1.4); p.line(tx(end), 14, tx(end), 168);
+  p.noStroke(); p.fill(...theme.accent); setFont(10 * k, true); p.textAlign(p.RIGHT, p.TOP);
+  p.text(`step: ${end} ms`, tx(end) - 3, 2);
+  setFont(9.5 * k, false); p.fill(...theme.soft); p.textAlign(p.LEFT, p.TOP);
+  p.text("solid: busy; dashed: the CPU waits; strokes: kernel launches; slivers: tiny kernels", PL, 190, PR - PL);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const ok = usable(c), hot = ok && controlAt(mx, my) === c;
+    p.noStroke(); p.fill(...theme.accent, !ok ? 28 : hot ? 255 : 200); p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(ok ? theme.paper : theme.accent)); setFont(12 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, 12);
+  });
+  const perCol = 3, colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft)); p.textAlign(p.LEFT, p.TOP);
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly0 = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120); p.line(W + 16, ly0 - 5, W + SIDE - 4, ly0 - 5); p.noStroke();
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink); p.textAlign(p.LEFT, p.TOP);
+  p.text(SAY[step], W + 16, ly0, SIDE - 18);
+};
+```
+
+Figure: A made-up trace of one data-parallel training step on three tracks, with four classic faults: a data-starved GPU, a hidden synchronization, an exposed all-reduce and launch-bound kernels; step through them, then see the step after the fixes.
+
+**In practice.** The same reading applies to inference: a decode step that is mostly gaps between small kernels is launch-bound, the case CUDA graphs are for. A profiler's own overhead distorts very short operations, so confirm a fix by timing whole steps (with `torch.cuda.synchronize()` before reading the clock), not only in the trace.
+
+## MFU and Where Time Goes
+
+```notes
+One number for a whole run, and why it's defined the way it is.
+- HFU counts the FLOPs the hardware did, recomputation included; it rewards wasted work.
+- MFU: observed tokens per second times the model's FLOPs per token (6N, plus attention), over peak.
+- Worked numbers from PaLM: 238.3K tokens/s, 540B, 6144 chips at 275 TFLOPS: 45.7%; HFU 57.8%.
+- Llama 3: 430 TFLOPS per H100 against 989 dense BF16: 43%.
+- On the figure: the presets, and a made-up 7B run you can drag.
+```
+
+Which single number says how well a run uses its hardware? **Hardware FLOPs utilization** (HFU), the FLOPs the device executed over its peak, rewards waste: recomputing activations (Section 7.1) adds executed FLOPs without adding progress, and how FLOPs are counted varies between systems. The PaLM authors therefore proposed **model FLOPs utilization**.[^mfu-palm]
+
+> **Definition** (Model FLOPs utilization). For a model of $N$ parameters trained on accelerators with total peak matrix throughput $P$ FLOP/s, the **MFU** is the observed throughput in tokens per second divided by the theoretical maximum
+> $$
+> R = \frac{P}{6N + 12LHQT},
+> $$
+> where $6N$ counts the matrix FLOPs per token of a forward (2N) and backward (4N) pass, and $12LHQT$ those of self-attention over $L$ layers, $H$ heads of dimension $Q$ and sequence length $T$. Recomputation is not counted.
+
+> **Example** (PaLM 540B). PaLM trained at 238.3K tokens per second on 6,144 TPU v4 chips of 275 TFLOP/s each: $238.3\text{K} \times 6 \times 540\text{B} \,/\, (275\text{T} \times 6144) = 45.7\%$ without attention, 46.2% with it. Counting its recomputation, HFU was 57.8%. The same formula gives Megatron–Turing NLG 530B 29.7% on 2,240 A100s.[^mfu-example]
+
+[^mfu-palm]: Chowdhery et al., 2022 [@chowdhery2022], Section 4.1.
+[^mfu-example]: Chowdhery et al., 2022 [@chowdhery2022], Appendix B. **Try it:** choose a run; for the made-up 7B run, drag the bar to change its throughput.
+
+```p5
+// MFU from published numbers: tokens per second times 6N FLOPs per token
+// (attention left out), over the peak of all chips. PaLM and MT-NLG from the
+// PaLM paper's Appendix B; Llama 3 405B from its reported 430 TFLOPs per GPU
+// against the H100 SXM's 989 dense BF16 TFLOPs; the 7B run is made up.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const RUNS = [
+  { name: "PaLM 540B", tps: 238.3e3, N: 540e9, chips: 6144, peak: 275e12, chip: "TPU v4", note: "Reported 46.2% counting attention, and an HFU of 57.8% with recomputation." },
+  { name: "MT-NLG 530B", tps: (1920 * 2048) / 60.1, N: 530e9, chips: 2240, peak: 312e12, chip: "A100", note: "1,920 sequences of 2,048 tokens every 60.1 s. The paper rounds to 29.7%." },
+  { name: "Llama 3 405B", tflops: 430, peak: 989e12, chips: 8192, chip: "H100", note: "Reported as 430 TFLOPs per GPU, so MFU is that over the dense BF16 peak: 43%." },
+  { name: "7B, made up", per: 8000, N: 7e9, chips: 8, peak: 989e12, chip: "H100", note: "A made-up 7B run on 8 H100s. Drag the bar: every 1,000 tokens/s per GPU is about 4% MFU." },
+];
+let canvas, choice = 0, dragging = false;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pW = (SIDE - 18 - 4) / 2;
+const pillAt = (mx, my) => {
+  const row = my >= 1 && my <= 21 ? 0 : my >= 25 && my <= 45 ? 1 : -1, col = mx >= W + 16 && mx <= W + 16 + pW ? 0 : mx >= W + 20 + pW && mx <= W + 20 + 2 * pW ? 1 : -1;
+  return row < 0 || col < 0 ? -1 : row * 2 + col;
+};
+const BL = 10, BR = W - 60, BY = 126, BH = 24;
+const onBar = (mx, my) => choice === 3 && mx >= BL - 4 && mx <= BR + 4 && my >= BY - 6 && my <= BY + BH + 6;
+const mfuOf = (r) => (r.tflops ? (r.tflops * 1e12) / r.peak : r.per ? (r.per * 6 * r.N) / r.peak : (r.tps * 6 * r.N) / (r.peak * r.chips));
+const setPer = (mx) => { RUNS[3].per = Math.round((Math.max(0, Math.min(1, (mx - BL) / (BR - BL))) * r100()) / 100) * 100; };
+const r100 = () => RUNS[3].peak / (6 * RUNS[3].N);
+const fmt = (x, d = 1) => x.toLocaleString("en-US", { maximumFractionDigits: d });
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) choice = i;
+  else if (onBar(mx, my)) { dragging = true; setPer(mx); }
+};
+p.mouseDragged = () => { if (dragging) setPer(mouse()[0]); };
+p.mouseReleased = () => { dragging = false; };
+
+p.draw = () => {
+  const [mx, my] = mouse(), r = RUNS[choice], mfu = mfuOf(r);
+  p.cursor(pillAt(mx, my) >= 0 ? p.HAND : dragging ? "grabbing" : onBar(mx, my) ? "grab" : p.ARROW);
+  p.background(...theme.paper);
+
+  // The arithmetic, line by line.
+  p.noStroke(); p.textAlign(p.LEFT, p.TOP);
+  setFont(13 * k, true); p.fill(...theme.ink); p.text(r.name, BL, 4);
+  setFont(12 * k, false);
+  const lines = r.tflops
+    ? [["achieved per GPU", `${r.tflops} TFLOP/s of model FLOPs`], ["peak per GPU", `${fmt(r.peak / 1e12, 0)} TFLOP/s (${r.chip}, dense BF16)`]]
+    : r.per
+      ? [["tokens per second", `${fmt(r.per, 0)} per GPU`], ["model FLOPs", `6N = 6 × ${r.N / 1e9}B = ${fmt((6 * r.N) / 1e9, 0)} GFLOP per token`], ["peak per GPU", `${fmt(r.peak / 1e12, 0)} TFLOP/s (${r.chip}, dense BF16)`]]
+      : [["tokens per second", `${fmt(r.tps / 1e3)}K on ${fmt(r.chips, 0)} ${r.chip} chips`], ["model FLOPs", `6N = 6 × ${r.N / 1e9}B = ${fmt((6 * r.N) / 1e12, 2)} TFLOP per token`], ["peak, all chips", `${fmt(r.chips, 0)} × ${fmt(r.peak / 1e12, 0)} TFLOP/s = ${fmt((r.chips * r.peak) / 1e18, 2)} EFLOP/s`]];
+  lines.forEach(([a, b], i) => {
+    p.fill(...theme.soft); p.text(a, BL, 28 + i * 20);
+    p.fill(...theme.ink); p.text(b, BL + 130 * k, 28 + i * 20);
+  });
+
+  // The bar: MFU against 100% of peak.
+  p.stroke(...theme.soft, 150); p.strokeWeight(1); p.noFill(); p.rect(BL, BY, BR - BL, BH, 3);
+  p.noStroke(); p.fill(...theme.accent, 190); p.rect(BL, BY, Math.min(1, mfu) * (BR - BL), BH, 3, 0, 0, 3);
+  p.fill(...theme.accent); setFont(15 * k, true); p.textAlign(p.LEFT, p.CENTER);
+  p.text(`${Math.round(mfu * 100)}%`, BL + Math.min(1, mfu) * (BR - BL) + 6, BY + BH / 2);
+  p.fill(...theme.soft); setFont(9.5 * k, false); p.textAlign(p.LEFT, p.TOP);
+  p.text("0%", BL, BY + BH + 4); p.textAlign(p.RIGHT, p.TOP); p.text("100% of peak", BR, BY + BH + 4);
+  if (choice === 3) {
+    p.fill(...theme.paper); p.stroke(...theme.accent); p.strokeWeight(2);
+    p.circle(BL + Math.min(1, mfu) * (BR - BL), BY + BH / 2, 12);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  RUNS.forEach((run, i) => {
+    const x = W + 16 + (i % 2) * (pW + 4), y = 1 + Math.floor(i / 2) * 24, on = i === choice, hot = pillAt(mx, my) === i;
+    p.noStroke(); p.fill(...theme.accent, on ? 255 : hot ? 70 : 30); p.rect(x, y, pW, 20, 4);
+    p.fill(...(on ? theme.paper : theme.accent)); setFont(11 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(run.name, x + pW / 2, y + 10);
+  });
+  p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...theme.accent);
+  p.text(`MFU ${(mfu * 100).toFixed(1)}%`, W + 16, 56);
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(r.note, W + 16, 76, SIDE - 18);
+};
+```
+
+Figure: Model FLOPs utilization worked out for three published runs and one made-up run (attention FLOPs left out); choose a run, and drag the bar of the made-up one.
+
+The definition needs the right peak: the H100 SXM's BF16 Tensor Core peak is listed as 1,979 TFLOPS *with sparsity*, so the dense peak is half, about 989.[^mfu-h100] Llama 3 405B reached 380–430 TFLOPs per GPU, a BF16 MFU of 38–43%.[^mfu-llama] Where does the remaining half go? Every cost in this part of the notes: communication not hidden, pipeline bubbles, recomputation, memory-bound operations (the next section), stalls and failures. MFU reports their sum; the trace decomposes it.
+
+[^mfu-h100]: NVIDIA, *H100 GPU* [@nvidia-h100]: H100 SXM, with 3.35 TB/s of memory bandwidth.
+[^mfu-llama]: Grattafiori et al., 2024 [@grattafiori2024], Table 4.
+[^mfu-titan]: Liang et al., 2025 [@liang2025], on 8 or 128 H100 GPUs, and on FP8's mixed peaks.
+
+**In practice.** Report MFU with every throughput number, and state the peak and whether attention is counted. Well-tuned dense runs report roughly 40–55%: PaLM 46%, Llama 3 38–43%, and 54% for the 530B run of [Section 7.1](/ai-model-engineering/distributed-implementation#section-sharded-training); TorchTitan's 8B runs without Float8 reached 33–42%.[^mfu-titan] A much lower number is a reason to profile. Note that MFU is not well defined once some matrix multiplications run in FP8 and others in BF16. Mixture-of-experts models need $N$ replaced by the active parameters per token ([LLM architectures](/large-language-models/frontier-architectures#section-mixture-of-experts)).

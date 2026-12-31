@@ -1,0 +1,475 @@
+---
+title: Sharded Data Parallelism
+description: "How PyTorch's data-parallel code works inside: DDP's gradient buckets that overlap the all-reduce with backward, ZeRO and FSDP that shard the replica, and checkpointing and offload for the activations and states that still don't fit."
+date: 2026-12-31
+tags: [AI Model Engineering]
+order: 1
+---
+
+```notes
+Section 7.1: data parallelism, from the plain replica to the fully sharded one.
+- DDP: every GPU a full copy; the engineering is in hiding the gradient all-reduce behind backward.
+- ZeRO and FSDP: stop keeping redundant copies; the price is more collectives.
+- Activation checkpointing and offload: when even the shards don't fit.
+```
+
+## DDP and Gradient Bucketing
+
+```notes
+DDP: the default first step, and the place where communication overlap was first engineered carefully.
+- Each process: full replica, its own shard of the batch; gradients averaged by all-reduce.
+- Three tricks from the VLDB paper: bucketing, overlap, skipping sync.
+- Buckets in reverse order of parameters, 25 MiB by default; one autograd hook per parameter.
+- On the figure: switch the cap. Tiny buckets pay start-up costs; one bucket can't overlap. Both end at 41.2 ms here.
+- no_sync for gradient accumulation: forward and backward both inside the context.
+```
+
+> **Definition** (Distributed data parallelism). In **distributed data parallel** (DDP) training, each of $N$ processes holds a full replica of the model and runs forward and backward on its own shard of the batch; before the optimizer step, the gradients are averaged across processes with an **all-reduce**, so every replica takes the same step.
+
+The idea is simple; the engineering is in the timing. PyTorch's DDP, described by its authors in 2020, uses three techniques: **bucketing** gradients, **overlapping** communication with the backward pass, and **skipping** synchronization when gradients are being accumulated.[^ddp-paper] Collectives are more efficient on large tensors, so DDP does not all-reduce each gradient as it appears; it packs gradients into buckets and reduces a bucket as soon as all of its gradients are ready, while backward carries on for earlier layers. Buckets are filled in the reverse order of `model.parameters()`, roughly the order in which backward produces gradients, and each is 25 MiB by default (`bucket_cap_mb`). The cap is a trade-off the authors leave to measurement: larger buckets pay fewer per-collective costs but wait longer before they can start.[^ddp-docs]
+
+[^ddp-paper]: Li et al., 2020 [@li2020]: one autograd hook per parameter marks its gradient ready, and the last hook of a bucket launches an asynchronous all-reduce. In their measurement, the backward pass of ResNet-152 took about 250 ms, the same order as its all-reduce over NCCL on NVLink.
+[^ddp-docs]: PyTorch, *DistributedDataParallel* [@pytorch-ddp]: `bucket_cap_mb`, default 25 MiB, and `no_sync()`. **Try it:** choose a cap; the model and its timings are made up.
+
+```p5
+// DDP's gradient buckets on a made-up 16-layer model. Backward runs from the
+// last layer to the first; each layer's gradient joins the open bucket, which
+// closes once it holds at least the cap. A closed bucket is all-reduced on the
+// communication stream, one after another, while backward goes on.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const L = 16, TB = 2, ALPHA = 2, BW = 10; // ms of backward per layer, ms per collective, MB per ms
+const SIZE = Array.from({ length: L }, (_, i) => (i === 0 ? 12 : 4)); // MB; layer 1 is the embedding
+const CAPS = [1, 8, 25, 100];
+const SAY = [
+  "One all-reduce per layer: each pays the fixed start-up cost, so the communication stream falls behind backward and a long tail is left.",
+  "Two layers a bucket: each all-reduce ends before the next bucket is ready, so only the last one is exposed.",
+  "Three big buckets, few start-ups. The last bucket must wait for layer 1, the last gradient backward produces.",
+  "One bucket: nothing can start until backward ends, so the whole all-reduce is exposed, as if there were no overlap.",
+];
+let canvas, choice = 2;
+
+const plan = (cap) => {
+  const buckets = [];
+  let cur = null;
+  for (let j = L - 1; j >= 0; j--) {
+    if (!cur) cur = { layers: [], mb: 0 };
+    cur.layers.push(j);
+    cur.mb += SIZE[j];
+    if (cur.mb >= cap || j === 0) { buckets.push(cur); cur = null; }
+  }
+  let free = 0;
+  buckets.forEach((b) => {
+    b.ready = (L - b.layers[b.layers.length - 1]) * TB;
+    b.start = Math.max(b.ready, free);
+    b.end = b.start + ALPHA + b.mb / BW;
+    free = b.end;
+  });
+  const bwdEnd = L * TB, end = Math.max(bwdEnd, free);
+  const comm = buckets.reduce((a, b) => a + ALPHA + b.mb / BW, 0);
+  return { buckets, bwdEnd, end, comm, exposed: end - bwdEnd };
+};
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pillW = (SIDE - 18 - 12) / 4;
+const pillAt = (mx, my) => {
+  if (my < 1 || my > 23) return -1;
+  const i = Math.floor((mx - W - 16) / (pillW + 4));
+  return i >= 0 && i < 4 && mx - W - 16 - i * (pillW + 4) <= pillW ? i : -1;
+};
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) choice = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(pillAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const r = plan(CAPS[choice]);
+  const PL = 92 * k, PR = W - 10, TMAX = 44;
+  const tx = (t) => PL + (t / TMAX) * (PR - PL);
+  const hue = (i) => (i % 2 === 0 ? theme.accent : amber());
+  const Y1 = 30, Y2 = 86, RH = 24;
+
+  // Row labels and the time axis.
+  setFont(11 * k, true); p.noStroke(); p.fill(...theme.ink); p.textAlign(p.LEFT, p.CENTER);
+  p.text("backward", 2, Y1 + RH / 2);
+  p.text("all-reduce", 2, Y2 + RH / 2);
+  setFont(9.5 * k, false); p.fill(...theme.soft);
+  p.text("compute stream", 2, Y1 + RH / 2 + 13);
+  p.text("comm. stream", 2, Y2 + RH / 2 + 13);
+  p.stroke(...theme.soft, 140); p.strokeWeight(1); p.line(PL, 140, PR, 140);
+  p.textAlign(p.CENTER, p.TOP); p.noStroke();
+  for (let t = 0; t <= 40; t += 10) { p.fill(...theme.soft); p.text(t + " ms", tx(t), 145); p.stroke(...theme.soft, 140); p.line(tx(t), 137, tx(t), 143); p.noStroke(); }
+
+  // Backward: one box per layer, coloured by its bucket.
+  const bucketOf = (j) => r.buckets.findIndex((b) => b.layers.includes(j));
+  for (let j = L - 1; j >= 0; j--) {
+    const t0 = (L - 1 - j) * TB, c = hue(bucketOf(j));
+    p.fill(...c, 70); p.stroke(...c); p.strokeWeight(1);
+    p.rect(tx(t0) + 0.5, Y1, tx(t0 + TB) - tx(t0) - 1, RH, 2);
+    p.noStroke(); p.fill(...theme.ink); setFont(8.5 * k, false); p.textAlign(p.CENTER, p.CENTER);
+    p.text(String(j + 1), (tx(t0) + tx(t0 + TB)) / 2, Y1 + RH / 2);
+  }
+  // All-reduces: the start-up part soft, the transfer in the bucket's colour.
+  r.buckets.forEach((b, i) => {
+    const c = hue(i), x0 = tx(b.start), x1 = tx(b.start + ALPHA), x2 = tx(b.end);
+    p.stroke(...c); p.strokeWeight(1);
+    p.fill(...theme.soft, 60); p.rect(x0 + 0.5, Y2, x1 - x0, RH, 2, 0, 0, 2);
+    p.fill(...c, 150); p.rect(x1, Y2, Math.max(1, x2 - x1 - 0.5), RH, 0, 2, 2, 0);
+    p.stroke(...c, 120); p.drawingContext.setLineDash([2, 2]);
+    p.line(tx(b.ready), Y1 + RH, tx(b.ready), Y2);
+    p.drawingContext.setLineDash([]);
+  });
+  // Exposed communication after backward.
+  if (r.exposed > 0.01) {
+    p.noStroke(); p.fill(...amber(), 45); p.rect(tx(r.bwdEnd), Y1 - 6, tx(r.end) - tx(r.bwdEnd), Y2 + RH - Y1 + 12);
+  }
+  p.stroke(...theme.ink); p.strokeWeight(1.2);
+  p.line(tx(r.bwdEnd), Y1 - 8, tx(r.bwdEnd), 132);
+  p.stroke(...theme.accent); p.line(tx(r.end), Y1 - 8, tx(r.end), 132);
+  p.noStroke(); setFont(9.5 * k, false); p.textAlign(p.RIGHT, p.BOTTOM); p.fill(...theme.ink);
+  p.text("backward ends", tx(r.bwdEnd) - 3, Y1 - 6);
+  p.textAlign(p.LEFT, p.BOTTOM); p.fill(...theme.accent);
+  p.text("step can start", tx(r.end) + 3, Y1 - 6);
+  // Legend.
+  setFont(9.5 * k, false); p.textAlign(p.LEFT, p.CENTER); p.fill(...theme.soft);
+  p.text("Grey: fixed start-up of each all-reduce (2 ms); colour: the transfer (10 MB per ms). Dashed: a bucket is ready.", PL, 172, PR - PL);
+  p.text("Shaded: communication left after backward.", PL, 196);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  CAPS.forEach((c, i) => {
+    const x = W + 16 + i * (pillW + 4), on = i === choice, hot = pillAt(mx, my) === i;
+    p.noStroke(); p.fill(...theme.accent, on ? 255 : hot ? 70 : 30); p.rect(x, 1, pillW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent)); setFont(11.5 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(c + " MB", x + pillW / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...theme.accent);
+  p.text(`bucket_cap_mb = ${CAPS[choice]}`, W + 16, 34);
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(`${r.buckets.length} bucket${r.buckets.length > 1 ? "s" : ""}, ${r.comm.toFixed(1)} ms of all-reduce; step ends at ${r.end.toFixed(1)} ms, ${r.exposed.toFixed(1)} ms after backward.`, W + 16, 54, SIDE - 18);
+  p.stroke(...theme.soft, 120); p.line(W + 16, 103, W + SIDE - 4, 103); p.noStroke();
+  p.text(SAY[choice], W + 16, 110, SIDE - 18);
+};
+```
+
+Figure: DDP's buckets on a made-up 16-layer model (timings made up): backward fills buckets from the last layer down, and each full bucket is all-reduced while backward continues; choose the bucket cap.
+
+```python
+# torchrun starts one process per GPU; dev is this process's GPU
+model = DDP(Net().to(dev), device_ids=[dev], bucket_cap_mb=25)
+for i, (x, y) in enumerate(loader):        # a DistributedSampler shards the data
+    last = (i + 1) % accum == 0
+    with nullcontext() if last else model.no_sync():
+        loss_fn(model(x), y).backward()    # all-reduces overlap this backward
+    if last:
+        opt.step(); opt.zero_grad()
+```
+
+Gradient accumulation is the third technique: inside `no_sync()` gradients accumulate locally, and the first backward after it synchronizes them; the forward pass must be inside the context too.[^ddp-nosync]
+
+[^ddp-nosync]: PyTorch, *Distributed Data Parallel* design note [@pytorch-ddp-notes], on the Reducer, its buckets and hooks.
+
+**In practice.** DDP remains the right tool whenever the model, its gradients and its optimizer state fit on one GPU: it is the simplest code and the least communication. Tune `bucket_cap_mb` only with a profile in hand ([Chapter 8](/ai-model-engineering/kernels-and-profiling)); when the replica stops fitting, the next step is sharding it.
+
+## ZeRO and FSDP
+
+```notes
+When the replica doesn't fit: stop storing N copies of the same states.
+- Mixed-precision Adam: 16 bytes per parameter. ZeRO's 7.5B example: 120 GB per GPU under DDP.
+- Three stages: optimizer states (31.4 GB), plus gradients (16.6 GB), plus parameters (1.9 GB), on 64 GPUs.
+- FSDP is PyTorch's ZeRO-3: gather a unit before use, free it after, reduce-scatter its gradients.
+- FSDP2: per-parameter DTensor sharding; the unit is whatever module you call fully_shard on.
+- On the figure: three wrapping choices, time against memory. Llama 3 chose the third.
+```
+
+DDP keeps $N$ identical copies of everything. With mixed-precision Adam, everything is 16 bytes per parameter: 2 for 16-bit weights, 2 for their gradients and 12 for the optimizer's 32-bit copy of the weights, momentum and variance. **ZeRO** (the Zero Redundancy Optimizer) removes the redundancy in three stages, each sharding one more kind of state across the $N_d$ data-parallel processes: optimizer states (stage 1, up to 4× less memory), then gradients (stage 2, 8×), then the parameters themselves (stage 3, memory falling in proportion to $N_d$). Stages 1 and 2 communicate no more than DDP; stage 3 communicates 1.5 times as much. Its authors' example is a 7.5B-parameter model on 64 GPUs: 120 GB per GPU under plain data parallelism, 31.4 GB, 16.6 GB and 1.9 GB under the three stages.[^zero-stages] The LLM notes [chart these four cases](/large-language-models/distributed-training#section-parallelism).
+
+[^zero-stages]: Rajbhandari et al., 2020 [@rajbhandari2020]. Activations are not counted in these figures.
+
+PyTorch's **FSDP** (Fully Sharded Data Parallel) is an implementation of stage 3. It splits the model into **units**; before a unit runs forward, FSDP all-gathers its parameters, and afterwards frees them, so only one unit is whole at a time; backward gathers them again, and the unit's gradients are **reduce-scattered**, each process keeping only its shard. Its designers overlapped these collectives with computation by prefetching the next unit, added a rate limiter for memory, and **hybrid sharding**, which shards within a group of GPUs and replicates across groups; they report near-linear scaling in TFLOPS.[^fsdp-paper] Today's version, **FSDP2**, is the function `fully_shard`: it turns each parameter into a `DTensor` sharded on its first dimension, and the unit is whatever module it is called on.[^fsdp-docs]
+
+[^fsdp-paper]: Zhao et al., 2023 [@zhao2023]. FSDP1 flattened each unit's parameters into one `FlatParameter`; FSDP2 shards each parameter.
+[^fsdp-docs]: PyTorch, *torch.distributed.fsdp.fully_shard* [@pytorch-fsdp2]: each call makes one group, all-gathered in one collective before forward and reduce-scattered in one after backward; there is no `bucket_cap_mb`. **Try it:** three choices of units for a made-up 4-block model; timings made up.
+
+```p5
+// FSDP2 on a made-up model of four blocks plus a small root (embedding and
+// head, half a block of parameters). Three timelines, worked out by hand from
+// the rules in PyTorch's fully_shard documentation: compute, all-gather and
+// reduce-scatter each on their own stream; under them, how many blocks of
+// parameters are whole (unsharded) on each GPU over time.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Each mode: boxes [row, start, end, label] (rows: 0 compute, 1 all-gather,
+// 2 reduce-scatter), the memory steps [time, blocks], and the step's end.
+const F = (i, t) => [0, t, t + 3, "F" + i], B = (i, t) => [0, t, t + 6, "B" + i];
+const MODES = [
+  {
+    pill: "fully_shard(model)",
+    boxes: [[1, 0, 9, "all"], F(1, 9), F(2, 12), F(3, 15), F(4, 18), B(4, 21), B(3, 27), B(2, 33), B(1, 39), [2, 45, 54, "all"]],
+    mem: [[0, 4.5], [54, 0]],
+    end: 54,
+    say: "One group: one all-gather of the whole model before forward and one reduce-scatter after backward, with nothing to overlap them. Each GPU holds the whole model all step.",
+  },
+  {
+    pill: "each block, then model",
+    boxes: [[1, 0, 1, "r"], [1, 1, 3, "1"], [1, 3, 5, "2"], [1, 6, 8, "3"], [1, 9, 11, "4"], [1, 15, 17, "4"], [1, 17, 19, "3"], [1, 23, 25, "2"], [1, 29, 31, "1"],
+      F(1, 3), F(2, 6), F(3, 9), F(4, 12), B(4, 17), B(3, 23), B(2, 29), B(1, 35),
+      [2, 23, 25, "4"], [2, 29, 31, "3"], [2, 35, 37, "2"], [2, 41, 43, "1"], [2, 43, 44, "r"]],
+    mem: [[0, 0.5], [1, 1.5], [3, 2.5], [12, 1.5], [17, 2.5], [35, 1.5], [41, 0.5], [44, 0]],
+    end: 44,
+    say: "One group per block: the next block's all-gather runs while this one computes, and gradients are reduce-scattered as backward goes on. At most two blocks are whole at once, but backward gathers every block again.",
+  },
+  {
+    pill: "… reshard_after_forward=False",
+    boxes: [[1, 0, 1, "r"], [1, 1, 3, "1"], [1, 3, 5, "2"], [1, 6, 8, "3"], [1, 9, 11, "4"],
+      F(1, 3), F(2, 6), F(3, 9), F(4, 12), B(4, 15), B(3, 21), B(2, 27), B(1, 33),
+      [2, 21, 23, "4"], [2, 27, 29, "3"], [2, 33, 35, "2"], [2, 39, 41, "1"], [2, 41, 42, "r"]],
+    mem: [[0, 0.5], [1, 1.5], [3, 2.5], [6, 3.5], [9, 4.5], [21, 3.5], [27, 2.5], [33, 1.5], [39, 0.5], [42, 0]],
+    end: 42,
+    say: "Blocks stay whole after forward, so backward needs no all-gather: the fastest step, but memory climbs to the whole model again. Llama 3 trained this way.",
+  },
+];
+let canvas, choice = 1;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pillAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE - 2) return -1;
+  const i = Math.floor((my - 1) / 24);
+  return i >= 0 && i < 3 && my - 1 - i * 24 <= 20 ? i : -1;
+};
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) choice = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(pillAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const m = MODES[choice];
+  const PL = 96 * k, PR = W - 10, TMAX = 56, tx = (t) => PL + (t / TMAX) * (PR - PL);
+  const ROWS = [8, 38, 68], RH = 22, MT = 112, MB = 186, my0 = (v) => MB - (v / 4.5) * (MB - MT);
+  const NAMES = ["compute", "all-gather", "reduce-scatter"], HUES = [theme.accent, amber(), green()];
+
+  setFont(11 * k, true); p.noStroke(); p.textAlign(p.LEFT, p.CENTER);
+  NAMES.forEach((n, i) => { p.fill(...HUES[i]); p.text(n, 2, ROWS[i] + RH / 2); });
+  p.fill(...theme.ink); p.text("whole blocks", 2, (MT + MB) / 2 - 7);
+  setFont(9.5 * k, false); p.fill(...theme.soft); p.text("on each GPU", 2, (MT + MB) / 2 + 7);
+
+  m.boxes.forEach(([row, t0, t1, label]) => {
+    const c = HUES[row], back = row === 0 && label[0] === "B";
+    p.stroke(...c); p.strokeWeight(1); p.fill(...c, back ? 150 : 60);
+    p.rect(tx(t0) + 0.5, ROWS[row], Math.max(2, tx(t1) - tx(t0) - 1), RH, 2);
+    if (tx(t1) - tx(t0) > 14) {
+      p.noStroke(); p.fill(...(back && !theme.dark ? theme.paper : theme.ink)); setFont(9 * k, false); p.textAlign(p.CENTER, p.CENTER);
+      p.text(label, (tx(t0) + tx(t1)) / 2, ROWS[row] + RH / 2);
+    }
+  });
+
+  // Memory: a step line of whole blocks, with the peak marked.
+  p.stroke(...theme.soft, 140); p.strokeWeight(1); p.line(PL, MB, PR, MB);
+  p.drawingContext.setLineDash([3, 3]); p.line(PL, my0(4.5), PR, my0(4.5)); p.drawingContext.setLineDash([]);
+  p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k, false); p.textAlign(p.RIGHT, p.CENTER);
+  p.text("4.5", PL - 4, my0(4.5)); p.text("0", PL - 4, MB);
+  p.fill(...theme.accent, 40); p.stroke(...theme.accent); p.strokeWeight(1.6);
+  p.beginShape(); p.vertex(tx(0), MB);
+  m.mem.forEach(([t, v], i) => { if (i > 0) p.vertex(tx(t), my0(m.mem[i - 1][1])); p.vertex(tx(t), my0(v)); });
+  p.vertex(tx(m.end), MB); p.endShape(p.CLOSE);
+
+  p.stroke(...theme.soft, 140); p.strokeWeight(1); p.line(PL, 204, PR, 204);
+  p.noStroke(); p.textAlign(p.CENTER, p.TOP); setFont(9.5 * k, false);
+  for (let t = 0; t <= 50; t += 10) { p.fill(...theme.soft); p.text(t + " ms", tx(t), 208); }
+  p.stroke(...theme.accent); p.strokeWeight(1.2); p.line(tx(m.end), 4, tx(m.end), 204);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  MODES.forEach((md, i) => {
+    const on = i === choice, hot = pillAt(mx, my) === i, y = 1 + i * 24;
+    p.noStroke(); p.fill(...theme.accent, on ? 255 : hot ? 70 : 30); p.rect(W + 16, y, SIDE - 18, 20, 4);
+    p.fill(...(on ? theme.paper : theme.accent)); setFont(11 * Math.max(k, 0.85), true); p.textAlign(p.LEFT, p.CENTER);
+    p.text(md.pill, W + 24, y + 10);
+  });
+  const peak = Math.max(...m.mem.map((x) => x[1]));
+  p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...theme.accent);
+  p.text(`step ${m.end} ms, peak ${peak} blocks`, W + 16, 80);
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(m.say, W + 16, 100, SIDE - 18);
+};
+```
+
+Figure: FSDP2 on a made-up 4-block model (timings made up): compute, all-gather and reduce-scatter streams, and how many blocks are whole on each GPU; choose how `fully_shard` is applied.
+
+```python
+from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
+mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+for block in model.layers:
+    fully_shard(block, mp_policy=mp)   # one all-gather / reduce-scatter group each
+fully_shard(model, mp_policy=mp)       # the rest: embedding, final norm, head
+opt = torch.optim.AdamW(model.parameters(), lr=3e-4)  # after sharding: DTensor params
+```
+
+Applying `fully_shard` to every block and then to the root is the recommended pattern; with the root alone, the whole model is gathered at once and nothing overlaps. Each choice also sets `reshard_after_forward`: freeing a block after forward saves memory, keeping it saves the all-gather in backward, and the default keeps only the root.[^fsdp-reshard] Llama 3's FSDP sharded optimizer states and gradients but kept the parameters whole after forward, to avoid that extra all-gather.[^fsdp-llama]
+
+[^fsdp-reshard]: PyTorch, *Getting started with FSDP2* [@pytorch-fsdp-tutorial]: the optimizer is built after `fully_shard`, and both model and optimizer state dicts are `DTensor`s.
+[^fsdp-llama]: Grattafiori et al., 2024 [@grattafiori2024], Section 3.3.2.
+
+**In practice.** FSDP2 (or ZeRO in DeepSpeed) is the first thing to reach for when a model's states don't fit: it changes a few lines, keeps the training loop a single-device loop, and composes with the model parallelism of [Section 7.2](/ai-model-engineering/distributed-implementation#section-model-parallel-code). TorchTitan's authors find it often enough on its own up to about 512 GPUs.[^fsdp-titan]
+
+[^fsdp-titan]: Liang et al., 2025 [@liang2025], Section 3.3.1: beyond that, collective latency grows with the number of GPUs.
+
+## Activation Checkpointing and Offload
+
+```notes
+After sharding the states, activations are what's left, and they grow with sequence length.
+- Korthikanti's count: sbh(34 + 5as/h) bytes per layer; for GPT-3, 5as/h = 80, more than the 34.
+- Full recomputation (Chen et al.): keep only each layer's input, one extra forward; 30-40% slower in Megatron's runs.
+- Selective: recompute only the cheap, big attention part. 70% less memory for GPT-3, 2.7% more FLOPs.
+- PyTorch: checkpoint(use_reentrant=False), SAC policies, and a memory budget under torch.compile.
+- Offload: ZeRO-Offload trained 13B on one V100; FSDP2's CPUOffloadPolicy.
+- On the figure: choose s and t; amber is the attention part.
+```
+
+Sharding fixes the model's states, not its **activations**: the tensors forward saves for backward. For one transformer layer with sequence length $s$, micro-batch $b$, hidden size $h$ and $a$ attention heads, stored in 16 bits, Korthikanti et al. count
+
+$$
+\text{activations per layer} = sbh\left(34 + \frac{5as}{h}\right) \text{ bytes},
+$$
+
+where $5as/h$ comes from the attention scores and softmax, quadratic in $s$, and the 34 from the rest. With tensor parallelism of degree $t$ and sequence parallelism, all of it divides by $t$. For GPT-3 ($a = 96$, $s = 2048$, $h = 12288$), $5as/h = 80$: the attention part is larger than the rest.[^ac-count]
+
+[^ac-count]: Korthikanti et al., 2023 [@korthikanti2023], Equations 1 and 4 and Table 2.
+
+**Activation checkpointing** (or recomputation) keeps only some tensors and recomputes the others during backward. Kept at layer boundaries, it needs one extra forward pass; Chen et al. showed that keeping every $\sqrt{n}$-th of $n$ layers needs memory of order $\sqrt{n}$, and cut a 1,000-layer residual network from 48 GB to 7 GB.[^ac-chen] Checkpointing every layer leaves $2sbh$ bytes per layer, but Korthikanti et al. saw 30–40% longer steps with it. Their **selective** recomputation recomputes only the attention part, big and cheap: for GPT-3 it saves 70% of activation memory for 2.7% more FLOPs. Together with sequence parallelism, it raised a 530B model's MFU (Chapter 8) to 54.2%, from 42.1% with full recomputation.[^ac-select]
+
+[^ac-chen]: Chen et al., 2016 [@chen2016].
+[^ac-select]: Korthikanti et al., 2023 [@korthikanti2023]: the 530B GPT-3-style model on 2,240 A100 GPUs. **Try it:** choose $s$ and $t$; GPT-3's dimensions, $b = 1$, from the paper's formulas.
+
+```p5
+// Activation memory per transformer layer, in GB, from Korthikanti et al.'s
+// counts: store everything sbh(34 + 5as/h)/t, selective recomputation 34sbh/t,
+// full recomputation 2sbh. GPT-3's a = 96, h = 12288; b = 1; t = 8 assumes
+// sequence parallelism too. The amber part is the attention term 5as/h.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const A = 96, HID = 12288, LAYERS = 96;
+const SEQS = [512, 1024, 2048, 4096, 8192], TPS = [1, 8];
+let canvas, si = 2, ti = 0;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const sW = (SIDE - 18 - 16) / 5, tW = (SIDE - 18 - 4) / 2;
+const hit = (mx, my) => {
+  if (my >= 1 && my <= 23) {
+    const i = Math.floor((mx - W - 16) / (tW + 4));
+    if (i >= 0 && i < 2 && mx - W - 16 - i * (tW + 4) <= tW) return ["t", i];
+  }
+  if (my >= 27 && my <= 49) {
+    const i = Math.floor((mx - W - 16) / (sW + 4));
+    if (i >= 0 && i < 5 && mx - W - 16 - i * (sW + 4) <= sW) return ["s", i];
+  }
+  return null;
+};
+const gb = (x) => (x >= 10 ? x.toFixed(1) : x >= 1 ? x.toFixed(2) : x.toFixed(3));
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const h = hit(mx, my);
+  if (h && h[0] === "t") ti = h[1];
+  if (h && h[0] === "s") si = h[1];
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), over = hit(mx, my);
+  p.cursor(over ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const s = SEQS[si], t = TPS[ti], sbh = s * HID;
+  const rest = (34 * sbh) / t / 1e9, attn = ((5 * A * s) / HID) * sbh / t / 1e9, full = (2 * sbh) / 1e9;
+  const rows = [
+    { name: "store everything", parts: [[rest, theme.accent], [attn, amber()]] },
+    { name: "selective recompute", parts: [[rest, theme.accent]] },
+    { name: "full recompute", parts: [[full, green()]] },
+  ];
+  const PL = 132 * k, PR = W - 70, max = (rest + attn) * t, bx = (v) => (v / max) * (PR - PL);
+  rows.forEach((r, i) => {
+    const y = 18 + i * 52;
+    setFont(11.5 * k, true); p.noStroke(); p.fill(...theme.ink); p.textAlign(p.LEFT, p.CENTER);
+    p.text(r.name, 2, y + 13);
+    let x = PL, sum = 0;
+    r.parts.forEach(([v, c]) => {
+      p.fill(...c, 170); p.stroke(...c); p.strokeWeight(1);
+      p.rect(x, y, Math.max(1.5, bx(v)), 26, 2);
+      x += bx(v); sum += v;
+    });
+    p.noStroke(); p.fill(...theme.ink); setFont(11 * k, false); p.textAlign(p.LEFT, p.CENTER);
+    p.text(gb(sum) + " GB", x + 6, y + 13);
+  });
+  setFont(9.5 * k, false); p.fill(...theme.soft); p.textAlign(p.LEFT, p.TOP);
+  p.text("blue: the 34sbh part (linear layers, norms, MLP); amber: attention scores and softmax, 5as/h; green: the layer's input only. Bars are to scale with t = 1 at this s.", PL, 168, PR - PL + 60);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  const pill = (x, y, w, label, on, hot) => {
+    p.noStroke(); p.fill(...theme.accent, on ? 255 : hot ? 70 : 30); p.rect(x, y, w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent)); setFont(11 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(label, x + w / 2, y + 11);
+  };
+  TPS.forEach((v, i) => pill(W + 16 + i * (tW + 4), 1, tW, v === 1 ? "t = 1" : "t = 8, with SP", i === ti, over && over[0] === "t" && over[1] === i));
+  SEQS.forEach((v, i) => pill(W + 16 + i * (sW + 4), 27, sW, v >= 1024 ? v / 1024 + "K" : String(v), i === si, over && over[0] === "s" && over[1] === i));
+  p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...theme.accent);
+  p.text(`s = ${s}, t = ${t}: one layer`, W + 16, 60);
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  const save = Math.round((attn / (rest + attn)) * 100);
+  p.text(`Attention is ${save}% of the stored activations, so selective recomputation saves ${save}%. Over GPT-3's ${LAYERS} layers, storing everything takes ${gb((rest + attn) * LAYERS)} GB; full recomputation ${gb(full * LAYERS)} GB, but it is never divided by t.`, W + 16, 80, SIDE - 18);
+};
+```
+
+Figure: Activations stored per transformer layer for GPT-3's dimensions, from Korthikanti et al.'s formulas: everything, selective recomputation, or only the layer's input; choose the sequence length $s$ and the tensor-parallel degree $t$.
+
+```python
+from torch.utils.checkpoint import checkpoint
+class Block(nn.Module):
+    def forward(self, x):
+        # keep only x; recompute the block's insides during backward
+        return checkpoint(self._forward, x, use_reentrant=False)
+```
+
+PyTorch recommends `use_reentrant=False`. Its **selective activation checkpointing** takes a policy that marks operations to save (matrix multiplies, say) and lets the rest be recomputed; under `torch.compile`, a **memory budget** between 0 (plain checkpointing) and 1 (the compiler's default) picks such a policy automatically.[^ac-pytorch] When recomputation isn't enough, **offload** moves state to CPU memory: ZeRO-Offload keeps gradients and optimizer states in CPU memory and runs the optimizer step there, and trained models of over 13 billion parameters on a single GPU, at 40 TFLOPS on one V100.[^ac-offload] FSDP2 offers the same through `offload_policy=CPUOffloadPolicy()`.
+
+[^ac-pytorch]: PyTorch, *torch.utils.checkpoint* [@pytorch-checkpoint], and the PyTorch blog on checkpointing techniques [@pytorch-ac-blog], which measured 50% less activation memory from recomputing only pointwise operations.
+[^ac-offload]: Ren et al., 2021 [@ren2021], against 30 TFLOPS for a 1.4B model, the largest plain PyTorch could fit on that GPU.
+
+**In practice.** Large runs checkpoint as a matter of course: TorchTitan's 405B recipe uses full activation checkpointing;[^ac-titan] TorchTitan also offers two kinds of selective checkpointing, and Korthikanti et al. released theirs in Megatron-LM. Measure the memory first (the memory snapshot in [Chapter 8](/ai-model-engineering/kernels-and-profiling#section-profiling)), then recompute only as much as the GPU needs; the LLM notes [animate checkpointing](/large-language-models/distributed-training#section-hardware-aware-kernels) layer by layer.
+
+[^ac-titan]: Liang et al., 2025 [@liang2025]: Llama 3.1 405B on 512 GPUs, with tensor and pipeline parallelism of degree 8 each.

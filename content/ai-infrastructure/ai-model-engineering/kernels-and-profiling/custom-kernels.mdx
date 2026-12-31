@@ -1,0 +1,358 @@
+---
+title: Custom Kernels
+description: "When the profile points at a kernel: why fusing operations wins (most of a network's operations are limited by memory traffic), FlashAttention as the model case of an IO-aware kernel, and writing a fused kernel in Triton."
+date: 2026-12-31
+tags: [AI Model Engineering]
+order: 2
+---
+
+```notes
+Section 8.2: what to do when the time goes to kernels.
+- First, the reason most kernels are slow: they wait on memory, not on arithmetic.
+- Fusion is the general cure; FlashAttention the famous instance.
+- Triton: how to write your own without CUDA.
+```
+
+## Why Fused Kernels Win
+
+```notes
+The arithmetic-intensity argument, then the measured consequence.
+- Intensity: FLOPs per byte. A GPU's ratio of FLOPs to bandwidth: 40-139 on V100; about 295 on H100.
+- ReLU 0.25, layer norm under 10: hopelessly memory-bound. Big linear layers: 315, compute-bound.
+- Ivanov et al. on BERT: matrix products are 99.8% of FLOPs but only 61% of time.
+- Fusion: read once, do all the elementwise work in registers, write once.
+- On the figure: GELU as five eager kernels vs one fused one; 1,408 MB vs 256 MB of traffic.
+```
+
+> **Definition** (Arithmetic intensity). The **arithmetic intensity** of an operation is the number of arithmetic operations it performs per byte it moves to or from memory. A processor's **ops:byte ratio** is its peak math rate divided by its memory bandwidth. An operation whose intensity is below the ratio is **memory-bound**: it finishes when its bytes have moved, however fast the arithmetic.
+
+NVIDIA's own example is the V100, with 125 FP16 Tensor TFLOPS and about 900 GB/s: a ratio between 40 and 139 depending on where the data comes from. A linear layer with 4,096 outputs, 1,024 inputs and a batch of 512 does 315 FLOPs per byte and is limited by arithmetic; the same layer with a batch of 1 does 1, and ReLU does 0.25, layer normalization under 10: all memory-bound.[^fuse-nvidia] On an H100 SXM, 989 dense BF16 TFLOPS over 3.35 TB/s is a ratio of about 295, so the gap is wider still.[^fuse-h100] Ivanov et al. measured what this means for BERT in PyTorch: matrix products were 99.8% of the FLOPs but 61% of the runtime, while normalizations (0.17% of FLOPs) took 25.5% and elementwise operations (0.03%) 13.5%.[^fuse-ivanov]
+
+[^fuse-nvidia]: NVIDIA, *GPU performance background user's guide* [@nvidia-gpu-perf], Table 1.
+[^fuse-h100]: NVIDIA, *H100 GPU* [@nvidia-h100]: 1,979 TFLOPS of BF16 with sparsity, half without.
+[^fuse-ivanov]: Ivanov et al., 2021 [@ivanov2021], Table 1. By optimizing data movement they cut it by up to 22.91% and ran BERT's encoder layer 1.30× faster than the frameworks of the time.
+
+**Fusion** is the cure. In eager mode, PyTorch launches one kernel per pointwise operation, and each reads its input from memory and writes its output back; a fused kernel reads the input once, does all the operations in registers and writes once. `torch.compile`'s compiler, TorchInductor, fuses pointwise and reduction operations automatically.[^fuse-guide]
+
+[^fuse-guide]: PyTorch, *Performance tuning guide* [@pytorch-tuning]: its example is the GELU below. **Try it:** switch between the two; the tensor size is made up, the bandwidth is the H100's.
+
+```p5
+// GELU, x * 0.5 * (1 + erf(x / 1.41421)), on a made-up tensor of 64M bf16
+// values (128 MB). Eager PyTorch runs five kernels in Python's order of
+// evaluation, each reading its inputs from HBM and writing its output back;
+// a fused kernel reads x once and writes the result once. Times assume the
+// H100 SXM's full 3.35 TB/s; real kernels reach less.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const MB = 128, BW = 3.35e6; // MB per tensor; MB per second
+const EAGER = [["x × 0.5", 1], ["x ÷ 1.41421", 1], ["erf", 1], ["1 + …", 1], ["a × d", 2]]; // op, tensors read
+let canvas, mode = 0;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pillAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE - 2) return -1;
+  const i = Math.floor((my - 1) / 24);
+  return i >= 0 && i < 2 && my - 1 - i * 24 <= 20 ? i : -1;
+};
+const arrow = (x, y0, y1, c) => {
+  p.stroke(...c); p.strokeWeight(1.8); p.line(x, y0, x, y1);
+  const d = y1 > y0 ? -1 : 1;
+  p.noStroke(); p.fill(...c); p.triangle(x, y1, x - 4, y1 + 6 * d, x + 4, y1 + 6 * d);
+};
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) mode = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(pillAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const HY = 6, HH = 26, SY = 104, SH = 30;
+  // HBM above, the SMs below.
+  p.noStroke(); p.fill(...theme.soft, 40); p.rect(0, HY, W - 4, HH, 4); p.rect(0, SY, W - 4, SH, 4);
+  p.fill(...theme.ink); setFont(10.5 * k, true); p.textAlign(p.LEFT, p.CENTER);
+  p.text("HBM: 80 GB at 3.35 TB/s", 8, HY + HH / 2);
+  p.text("SM: registers", 8, SY + SH / 2);
+  const reads = mode === 0 ? EAGER.reduce((a, e) => a + e[1], 0) : 1, writes = mode === 0 ? EAGER.length : 1;
+  if (mode === 0) {
+    const x0 = 120 * k, cw = (W - 10 - x0) / EAGER.length;
+    EAGER.forEach(([op, r], i) => {
+      const cx = x0 + i * cw + cw / 2;
+      for (let j = 0; j < r; j++) arrow(cx - 12 - j * 9, HY + HH + 2, SY - 2, amber());
+      arrow(cx + 12, SY - 2, HY + HH + 2, theme.accent);
+      p.noStroke(); p.fill(...theme.paper); p.stroke(...theme.accent); p.strokeWeight(1);
+      p.rect(cx - cw / 2 + 6, SY + 4, cw - 12, SH - 8, 3);
+      p.noStroke(); p.fill(...theme.ink); setFont(10 * k, false); p.textAlign(p.CENTER, p.CENTER);
+      p.text(op, cx, SY + SH / 2);
+      p.fill(...theme.soft); setFont(9 * k, false); p.text(`kernel ${i + 1}`, cx, SY + SH + 9);
+    });
+  } else {
+    const cx = 160 * k;
+    arrow(cx - 12, HY + HH + 2, SY - 2, amber());
+    arrow(cx + 12, SY - 2, HY + HH + 2, theme.accent);
+    const chain = ["x", "× 0.5, ÷ 1.41421", "erf", "1 + …", "×", "out"];
+    let x = cx + 40;
+    chain.forEach((c, i) => {
+      setFont(10 * k, i === 0 || i === chain.length - 1); const w = p.textWidth(c) + 12;
+      p.noStroke(); p.fill(...theme.paper); p.stroke(...theme.accent); p.strokeWeight(1);
+      p.rect(x, SY + 5, w, SH - 10, 3);
+      p.noStroke(); p.fill(...theme.ink); p.textAlign(p.CENTER, p.CENTER); p.text(c, x + w / 2, SY + SH / 2);
+      x += w;
+      if (i < chain.length - 1) { p.fill(...theme.soft); p.text("→", x + 7, SY + SH / 2); x += 14; }
+    });
+    p.fill(...theme.soft); setFont(9 * k, false); p.textAlign(p.CENTER, p.CENTER);
+    p.textAlign(p.LEFT, p.CENTER); p.text("one kernel: read x once, write once", cx - 30, SY + SH + 9);
+  }
+  // Traffic and time at full bandwidth, both modes on one scale.
+  const bar = (y, label, mb, c, on) => {
+    const BL = 120 * k, BR = W - 90, w = (mb / 1408) * (BR - BL);
+    p.noStroke(); p.fill(...(on ? theme.ink : theme.soft)); setFont(10.5 * k, on); p.textAlign(p.LEFT, p.CENTER);
+    p.text(label, 2, y + 9);
+    p.fill(...c, on ? 200 : 70); p.rect(BL, y, w, 18, 2);
+    p.fill(...(on ? theme.ink : theme.soft)); setFont(10.5 * k, on);
+    p.text(`${mb.toLocaleString("en-US")} MB, ${((mb / BW) * 1000).toFixed(2)} ms`, BL + w + 6, y + 9);
+  };
+  bar(152, "eager, 5 kernels", 11 * MB, amber(), mode === 0);
+  bar(180, "fused, 1 kernel", 2 * MB, theme.accent, mode === 1);
+  p.fill(...theme.soft); setFont(9 * k, false); p.textAlign(p.LEFT, p.TOP);
+  p.text("amber arrows: reads from HBM; blue: writes. Bars: bytes moved, and the time at full bandwidth.", 2, 204, W - 10);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  ["eager PyTorch", "torch.compile (fused)"].forEach((t, i) => {
+    const on = i === mode, hot = pillAt(mx, my) === i, y = 1 + i * 24;
+    p.noStroke(); p.fill(...theme.accent, on ? 255 : hot ? 70 : 30); p.rect(W + 16, y, SIDE - 18, 20, 4);
+    p.fill(...(on ? theme.paper : theme.accent)); setFont(11.5 * Math.max(k, 0.85), true); p.textAlign(p.LEFT, p.CENTER);
+    p.text(t, W + 24, y + 10);
+  });
+  p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...theme.accent);
+  p.text(`${reads} read${reads > 1 ? "s" : ""} + ${writes} write${writes > 1 ? "s" : ""} of 128 MB`, W + 16, 58);
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(mode === 0
+    ? "Each operation is its own kernel: it reads its inputs from HBM and writes its result back, so four intermediate tensors make the round trip. GELU does a few FLOPs per element; the time is all traffic."
+    : "One kernel reads x, keeps every intermediate in registers and writes only the result: 5.5 times less traffic, and so about 5.5 times faster for a memory-bound operation.", W + 16, 78, SIDE - 18);
+};
+```
+
+Figure: GELU on a made-up 128 MB tensor, as five eager kernels or one fused kernel: arrows are reads from and writes to HBM, bars the bytes moved and the time at the H100's full bandwidth; switch between the two.
+
+```python
+@torch.compile          # TorchInductor fuses the five operations into one kernel
+def gelu(x):
+    return x * 0.5 * (1.0 + torch.erf(x / 1.41421))
+```
+
+**In practice.** Fusion is the first thing a compiler does (see [Chapter 3](/ai-model-engineering/compilers)), and it pays most where the profile shows many short, memory-bound kernels: activations, normalizations, residual adds, optimizer updates. Hand-written fused kernels are worth it where the compiler can't see the whole pattern, as in attention.
+
+## FlashAttention
+
+```notes
+The model case of an IO-aware kernel.
+- Standard attention writes the N x N score matrix to HBM and reads it back, several times.
+- FlashAttention tiles Q, K, V into on-chip SRAM, uses an online softmax, and never writes the N x N matrix.
+- IO complexity: Theta(Nd + N^2) vs Theta(N^2 d^2 / M) accesses.
+- The table: more FLOPs, 9x less traffic, 5.7x faster, for GPT-2 medium on an A100.
+- In code: just call scaled_dot_product_attention; it picks the kernel.
+```
+
+Attention is a chain of the operations of the last sub-section: a matrix product $S = QK^\top$, a softmax over each row of $S$, a product with $V$. A standard implementation writes the $N \times N$ matrices $S$ and $P = \text{softmax}(S)$ to HBM and reads them back. On an A100, HBM holds 40–80 GB at 1.5–2.0 TB/s, while each of the 108 streaming multiprocessors has 192 KB of on-chip SRAM at an estimated 19 TB/s.[^fa-hw] **FlashAttention** is **IO-aware**: it splits $Q$, $K$ and $V$ into blocks that fit in SRAM, computes the softmax block by block with running maximums and sums, and never writes $S$ or $P$; in backward it recomputes them from the blocks rather than storing them.
+
+> **Theorem** (IO complexity, Dao et al.). With sequence length $N$, head dimension $d$ and SRAM of size $M$ (with $d \le M \le Nd$), standard attention needs $\Theta(Nd + N^2)$ HBM accesses and FlashAttention $\Theta(N^2 d^2 M^{-1})$. No exact attention algorithm can do asymptotically better for all $M$ in $[d, Nd]$.[^fa-theorem]
+
+For typical $d$ (64–128) and $M$ (around 100 KB), $d^2$ is many times smaller than $M$, so FlashAttention makes many times fewer accesses. FlashAttention does more arithmetic, since it recomputes, yet runs faster because it moves far less data (Table 1). End to end, it trained BERT-large 15% faster than the MLPerf 1.1 record, GPT-2 3× faster than the HuggingFace and Megatron-LM baselines, and long-range-arena models 2.4× faster.[^fa-speed] The algorithm itself, tiling and the online softmax, is worked through in the LLM notes on [hardware-aware kernels](/large-language-models/distributed-training#section-hardware-aware-kernels).
+
+[^fa-hw]: Dao et al., 2022 [@dao2022], Section 2.1.
+[^fa-theorem]: Dao et al., 2022 [@dao2022], Theorem 2 and Proposition 3.
+[^fa-speed]: Dao et al., 2022 [@dao2022], Section 4.
+
+Table: Forward and backward attention for GPT-2 medium (sequence length 1,024, head dimension 64, 16 heads, batch 64) on an A100.[^fa-table]
+
+| | GFLOPs | HBM reads and writes | Runtime |
+|:---|---:|---:|---:|
+| Standard attention | 66.6 | 40.3 GB | 41.7 ms |
+| FlashAttention | 75.2 | 4.4 GB | 7.3 ms |
+
+[^fa-table]: Dao et al., 2022 [@dao2022], Figure 2 (left).
+
+In PyTorch there is nothing to write: `scaled_dot_product_attention` has three implementations, FlashAttention-2, memory-efficient attention and a reference one in C++, all enabled, and picks the best for its inputs; the `sdpa_kernel` context manager restricts the choice, for testing or to insist on one.[^fa-sdpa]
+
+```python
+import torch.nn.functional as F
+from torch.nn.attention import sdpa_kernel, SDPBackend
+out = F.scaled_dot_product_attention(q, k, v, is_causal=True)    # picks a kernel
+with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]):         # or insist on one
+    out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+```
+
+[^fa-sdpa]: PyTorch, *torch.nn.functional.scaled_dot_product_attention* [@pytorch-sdpa].
+
+**In practice.** Don't write attention as separate matrix operations in model code: call the fused primitive, and check in the profiler which kernel ran, since inputs no fused kernel supports fall back to the reference implementation. The FlashAttention-2 kernel PyTorch ships refines the same idea, and inference engines build their attention kernels around the KV cache ([LLM serving](/large-language-models/production-serving)).
+
+## Writing Kernels in Triton
+
+```notes
+When the compiler and the libraries don't have your kernel.
+- Triton: a language and compiler for tiles; Python syntax, compiled to GPU code.
+- The model: a grid of programs, each owning one block; offsets, a mask for the tail, load, compute, store.
+- The example: SwiGLU's elementwise part, silu(a) * b, fused: 3 passes over memory instead of 5.
+- On the figure: 20 elements, blocks of 8, so 3 programs and a mask on the last.
+- It composes with torch.compile.
+```
+
+**Triton** is a language and compiler for writing GPU kernels in terms of **tiles**, statically shaped blocks of a tensor. Tillet et al. designed it so that operations vendor libraries don't cover could still run fast without experts writing CUDA: programs are written over tiles, and tile-level compiler passes turn them into efficient GPU code; their matrix multiplications and convolutions were on par with cuBLAS and cuDNN.[^tr-paper] Today kernels are written in Python, and Triton is also what `torch.compile`'s backend, TorchInductor, compiles fused operations into.[^tr-inductor]
+
+[^tr-paper]: Tillet et al., 2019 [@tillet2019], from the paper's abstract.
+[^tr-inductor]: Liang et al., 2025 [@liang2025], Section 2.2.2.
+
+A Triton kernel is run by a **grid** of **programs**. Each program asks which one it is (`tl.program_id`), works out the offsets of the block it owns, **masks** the offsets that fall past the end of the tensor, and loads, computes and stores whole blocks. The example fuses the elementwise part of a SwiGLU MLP, $\text{silu}(a)\cdot b$ with $\text{silu}(a) = a/(1+e^{-a})$: eager PyTorch would read and write five tensors' worth (`F.silu(a)`, then the product), the kernel three.[^tr-tutorial]
+
+[^tr-tutorial]: The structure follows PyTorch's tutorial on user-defined Triton kernels [@pytorch-triton], whose `add_kernel` has the same offsets, mask, load and store. **Try it:** step through the programs; the values are made up.
+
+```p5
+// A Triton kernel's grid on a made-up vector of 20 elements with BLOCK = 8:
+// cdiv(20, 8) = 3 programs. Each owns offsets pid*8 ... pid*8 + 7; the mask
+// offsets < 20 switches off the last program's four extra lanes. Each program
+// loads its block of a and b once, computes silu(a) * b in registers and
+// stores once.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const N = 20, BLOCK = 8, PROGS = Math.ceil(N / BLOCK);
+const A = [0.4, -1.2, 2.1, 0.0, -0.3, 1.5, -2.2, 0.8, 1.1, -0.6, 0.2, 2.6, -1.7, 0.5, -0.1, 1.9, -0.9, 0.7, 1.3, -2.5];
+const B = [1.0, 0.5, -0.8, 2.0, 1.4, -1.1, 0.3, 0.9, -0.4, 1.6, 2.2, -0.7, 0.6, -1.3, 1.8, 0.2, -2.0, 1.2, 0.4, 0.8];
+const OUT = A.map((a, i) => (a / (1 + Math.exp(-a))) * B[i]);
+const STEPS = ["The grid", "Program 0", "Program 1", "Program 2, masked", "Load, compute, store"];
+const SAY = [
+  "grid = (cdiv(20, 8),) launches 3 programs. They run in parallel, each on its own block; none knows about the others.",
+  "pid = 0: offsets = 0 + arange(0, 8) = 0…7. All are below n = 20, so the mask is all true.",
+  "pid = 1: offsets 8…15, also all inside the tensor.",
+  "pid = 2: offsets 16…23. The mask offsets < 20 is false for 20…23: those lanes neither load nor store.",
+  "Each program loads its block of a and b once, computes silu(a) · b in registers, and stores the block once: three passes over memory in all.",
+];
+let canvas, step = 0;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [{ go: -1, x: W + 16, w: 56, label: "Back" }, { go: 1, x: W + 78, w: 56, label: "Next" }];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const fmt = (v) => { const s = v.toFixed(1); return s === "-0.0" ? "0.0" : s; };
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step += c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(usable(controlAt(mx, my)) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const HUE = [theme.accent, amber(), green()];
+  const X0 = 40 * k, cw = (W - 8 - X0) / (PROGS * BLOCK), ch = 20;
+  const active = step >= 1 && step <= 3 ? step - 1 : -1, all = step === 0 || step === 4;
+  const rows = [["offs", 12], ["a", 52], ["b", 78], ["out", 120]];
+  rows.forEach(([name, y]) => { p.noStroke(); p.fill(...theme.ink); setFont(11 * k, true); p.textAlign(p.LEFT, p.CENTER); p.text(name, 2, y + ch / 2); });
+
+  // Program brackets above the offsets.
+  for (let g = 0; g < PROGS; g++) {
+    const on = all || g === active, x0 = X0 + g * BLOCK * cw, x1 = x0 + BLOCK * cw;
+    p.stroke(...HUE[g], on ? 255 : 60); p.strokeWeight(on ? 2 : 1); p.noFill();
+    p.rect(x0 + 1, 8, x1 - x0 - 2, 132, 5);
+    p.noStroke(); p.fill(...HUE[g], on ? 255 : 90); setFont(10 * k, true); p.textAlign(p.CENTER, p.TOP);
+    p.text(`program ${g}`, (x0 + x1) / 2, 144);
+  }
+  for (let i = 0; i < PROGS * BLOCK; i++) {
+    const g = Math.floor(i / BLOCK), on = all || g === active, x = X0 + i * cw, inside = i < N;
+    // offsets
+    p.stroke(...HUE[g], on ? 200 : 60); p.strokeWeight(1); p.fill(...theme.paper);
+    if (!inside) p.drawingContext.setLineDash([2, 2]);
+    p.rect(x + 2, 12 + 2, cw - 4, ch - 4, 2); p.drawingContext.setLineDash([]);
+    p.noStroke(); p.fill(...(inside ? theme.ink : theme.soft), on ? 255 : 110); setFont(8.5 * k, false); p.textAlign(p.CENTER, p.CENTER);
+    p.text(String(i), x + cw / 2, 12 + ch / 2);
+    if (!inside) { if (on && step === 3) { p.fill(...amber()); setFont(8.5 * k, true); p.text("off", x + cw / 2, 40); } continue; }
+    // a, b and out
+    [[A, 52], [B, 78]].forEach(([arr, y]) => {
+      p.stroke(...theme.soft, 120); p.fill(...(on && step >= 1 ? [...HUE[g], 45] : theme.paper)); p.rect(x + 2, y + 2, cw - 4, ch - 4, 2);
+      p.noStroke(); p.fill(...theme.ink, on ? 255 : 120); setFont(8.5 * k, false); p.text(fmt(arr[i]), x + cw / 2, y + ch / 2);
+    });
+    const done = step === 4 || (active >= 0 && g <= active && step >= 1);
+    p.stroke(...(done ? HUE[g] : theme.soft), done ? 200 : 120); p.fill(...(done ? [...HUE[g], 60] : theme.paper));
+    if (!done) p.drawingContext.setLineDash([2, 2]);
+    p.rect(x + 2, 122, cw - 4, ch - 4, 2); p.drawingContext.setLineDash([]);
+    if (done) { p.noStroke(); p.fill(...theme.ink); setFont(8.5 * k, false); p.text(fmt(OUT[i]), x + cw / 2, 120 + ch / 2); }
+  }
+  p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k, false); p.textAlign(p.LEFT, p.CENTER);
+  p.text("silu(a) · b, in registers ↓", X0, 108);
+  p.text("n = 20, BLOCK = 8: dashed offsets are past the end and masked off", X0, 172);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const ok = usable(c), hot = ok && controlAt(mx, my) === c;
+    p.noStroke(); p.fill(...theme.accent, !ok ? 28 : hot ? 255 : 200); p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(ok ? theme.paper : theme.accent)); setFont(12 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, 12);
+  });
+  const perCol = 3, colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft)); p.textAlign(p.LEFT, p.TOP);
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly0 = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120); p.line(W + 16, ly0 - 5, W + SIDE - 4, ly0 - 5); p.noStroke();
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink); p.textAlign(p.LEFT, p.TOP);
+  p.text(SAY[step], W + 16, ly0, SIDE - 18);
+};
+```
+
+Figure: A Triton kernel's grid on a made-up vector of 20 elements in blocks of 8: three programs, the last with four masked lanes, each computing $\text{silu}(a)\cdot b$ for its block; step through the programs.
+
+```python
+@triton.jit
+def swiglu_kernel(a_ptr, b_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(axis=0)                     # which block is mine
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n                                 # the last block may run past n
+    a = tl.load(a_ptr + offs, mask=mask).to(tl.float32)
+    b = tl.load(b_ptr + offs, mask=mask).to(tl.float32)
+    out = a / (1 + tl.exp(-a)) * b                  # silu(a) * b, in registers
+    tl.store(out_ptr + offs, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+def swiglu(a, b):
+    out, n = torch.empty_like(a), a.numel()
+    swiglu_kernel[(triton.cdiv(n, 1024),)](a, b, out, n, BLOCK=1024)
+    return out
+```
+
+Such a kernel can be launched inside a function compiled with `torch.compile`, which traces into it rather than treating it as an opaque call; to work with other parts of PyTorch (a CPU fallback, FLOP counting, tensor subclasses), it is wrapped as a custom operator with `torch.library.triton_op`.[^tr-compile]
+
+[^tr-compile]: PyTorch, *Using user-defined Triton kernels with torch.compile* [@pytorch-triton]: the recipe uses `@torch.compile(fullgraph=True)` around a function that launches the kernel.
+
+**In practice.** Write a kernel only after the profiler shows a fusion the compiler misses, and test it against the eager version for both values and gradients: a kernel used in training needs a backward too, written as another kernel and joined to the forward through `torch.autograd.Function` or a custom operator. Measure it the way Section 8.1 measures everything, with whole steps before and after.
