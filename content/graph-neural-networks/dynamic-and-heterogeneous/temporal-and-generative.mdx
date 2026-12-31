@@ -1,0 +1,882 @@
+---
+title: Temporal and Generative Graphs
+description: Graphs that change, modelled as streams of timed events with a memory per node (TGN); and graphs as outputs, generated node by node (GraphRNN) or denoised from noise (DiGress, EDM)
+date: 2026-12-31
+tags: [GNN, Temporal Graphs, Generative Models]
+order: 2
+---
+
+```notes
+Section 9.2: two departures from a fixed input graph.
+- First half: the graph changes over time; Temporal Graph Networks keep a memory per node.
+- Second half: the graph is what we produce; autoregressive generation (GraphRNN) and diffusion (DiGress, EDM).
+```
+
+## Temporal Graph Networks
+
+```notes
+A dynamic graph as a stream of events, and TGN's four modules.
+- Snapshots lose timing; a continuous-time dynamic graph keeps every event with its time stamp.
+- Memory s_i: a compressed history of node i. Message, aggregator, memory updater (a GRU), embedding.
+- Figure: Play the events. Watch U1 and I1's memories change at each event, and U3 fade: its memory goes stale.
+- Staleness is why the embedding module attends over neighbours: they may have fresher memories.
+```
+
+A social network, a payment system or a website is a graph that changes by the second. Cutting it into daily **snapshots** and running a static GNN on each throws away the order and timing of events within a day. A **continuous-time dynamic graph** keeps them: it is a stream of timed **events**, interactions $e_{ij}(t)$ between two nodes and node-wise updates $v_i(t)$.
+
+The **temporal graph network** (TGN) of Rossi et al. adds to message passing a **memory**: one vector $s_i(t)$ per node, a compressed summary of everything that has happened to it.[^cite-tgn] Each event $e_{ij}(t)$ runs four modules:
+
+> **Definition** (TGN modules). With $s_i(t^-)$ the memory just before $t$ and $\Delta t$ the time since node $i$'s last event:
+> a. **Message**: $m_i(t) = \text{msg}\big(s_i(t^-), s_j(t^-), \Delta t, e_{ij}(t)\big)$, and the same for $j$
+> b. **Aggregator**: $\bar m_i(t) = \text{agg}\big(m_i(t_1), \dots, m_i(t_b)\big)$, over a node's events in one batch (the most recent, or the mean)
+> c. **Memory updater**: $s_i(t) = \text{mem}\big(\bar m_i(t), s_i(t^-)\big)$, a GRU or LSTM
+> d. **Embedding**: $z_i(t) = \sum_{j \in N_i^k([0, t])} h\big(s_i(t), s_j(t), e_{ij}, v_i(t), v_j(t)\big)$, attention over the temporal neighbourhood
+
+A node's memory changes only when it takes part in an event. A user who has been away for a month has a **stale** memory; the embedding module fixes this by attending over its neighbours, whose memories may be fresh, with a time encoding $\phi(t - t_j)$ of how old each interaction is.[^tgn-fig]
+
+[^cite-tgn]: Rossi et al., 2020 [@rossi2020].
+
+[^tgn-fig]: The events and memory values in the figure are made up; the update is a stand-in for the learned GRU.
+
+```p5
+// TGN on a made-up stream of user-item interactions. Each node has a memory
+// (four squares: accent positive, amber negative). Each event computes a
+// message from both memories and the time since the node's last event, and
+// a recurrent updater rewrites both memories. A node not touched for a while
+// fades: its memory is stale. Steps: the events in time order (Back, Next,
+// Play, or click an event).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const NODES = [
+  { name: "U1", x: 0.1, y: 0.12, f: [0.6, -0.2, 0.3, 0.1] },
+  { name: "U2", x: 0.1, y: 0.5, f: [-0.3, 0.5, 0.2, -0.4] },
+  { name: "U3", x: 0.1, y: 0.88, f: [0.2, 0.3, -0.6, 0.4] },
+  { name: "I1", x: 0.62, y: 0.28, f: [0.5, 0.4, -0.2, 0.6] },
+  { name: "I2", x: 0.62, y: 0.74, f: [-0.5, -0.1, 0.6, 0.3] },
+];
+const EVENTS = [[0, 3, 1], [1, 3, 2], [0, 4, 4], [2, 4, 5], [1, 4, 7], [0, 3, 9]]; // [user, item, t]
+const STEPS = ["Start", ...EVENTS.map(([a, b, t]) => `t=${t}  ${NODES[a].name}–${NODES[b].name}`)];
+const GX = 14, GW = W * 0.6 - 24, GY = 30, GH = H - 86, TMAX = 10;
+const MOVE_MS = 1000;
+let canvas, step = 0, since = 0, movedAt = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  movedAt = p.millis();
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const pos = (i) => [GX + NODES[i].x * GW, GY + NODES[i].y * GH];
+
+// The memories after the first n events, and each node's last event time.
+const stateAfter = (n) => {
+  const s = NODES.map(() => [0, 0, 0, 0]), last = NODES.map(() => -1);
+  EVENTS.slice(0, n).forEach(([a, b, t]) => {
+    const da = t - Math.max(last[a], 0), db = t - Math.max(last[b], 0);
+    const upd = (i, j, dt) => s[i].map((v, d) => Math.tanh(0.55 * v + 0.45 * (NODES[j].f[d] + 0.6 * s[j][d]) + 0.04 * dt * (d % 2 ? 1 : -1)));
+    const na = upd(a, b, da), nb = upd(b, a, db);
+    s[a] = na;
+    s[b] = nb;
+    last[a] = t;
+    last[b] = t;
+  });
+  return { s, last };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  }
+};
+
+const cell = (x, y, v, alpha) => {
+  const hue = v >= 0 ? theme.accent : AMBER;
+  p.stroke(...theme.soft, 120 * alpha);
+  p.strokeWeight(1);
+  p.fill(...theme.paper);
+  p.rect(x, y, 22 * k, 13 * k, 2);
+  p.noStroke();
+  p.fill(...hue, 255 * Math.min(1, Math.abs(v)) * alpha);
+  p.rect(x, y, 22 * k, 13 * k, 2);
+  const deep = Math.abs(v) > 0.55;
+  p.fill(...(deep ? theme.paper : theme.ink), 255 * alpha);
+  setFont(8.5 * Math.max(k, 0.9), false);
+  p.textAlign(p.CENTER, p.CENTER);
+  const txt = Math.abs(v) < 0.05 ? "0.0" : v.toFixed(1);
+  p.text(txt, x + 11 * k, y + 6.5 * k);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 1500) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  const before = stateAfter(Math.max(0, step - 1)), after = stateAfter(step);
+  const blend = ease((p.millis() - movedAt) / MOVE_MS);
+  const now = step === 0 ? 0 : EVENTS[step - 1][2];
+  const cur = step > 0 ? EVENTS[step - 1] : undefined;
+
+  // Interaction edges so far, labelled with their latest time.
+  const latest = {};
+  EVENTS.slice(0, step).forEach(([a, b, t]) => (latest[`${a}-${b}`] = t));
+  Object.entries(latest).forEach(([key, t]) => {
+    const [a, b] = key.split("-").map(Number), [x1, y1] = pos(a), [x2, y2] = pos(b);
+    const isCur = cur && cur[0] === a && cur[1] === b;
+    p.stroke(...(isCur ? theme.accent : theme.soft), isCur ? 255 : 150);
+    p.strokeWeight(isCur ? 2.4 : 1.2);
+    p.line(x1 + 20 * k, y1, x2 - 20 * k, y2);
+    p.noStroke();
+    p.fill(...(isCur ? theme.accent : theme.soft));
+    setFont(10.5 * k, isCur);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(`t=${t}`, (x1 + x2) / 2 + 6, (y1 + y2) / 2 - 3);
+  });
+  // Nodes with their memories; idle nodes fade.
+  NODES.forEach((n, i) => {
+    const [x, y] = pos(i), last = after.last[i], idle = last < 0 ? 0 : now - last;
+    const alpha = last < 0 ? 0.45 : Math.max(0.35, 1 - idle / 9);
+    const isCur = cur && (cur[0] === i || cur[1] === i);
+    p.stroke(...(isCur ? theme.accent : theme.ink), 255 * alpha);
+    p.strokeWeight(isCur ? 2.4 : 1.3);
+    p.fill(...(isCur ? theme.accent : theme.paper));
+    p.circle(x, y, 30 * k);
+    p.noStroke();
+    p.fill(...(isCur ? theme.paper : theme.ink), 255 * alpha);
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(n.name, x, y);
+    const mem = after.s[i].map((v, d) => (isCur ? before.s[i][d] + (v - before.s[i][d]) * blend : v));
+    const mx0 = x + 20 * k;
+    mem.forEach((v, d) => cell(mx0 + d * 24 * k, y - 7 * k, v, alpha));
+    setFont(10 * k, false);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(last < 0 ? "memory 0, never seen" : `last event t=${last}${idle > 0 ? `, idle ${idle}` : ""}`, mx0, y + 9 * k);
+  });
+
+  // The timeline.
+  const ty = H - 18, tx0 = GX, tx1 = GX + GW + 40 * k;
+  p.stroke(...theme.ink, 150);
+  p.strokeWeight(1);
+  p.line(tx0, ty, tx1, ty);
+  EVENTS.forEach(([, , t], i) => {
+    const x = tx0 + (t / TMAX) * (tx1 - tx0), done = i < step;
+    p.stroke(...(i === step - 1 ? theme.accent : done ? theme.ink : theme.soft));
+    p.strokeWeight(i === step - 1 ? 2.4 : 1.2);
+    p.line(x, ty - 5, x, ty + 5);
+  });
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("time →", tx1 + 4, ty - 6);
+  const nx = tx0 + (now / TMAX) * (tx1 - tx0);
+  p.fill(...theme.accent);
+  p.triangle(nx - 5, ty - 12, nx + 5, ty - 12, nx, ty - 6);
+
+  // The modules at work for the current event.
+  const fx = GX + GW + 74 * k;
+  if (cur) {
+    const [a, b, t] = cur, A = NODES[a].name, B = NODES[b].name;
+    const dA = t - Math.max(before.last[a], 0);
+    setFont(11 * k, true);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.TOP);
+    const lines = [
+      ["message", `m(${A}) = msg(s ${A}, s ${B}, Δt=${dA}, e)`],
+      ["update", `s ${A} ← GRU(m, s ${A})`],
+      ["", `and the same for ${B}`],
+    ];
+    lines.forEach(([tag, txt], i) => {
+      setFont(10.5 * k, true);
+      p.fill(...theme.accent);
+      p.text(tag, fx, 40 + i * 34);
+      setFont(10.5 * k, false);
+      p.fill(...theme.ink);
+      p.text(txt, fx, 54 + i * 34, W - fx - 4);
+    });
+  }
+
+  // Buttons and steps.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const SAY = [
+    "Every node starts with an empty memory. Events will arrive one at a time, in time order.",
+    "U1 meets I1. Each builds a message from both memories and the time since its last event; a GRU writes the new memories.",
+    "U2 meets I1. I1's memory already holds U1's visit, so U2 learns about U1 without ever meeting it.",
+    "U1 meets I2, three time units after its last event: Δt = 3 enters the message.",
+    "U3 meets I2 for the first time; its memory starts from I2's, which holds U1's visit.",
+    "U2 meets I2. U3 has been idle since t = 5 and starts to fade: its memory is getting stale.",
+    "U1 returns to I1. U3, idle for 4, is stale; to embed it now, TGN attends over its neighbours' fresher memories.",
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(SAY[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Temporal graph network memories on a made-up stream of interactions: each event updates both nodes' memories; idle nodes fade as their memories go stale. Play, or click an event.
+
+```notes
+Training without leaking, the results, and what to use.
+- The trap: updating memory with an event before predicting it leaks the answer. TGN updates memory with the previous batch's stored messages first.
+- Table: average precision on future link prediction; the jump on Twitter.
+- Speed: up to 30 times faster per epoch than TGAT, because one attention layer suffices with memory.
+- In practice: TGB found that simple baselines often win on node property prediction; always compare.
+```
+
+Training has a trap: if the memory is updated with an event before the model predicts that event, the answer leaks into the input. TGN processes events in batches and, before predicting a batch, updates the memory with the stored messages of *previous* batches; the memory modules then receive gradients without seeing the future. A batch of 200 events was the authors' trade-off between speed and how fresh the memory is.[^tgn-train]
+
+Table: Average precision (%) for predicting future interactions, on nodes seen in training.[^t-tgn]
+
+| Model | Wikipedia | Reddit | Twitter |
+|---|---|---|---|
+| GraphSAGE (static) | 93.56 | 97.65 | 65.79 |
+| Jodie (memory, RNN) | 94.62 | 97.11 | 85.20 |
+| DyRep (memory) | 94.59 | 97.98 | 83.52 |
+| TGAT (temporal attention) | 95.34 | 98.12 | 70.02 |
+| TGN (memory + attention) | 98.46 | 98.70 | 94.52 |
+
+Memory also makes TGN cheap: with it, one attention layer suffices, and thanks to that and parallel processing TGN ran up to 30 times faster per epoch than TGAT.[^tgn-speed] TGAT itself contributed the **functional time encoding** $\phi$ that TGN reuses: a learned set of sinusoids of the time gap, motivated by Bochner's theorem.[^cite-tgat]
+
+[^tgn-train]: Rossi et al., 2020 [@rossi2020], §3.2.
+
+[^t-tgn]: Rossi et al., 2020 [@rossi2020], Table 2 (transductive setting, mean of 10 runs).
+
+[^tgn-speed]: Rossi et al., 2020 [@rossi2020], §5.1.
+
+[^cite-tgat]: Xu et al., 2020 [@xu2020tgat].
+
+**In practice.** Temporal GNNs target interaction streams, where the next interaction is the label: social, trade, transaction and transport networks are the domains of the Temporal Graph Benchmark (TGB). Benchmarks are young: TGB found that performance varies drastically across datasets and that on node property prediction simple methods often beat temporal graph models, so a strong non-graph baseline belongs in every comparison.[^cite-tgb] PyTorch Geometric ships the memory module as `TGNMemory`, with the message and aggregator functions above.[^pyg-tgn]
+
+[^cite-tgb]: Huang et al., 2023 [@huang2023tgb].
+
+[^pyg-tgn]: Fey and Lenssen, 2019 [@fey2019].
+
+## Graph Generation: GraphRNN and Beyond
+
+```notes
+Now the graph is the output. Three difficulties: n! orderings, variable size, edges that depend on each other.
+- GraphRNN: a graph is a sequence of adjacency vectors; a graph-level RNN carries the state, an edge-level RNN emits each node's edges.
+- BFS ordering: each new node links only to nodes still in the BFS queue, so S_i has at most M entries.
+- Figure: step through with BFS order, watch the band; switch to Random order, the band widens (M grows).
+- Evaluation: MMD on degree, clustering and orbit statistics.
+```
+
+Generating a graph is harder than generating a sentence. A graph with $n$ nodes has up to $n!$ adjacency matrices, one per ordering of its nodes; its size varies; and its edges depend on one another (a triangle needs all three). **GraphRNN** of You et al. turns a graph into a sequence and models it autoregressively.[^cite-graphrnn]
+
+> **Definition** (Graph as a sequence). Under a node ordering $\pi$, a graph is the sequence $S^\pi = (S_1^\pi, \dots, S_n^\pi)$, where $S_i^\pi \in \{0, 1\}^{i-1}$ lists the edges between node $\pi(v_i)$ and the nodes before it. GraphRNN models
+>
+> $$
+> p(S^\pi) = \prod_{i=1}^{n+1} p\big(S_i^\pi \mid S_1^\pi, \dots, S_{i-1}^\pi\big)
+> $$
+>
+> with a **graph-level RNN** that carries a state $h_i$ over the nodes, and an **edge-level RNN**, started from $h_i$, that emits the entries of $S_i^\pi$ one by one; an end-of-sequence token stops it.
+
+The ordering matters. Under a **breadth-first search** (BFS) ordering, a new node can only link to nodes still in the BFS queue, so $S_i^\pi$ needs only its last $M$ entries, where $M$ is bounded by the widest level of the BFS. That cuts the cost to $O(Mn)$ and reduces the number of orderings the model must learn.[^graphrnn-bfs]
+
+[^cite-graphrnn]: You et al., 2018 [@you2018graphrnn].
+
+[^graphrnn-bfs]: You et al., 2018 [@you2018graphrnn], Proposition 1 and Corollary 1, §2.3.4. Try it: in the figure, BFS keeps every edge within $M = 2$ of the diagonal; a random order needs a far wider band.
+
+```p5
+// GraphRNN builds a small made-up graph node by node. Left: the graph so far.
+// Right: the adjacency sequence, row i = S_i = links from node i to earlier
+// nodes; the band of the last M entries is shaded. Under BFS ordering every
+// edge stays within M = 2 of the diagonal; under a random ordering the band
+// must be much wider. Steps: add node 1..7 (Back, Next, Play, or click a
+// step); BFS / Random switch the ordering.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+// Node positions (fractions of the graph area) and edges, by node id.
+const XY = [[0.1, 0.5], [0.35, 0.18], [0.35, 0.82], [0.6, 0.35], [0.6, 0.85], [0.88, 0.2], [0.88, 0.68]];
+const EDGES = [[0, 1], [0, 2], [1, 3], [2, 3], [2, 4], [3, 5], [4, 6], [5, 6]];
+const ORDERS = { BFS: [0, 1, 2, 3, 4, 5, 6], Random: [3, 0, 5, 1, 6, 2, 4] };
+const STEPS = ["Node 1", "Node 2", "Node 3", "Node 4", "Node 5", "Node 6", "Node 7"];
+const GX = 10, GW = W * 0.44 - 20, GY = 30, GH = H - 50;
+let canvas, step = 0, since = 0, movedAt = 0, playing = false, order = "BFS";
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const pillW = (SIDE - 24) / 2;
+const pills = ["BFS", "Random"].map((name, i) => ({ name, x: W + 16 + i * (pillW + 6), w: pillW }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (my < 28 || my > 48 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const TOP = 56;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  movedAt = p.millis();
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const pos = (id) => [GX + XY[id][0] * GW, GY + XY[id][1] * GH];
+const linked = (a, b) => EDGES.some(([u, v]) => (u === a && v === b) || (u === b && v === a));
+// The adjacency sequence under an ordering: S[i][j] for j < i, and the band M.
+const sequence = (ord) => {
+  const S = ord.map((a, i) => ord.slice(0, i).map((b) => (linked(a, b) ? 1 : 0)));
+  let M = 0;
+  S.forEach((row, i) => row.forEach((v, j) => (v ? (M = Math.max(M, i - j)) : 0)));
+  return { S, M };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), pill = pillAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, TOP);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (pill) {
+    order = pill.name;
+    goTo(step);
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), overPill = pillAt(mx, my);
+  p.cursor(usable(hit) || overPill || stepHit(mx, my, STEPS.length, W, TOP) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 1400) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  const ord = ORDERS[order], { S, M } = sequence(ord), grow = ease((p.millis() - movedAt) / 800);
+  const rank = (id) => ord.indexOf(id);
+
+  // The graph so far.
+  setFont(11.5 * k, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`Order: ${order}`, GX, 4);
+  EDGES.forEach(([a, b]) => {
+    const ra = rank(a), rb = rank(b), late = Math.max(ra, rb);
+    if (late > step) return;
+    const [x1, y1] = pos(a), [x2, y2] = pos(b), isNew = late === step, t = isNew ? grow : 1;
+    const [sx, sy, ex, ey] = ra === late ? [x1, y1, x2, y2] : [x2, y2, x1, y1];
+    p.stroke(...(isNew ? theme.accent : theme.ink), isNew ? 255 : 170);
+    p.strokeWeight(isNew ? 2.4 : 1.4);
+    p.line(sx, sy, sx + (ex - sx) * t, sy + (ey - sy) * t);
+  });
+  XY.forEach((_, id) => {
+    const r = rank(id), [x, y] = pos(id);
+    if (r > step) {
+      p.stroke(...theme.soft, 90);
+      p.strokeWeight(1);
+      p.drawingContext.setLineDash([3, 3]);
+      p.noFill();
+      p.circle(x, y, 24 * k);
+      p.drawingContext.setLineDash([]);
+      return;
+    }
+    const on = r === step;
+    p.stroke(...(on ? theme.accent : theme.ink));
+    p.strokeWeight(on ? 2.4 : 1.3);
+    p.fill(...(on ? theme.accent : theme.paper));
+    p.circle(x, y, 24 * k);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.ink));
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(r + 1, x, y);
+  });
+
+  // The adjacency sequence: a lower triangle, row i = S_i.
+  const n = ord.length, cs = Math.min(21 * k, (W - GX - GW - 60) / n, (H - 50) / n);
+  const ax = GX + GW + 40, ay = 30;
+  setFont(11.5 * k, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`Sequence S, band M = ${M}`, ax - 20, 4);
+  for (let i = 0; i < n; i++) {
+    setFont(10 * k, i === step);
+    p.noStroke();
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`S${i + 1}`, ax - 4, ay + i * cs + cs / 2);
+    for (let j = 0; j < i; j++) {
+      const x = ax + j * cs, y = ay + i * cs, inBand = i - j <= M;
+      p.stroke(...theme.soft, 110);
+      p.strokeWeight(1);
+      p.fill(...(inBand ? [...theme.accent, 30] : [...theme.paper]));
+      p.rect(x, y, cs - 2, cs - 2, 2);
+      if (i > step) continue;
+      const v = S[i][j], fresh = i === step;
+      if (v) {
+        p.noStroke();
+        p.fill(...theme.accent, fresh ? 255 * grow : 220);
+        p.rect(x, y, cs - 2, cs - 2, 2);
+      }
+      p.noStroke();
+      p.fill(...(v ? theme.paper : theme.soft));
+      setFont(9.5 * k, v === 1);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(v, x + (cs - 2) / 2, y + (cs - 2) / 2);
+    }
+  }
+  setFont(10 * k, false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("shaded: within M of the diagonal", ax - 20, H - 14);
+
+  // Buttons, ordering pills, steps.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  pills.forEach((c) => {
+    const on = c.name === order;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === overPill ? 120 : 40);
+    p.rect(c.x, 28, c.w, 20, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.name, c.x + c.w / 2, 38);
+  });
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, TOP + (i % perCol) * 15);
+  });
+  const ly = TOP + perCol * 15 + 8;
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const links = S[step].reduce((a, v) => a + v, 0);
+  const say = step === 0
+    ? "The graph-level RNN starts from an empty state and emits the first node. It has no earlier nodes to link to."
+    : `Node ${step + 1}: the edge-level RNN emits S${step + 1}, one yes/no per earlier node: ${links} link${links === 1 ? "" : "s"}. ` +
+      (order === "BFS" ? `Under BFS all of them fall within the last ${M}, so only ${M} entries need predicting.` : `Under this random order edges reach up to ${M} back, so the band, and the work, grows.`);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(say, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: GraphRNN generating a small made-up graph node by node, with its adjacency sequence; under BFS ordering all edges stay in a narrow band. Step through, and switch the ordering.
+
+```notes
+How to tell whether generated graphs are good, and what came after GraphRNN.
+- MMD between distributions of graph statistics: degree, clustering coefficient, orbit counts.
+- GraphRNN cut MMD by 80-90% on average against the baselines and handled graphs 50 times larger than earlier deep models.
+- After it: GRAN generates blocks of nodes with an attentive GNN, up to 5,000 nodes; JT-VAE builds molecules from chemically valid fragments.
+- One-shot models (GraphVAE) emit the whole adjacency at once but only for small graphs.
+```
+
+There is no likelihood to compare across models with different orderings, so GraphRNN introduced a sample-based test: the **maximum mean discrepancy** (MMD) between the distributions of graph statistics (degrees, clustering coefficients, counts of small subgraph orbits) in generated and test graphs. Against earlier models it reduced MMD by 80–90% on average, on graphs 50 times larger than earlier deep generative models could handle.[^graphrnn-res]
+
+Later models attacked the sequential bottleneck. **One-shot** models emit a whole adjacency matrix at once (GraphVAE), but only for small graphs.[^cite-graphvae] **GRAN** generates a block of nodes at a time with an attentive GNN over the graph so far, which reduces the dependence on node order, and scales to graphs of 5,000 nodes.[^cite-gran] For molecules, **JT-VAE** first generates a tree of chemical fragments and then assembles them, keeping the molecule chemically valid at every step.[^cite-jtvae]
+
+[^graphrnn-res]: You et al., 2018 [@you2018graphrnn], abstract and §1.
+
+[^cite-graphvae]: Simonovsky and Komodakis, 2018 [@simonovsky2018].
+
+[^cite-gran]: Liao et al., 2019 [@liao2019gran].
+
+[^cite-jtvae]: Jin et al., 2018 [@jin2018jtvae].
+
+**In practice.** Autoregressive generators remain useful when a graph must be built under hard rules checked at each step (valences, design rules); on the general-graph benchmarks of the next sub-section, diffusion models do much better. Graph-level readouts that score generated graphs are in [Chapter 7](/graph-neural-networks/graph-level).
+
+## Diffusion Models for Graphs and Molecules
+
+```notes
+Diffusion for graphs: corrupt a graph step by step into noise, learn to undo it.
+- Gaussian noise on an adjacency matrix makes it dense and destroys connectivity, so DiGress uses discrete noise: transition matrices over node and edge types.
+- Marginal noise: jump to each category with its frequency in the data, so noisy graphs stay sparse.
+- Figure: step t from 0 to T with Marginal, then with Uniform: watch the edge count. Numbers made up.
+- The denoiser is a graph transformer that classifies every node and edge: generation becomes classification.
+```
+
+**Diffusion models** learn to reverse a gradual corruption: data is noised over $T$ steps until nothing of it is left, and a network learns to undo one step at a time, so sampling runs the chain backwards from pure noise.[^cite-ddpm] Images get Gaussian noise. A graph is different: Gaussian noise on an adjacency matrix makes it dense and destroys sparsity and connectivity. **DiGress** of Vignac et al. diffuses in the discrete space of node and edge types instead.[^cite-digress]
+
+> **Definition** (Discrete graph diffusion). Each node type $x$ and edge type $e$ (including *no edge*) is a one-hot vector. One step of noise multiplies it by a transition matrix, $q(z^t \mid z^{t-1}) = z^{t-1} Q^t$, so $q(z^t \mid x) = x\, \bar Q^t$ with $\bar Q^t = Q^1 \cdots Q^t$. DiGress uses **marginal transitions**
+>
+> $$
+> Q^t_E = \alpha^t I + \beta^t \mathbf{1}\, m_E^\top,
+> $$
+>
+> which keep a type with probability $\bar\alpha^t$ and otherwise redraw it from $m_E$, the frequency of each edge type in the training data (the same for nodes, with $m_X$).
+
+With uniform transitions a noisy graph drifts toward one edge type in three; with marginal ones it stays as sparse as real graphs, and the prior at $t = T$ is the product of the marginals, which DiGress shows is the factorized distribution closest to the data in an $L_2$ sense.[^digress-marg] A **graph transformer** is trained to predict the clean types of every node and edge from the noisy graph, which turns generation into a sequence of node and edge classification tasks. The network is permutation equivariant and the loss permutation invariant, so training needs no random reorderings of the data.[^digress-fig]
+
+[^cite-ddpm]: Ho et al., 2020 [@ho2020].
+
+[^cite-digress]: Vignac et al., 2023 [@vignac2023].
+
+[^digress-marg]: Vignac et al., 2023 [@vignac2023], §4.1, with the cosine schedule $\bar\alpha^t$.
+
+[^digress-fig]: Try it: the graph, the marginals and the random draws in the figure are made up; the schedule is the cosine one.
+
+```p5
+// DiGress forward noise on a made-up molecule-like graph. Node types C (ink),
+// N (green), O (amber); edges single or double. At each t every node and
+// every pair of nodes keeps its type with probability alpha-bar(t) (cosine
+// schedule) and otherwise draws a new one: from the data's marginals
+// (Marginal) or uniformly (Uniform). Steps: t = 0, T/4, T/2, 3T/4, T (Back,
+// Next, Play, or click a step); the pills choose the noise.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const NODE_T = ["C", "N", "O"], NODE_HUE = [theme.ink, GREEN, AMBER];
+const N = 9;
+// A six-ring with three branches.
+const XY = [[0.3, 0.2], [0.5, 0.08], [0.7, 0.2], [0.7, 0.55], [0.5, 0.68], [0.3, 0.55], [0.1, 0.08], [0.9, 0.7], [0.5, 0.95]];
+const X0 = [0, 0, 0, 1, 0, 0, 2, 0, 2];
+const E0 = {};
+[[0, 1, 1], [1, 2, 2], [2, 3, 1], [3, 4, 1], [4, 5, 2], [5, 0, 1], [0, 6, 1], [3, 7, 1], [4, 8, 2]].forEach(([a, b, t]) => (E0[`${a}-${b}`] = t));
+const M_X = [0.7, 0.15, 0.15], M_E = [0.82, 0.15, 0.03]; // made-up marginals: none, single, double
+const UNI_X = [1 / 3, 1 / 3, 1 / 3], UNI_E = [1 / 3, 1 / 3, 1 / 3];
+const TS = [0, 0.25, 0.5, 0.75, 1];
+const STEPS = ["t = 0 (data)", "t = T/4", "t = T/2", "t = 3T/4", "t = T (prior)"];
+const GX = 10, GW = W * 0.58 - 20, GY = 34, GH = H - 50;
+let canvas, step = 0, since = 0, playing = false, noise = "Marginal";
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const pillW = (SIDE - 24) / 2;
+const pills = ["Marginal", "Uniform"].map((name, i) => ({ name, x: W + 16 + i * (pillW + 6), w: pillW }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (my < 28 || my > 48 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const TOP = 56;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => (step = Math.max(0, Math.min(STEPS.length - 1, s)));
+// Seeded random numbers, two per node and per pair, fixed for the figure.
+let seed = 7;
+const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+const U_NODE = XY.map(() => [rnd(), rnd()]);
+const PAIRS = [];
+for (let a = 0; a < N; a++) for (let b = a + 1; b < N; b++) PAIRS.push({ a, b, t0: E0[`${a}-${b}`] || E0[`${b}-${a}`] || 0, u: rnd(), v: rnd() });
+const abar = (t) => {
+  const s = 0.008, c = Math.cos((0.5 * Math.PI * (t + s)) / (1 + s)), c0 = Math.cos((0.5 * Math.PI * s) / (1 + s));
+  return (c * c) / (c0 * c0);
+};
+const draw = (probs, v) => {
+  let acc = 0;
+  for (let i = 0; i < probs.length; i++) {
+    acc += probs[i];
+    if (v < acc) return i;
+  }
+  return probs.length - 1;
+};
+// The noisy graph at time t: an element flips when its first draw is below 1 - abar.
+const noisy = (t) => {
+  const a = abar(t), mx = noise === "Marginal" ? M_X : UNI_X, me = noise === "Marginal" ? M_E : UNI_E;
+  const nodes = X0.map((x, i) => (U_NODE[i][0] < 1 - a ? draw(mx, U_NODE[i][1]) : x));
+  const edges = PAIRS.map((q) => ({ ...q, t: q.u < 1 - a ? draw(me, q.v) : q.t0, flipped: q.u < 1 - a }));
+  return { nodes, edges, a };
+};
+const pos = (i) => [GX + XY[i][0] * GW, GY + XY[i][1] * (GH - 10)];
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), pill = pillAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, TOP);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (pill) noise = pill.name;
+  else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), overPill = pillAt(mx, my);
+  p.cursor(usable(hit) || overPill || stepHit(mx, my, STEPS.length, W, TOP) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 1500) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  const { nodes, edges, a } = noisy(TS[step]);
+
+  // Edges: single as one line, double as two; changed ones in the accent.
+  edges.forEach((e) => {
+    if (!e.t) return;
+    const [x1, y1] = pos(e.a), [x2, y2] = pos(e.b), d = Math.hypot(x2 - x1, y2 - y1);
+    const nx = (-(y2 - y1) / d) * 2.2, ny = ((x2 - x1) / d) * 2.2, changed = e.t !== e.t0;
+    p.stroke(...(changed ? theme.accent : theme.ink), changed ? 210 : 200);
+    p.strokeWeight(1.4);
+    if (e.t === 1) p.line(x1, y1, x2, y2);
+    else {
+      p.line(x1 + nx, y1 + ny, x2 + nx, y2 + ny);
+      p.line(x1 - nx, y1 - ny, x2 - nx, y2 - ny);
+    }
+  });
+  nodes.forEach((t, i) => {
+    const [x, y] = pos(i), changed = t !== X0[i];
+    p.stroke(...(changed ? theme.accent : NODE_HUE[t]));
+    p.strokeWeight(changed ? 2.4 : 1.4);
+    p.fill(...theme.paper);
+    p.circle(x, y, 22 * k);
+    p.noStroke();
+    p.fill(...NODE_HUE[t]);
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(NODE_T[t], x, y);
+  });
+
+  // Counts against the marginals.
+  const rx = GX + GW + 24, cnt = [0, 0, 0];
+  edges.forEach((e) => (cnt[e.t] += 1));
+  const me = noise === "Marginal" ? M_E : UNI_E;
+  setFont(11.5 * k, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`ᾱ(t) = ${a.toFixed(2)}`, rx, 4);
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.text(`keep: ${Math.round(a * 100)}%, redraw: ${Math.round((1 - a) * 100)}%`, rx, 20);
+  const labels = ["no edge", "single", "double"], bw = W - rx - 50;
+  labels.forEach((lab, i) => {
+    const y = 48 + i * 40, share = cnt[i] / edges.length;
+    setFont(10.5 * k, true);
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`${lab}: ${cnt[i]} of ${edges.length} pairs`, rx, y);
+    p.fill(...theme.accent, 200);
+    p.rect(rx, y + 15, bw * share, 9, 2);
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.6);
+    p.line(rx + bw * me[i], y + 12, rx + bw * me[i], y + 27);
+  });
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`bar: share now; tick: the ${noise.toLowerCase()} prior`, rx, 170, W - rx - 4);
+
+  // Buttons, noise pills, steps.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  pills.forEach((c) => {
+    const on = c.name === noise;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === overPill ? 120 : 40);
+    p.rect(c.x, 28, c.w, 20, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.name, c.x + c.w / 2, 38);
+  });
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, TOP + (i % perCol) * 15);
+  });
+  const ly = TOP + perCol * 15 + 8;
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const SAY = [
+    "The data: a ring with three branches. 9 edges among 36 pairs of atoms.",
+    "A few atoms and pairs have been redrawn (accent). The molecule is still recognizable.",
+    "Half of all types have been redrawn. " + (noise === "Marginal" ? "New edges appear about as often as edges vanish." : "Uniform noise adds edges fast: one pair in three becomes single, one in three double."),
+    "Little of the molecule is left. " + (noise === "Marginal" ? "The graph is still sparse, like real molecules." : "The graph is dense: nothing like a molecule."),
+    noise === "Marginal" ? "Pure noise drawn from the marginals: sparse, mostly carbon. The denoiser starts here and works back to t = 0." : "Pure uniform noise: dense, a third of atoms of each type. The denoiser must first undo all that density.",
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(SAY[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Discrete diffusion on a made-up molecule-like graph: as $t$ grows, node and edge types are redrawn from the data's marginals (sparse) or uniformly (dense). Step through $t$, and switch the noise.
+
+```notes
+Results, and 3D molecules.
+- Table: share of generated graphs that are valid, unique and novel; GraphRNN got almost none on planar graphs, DiGress three quarters.
+- On QM9 DiGress reached 99% validity in about an hour of training.
+- EDM: diffusion on 3D coordinates and atom types with an E(3)-equivariant denoiser; molecule stability 82% vs 63% without equivariance, 72% with rotation augmentation. That is the bridge to Chapter 10.
+```
+
+DiGress was compared with earlier generators on two sets of synthetic graphs, counting the generated graphs that are valid, unique and new:
+
+Table: Unconditional generation on two benchmark sets of 200 graphs: valid, unique and novel graphs (V.U.N.).[^t-digress]
+
+| Model | Stochastic block model | Planar graphs |
+|---|---|---|
+| GraphRNN (autoregressive RNN) | 5% | 0% |
+| GRAN (autoregressive GNN) | 25% | 0% |
+| SPECTRE (one-shot, spectral) | 53% | 25% |
+| DiGress (discrete diffusion) | 74% | 75% |
+
+On the QM9 molecules DiGress reached 99.0% validity, against 95.7% for the continuous score-based GDSS.[^digress-qm9] Molecules also live in 3D. The **E(3)-equivariant diffusion model** (EDM) of Hoogeboom et al. diffuses atom coordinates with Gaussian noise and atom types jointly, and denoises with an equivariant GNN ([Chapter 10](/graph-neural-networks/geometric)).[^cite-edm] On QM9, 82.0% of its molecules were stable (every atom with the right valency), against 63.2% for the same model with a non-equivariant network and 71.6% when that network was trained on randomly rotated copies.[^edm-res] Building the symmetry in beat teaching it by augmentation.
+
+[^t-digress]: Vignac et al., 2023 [@vignac2023], Table 1. SPECTRE generates a graph in one shot, conditioned on its spectrum; GRAN is above.
+
+[^digress-qm9]: Vignac et al., 2023 [@vignac2023], Table 2; GDSS is Jo et al., 2022 [@jo2022gdss].
+
+[^cite-edm]: Hoogeboom et al., 2022 [@hoogeboom2022].
+
+[^edm-res]: Hoogeboom et al., 2022 [@hoogeboom2022], Table 1 (10,000 samples, 3 runs).
+
+**In practice.** Diffusion models set the state of the art on these graph and molecule benchmarks when they appeared. Generated candidates are then filtered by validity checks and property predictors, often GNNs themselves ([Chapter 11](/graph-neural-networks/gnns-in-science)). Diffusion in general, its training objective and samplers, is covered in [Deep Generative Models](/deep-generative-models).
