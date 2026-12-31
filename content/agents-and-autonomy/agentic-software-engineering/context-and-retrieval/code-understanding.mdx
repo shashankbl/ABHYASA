@@ -1,0 +1,589 @@
+---
+title: Code Search and Navigation
+description: How agents find the code that matters, with semantic code search over learned embeddings, static analysis of calls and types, and fault localization from test results
+date: 2026-12-31
+tags: [Agents, Software Engineering, Retrieval]
+order: 2
+---
+
+```notes
+Section 4.2: from "which snippets are similar" to "which code matters".
+- Code search: from keywords to embeddings, and why keywords stay useful.
+- Static analysis: call graphs, definitions and types as context.
+- Fault localization: using passing and failing tests to rank suspicious code.
+```
+
+## Code Search and Embeddings
+
+```notes
+Semantic code search: a natural-language query in, ranked functions out.
+- CodeSearchNet (2019): about 6 million functions in six languages, 2 million paired with documentation, 99 real queries with about 4,000 expert judgements.
+- The method: two encoders map queries and code into one vector space; rank by similarity.
+- Surprise: on the expert queries, a neural bag of words did best and plain Elasticsearch was competitive. Keywords matter.
+- Pre-training helps: CodeBERT's mean reciprocal rank 0.76 against 0.56 for the best CodeSearchNet baseline, averaged over languages.
+- Figure: keyword and embedding rankings disagree; each fails somewhere.
+```
+
+**Semantic code search** retrieves code for a query in natural language ("close the connection") rather than by exact names. The standard learned approach is a **bi-encoder**: one encoder maps the query and another maps each function into the same vector space, trained so that a function and its documentation land close together; search embeds the query and returns the nearest functions, which can be indexed ahead of time.[^cite-husain-biencoder]
+
+> **Definition** (Mean reciprocal rank). For a set of queries $Q$, each with one correct result at rank $r_q$ in the returned list, the **mean reciprocal rank** is $\text{MRR} = \frac{1}{|Q|} \sum_{q \in Q} 1 / r_q$: 1 if the right result always comes first, 0.5 if it always comes second.
+
+**CodeSearchNet** made this measurable: about 6 million functions in six languages (Go, Java, JavaScript, PHP, Python, Ruby), about 2 million of them paired with their documentation, and 99 real search queries with about 4,000 relevance judgements by experts. On the expert queries, the simplest neural model (a bag of word embeddings) did best and plain Elasticsearch was competitive: keyword matching, mostly on identifiers, carried much of the signal.[^cite-husain-csn] Pre-training on code and text helped on the corpus task of finding a function from its documentation among 999 distractors: CodeBERT reached a mean reciprocal rank of 0.76, averaged over the six languages, against 0.56 for the strongest earlier model in the CodeBERT paper's comparison.[^cite-feng-codebert] Agentless combines both kinds of search: it asks the model for files by name and adds files found by embedding search over chunks of 512 tokens.[^cite-xia-embed][^fig10-try]
+
+[^cite-husain-biencoder]: Husain et al., 2019 [@husain2019codesearchnet].
+[^cite-husain-csn]: Husain et al., 2019 [@husain2019codesearchnet].
+[^cite-feng-codebert]: Feng et al., 2020 [@feng2020codebert].
+[^cite-xia-embed]: Xia et al., 2024 [@xia2024agentless].
+[^fig10-try]: **Try it:** pick a query. The functions, their vectors and the queries are made up; keyword scores are computed live (Jaccard over words, minus a few stop words).
+
+```p5
+// Keyword search against embedding search on eight made-up functions. Keyword
+// score: Jaccard over the words of the query and of the function's name and
+// docstring (computed here, stop words removed). Embedding score: cosine of
+// made-up 2-D unit vectors, drawn as the map (similar functions point the same
+// way). Pick a query.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226;
+const k = Math.min(1, W / 680);
+const fns = [
+  { name: "close_socket", doc: "Shut down a TCP connection.", deg: 20, side: "right" },
+  { name: "open_connection", doc: "Connect to host and port.", deg: 38, side: "right" },
+  { name: "send_bytes", doc: "Write data to an open connection.", deg: 55, side: "right" },
+  { name: "retry", doc: "Call fn again, waiting longer each time.", deg: 100, side: "above" },
+  { name: "read_config", doc: "Load settings from a TOML file.", deg: 150, side: "left" },
+  { name: "hash_password", doc: "Salt and hash a password.", deg: 205, side: "left" },
+  { name: "parse_iso_date", doc: "Read a date from ISO 8601 text.", deg: 288, side: "below" },
+  { name: "format_date", doc: "Write a date as a string.", deg: 302, side: "right" },
+];
+const queries = [
+  { text: "hang up the link to the server", deg: 22, right: 0,
+    note: "A paraphrase shares no words with the code, so every keyword score is 0. The embedding puts the query beside close_socket, the right answer." },
+  { text: "parse_iso_date", deg: 291, right: 6,
+    note: "An exact identifier: keywords find it with a wide margin. The embedding also ranks it first, but format_date is a close second." },
+  { text: "turn a date into text", deg: 300, right: 7,
+    note: "Keywords pick parse_iso_date, whose docstring happens to say date and text. The embedding picks format_date, the right one, by a small margin." },
+];
+const STOP = new Set(["a", "an", "the", "to", "and", "of", "from", "as", "up", "into", "each", "time"]);
+const words = (s) => new Set(s.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w && !STOP.has(w)));
+const jaccard = (a, b) => {
+  let both = 0;
+  for (const t of a) if (b.has(t)) both++;
+  const all = a.size + b.size - both;
+  return all ? both / all : 0;
+};
+const rad = (d) => (d * Math.PI) / 180;
+let canvas, q = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pillY = (i) => 1 + i * 26;
+const pillAt = (mx, my) => (mx < W + 16 || mx > W + SIDE - 4 ? -1 : queries.findIndex((_, i) => my >= pillY(i) && my <= pillY(i) + 22));
+// The map: a disc of directions on the left.
+const MAPW = Math.min(W * 0.52, 350), R = Math.min((MAPW - 190 * k) / 2, H / 2 - 26), CX = 92 * k + R, CY = H / 2 + 2;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) q = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), pill = pillAt(mx, my);
+  p.cursor(pill >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const Q = queries[q], qw = words(Q.text);
+  const kw = fns.map((f) => jaccard(qw, words(`${f.name} ${f.doc}`)));
+  const em = fns.map((f) => Math.cos(rad(f.deg - Q.deg)));
+  const rank = (sc) => sc.map((s, i) => [s, i]).sort((a, b) => b[0] - a[0]).slice(0, 3);
+
+  // The map of directions: each function a dot at its angle, the query a star.
+  p.noFill();
+  p.stroke(...theme.soft, 60);
+  p.strokeWeight(1);
+  p.circle(CX, CY, 2 * R);
+  const top3 = rank(em).map((r) => r[1]);
+  fns.forEach((f, i) => {
+    const x = CX + R * Math.cos(rad(f.deg)), y = CY - R * Math.sin(rad(f.deg));
+    const lit = top3.includes(i);
+    if (lit) {
+      p.stroke(...theme.accent, i === top3[0] ? 220 : 90);
+      p.strokeWeight(i === top3[0] ? 2 : 1);
+      p.line(CX + R * 0.62 * Math.cos(rad(Q.deg)), CY - R * 0.62 * Math.sin(rad(Q.deg)), x, y);
+    }
+    p.noStroke();
+    p.fill(...(i === Q.right ? theme.accent : theme.ink));
+    p.circle(x, y, 7);
+    setFont(10.5 * k, i === Q.right);
+    if (f.side === "right") {
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(f.name, x + 7, y);
+    } else if (f.side === "left") {
+      p.textAlign(p.RIGHT, p.CENTER);
+      p.text(f.name, x - 7, y);
+    } else {
+      p.textAlign(p.CENTER, f.side === "above" ? p.BOTTOM : p.TOP);
+      p.text(f.name, x, y + (f.side === "above" ? -6 : 6));
+    }
+  });
+  // The query, a little inside the circle in its direction.
+  const sx = CX + R * 0.62 * Math.cos(rad(Q.deg)), sy = CY - R * 0.62 * Math.sin(rad(Q.deg));
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.beginShape();
+  for (let j = 0; j < 10; j++) {
+    const a = -Math.PI / 2 + (j * Math.PI) / 5, r = j % 2 ? 3.2 : 7.5;
+    p.vertex(sx + r * Math.cos(a), sy + r * Math.sin(a));
+  }
+  p.endShape(p.CLOSE);
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("query", CX + R * 0.36 * Math.cos(rad(Q.deg)), CY - R * 0.36 * Math.sin(rad(Q.deg)));
+
+  // The two rankings, top three each.
+  const LX = MAPW + 12, colW = (W - LX - 8) / 2;
+  const list = (title, sc, x, c) => {
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(12 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(title, x, 6);
+    rank(sc).forEach(([s, i], r) => {
+      const y = 34 + r * 58, ok = i === Q.right, none = s === 0;
+      p.fill(...(none ? theme.soft : ok ? theme.accent : theme.ink));
+      setFont(11.5 * k, ok);
+      p.text(`${r + 1}. ${none ? "(no match)" : fns[i].name}`, x, y);
+      p.fill(...theme.soft, 50);
+      p.rect(x, y + 18, colW - 54, 7, 2);
+      p.fill(...c);
+      p.rect(x, y + 18, (colW - 54) * Math.max(0, s), 7, 2);
+      p.fill(...theme.ink);
+      setFont(10.5 * k, false);
+      p.textAlign(p.RIGHT, p.TOP);
+      p.text(s.toFixed(2), x + colW - 6, y + 16);
+      p.textAlign(p.LEFT, p.TOP);
+    });
+  };
+  list("Keyword (word overlap)", kw, LX, amber());
+  list("Embedding (cosine)", em, LX + colW, theme.accent);
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(`Query: “${Q.text}”`, LX, H - 4);
+
+  // The explanation column: the queries as pills, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  queries.forEach((Qi, i) => {
+    const on = i === q;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === pill ? 90 : 35);
+    p.rect(W + 16, pillY(i), SIDE - 20, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(Qi.text, W + 24, pillY(i) + 11);
+  });
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(Q.note, W + 16, 90, SIDE - 18);
+};
+```
+
+Figure: Keyword and embedding search on eight made-up functions: word overlap fails on paraphrases and is fooled by shared words, embeddings separate near neighbours only narrowly; pick a query.
+
+**In practice.** Production code search combines both: keyword or identifier search (grep, symbol indexes) for exact names, embeddings for vague descriptions, and often a reranking model or the agent itself reading the candidates. Agents in particular lean on cheap exact search, as in SWE-agent's `search_dir` ([Chapter 3](/agentic-software-engineering/agent-architectures)). Embeddings themselves are introduced in [Language Representation](/large-language-models/introduction#section-language-representation).
+
+## Static Analysis as Context
+
+```notes
+Static analysis knows things search can only guess: what a name refers to, what calls what, what type an object has.
+- Monitor-guided decoding (MGD): a language server watches decoding and only allows identifiers that are type-consistent. Compilation rates rose by 22–25% relative; a 1.1B model with MGD beat text-davinci-003.
+- RepoGraph: a graph of definitions and references built with tree-sitter; retrieve the neighbourhood (ego-graph) of a search term.
+- Plugged into four SWE-bench systems, it added about 2 to 2.7 points absolute on Lite.
+- AutoCodeRover searches the abstract syntax tree: search_class, search_method_in_class.
+- Figure: click a function, choose one or two hops.
+```
+
+Search treats code as text. **Static analysis** reads its structure without running it: which definition a name refers to, which functions call which, what type an expression has. Editors expose this to people through **language servers** (the Language Server Protocol), and the same servers can serve models.[^cite-agrawal-lsp]
+
+> **Definition** (Call graph and ego-graph). A **call graph** has a node per function or method and an edge from each caller to each function it calls; adding edges from a class or file to what it contains gives a **code graph**. The **$k$-hop ego-graph** of a node is the subgraph of all nodes within $k$ edges of it.
+
+Two ways of using it have been measured. **Monitor-guided decoding** (MGD) lets a language server watch the model as it generates: when the model is about to write a member after a dot, the server's list of type-consistent names constrains which tokens it may choose. On a Java method-completion benchmark, MGD raised compilation rates by 21.8–24.7% (relative) across models, and with it the 1.1-billion-parameter SantaCoder compiled more often than the far larger text-davinci-003.[^cite-agrawal-results] **RepoGraph** builds a graph of definition and reference lines with the tree-sitter parser, linked by "contains" and "invokes" edges, and gives an agent the ego-graph of each search term. Plugged into four open systems on SWE-bench Lite, it added 2.0 to 2.7 points of resolution (Agentless with GPT-4o: 27.33% to 29.67%); its headline "32.8% average relative improvement" is driven by doubling a weak retrieval baseline from 2.67% to 5.33%.[^cite-ouyang-repograph] AutoCodeRover gives its agent searches over the abstract syntax tree instead of text, such as finding a method within a class.[^cite-zhang-ast][^fig11-try]
+
+[^cite-agrawal-lsp]: Agrawal et al., 2023 [@agrawal2023mgd].
+[^cite-agrawal-results]: Agrawal et al., 2023 [@agrawal2023mgd].
+[^cite-ouyang-repograph]: Ouyang et al., 2025 [@ouyang2025repograph].
+[^cite-zhang-ast]: Zhang et al., 2024 [@zhang2024autocoderover].
+[^fig11-try]: **Try it:** click a function to make it the search term; choose one or two hops. The repository and line counts are made up.
+
+```p5
+// A made-up repository as a code graph (nodes: functions and a class; edges:
+// calls, and one "contains"), with line counts for each node (made up). Click a
+// node to make it the search term; the k-hop ego-graph around it is what would
+// go into the agent's context. Choose 1 or 2 hops.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220;
+const k = Math.min(1, W / 680);
+const nodes = [
+  { name: "test_get_team", file: "tests/test_teams.py", x: 0.11, y: 44, lines: 10 },
+  { name: "main", file: "cli/main.py", x: 0.11, y: 132, lines: 40 },
+  { name: "get_team", file: "api/teams.py", x: 0.37, y: 44, lines: 12 },
+  { name: "list_teams", file: "api/teams.py", x: 0.37, y: 120, lines: 9 },
+  { name: "print_table", file: "cli/main.py", x: 0.37, y: 192, lines: 18 },
+  { name: "Team", file: "models/team.py", x: 0.64, y: 30, lines: 30 },
+  { name: "fetch_json", file: "utils/http.py", x: 0.64, y: 108, lines: 15 },
+  { name: "cached", file: "utils/cache.py", x: 0.64, y: 182, lines: 8 },
+  { name: "Team.validate", file: "models/team.py", x: 0.89, y: 30, lines: 14 },
+  { name: "build_session", file: "utils/http.py", x: 0.89, y: 108, lines: 20 },
+];
+const edges = [
+  [0, 2, "calls"], [2, 6, "calls"], [2, 5, "calls"], [5, 8, "contains"], [3, 7, "calls"],
+  [7, 6, "calls"], [6, 9, "calls"], [1, 3, "calls"], [1, 4, "calls"],
+];
+const TOTAL = nodes.reduce((s, n) => s + n.lines, 0);
+let canvas, center = 2, hops = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mono = (size, bold) => {
+  p.textFont("JetBrains Mono, monospace");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const NW = Math.min(124, W * 0.19), NH = 30;
+const nx = (n) => n.x * W - NW / 2;
+const nodeAt = (mx, my) => nodes.findIndex((n) => mx >= nx(n) && mx <= nx(n) + NW && my >= n.y - NH / 2 && my <= n.y + NH / 2);
+const PW = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PW + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : [0, 1].find((i) => mx >= pillX(i) && mx <= pillX(i) + PW) ?? -1);
+// Hops from the centre, ignoring edge direction.
+const distances = () => {
+  const d = nodes.map(() => Infinity);
+  d[center] = 0;
+  for (let r = 0; r < nodes.length; r++) {
+    for (const [a, b] of edges) {
+      if (d[a] + 1 < d[b]) d[b] = d[a] + 1;
+      if (d[b] + 1 < d[a]) d[a] = d[b] + 1;
+    }
+  }
+  return d;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const n = nodeAt(mx, my), h = pillAt(mx, my);
+  if (n >= 0) center = n;
+  else if (h >= 0) hops = h + 1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), overN = nodeAt(mx, my), overP = pillAt(mx, my);
+  p.cursor(overN >= 0 || overP >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const d = distances(), inside = (i) => d[i] <= hops;
+
+  // Edges: an arrow from caller to callee; dashed for "contains".
+  edges.forEach(([a, b, kind]) => {
+    const A = nodes[a], B = nodes[b], lit = inside(a) && inside(b);
+    const x1 = A.x * W, y1 = A.y, x2 = B.x * W, y2 = B.y;
+    const ang = Math.atan2(y2 - y1, x2 - x1);
+    // Leave and enter at the boxes' edges.
+    const clip = (dx, dy) => Math.min(NW / 2 / Math.max(1e-6, Math.abs(dx)), NH / 2 / Math.max(1e-6, Math.abs(dy)));
+    const s = clip(Math.cos(ang), Math.sin(ang));
+    const ax = x1 + Math.cos(ang) * s, ay = y1 + Math.sin(ang) * s, bx = x2 - Math.cos(ang) * s, by = y2 - Math.sin(ang) * s;
+    p.stroke(...(lit ? theme.accent : theme.soft), lit ? 230 : 90);
+    p.strokeWeight(lit ? 1.6 : 1);
+    if (kind === "contains") p.drawingContext.setLineDash([4, 3]);
+    p.line(ax, ay, bx, by);
+    p.drawingContext.setLineDash([]);
+    p.line(bx, by, bx - 6 * Math.cos(ang - 0.45), by - 6 * Math.sin(ang - 0.45));
+    p.line(bx, by, bx - 6 * Math.cos(ang + 0.45), by - 6 * Math.sin(ang + 0.45));
+  });
+  // Nodes: the centre filled, the ego-graph outlined in the accent, the rest faded.
+  nodes.forEach((n, i) => {
+    const x = nx(n), y = n.y - NH / 2, c = i === center, lit = inside(i);
+    p.stroke(...(lit ? theme.accent : theme.soft), lit ? 255 : 90);
+    p.strokeWeight(c || i === overN ? 1.8 : 1);
+    p.fill(...(c ? theme.accent : theme.paper));
+    p.rect(x, y, NW, NH, 4);
+    p.noStroke();
+    p.fill(...(c ? theme.paper : lit ? theme.ink : theme.soft));
+    mono(10 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(n.name, x + NW / 2, y + 3);
+    setFont(9 * k, false);
+    p.fill(...(c ? theme.paper : theme.soft));
+    p.text(n.file, x + NW / 2, y + 16);
+  });
+
+  // The explanation column: hops, then the search term and its context.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  ["1 hop", "2 hops"].forEach((name, i) => {
+    const on = hops === i + 1;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === overP ? 90 : 35);
+    p.rect(pillX(i), 1, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, pillX(i) + PW / 2, 12);
+  });
+  const ids = nodes.map((_, i) => i).filter(inside), lines = ids.reduce((s, i) => s + nodes[i].lines, 0);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.accent);
+  setFont(13 * Math.max(k, 0.85), true);
+  p.text(nodes[center].name, W + 16, 34, SIDE - 18);
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(
+    `Context: ${ids.length} of ${nodes.length} definitions, ${lines} of ${TOTAL} lines. ` +
+      (hops === 1
+        ? "One hop gives what it calls and what calls it: enough to see how it is used and what it relies on."
+        : "Two hops reach the callers' callers and the callees' callees; the context grows fast in a real repository."),
+    W + 16,
+    56,
+    SIDE - 18,
+  );
+  p.fill(...theme.soft);
+  p.text("Click a function to search for it.", W + 16, H - 22, SIDE - 18);
+};
+```
+
+Figure: The ego-graph of a search term in a made-up repository's code graph: one or two hops of calls (and one "contains" edge) around the chosen function, which is the context a graph-based retriever would hand the agent; click a function, choose the hops.
+
+**In practice.** Agents use static analysis in three forms: as compact summaries (file skeletons of signatures, as in Agentless), as navigation tools (go to definition, find references, symbol search), and as guards (type checkers and linters, as in SWE-agent's editor). The gains measured so far are steady but modest, a few points; they are cheapest where a language server already exists.
+
+## Fault Localization
+
+```notes
+Fault localization: rank the places a bug probably is.
+- Spectrum-based fault localization (SBFL): run the tests, record which code each test executes, and score code that failing tests run and passing tests avoid.
+- Ochiai's formula; the figure computes it live. Click a test to flip it between passing and failing.
+- AutoCodeRover: method-level SBFL as hints for an agent; 19% to 22% of SWE-bench Lite (with test-based validation added at the same time).
+- Agentless measures localization directly: its patches touched the right file in 69.7% of Lite issues, the right function in 52.0%, the right line in 35.3%.
+```
+
+Before a bug can be fixed it must be found. **Fault localization** ranks program elements (statements, methods, files) by how likely they are to contain the fault, and it is one of the most time-consuming parts of debugging.[^cite-wong-survey] The most studied automatic family is **spectrum-based fault localization** (SBFL): run the test suite, record which elements each test executes (its **spectrum**), and score elements by how strongly execution correlates with failure.[^cite-zhang-sbfl]
+
+> **Definition** (Ochiai score). For a program element, let $e_f$ and $e_p$ be the numbers of failing and passing tests that execute it, and $n_f$ the number of failing tests that do not. Its **Ochiai** suspiciousness is
+> $$\text{Ochiai} = \frac{e_f}{\sqrt{(e_f + n_f)\,(e_f + e_p)}},$$
+> 1 when every failing test and no passing test runs it, 0 when no failing test does.
+
+SBFL needs no model and is cheap, but it is only as good as the tests: elements that every test runs, or that run in exactly the same tests, cannot be told apart. On the Siemens set, a classic benchmark, near-optimal accuracy came from few test cases, exonerating about 80% of the code blocks on average.[^cite-abreu-sbfl]
+
+[^cite-wong-survey]: Wong et al., 2016 [@wong2016survey].
+[^cite-zhang-sbfl]: Zhang et al., 2024 [@zhang2024autocoderover].
+[^cite-abreu-sbfl]: Abreu et al., 2007 [@abreu2007sbfl].
+
+Agents use localization as a hint rather than an answer. AutoCodeRover gives its agent the methods ranked highest by method-level SBFL alongside the issue, and lets it search from there; adding SBFL, together with re-running the test suite on each candidate patch, raised its resolution of SWE-bench Lite from 19.0% (57 issues, about \$0.43 each with GPT-4) to 22.0% (66).[^cite-zhang-acr] Agentless measures localization directly: its submitted patches touched the right file for 69.7% of Lite issues, the right function for 52.0% and the right lines for 35.3%.[^cite-xia-locrate][^fig12-try]
+
+[^cite-zhang-acr]: Zhang et al., 2024 [@zhang2024autocoderover].
+[^cite-xia-locrate]: Xia et al., 2024 [@xia2024agentless].
+[^fig12-try]: **Try it:** click a test's status to flip it between passing and failing; point at a method. The methods, tests and coverage are made up; the scores are computed live.
+
+```p5
+// Spectrum-based fault localization on a made-up date library: which methods
+// (rows) each test (columns) executes, which tests fail, and each method's
+// Ochiai score, computed live. The fault is in days_in_month. Click a test's
+// status to flip it; point at a method.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const tests = ["ok", "leap", "feb30", "format", "round"];
+const methods = ["parse_date", "days_in_month", "make_date", "format_date", "to_iso", "cli_main"];
+const cover = [
+  [1, 1, 1, 0, 1],
+  [0, 1, 1, 0, 0],
+  [1, 1, 1, 0, 1],
+  [0, 0, 0, 1, 1],
+  [0, 0, 0, 1, 1],
+  [0, 0, 0, 0, 0],
+];
+const failing = [false, false, true, false, false];
+let canvas, over = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mono = (size, bold) => {
+  p.textFont("JetBrains Mono, monospace");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const LBL = 118 * k, GX = LBL + 10, CW = Math.min(64, (W * 0.5 - GX) / tests.length), RY = 58, RH = 24;
+const colX = (j) => GX + j * CW + CW / 2;
+const rowY = (i) => RY + i * RH + RH / 2;
+const statusAt = (mx, my) => (my < 22 || my > 44 ? -1 : tests.findIndex((_, j) => Math.abs(mx - colX(j)) < CW / 2 - 2));
+const rowAt = (mx, my) => {
+  const i = Math.floor((my - RY) / RH);
+  return mx >= 0 && mx <= W && i >= 0 && i < methods.length ? i : -1;
+};
+const counts = (i) => {
+  let ef = 0, ep = 0, nf = 0;
+  tests.forEach((_, j) => {
+    if (failing[j]) cover[i][j] ? ef++ : nf++;
+    else if (cover[i][j]) ep++;
+  });
+  return { ef, ep, nf };
+};
+const ochiai = ({ ef, ep, nf }) => (ef === 0 ? 0 : ef / Math.sqrt((ef + nf) * (ef + ep)));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const j = statusAt(mx, my);
+  if (j >= 0) failing[j] = !failing[j];
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), st = statusAt(mx, my);
+  over = rowAt(mx, my);
+  p.cursor(st >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const C = methods.map((_, i) => counts(i)), S = C.map(ochiai);
+  const order = S.map((s, i) => [s, i]).sort((a, b) => b[0] - a[0] || a[1] - b[1]);
+  const rankOf = (i) => order.findIndex((o) => o[1] === i) + 1;
+  const anyFail = failing.some((f) => f);
+
+  // Column heads: the tests and their status chips.
+  p.noStroke();
+  tests.forEach((name, j) => {
+    p.fill(...theme.ink);
+    mono(10 * k, false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(name, colX(j), 4);
+    const c = failing[j] ? amber() : green();
+    p.fill(...c, st === j ? 255 : 210);
+    p.rect(colX(j) - CW / 2 + 4, 22, CW - 8, 20, 4);
+    p.fill(...theme.paper);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(failing[j] ? "fail" : "pass", colX(j), 32);
+  });
+  // Rows: the method, which tests run it, and its score.
+  const BX = GX + tests.length * CW + 24, BW = W - BX - 70;
+  setFont(10.5 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Ochiai score", BX, 4);
+  methods.forEach((name, i) => {
+    const y = rowY(i), lit = over === i, top = anyFail && rankOf(i) === 1 && S[i] > 0;
+    if (lit) {
+      p.fill(...theme.accent, 22);
+      p.rect(0, y - RH / 2, W, RH, 3);
+    }
+    p.fill(...(top ? theme.accent : theme.ink));
+    mono(10.5 * k, top || lit);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, LBL, y);
+    tests.forEach((_, j) => {
+      if (cover[i][j]) {
+        p.fill(...(failing[j] ? amber() : theme.ink), failing[j] ? 255 : 150);
+        p.circle(colX(j), y, 9);
+      } else {
+        p.stroke(...theme.soft, 70);
+        p.noFill();
+        p.circle(colX(j), y, 9);
+        p.noStroke();
+      }
+    });
+    p.fill(...theme.soft, 50);
+    p.rect(BX, y - 5, BW, 10, 2);
+    p.fill(...(top ? theme.accent : theme.soft), top ? 255 : 200);
+    p.rect(BX, y - 5, BW * S[i], 10, 2);
+    p.fill(...theme.ink);
+    setFont(10.5 * k, top);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${S[i].toFixed(2)}  #${rankOf(i)}`, BX + BW + 6, y);
+  });
+
+  // The explanation column: the pointed method's counts, or how to read it.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  if (over >= 0) {
+    const c = C[over];
+    p.fill(...theme.accent);
+    setFont(13 * Math.max(k, 0.85), true);
+    p.text(methods[over], W + 16, 4, SIDE - 18);
+    p.fill(...theme.ink);
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.text(
+      `Run by ${c.ef} failing and ${c.ep} passing tests; ${c.nf} failing test${c.nf === 1 ? "" : "s"} miss it. ` +
+        `Ochiai = ${c.ef} / √(${c.ef + c.nf} × ${c.ef + c.ep}) = ${S[over].toFixed(2)}.`,
+      W + 16,
+      26,
+      SIDE - 18,
+    );
+  } else {
+    p.fill(...theme.ink);
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.text(
+      anyFail
+        ? "A dot means the test runs the method. Code run by the failing tests and avoided by passing ones scores highest. parse_date and make_date run in the same tests, so their scores always tie."
+        : "Every test passes: nothing is suspicious. Click a test to make it fail.",
+      W + 16,
+      4,
+      SIDE - 18,
+    );
+  }
+  p.fill(...theme.soft);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.text("The fault is in days_in_month. Try making leap fail too.", W + 16, H - 38, SIDE - 18);
+};
+```
+
+Figure: Spectrum-based fault localization on a made-up date library: coverage of six methods by five tests, and each method's Ochiai score computed from which tests fail; click a test to flip it, point at a method.
+
+**In practice.** Where a failing test exists, SBFL is a cheap first ranking that an agent can verify by reading; where none exists, agents write a reproduction test first, which is why "reproduce" is the usual opening move ([Chapter 3](/agentic-software-engineering/agent-architectures)). Writing and using tests is the subject of [Chapter 6](/agentic-software-engineering/testing-and-repair).
