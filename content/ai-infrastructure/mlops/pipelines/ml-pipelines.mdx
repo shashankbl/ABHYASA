@@ -1,0 +1,376 @@
+---
+title: ML Pipelines
+description: "Training as a directed acyclic graph of steps and artifacts: the idea, its first large implementation in TFX, and the orchestrators that run such graphs today"
+date: 2026-12-31
+tags: [MLOps, Pipelines]
+order: 1
+---
+
+```notes
+Section 4.1: from a notebook to a pipeline, a graph of steps that runs without a person.
+- The idea: steps, artifacts, and a DAG.
+- TFX, the reference design, and what Google's 3,000 TFX pipelines spend their compute on.
+- Kubeflow Pipelines, Airflow and others: what each is for.
+```
+
+## Pipelines as DAGs
+
+```notes
+A pipeline is the training procedure written down so a machine can run it again.
+- Define step, artifact, DAG; topological order; waves.
+- Step through the figure: an order, waves, a failure that skips everything downstream, and the rerun from cache.
+- Python's graphlib does the scheduling loop in a few lines.
+- Sculley's pipeline jungles: what you get without this discipline.
+```
+
+A model in production is retrained again and again, by people who did not write the first version. So the procedure that made it, from raw data to a deployable model, is written down as a program that runs on its own: an **ML pipeline**. Every orchestrator described here represents it the same way.
+
+> **Definition** (Pipeline, step, artifact). An **ML pipeline** is a directed acyclic graph (DAG) whose nodes are **steps** (components, tasks or operators: ingest, validate, transform, train, evaluate, push) and whose edges are **artifacts**, the data, statistics, schemas and models one step writes and another reads. A step may run once all its inputs exist; steps with no path between them may run in parallel.[^dag-def]
+
+Because the graph has no cycles, its steps can be numbered so that every edge points forward, a **topological order**, and grouped into **waves** of steps that can run at once. FBLearner Flow, Facebook's pipeline system, made this explicit: a workflow is written as ordinary Python, run first in a "DAG compilation" stage in which operators return futures instead of results, and then executed, with steps that share no data dependency running simultaneously.[^dag-fb] Airflow, a general-purpose orchestrator, notes that its graph is concerned only with *how* tasks run (order, retries, timeouts), not with *what* happens inside them.[^dag-af]
+
+[^dag-def]: Kreuzberger et al., 2022 [@kreuzberger2022], principle P2 and component C3; Google, 2023 [@tfxunderstand].
+
+[^dag-fb]: Dunn, 2016 [@dunn2016].
+
+[^dag-af]: Apache Software Foundation, 2026 [@airflowdags]. **Try it:** step through the figure.
+
+```p5
+// A training pipeline as a directed acyclic graph, after TFX's standard
+// components. Nodes are steps; an arrow means "this step reads an artifact the
+// other wrote". Step through: an order that respects every arrow, the waves of
+// steps that can run at once, a failure, and a rerun that reuses cached
+// outputs. Back, Next and Reset, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+// [name, level (wave), lane]
+const NODES = [
+  ["ingest", 0, 0], ["statistics", 1, 0], ["schema", 2, 0], ["validate", 3, -1], ["transform", 3, 0],
+  ["train", 4, 0], ["evaluate", 5, -1], ["infra check", 5, 1], ["push", 6, 0],
+];
+const EDGES = [[0, 1], [1, 2], [1, 3], [2, 3], [2, 4], [0, 4], [4, 5], [5, 6], [5, 7], [6, 8], [7, 8]];
+const ORDER = [1, 2, 3, 4, 5, 6, 7, 8, 9]; // one topological order, by node index
+const STEPS = ["The graph", "An order", "Waves", "A failure", "Rerun"];
+const LESSONS = [
+  "Nine steps of a training pipeline. Each arrow is an artifact one step writes and the next reads: examples, statistics, schema, model. A step starts only when all its inputs exist.",
+  "Number the steps so every arrow points forward: a topological order. A cycle would make that impossible, hence acyclic. Here 1 to 9 is one valid order of several.",
+  "Steps with no path between them can run at once. Grouped by their longest path from the start, the nine steps take seven waves; waves 4 and 6 run two steps each.",
+  "Transform fails. Everything downstream of it is skipped; validate, on another branch, still finishes. The run fails, but four steps' outputs are already stored.",
+  "The rerun finds those four steps' outputs for the same inputs and reuses them from the cache (green). Work restarts at transform.",
+];
+let canvas, step = 0, since = -1e9;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "reset", x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind === "reset" ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  since = p.millis();
+};
+// A cubic curve, drawn as a polyline.
+const curve3 = (x1, y1, x2, y2, x3, y3, x4, y4) => {
+  p.beginShape();
+  for (let i = 0; i <= 24; i++) {
+    const u = i / 24, v = 1 - u;
+    p.vertex(v * v * v * x1 + 3 * v * v * u * x2 + 3 * v * u * u * x3 + u * u * u * x4, v * v * v * y1 + 3 * v * v * u * y2 + 3 * v * u * u * y3 + u * u * u * y4);
+  }
+  p.endShape();
+};
+const NW = Math.min(76, (W - 24) / 7 - 14), NH = 24;
+const nx = (lvl) => 8 + lvl * ((W - 16 - NW) / 6);
+const ny = (lane) => 104 + lane * 52;
+// What happened to each node at a step: "", "done", "failed", "skipped", "cached".
+const state = (i) => {
+  if (step === 3) return i === 4 ? "failed" : [0, 1, 2, 3].includes(i) ? "done" : "skipped";
+  if (step === 4) {
+    if ([0, 1, 2, 3].includes(i)) return "cached";
+    // The rest runs again, wave by wave, as time passes.
+    const wave = NODES[i][1], t = (p.millis() - since) / 600;
+    return t > wave - 2 ? "done" : "";
+  }
+  return "";
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) goTo(listed);
+  else if (usable(c)) goTo(c.kind === "reset" ? 0 : step + c.go);
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Waves: a band per level.
+  if (step === 2) {
+    for (let lvl = 0; lvl < 7; lvl++) {
+      const two = lvl === 3 || lvl === 5;
+      p.noStroke();
+      p.fill(...theme.accent, two ? 34 : 14);
+      p.rect(nx(lvl) - 5, 22, NW + 10, H - 30, 5);
+      p.fill(...(two ? theme.accent : theme.soft));
+      setFont(10.5 * k, two);
+      p.textAlign(p.CENTER, p.TOP);
+      p.text(`wave ${lvl + 1}`, nx(lvl) + NW / 2, 6);
+    }
+  }
+  // Edges.
+  EDGES.forEach(([a, b]) => {
+    const [, la, ya] = NODES[a], [, lb, yb] = NODES[b];
+    const x1 = nx(la) + NW, y1 = ny(ya), x2 = nx(lb), y2 = ny(yb);
+    const sb = state(b), faded = sb === "skipped";
+    p.noFill();
+    p.stroke(...theme.soft, faded ? 60 : 170);
+    p.strokeWeight(1.3);
+    if (lb - la > 1 && ya === yb) {
+      // A long edge on one lane bends under the nodes between.
+      curve3(x1 - NW / 2, y1 + NH / 2, x1, y1 + 62, x2, y2 + 62, x2 + NW / 2, y2 + NH / 2);
+      p.noStroke();
+      p.fill(...theme.soft, faded ? 60 : 170);
+      p.triangle(x2 + NW / 2, y2 + NH / 2, x2 + NW / 2 - 4, y2 + NH / 2 + 7, x2 + NW / 2 + 4, y2 + NH / 2 + 7);
+    } else {
+      const dx = (x2 - x1) / 2;
+      curve3(x1, y1, x1 + dx, y1, x2 - dx, y2, x2 - 1, y2);
+      p.noStroke();
+      p.fill(...theme.soft, faded ? 60 : 170);
+      p.triangle(x2, y2, x2 - 7, y2 - 4, x2 - 7, y2 + 4);
+    }
+  });
+  // Nodes.
+  NODES.forEach(([name, lvl, lane], i) => {
+    const x = nx(lvl), y = ny(lane) - NH / 2, st = state(i);
+    const fill = st === "failed" ? AMBER : st === "cached" ? GREEN : st === "done" ? theme.accent : null;
+    p.strokeWeight(1.3);
+    if (st === "skipped") {
+      p.noFill();
+      p.stroke(...theme.soft, 120);
+      p.drawingContext.setLineDash([3, 3]);
+      p.rect(x, y, NW, NH, 5);
+      p.drawingContext.setLineDash([]);
+    } else if (fill) {
+      p.noStroke();
+      p.fill(...fill, 210);
+      p.rect(x, y, NW, NH, 5);
+    } else {
+      p.fill(...theme.paper);
+      p.stroke(...theme.ink);
+      p.rect(x, y, NW, NH, 5);
+    }
+    p.noStroke();
+    p.fill(...(fill ? theme.paper : st === "skipped" ? theme.soft : theme.ink));
+    setFont(11 * k, false);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, x + NW / 2, y + NH / 2);
+    // The order, in a small circle above.
+    if (step === 1) {
+      p.fill(...theme.accent);
+      p.circle(x + NW - 2, y - 2, 15);
+      p.fill(...theme.paper);
+      setFont(10 * k, true);
+      p.text(ORDER[i], x + NW - 2, y - 2);
+    }
+    if (st === "cached" || st === "failed" || st === "skipped") {
+      p.fill(...(st === "failed" ? AMBER : st === "cached" ? GREEN : theme.soft));
+      setFont(10 * k, true);
+      p.textAlign(p.CENTER, p.TOP);
+      p.text(st === "cached" ? "from cache" : st, x + NW / 2, y + NH + 3);
+    }
+  });
+
+  // The buttons.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+
+  // The explanation column: the steps, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const perCol = STEPS.length > 4 ? Math.ceil(STEPS.length / 2) : STEPS.length;
+  const colW = (SIDE - 18) / (STEPS.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A training pipeline as a DAG of TFX-style steps: a topological order, the waves that can run in parallel, a failure and a rerun from cache; step through, or click a step.
+
+Python's standard library has the scheduling loop built in. `graphlib.TopologicalSorter` takes each step's prerequisites and hands out the steps that are ready, as fast as they finish:
+
+```python
+from graphlib import TopologicalSorter
+
+deps = {"stats": {"ingest"}, "schema": {"stats"}, "validate": {"stats", "schema"},
+        "transform": {"ingest", "schema"}, "train": {"transform"},
+        "evaluate": {"train"}, "infra": {"train"}, "push": {"evaluate", "infra"}}
+ts = TopologicalSorter(deps)
+ts.prepare()                      # raises CycleError if the graph has a cycle
+while ts.is_active():
+    ready = ts.get_ready()        # every step whose inputs now exist
+    run_in_parallel(ready)        # a hypothetical executor
+    ts.done(*ready)
+```
+
+The alternative has a name. Sculley et al. call data preparation that grows one scrape, join and intermediate file at a time a **pipeline jungle**: hard to test, to debug and to recover from failure, and only avoided by designing data collection and feature extraction as a whole.[^dag-jungle]
+
+[^dag-jungle]: Sculley et al., 2015 [@sculley2015], §5.
+
+**In practice.** Every MLOps platform is built around such a graph, whether it is written in Python decorators, YAML or a UI. Its value is what it makes automatic: parallelism, retries, caching and a record of what produced what, the subjects of [Section 4.2](/mlops/pipelines#section-orchestration-practice) and of experiment tracking in [Chapter 5](/mlops/experiments-and-registry).
+
+## TFX and Its Components
+
+```notes
+TFX is the pipeline design most others copied.
+- Baylor et al., KDD 2017: one platform instead of glue code; months to weeks; Google Play, +2% installs.
+- History: Sibyl from 2007, TFX inside Google in 2017, open source in 2019; thousands of pipelines a day.
+- Walk the diagram: ExampleGen to Pusher, with the artifacts on the arrows; Transform's graph goes into the model.
+- Table: in 3,000 production pipelines, training was under a third of the compute.
+```
+
+**TensorFlow Extended** (TFX) is Google's production ML platform, described by Baylor et al. at KDD 2017. Its premise: orchestrating a learner, data and model validation and serving was usually done with ad hoc glue code and team-specific scripts, which duplicated effort and made fragile systems; integrating the pieces into one platform cut the time to production from months to weeks. In Google Play, where models are refreshed continuously, it brought faster experiments and a 2% increase in app installs.[^tfx-kdd] TFX succeeded Sibyl, a platform in production from 2007; it launched inside Google in 2017 and as open source in early 2019, and by 2020 thousands of TFX pipelines were running on any given day, producing tens of thousands of models.[^tfx-hist]
+
+A TFX pipeline is built from standard **components**, each a specification of input and output artifacts plus an executor; the artifacts are typed and recorded in ML Metadata (MLMD).[^tfx-comp] The order of execution follows from the artifact dependencies, as in the previous sub-section.
+
+[^tfx-kdd]: Baylor et al., 2017 [@baylor2017].
+
+[^tfx-hist]: Katsiapis et al., 2020 [@katsiapis2020].
+
+[^tfx-comp]: Google, 2023 [@tfxunderstand]; Google, 2024 [@tfxguide].
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  EG["ExampleGen"] -- "examples" --> SG["StatisticsGen"]
+  SG -- "statistics" --> SC["SchemaGen"]
+  SG --> EV["ExampleValidator"]
+  SC -- "schema" --> EV
+  SC --> TR["Transform"]
+  EG --> TR
+  TR -- "transform graph" --> TN["Trainer (Tuner)"]
+  TN -- "model" --> EVA["Evaluator"]
+  TN --> IV["InfraValidator"]
+  EVA -- "blessing" --> PU["Pusher"]
+  IV -- "blessing" --> PU
+```
+
+Figure: The standard TFX components and the artifacts that connect them: ingest, statistics, schema, validation, transformation, training, evaluation, a serving check and deployment (after the TFX user guide).
+
+ExampleGen ingests and splits data; StatisticsGen, SchemaGen and ExampleValidator describe it and flag anomalies; Transform does feature engineering and exports it as a graph that the Trainer builds into the model, so the identical transforms run in training and inference; Evaluator checks the new model is good enough and InfraValidator that it is actually servable, before Pusher deploys it.[^tfx-list] Xin et al. analysed 3,000 production TFX pipelines at Google, over 450,000 trained models in four months, and found that training is a minority of the work (Table 1).[^tfx-xin]
+
+| Operators | Share of compute |
+|---|---|
+| Data and model analysis and validation | about 35% |
+| Data ingestion | about 22% |
+| Training | under a third |
+
+Table: Where the compute of 3,000 production TFX pipelines at Google went (Xin et al., 2021).
+
+[^tfx-list]: Google, 2024 [@tfxguide].
+
+[^tfx-xin]: Xin et al., 2021 [@xin2021], §3. Ingestion is costly because TFX makes a "hermetic" copy of each data span.
+
+**In practice.** The TFX component list has become the vocabulary of ML pipelines: validate the data, transform it with code that ships with the model, train, evaluate against the current model, check servability, push. The testing these gates perform is [Chapter 6](/mlops/testing-and-cicd); the model export behind "servable" is in [AI Model Engineering](/ai-model-engineering).
+
+## Kubeflow Pipelines, Airflow and Others
+
+```notes
+Many orchestrators run the same idea; they differ in what a step is and where it runs.
+- Kubeflow Pipelines: Python components compiled to YAML; each step a container on Kubernetes; caching on by default.
+- Airflow: general-purpose scheduler of Dags; schedules, catchup, backfill, retries.
+- Others: TFX runs on top of these; FBLearner Flow inside Facebook; DVC records pipeline stages next to the code.
+- Show the KFP snippet: two components, one pipeline, compiled to YAML.
+```
+
+TFX describes a pipeline; an **orchestrator** runs it. TFX itself runs on several: Apache Airflow, Apache Beam and Kubeflow Pipelines.[^orch-tfx]
+
+- **Kubeflow Pipelines** (KFP) runs on Kubernetes. Components and pipelines are written with its Python SDK and compiled to an intermediate YAML representation, which runs on the open-source KFP backend or on Google Cloud's Vertex AI Pipelines. Each step runs as a container in a Kubernetes Pod, and outputs are cached by default.[^orch-kfp]
+- **Apache Airflow** is a general-purpose workflow scheduler. A **Dag** of tasks runs on a schedule such as `@daily`; missed intervals can be run by **catchup**, and past periods on request by a **backfill**, with retries per task.[^orch-af]
+- **Others.** Facebook's FBLearner Flow, used by over a quarter of its engineers in 2016, trained over a million models.[^orch-fb] Data Version Control (DVC) records each pipeline stage with its inputs and outputs next to the code, so that a run can be reproduced from version control.[^orch-dvc]
+
+[^orch-tfx]: Google, 2024 [@tfxguide].
+
+[^orch-kfp]: The Kubeflow Authors, 2026 [@kfpoverview]; The Kubeflow Authors, 2025 [@kfppipeline]; The Kubeflow Authors, 2026 [@kfpcache].
+
+[^orch-af]: Apache Software Foundation, 2026 [@airflowdagrun].
+
+[^orch-fb]: Dunn, 2016 [@dunn2016].
+
+[^orch-dvc]: Sato et al., 2019 [@sato2019].
+
+A two-step KFP pipeline, after the project's documentation; compiling it produces the YAML that the backend runs:
+
+```python
+from kfp import compiler, dsl
+
+@dsl.component
+def add(a: float, b: float) -> float:
+    return a + b
+
+@dsl.pipeline
+def arithmetic(a: float, b: float):
+    step1 = add(a=a, b=b)                    # each call is one containerized step
+    step2 = add(a=step1.output, b=2.0)       # an edge: step2 reads step1's output
+
+compiler.Compiler().compile(arithmetic, package_path="pipeline.yaml")
+```
+
+| | Kubeflow Pipelines | Airflow | TFX |
+|---|---|---|---|
+| A step is | A container on Kubernetes | A task (an operator) | A component and its executor |
+| Written in | Python SDK, compiled to YAML | Python | Python |
+| Built around | ML artifacts, caching, Kubernetes | Schedules, catchup, backfills | Standard ML components, MLMD |
+
+Table: Three common pipeline systems, from their documentation.
+
+**In practice.** The layers combine: a TFX pipeline can run with Airflow or Kubeflow Pipelines as its orchestrator. Choose by where the compute runs and what the team already operates, since all of them provide DAGs, retries and a record of runs. Managed platforms that wrap these engines are compared in [Chapter 9](/mlops/platforms).

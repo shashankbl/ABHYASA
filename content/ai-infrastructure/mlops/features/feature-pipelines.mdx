@@ -1,0 +1,515 @@
+---
+title: Feature Pipelines
+description: "How feature values are produced and kept fresh: batch, streaming and on-demand computation, embeddings and the vector indexes that serve them, and the catalogue, ownership and lifecycle rules that let an organization share thousands of features"
+date: 2026-12-31
+tags: [MLOps, Features]
+order: 2
+---
+
+```notes
+Section 3.2: the pipelines that fill the store, and the rules for living with thousands of features.
+- Three ways to compute a feature, trading freshness against cost.
+- Embeddings: features that are vectors, and the vector indexes that serve them.
+- Reuse and governance: a catalogue, owners, versions, and a lifecycle that ends in deletion.
+```
+
+## Batch, Streaming and On-Demand Features
+
+```notes
+Three ways to compute a feature, set by how fresh it must be.
+- Batch: periodic jobs over stored data. Streaming: continuous jobs over event streams. On demand: at request time.
+- Uber's delivery-time model uses all three; walk the table.
+- Uber chose two engines, not one, but one definition per feature.
+- Materialization: compute ahead and store; backfill fills the past.
+- Figure: switch between the three; the amber area is the error from staleness.
+```
+
+Features differ in how fast they change. A restaurant's average preparation time moves over weeks; its orders in the last hour move by the minute; the number of items in the order being priced exists only in the request. Each is computed where its freshness can be met at the lowest cost.
+
+> **Definition** (Batch, streaming and on-demand features). A **batch feature** is computed periodically by a job over stored data, typically into the offline store and then copied online. A **streaming feature** is computed continuously from an event stream and written to the online store within minutes. An **on-demand** (request-time) **feature** is computed when the prediction is requested, from data in the request or read at that moment.
+
+Uber's model for the estimated delivery time of a food order used all three kinds, as in Table 2.[^bs-etd] Uber had wanted one engine for both batch and streaming, but found streaming engines inefficient for aggregates over weeks, which must keep state to absorb late data, and unable to compute some features at all. It kept separate engines and a single definition: each feature is computed by one code path for training and prediction.[^bs-two]
+
+| Kind | Computed | Example in the delivery-time model |
+|---|---|---|
+| Batch | By Spark jobs, into Hive, copied to Cassandra | Restaurant's location, average preparation time |
+| Streaming | By Samza jobs from Kafka, into Cassandra | Information about the past N orders |
+| On demand | Sent by the app with the request | Number of items, total cost, time of day |
+
+Table: The three kinds of feature in Uber's model of food delivery time (after Li et al., 2017).
+
+[^bs-etd]: Li et al., 2017 [@li2017], §3.3.
+
+[^bs-two]: Li et al., 2017 [@li2017], §§3.1.2 and 3.2.
+
+Computing ahead and storing the result is called **materialization**; a **backfill** materializes a past window on request. Azure's feature store materializes on a schedule and backfills on request, and calls computing from the source at query time fine for prototyping, not for production.[^bs-mat] Freshness costs money: hourly batch is cheap but stale between runs, streaming runs all the time, and on demand adds to every request's latency.[^bs-try]
+
+[^bs-mat]: Microsoft, 2026 [@azuremat].
+
+[^bs-try]: **Try it:** pick a kind of feature and point at the plot. The curve and the hourly batch schedule are made up; the five-minute lag is Michelangelo's bound (Li et al., 2017 [@li2017]).
+
+```p5
+// How fresh a feature is, by the way it is computed. The feature is a
+// restaurant's orders in the last hour, from 10:00 to 15:00, through a lunch
+// rush (a made-up curve). A batch job recomputes it every hour; a streaming
+// job lags the events by five minutes; an on-demand feature is computed when
+// the request arrives. Pick one; point at the plot to read a moment.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const MODES = ["Batch", "Streaming", "On demand"];
+const T0 = 600, T1 = 900; // minutes after midnight: 10:00 … 15:00
+const truth = (m) => 8 + 52 * Math.exp(-(((m - 750) / 55) ** 2)); // orders in the last hour
+const seen = (m, mode) => (mode === 0 ? truth(Math.floor(m / 60) * 60) : mode === 1 ? truth(m - 5) : truth(m));
+const X0 = 40, PX = (m) => X0 + ((m - T0) / (T1 - T0)) * (W - X0 - 10), Y0 = 184, YS = 2.4;
+const PY = (v) => Y0 - v * YS;
+let canvas, mode = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : MODES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const clock = (m) => `${Math.floor(m / 60)}:${String(Math.round(m % 60)).padStart(2, "0")}`;
+// Mean absolute error over the window, in orders.
+const meanErr = (md) => {
+  let s = 0;
+  for (let m = T0; m < T1; m++) s += Math.abs(seen(m, md) - truth(m));
+  return s / (T1 - T0);
+};
+const ERR = MODES.map((_, i) => meanErr(i));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) mode = i;
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const [mx, my] = mouse(), over = pillAt(mx, my);
+  p.cursor(over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(X0, Y0, W - 10, Y0);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let m = T0; m <= T1; m += 60) p.text(clock(m), PX(m), Y0 + 5);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 20, 40, 60].forEach((v) => {
+    p.text(v, X0 - 6, PY(v));
+    p.stroke(...theme.soft, 35);
+    p.line(X0, PY(v), W - 10, PY(v));
+    p.noStroke();
+  });
+  p.push();
+  p.translate(10, PY(30));
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("orders in last hour", 0, 0);
+  p.pop();
+
+  // The error between what the model sees and the truth.
+  p.noStroke();
+  p.fill(...AMBER, 70);
+  p.beginShape();
+  for (let m = T0; m <= T1; m++) p.vertex(PX(m), PY(truth(m)));
+  for (let m = T1; m >= T0; m--) p.vertex(PX(m), PY(seen(m, mode)));
+  p.endShape(p.CLOSE);
+  // The truth, thin; what the model sees, in the accent.
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.2);
+  p.beginShape();
+  for (let m = T0; m <= T1; m++) p.vertex(PX(m), PY(truth(m)));
+  p.endShape();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2.2);
+  p.beginShape();
+  for (let m = T0; m <= T1; m++) p.vertex(PX(m), PY(seen(m, mode)));
+  p.endShape();
+  // Legend.
+  p.noStroke();
+  setFont(11 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  const lx = X0 + 8;
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.2);
+  p.line(lx, 10, lx + 16, 10);
+  p.stroke(...theme.accent);
+  p.strokeWeight(2.2);
+  p.line(lx, 26, lx + 16, 26);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.text("true value", lx + 22, 10);
+  p.text("value the model sees", lx + 22, 26);
+  p.fill(...AMBER, 110);
+  p.rect(lx, 37, 16, 9);
+  p.fill(...theme.ink);
+  p.text(`error: ${ERR[mode].toFixed(1)} orders on average`, lx + 22, 42);
+
+  // Point at the plot to read one moment.
+  if (mx > X0 && mx < W - 10 && my > 0 && my < Y0) {
+    const m = Math.round(T0 + ((mx - X0) / (W - X0 - 10)) * (T1 - T0));
+    p.stroke(...theme.soft, 140);
+    p.strokeWeight(1);
+    p.line(PX(m), 66, PX(m), Y0);
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.circle(PX(m), PY(truth(m)), 6);
+    p.fill(...theme.accent);
+    p.circle(PX(m), PY(seen(m, mode)), 7);
+    setFont(11 * k, true);
+    const right = PX(m) < W * 0.62;
+    p.textAlign(right ? p.LEFT : p.RIGHT, p.TOP);
+    const label = `${clock(m)}: true ${truth(m).toFixed(0)}, seen ${seen(m, mode).toFixed(0)}`, lw = p.textWidth(label);
+    const lx0 = right ? PX(m) + 6 : PX(m) - 10 - lw;
+    p.fill(...theme.paper, 235);
+    p.rect(lx0, 50, lw + 4, 17, 3);
+    p.fill(...theme.ink);
+    p.text(label, PX(m) + (right ? 8 : -8), 52);
+  }
+
+  // The choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  MODES.forEach((name, i) => {
+    const on = i === mode;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === over ? 90 : 40);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(name, pillX(i) + PILL / 2, 12);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const TEXT = [
+    `A batch job recomputes the count from the warehouse every hour. Between runs the value is frozen, so during the rush the model sees a count up to an hour old: ${ERR[0].toFixed(1)} orders off on average.`,
+    `A streaming job updates the count from the order events as they arrive, a few minutes late (Michelangelo promises under 5). The model sees almost the truth: ${ERR[1].toFixed(1)} orders off on average.`,
+    "The service computes the count when the request arrives. It is exact, but the work, and any slow data source it reads, now sits inside the request's latency budget.",
+  ];
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(["Batch, every hour", "Streaming, 5-minute lag", "On demand, at request time"][mode], W + 16, 34);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(TEXT[mode], W + 16, 54, SIDE - 18);
+};
+```
+
+Figure: The value a model sees for "orders in the last hour" under hourly batch, streaming and on-demand computation, against the true value (made-up curve); pick one and point at the plot.
+
+**In practice.** Start with batch, the cheapest to run, test and backfill; keep streaming for signals that decay within minutes, like the recent orders behind a delivery-time estimate. Scheduling and backfills are [Chapter 4](/mlops/pipelines).
+
+## Embeddings as Features and Vector Stores
+
+```notes
+Many of today's most useful features are vectors.
+- Three uses: embedding tables inside the model (DLRM), precomputed embeddings from another model (PinSage), similarities between embeddings as features (Facebook search).
+- Serving them needs a vector index: exact search is linear; Faiss and HNSW make it approximate and fast.
+- Numbers: RAG's 21M passages in a FAISS index, about 100 GB of RAM, 36 GB compressed.
+- The operational catch, in the figure: a new embedding model makes every stored vector stale. Step to the backfill.
+```
+
+An **embedding** is a dense vector learned so that similar things lie close together. Embeddings enter production models in three ways.
+
+- **Inside the model.** Recommendation models map each categorical feature, such as a user or item id, through an embedding table to a dense vector, and feed dense features to an MLP; DLRM is the reference design.[^em-dlrm]
+- **As stored features.** One model computes embeddings offline for another to use. Pinterest's PinSage computes embeddings for a graph of 3 billion nodes and 18 billion edges in MapReduce jobs, and recommends by nearest-neighbour lookup among them.[^em-pinsage]
+- **As similarities.** Facebook search passes embedding similarity to its later ranking stages as a feature; cosine similarity between query and result embeddings worked better than their Hadamard product or the raw embeddings.[^em-ebr]
+
+> **Definition** (Vector store). A **vector store** (or vector index) stores embeddings with their ids and answers **nearest-neighbour queries**: the $k$ stored vectors most similar to a query vector, by inner product, cosine or Euclidean distance. Exact search compares the query with every vector; **approximate nearest-neighbour** (ANN) indexes trade a little recall for orders of magnitude less work, by quantizing vectors (Faiss) or by searching a layered proximity graph (HNSW).[^em-ann]
+
+Retrieval-augmented generation is the largest current use. The original RAG system split Wikipedia into 21 million 100-word passages, embedded each one, and searched them with a FAISS index; the index took about 100 GB of CPU memory, 36 GB after compression, and could be swapped for a newer one to update the model's knowledge without retraining.[^em-rag]
+
+[^em-dlrm]: Naumov et al., 2019 [@naumov2019].
+
+[^em-pinsage]: Ying et al., 2018 [@ying2018].
+
+[^em-ebr]: Huang et al., 2020 [@huang2020], §5; its index is served with Faiss quantization (§4).
+
+[^em-ann]: Faiss: Johnson et al., 2017 [@johnson2017]; HNSW: Malkov and Yashunin, 2016 [@malkov2016].
+
+[^em-rag]: Lewis et al., 2020 [@lewis2020].
+
+Embeddings bring one operational problem that scalar features do not have. An embedding means something only relative to the model that produced it, so a retrained embedding model makes every stored vector incomparable with new queries. Updating the model then means recomputing the embedding of every stored item, which Shen et al. call **backfilling**; their backward-compatible training lets new embeddings be compared with old ones, to skip it.[^em-bct]
+
+[^em-bct]: Shen et al., 2020 [@shen2020]. **Try it:** step through; the items and angles are made up.
+
+```p5
+// Why a new embedding model forces a backfill. Fifteen items are embedded on
+// the unit circle (so cosine similarity is the angle between two arrows) and
+// stored in a vector index; a query finds its three nearest items. A retrained
+// model, v2, places everything differently: a v2 query against the old v1 index
+// finds the wrong items until every item is re-embedded. Items, angles and
+// model versions are made up. Back, Next and Reset, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222;
+const k = Math.min(1, W / 680);
+const ITEMS = [
+  ["trail runner", 0, 22], ["road shoe", 0, 30], ["sprint spike", 0, 37], ["hiking boot", 0, 46], ["sandal", 0, 55],
+  ["atlas", 1, 138], ["novel", 1, 146], ["cookbook", 1, 154], ["poetry", 1, 161], ["biography", 1, 170],
+  ["vinyl", 2, 250], ["guitar", 2, 259], ["piano", 2, 266], ["drum kit", 2, 274], ["headphones", 2, 283],
+];
+const JITTER = [4, -3, 2, -5, 3, -2, 5, -4, 1, -3, 2, -1, 4, -2, 3]; // v2 is not a pure rotation
+const ROT = 122, QV1 = 34, QV2 = QV1 + ROT; // degrees
+const STEPS = ["Index v1", "Query v1", "Model v2", "Backfill"];
+const LESSONS = [
+  "Fifteen items are embedded by model v1 and stored in a vector index. Similar items point in similar directions: shoes, books, music.",
+  "The query \u201crunning shoes\u201d is embedded by v1 too. Its three nearest items by cosine similarity are shoes, as they should be.",
+  "A retrained model, v2, ships. Its space is turned: the query now points where v1 put books. Against the stale index it returns books, and nothing raises an error.",
+  "Backfill: re-embed every item with v2 and rebuild the index. The neighbours are shoes again. The cost is one encoder call per item in the corpus.",
+];
+let canvas, step = 0, since = -1e9, from = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "reset", x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind === "reset" ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const goTo = (s) => {
+  from = step;
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  since = p.millis();
+};
+const ease = (u) => (u < 0 ? 0 : u > 1 ? 1 : u * u * (3 - 2 * u));
+// The items' angles in the index at a step (v2 only after the backfill).
+const itemAngle = (i, s) => ITEMS[i][2] + (s >= 3 ? ROT + JITTER[i] : 0);
+const angDist = (a, b) => Math.abs((((a - b) % 360) + 540) % 360 - 180);
+const nearest = (q, s) =>
+  ITEMS.map((_, i) => i)
+    .sort((a, b) => angDist(itemAngle(a, s), q) - angDist(itemAngle(b, s), q))
+    .slice(0, 3);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) goTo(listed);
+  else if (usable(c)) goTo(c.kind === "reset" ? 0 : step + c.go);
+};
+
+p.draw = () => {
+  const CAT = theme.dark ? [[240, 175, 85], [110, 205, 150], theme.ink] : [[196, 112, 12], [36, 135, 82], theme.ink];
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const u = ease((p.millis() - since) / 1200);
+  const CX = W * 0.27, CY = H / 2 + 2, R = Math.min(H / 2 - 32, W * 0.21);
+  const rad = (d) => (d * Math.PI) / 180;
+  const at = (d, r) => [CX + r * Math.cos(rad(d)), CY - r * Math.sin(rad(d))];
+
+  // The unit circle.
+  p.noFill();
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  p.circle(CX, CY, 2 * R);
+  // Items: where they are in the index now (animated during the backfill).
+  const angle = (i) => {
+    if (step === 3 && from < 3) return ITEMS[i][2] + (ROT + JITTER[i]) * u;
+    if (step < 3 && from === 3 && p.millis() - since < 1200) return ITEMS[i][2] + (ROT + JITTER[i]) * (1 - u);
+    return itemAngle(i, step);
+  };
+  const hasQuery = step >= 1, qAngle = step >= 2 ? QV1 + (step === 2 && from < 2 ? ROT * u : ROT) : QV1;
+  const near = hasQuery ? nearest(step >= 2 ? QV2 : QV1, step) : [];
+  ITEMS.forEach(([name, cat], i) => {
+    const [x, y] = at(angle(i), R);
+    const isNear = near.includes(i) && u >= 1;
+    if (isNear) {
+      p.stroke(...theme.accent, 150);
+      p.strokeWeight(1.3);
+      p.line(...at(qAngle, R * 0.82), x, y);
+    }
+    p.noStroke();
+    p.fill(...CAT[cat], 220);
+    p.circle(x, y, isNear ? 11 : 8);
+    if (isNear) {
+      p.noFill();
+      p.stroke(...theme.accent);
+      p.strokeWeight(1.6);
+      p.circle(x, y, 17);
+    }
+  });
+  // The query arrow.
+  if (hasQuery) {
+    const [qx, qy] = at(qAngle, R * 0.82);
+    p.stroke(...theme.accent);
+    p.strokeWeight(2.2);
+    p.line(CX, CY, qx, qy);
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.circle(qx, qy, 7);
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`query (${step >= 2 ? "v2" : "v1"})`, CX, CY + 14);
+  }
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.circle(CX, CY, 4);
+  // Category labels outside the circle, at the groups' current places.
+  [0, 1, 2].forEach((cat) => {
+    const idx = ITEMS.map((it, i) => (it[1] === cat ? i : -1)).filter((i) => i >= 0);
+    const mid = angle(idx[2]);
+    const [x, y] = at(mid, R + 22);
+    setFont(11.5 * k, true);
+    p.fill(...CAT[cat]);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(["shoes", "books", "music"][cat], x, y);
+  });
+
+  // The index's version and the results.
+  const RX = W * 0.58;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * k, false);
+  p.fill(...theme.ink);
+  p.text(`Index built with: ${step >= 3 ? "v2" : "v1"}`, RX, 18);
+  p.text(`Query embedded with: ${!hasQuery ? "\u2013" : step >= 2 ? "v2" : "v1"}`, RX, 36);
+  p.stroke(...theme.soft, 110);
+  p.line(RX, 58, W - 6, 58);
+  p.noStroke();
+  setFont(11.5 * k, true);
+  p.text("Top 3 results", RX, 66);
+  if (hasQuery && u >= 1) {
+    near.forEach((i, r) => {
+      const cos = Math.cos(rad(angDist(itemAngle(i, step), step >= 2 ? QV2 : QV1)));
+      p.fill(...CAT[ITEMS[i][1]]);
+      p.circle(RX + 5, 92 + r * 20, 8);
+      setFont(11.5 * k, false);
+      p.fill(...theme.ink);
+      p.text(`${ITEMS[i][0]}`, RX + 16, 85 + r * 20);
+      p.fill(...theme.soft);
+      p.text(`cos ${cos.toFixed(3)}`, RX + 120 * k, 85 + r * 20);
+    });
+    const ok = ITEMS[near[0]][1] === 0;
+    setFont(12 * k, true);
+    p.fill(...(ok ? theme.accent : CAT[0]));
+    p.text(ok ? "right: all shoes" : "wrong: books for a shoe query", RX, 154);
+  } else {
+    setFont(11 * k, false);
+    p.fill(...theme.soft);
+    p.text(hasQuery ? "searching\u2026" : "no query yet", RX, 85);
+  }
+
+  // The buttons.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+
+  // The explanation column: the steps, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A new embedding model against a stale vector index: wrong neighbours until the items are re-embedded (made-up items on the unit circle); step through, or click a step.
+
+**In practice.** Treat the embedding model and its index as one versioned artifact: an index records the model version that built it, queries use the same version, and a model update ships with a backfill or a compatible model. The two-tower retrieval models that produce such embeddings are in [Machine Learning](/machine-learning/recommender-systems#section-modern-recommenders); retrieval for LLM applications is in [Chapter 10](/mlops/llmops).
+
+## Feature Reuse and Governance
+
+```notes
+Features are shared code with users you do not know: govern them like an API.
+- Michelangelo: feature groups as YAML plus code, under review; a directory; usage logged; semantics never change, a new meaning gets a new name.
+- Azure: entities, versioned immutable feature sets, lineage from model to feature set.
+- Sculley's debts: unstable and underutilized dependencies; remove by leave-one-feature-out.
+- Meta's numbers: 14,614 features proposed in 6 months; most never left beta. Hundreds added and deprecated a month; some reaped for privacy.
+```
+
+A feature store pays off when features are reused, and reuse turns a feature into an interface with consumers its author may not know. The governance rules are those of a public API.
+
+- **Owned and reviewed.** At Uber a feature group is a YAML file of metadata plus its Spark, SQL or Samza code, kept in git under code review; deployment registers it in a **feature directory** where anyone can find it.[^gov-dir]
+- **Versioned and immutable.** Uber never changes the meaning of an active feature: a new meaning gets a new name. Usage is logged, so deprecating a feature means notifying its known users.[^gov-sem] Azure makes feature sets versioned and immutable, defines each **entity**'s key columns once for reuse, and records which models use which feature sets.[^gov-az]
+- **Pruned.** Sculley et al. warn of **unstable data dependencies**, signals another team or model may change, best consumed as versioned copies, and of **underutilized** ones: legacy, bundled and correlated features, or ε-features that add little; regular leave-one-feature-out evaluations find them.[^gov-debt]
+
+[^gov-dir]: Li et al., 2017 [@li2017], §3.2.1.
+
+[^gov-sem]: Li et al., 2017 [@li2017], §3.2.1.
+
+[^gov-az]: Microsoft, 2025 [@azurefs]; Microsoft, 2025 [@azureentities].
+
+[^gov-debt]: Sculley et al., 2015 [@sculley2015], §3.
+
+Meta measured the churn. Of 14,614 features proposed for one recommendation model's dataset in six months, six months later 10,148 were still beta (not logged, only joined in for exploratory jobs), 883 experimental, 1,650 active and 1,933 deprecated. Hundreds of features were added and deprecated each month, and some were removed altogether to protect user privacy.[^gov-meta]
+
+[^gov-meta]: Zhao et al., 2022 [@zhao2022], §4.3 and Table 2.
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  B["Beta: not logged, joined in for exploration (10,148)"] --> E["Experimental: logged, used by candidate models (883)"]
+  E --> A["Active: used by the production model (1,650)"]
+  A --> D["Deprecated: still logged, after review (1,933)"]
+  D --> R["Reaped: removed, e.g. for privacy"]
+```
+
+Figure: The lifecycle of a feature at Meta, with the status six months later of the 14,614 features proposed for one model in six months (Zhao et al., 2022).
+
+**In practice.** A feature catalogue with owners, versions, usage and lineage is what lets an auditor answer "which models used this customer attribute?", which is where feature governance meets data governance and privacy ([Chapter 11](/mlops/governance)). The same records make cleanup safe: a feature with no recorded consumer can be deprecated, then deleted.
