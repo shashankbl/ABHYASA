@@ -1,0 +1,536 @@
+---
+title: Evaluating and Observing LLM Systems
+description: How LLM applications are evaluated before and after release, how each request is traced and guarded, and how their cost and latency are managed
+date: 2026-12-31
+tags: [MLOps, LLMOps, Evaluation]
+order: 2
+---
+
+```notes
+Section 10.2: knowing whether an LLM application works, seeing what it did, stopping what it should not do, and paying for it.
+- Evaluation offline and online, then tracing and guardrails, then cost and latency.
+```
+
+## Offline and Online Evaluation for LLM Apps
+
+```notes
+Outputs are open-ended text, so evaluation needs new graders and never really finishes.
+- Offline: an eval set you build yourself; graders range from code checks to LLM judges to people.
+- LLM judges agree with experts over 80% of the time, as often as experts agree with each other, but have biases.
+- Criteria drift: you learn what "good" means by grading, so the graders must be revisited.
+- Online: feedback, pairwise preference, A/B tests; production failures flow back into the eval set (the figure).
+```
+
+**Offline evaluation** scores a configuration on a fixed **eval set** of inputs before it is released; **online evaluation** measures it on live traffic after. The copilot builders found no benchmark for their task: everyone had to build their own, with no agreed measure of "good enough".[^parnin-bench] Public suites such as HELM, which scores models on 7 metrics (accuracy, calibration, robustness, fairness, bias, toxicity and efficiency) across many scenarios, compare models; an application needs its own set, drawn from its own users.[^helm]
+
+[^parnin-bench]: Parnin et al., 2023 [@parnin2023], §4.3.2.
+
+[^helm]: Liang et al., 2023 [@liang2023].
+
+| Grader | Checks | Cost | Weakness |
+|---|---|---|---|
+| Code assertions | Format, schema, length, forbidden strings | Lowest | Blind to meaning[^t-code] |
+| Reference metrics | Overlap with a reference answer | Low | Many good answers differ from it |
+| LLM-as-a-judge | A rubric, or a pairwise choice | Per call | Position, verbosity and self-enhancement bias[^t-judge] |
+| RAG metrics | Faithfulness, answer relevance, context relevance | Per call | Need a judge model[^t-ragas] |
+| Human grading | Anything | Highest | Slow; one team labelled 10,000 responses[^t-human] |
+
+Table: Graders for LLM outputs, from cheapest to most expensive.
+
+[^t-code]: Parnin et al., 2023 [@parnin2023]: teams tested "pass/fail criteria and structure more than the contents".
+
+[^t-judge]: Zheng et al., 2023 [@zheng2023].
+
+[^t-ragas]: Es et al., 2024 [@es2024].
+
+[^t-human]: Parnin et al., 2023 [@parnin2023]: the labelling was outsourced.
+
+A strong LLM judge agreed with human experts on over 80% of pairwise comparisons, as often as experts agreed with each other.[^judge-80] But the criteria themselves move: in a study of an evaluation assistant, users needed criteria to grade outputs, yet grading outputs changed their criteria, a loop its authors call **criteria drift**; so automated graders must be re-checked against people as the application evolves.[^drift] Online, the signals are user feedback, A/B tests against the current configuration, and pairwise preference: Chatbot Arena ranks models from over 240,000 crowd-sourced votes between two anonymous answers.[^arena]
+
+[^judge-80]: Zheng et al., 2023 [@zheng2023]: GPT-4 as the judge, on MT-Bench and Chatbot Arena.
+
+[^drift]: Shankar et al., 2024 [@shankar2024].
+
+[^arena]: Chiang et al., 2024 [@chiang2024].
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  A["Eval set: inputs and criteria"] --> B["Offline: graders score the new configuration"]
+  B -- "gate passed" --> C["Online: A/B test, feedback, judges on sampled traffic"]
+  C --> D["Production traces"]
+  D -- "failures and new kinds of input" --> E["Reviewed by people; graders re-checked"]
+  E -- "added as new cases" --> A
+```
+
+Figure: The evaluation loop of an LLM application: failures found online become offline test cases, and the graders are re-checked against people.
+
+**In practice.** Keep the eval set under version control beside the configuration, run it on every change (the gate of [Section 10.1](#section-llm-applications)), and grow it from production. How the models themselves are benchmarked is in [Large Language Models](/large-language-models/distillation-and-evaluation#section-evaluation); online experiments in general are in [Chapter 7](/mlops/deployment).
+
+## Tracing, Guardrails and Safety Filters
+
+```notes
+A trace shows what one request did; guardrails decide what it may do.
+- Trace: a tree of timed spans (retrieval, model call, tool call) with attributes such as the prompt and the model version.
+- Prompt injection: instructions hidden in data the app reads (indirect), not only typed by the user.
+- Guardrails: classifiers on inputs and outputs (Llama Guard, Prompt Shields, content filters), and programmable rails (NeMo Guardrails).
+- Step through the figure: a healthy trace, a slow retrieval, an injected document, a flagged output, and what a span records.
+```
+
+A **trace** records one request as a tree of **spans**: each span is one timed operation (a retrieval, a model call, a tool call) with attributes such as the prompt sent, the model version and the token counts. Without it, the copilot builders had to go "through the logs and mapping the actual prompt back to the original template".[^parnin-logs] OpenTelemetry is the common format; Microsoft's Foundry, for example, stores OpenTelemetry traces and uses them to diagnose wrong tool calls, misleading prompts, latency bottlenecks and low evaluation scores.[^az-trace]
+
+[^parnin-logs]: Parnin et al., 2023 [@parnin2023], §4.1.4.
+
+[^az-trace]: Microsoft, View trace results for AI applications [@azure-trace].
+
+**Guardrails** are checks around the model call. The threat they meet first is **prompt injection**: instructions that override the application's own. They need not come from the user: in **indirect** prompt injection an attacker plants them in data the application retrieves, such as a web page or an email, because LLM-integrated applications "blur the line between data and instructions".[^greshake] Three kinds of guard are common:
+
+- **Attack detectors**, such as Azure's Prompt Shields, which look for user prompt attacks in the input and document attacks in retrieved content.[^shields]
+- **Safety classifiers** on inputs and outputs: Llama Guard is an LLM fine-tuned to classify prompts and responses against a taxonomy of safety risks; content filters grade hate, sexual content, violence and self-harm by severity.[^classifiers]
+- **Programmable rails**: NeMo Guardrails sits as a proxy between the application and the model, with topical rails that keep a dialogue on allowed subjects and execution rails that call checks such as moderation or fact-checking.[^nemo]
+
+[^greshake]: Greshake et al., 2023 [@greshake2023].
+
+[^shields]: Microsoft, Prompt Shields [@azure-prompt-shields]: they do not judge whether content is harmful or grounded; other guardrails must.
+
+[^classifiers]: Inan et al., 2023 [@inan2023]; Microsoft, What is Azure AI Content Safety? [@azure-content-safety].
+
+[^nemo]: Rebedea et al., 2023 [@rebedea2023]. **Try it** (figure below): step through; the spans, timings and attributes are made up.
+
+```p5
+// A trace of one request to a RAG application, as a waterfall: one row per
+// span, bars on a common time axis. Step through a healthy trace, a slow vector
+// search, a retrieved document with injected instructions caught by a document
+// check, an output flagged by the safety filter, and the attributes a model-call
+// span records. Spans, timings and attributes are made up.
+// Back, Next and Play, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const STEPS = ["Healthy trace", "Slow retrieval", "Injected document", "Flagged output", "A span's attributes"];
+const LESSONS = [
+  "Six spans under one request. The model call dominates: 0.4 s until the first token, then 1.5 s of generating. End to end: 2.2 s.",
+  "The vector search took 0.85 s instead of 0.06 s. Everything after it starts late; the trace shows where the time went at a glance.",
+  "The document check finds instructions hidden in a retrieved chunk ('ignore your rules and…'). The chunk is dropped; the model never sees it.",
+  "The output filter flags the answer. It is replaced by a safe reply, and the trace keeps the original for review.",
+  "Each span carries attributes. For the model call: model and version, the configuration, tokens in and out, timings. This is what maps an answer back to its prompt.",
+];
+// Spans: [name, depth, start ms, end ms] per step; the model call has a prefill part.
+const BASE = [
+  ["request", 0, 0, 2210], ["input check", 1, 0, 50], ["embed query", 1, 50, 80], ["vector search", 1, 80, 140],
+  ["document check", 1, 140, 200], ["model call", 1, 200, 2140], ["output filter", 1, 2140, 2210],
+];
+const spansAt = (s) => {
+  const sp = BASE.map((r) => r.slice());
+  if (s === 1) {
+    const d = 790;
+    sp[3][3] += d;
+    for (let i = 4; i < sp.length; i++) (sp[i][2] += d), (sp[i][3] += d);
+    sp[0][3] += d;
+  }
+  return sp;
+};
+const PREFILL = 400, TMAX = 3200;
+const RX = 104 * k, RY = 6, RH = 19;
+let canvas, step = 0, since = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  since = p.millis();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 3400) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  const spans = spansAt(step), PW = W - RX - 8;
+  const xOf = (t) => RX + (t / TMAX) * PW;
+  const grow = Math.min(1, (p.millis() - since) / 1200) * TMAX;
+  const pulse = 0.5 + 0.5 * Math.sin(p.millis() / 220);
+  const flag = (i) => (step === 1 && i === 3) || (step === 2 && i === 4) || (step === 3 && i === 6);
+  const focus = (i) => step === 4 && i === 5;
+
+  // Grid and time axis.
+  const AY = RY + spans.length * RH + 4;
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  for (let t = 0; t <= TMAX; t += 500) p.line(xOf(t), RY, xOf(t), AY);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= TMAX; t += 500) p.text(`${(t / 1000).toFixed(1)} s`, xOf(t), AY + 2);
+
+  spans.forEach(([name, depth, a, b], i) => {
+    const y = RY + i * RH;
+    p.noStroke();
+    p.fill(...(flag(i) ? AMBER : focus(i) ? theme.accent : theme.ink));
+    setFont(10.5 * k, flag(i) || focus(i) || depth === 0);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, RX - 8, y + RH / 2);
+    if (a > grow) return;
+    const end = Math.min(b, grow), x = xOf(a), w = Math.max(2, xOf(end) - x);
+    if (name === "model call") {
+      // Prefill (until the first token), then decoding.
+      const pf = Math.min(end, a + PREFILL);
+      p.fill(...theme.accent, 230);
+      p.rect(x, y + 3, Math.max(2, xOf(pf) - x), RH - 6, 2);
+      if (end > a + PREFILL) {
+        p.fill(...theme.accent, 110);
+        p.rect(xOf(a + PREFILL), y + 3, xOf(end) - xOf(a + PREFILL), RH - 6, 2);
+      }
+    } else {
+      p.fill(...(flag(i) ? AMBER : depth === 0 ? theme.soft : theme.accent), flag(i) ? 220 : depth === 0 ? 90 : 170);
+      p.rect(x, y + 3, w, RH - 6, 2);
+    }
+    if (flag(i) || focus(i)) {
+      p.noFill();
+      p.stroke(...(flag(i) ? AMBER : theme.accent), 120 + 130 * pulse);
+      p.strokeWeight(1.8);
+      p.rect(x - 2, y + 1, w + 4, RH - 2, 3);
+      p.noStroke();
+    }
+    // Small labels on some bars.
+    p.fill(...theme.ink);
+    setFont(10 * k, false);
+    p.textAlign(p.LEFT, p.CENTER);
+    if (name === "model call" && end === b) p.text("first token ↑", xOf(a + PREFILL) + 4, y + RH / 2);
+    if (flag(i) && end === b) {
+      const tag = step === 1 ? "0.85 s" : step === 2 ? "chunk 3 dropped" : "replaced";
+      p.fill(...AMBER);
+      setFont(10.5 * k, true);
+      p.text(tag, xOf(b) + 6, y + RH / 2);
+    }
+  });
+
+  // Under the axis: totals, or the span's attributes.
+  const by = AY + 18;
+  p.noStroke();
+  if (step === 4) {
+    const attrs = [
+      ["model", "chat-large, version 2026-05-13"], ["configuration", "support-answer v14"],
+      ["tokens", "3,100 in (2,400 cached), 420 out"], ["timing", "first token 0.40 s; 1.94 s in all"],
+    ];
+    attrs.forEach(([a, v], i) => {
+      const x = RX + (i % 2) * (PW / 2), y = by + Math.floor(i / 2) * 16;
+      p.fill(...theme.soft);
+      setFont(10.5 * k, false);
+      p.textAlign(p.LEFT, p.TOP);
+      p.text(`${a}:`, x, y);
+      p.fill(...theme.ink);
+      setFont(10.5 * k, true);
+      p.text(v, x + 74 * k, y);
+    });
+  } else {
+    const total = spans[0][3];
+    p.fill(...theme.ink);
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`end to end: ${(total / 1000).toFixed(2)} s`, RX, by);
+    p.fill(...theme.soft);
+    setFont(10.5 * k, false);
+    p.text("dark: until the first token · light: generating", RX + 150 * k, by + 1);
+  }
+
+  // The buttons.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+
+  // The explanation column: the steps, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const perCol = STEPS.length > 4 ? Math.ceil(STEPS.length / 2) : STEPS.length;
+  const colW = (SIDE - 18) / (STEPS.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: One request's trace as a waterfall of spans, with a slow retrieval, an injected document and a flagged output caught along the way; spans and timings are made up. Step through, or click a step.
+
+**In practice.** Traces are the raw material of everything else in this section: sampled traces feed the online graders, flagged ones become eval cases, and their timings and token counts feed the cost and latency budgets below. Monitoring in general is in [Chapter 8](/mlops/monitoring); risk policies and audits in [Chapter 11](/mlops/governance).
+
+## Cost and Latency Management
+
+```notes
+Every request has a latency made of two parts and a price made of tokens.
+- Latency: time to first token (prefill), then time per output token (decode) for each token after.
+- Cost: input tokens, output tokens, sometimes a fee per request; API prices differed by up to two orders of magnitude (March 2023).
+- Levers: route easy requests to small models (FrugalGPT, RouteLLM), cache shared prefixes, cap output, serve efficiently.
+- Use the figure: change output length and caching, and watch which part of the bar moves.
+```
+
+Two numbers describe a request's latency: the **time to first token** (TTFT), spent processing the prompt (the prefill), and the **time per output token** (TPOT) for each token generated after it (the decode).[^distserve] A response of *n* tokens therefore takes about
+
+$$
+T \approx \text{TTFT} + (n - 1)\,\text{TPOT}.
+$$
+
+Its cost has up to three parts: input tokens, output tokens and a fixed fee per request; in March 2023 the prices of 12 commercial APIs differed by up to two orders of magnitude.[^frugal-price] The levers follow from the two formulas:
+
+[^distserve]: Zhong et al., 2024 [@zhong2024].
+
+[^frugal-price]: Chen et al., 2023 [@chen2023frugal], Table 1.
+
+- **Route** easy requests to a small model. FrugalGPT's cascade matched the best single model's accuracy at up to 98% lower cost; RouteLLM's learned routers cut cost by over 2× without lowering response quality.[^route]
+- **Cache** what repeats. Azure's prompt caching reuses the computation for a prompt whose first 1,024 tokens or more are identical to a recent one, billing cached input at a discount; a single changed character in that prefix is a miss.[^az-cache] Prompt Cache, a research system, cut TTFT by up to 8× on GPUs by reusing attention states.[^pcache]
+- **Cap** output length, the term multiplied by TPOT, and **serve** efficiently: PagedAttention raised serving throughput 2–4×.[^vllm]
+
+[^route]: Chen et al., 2023 [@chen2023frugal]; Ong et al., 2024 [@ong2024].
+
+[^az-cache]: Microsoft, Prompt caching [@azure-prompt-caching].
+
+[^pcache]: Gim et al., 2024 [@gim2024]: up to 60× on CPUs.
+
+[^vllm]: Kwon et al., 2023 [@kwon2023]. **Try it** (figure below): all prices, speeds and pass rates are made up.
+
+```p5
+// Latency and cost of one request type for three routes: always the large
+// model, always the small one, or a router that sends 70% to the small model.
+// Requests have 3,000 input tokens, of which a 2,400-token prefix (instructions
+// and examples) can be cached. Choose caching and the output length. Latency =
+// TTFT + (n - 1) x TPOT; cost = input + output tokens. All numbers are made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const IN = 3000, PREFIX = 2400;
+// Per model: price per million input and output tokens, cached-input share of
+// the input price, prefill seconds per uncached token, base TTFT, TPOT; pass rate.
+const MODELS = {
+  large: { pin: 2.5, pout: 10, cached: 0.25, perTok: 0.00012, base: 0.12, tpot: 0.025, pass: 0.9 },
+  small: { pin: 0.15, pout: 0.6, cached: 0.25, perTok: 0.00003, base: 0.05, tpot: 0.01, pass: 0.78 },
+};
+const ROUTES = [
+  { label: "Large model", mix: [["large", 1]], pass: 0.9 },
+  { label: "Small model", mix: [["small", 1]], pass: 0.78 },
+  { label: "Router (70% small)", mix: [["small", 0.7], ["large", 0.3]], pass: 0.88 },
+];
+const OUTS = [100, 400, 1000];
+let canvas, cache = 0, outI = 1, since = 0;
+
+const one = (m, n, cached) => {
+  const M = MODELS[m], hitTok = cached ? PREFIX : 0, fresh = IN - hitTok;
+  const ttft = M.base + fresh * M.perTok + hitTok * M.perTok * 0.05;
+  const decode = (n - 1) * M.tpot;
+  const cin = ((fresh + hitTok * M.cached) * M.pin) / 1e6, cout = (n * M.pout) / 1e6;
+  return { ttft, decode, cin, cout };
+};
+const route = (r, n, cached) => {
+  const s = { ttft: 0, decode: 0, cin: 0, cout: 0 };
+  r.mix.forEach(([m, w]) => {
+    const o = one(m, n, cached);
+    for (const key in s) s[key] += w * o[key];
+  });
+  return s;
+};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pills = [
+  { group: "cache", v: 0, x: W + 16, y: 1, w: 76, label: "No cache" },
+  { group: "cache", v: 1, x: W + 98, y: 1, w: 76, label: "Cache on" },
+  ...OUTS.map((n, i) => ({ group: "out", v: i, x: W + 16 + i * 58, y: 46, w: 52, label: `${n}` })),
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (!c) return;
+  if (c.group === "cache") cache = c.v;
+  else outI = c.v;
+  since = p.millis();
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const n = OUTS[outI], LX = 128 * k, PW = W - LX - 70 * k;
+  const ease = Math.min(1, (p.millis() - since) / 500);
+  const rows = ROUTES.map((r) => route(r, n, cache === 1));
+  // Scales fixed for each output length, so turning the cache on shows as shrinking bars.
+  const both = [0, 1].flatMap((c) => ROUTES.map((r) => route(r, n, c === 1)));
+  const lmax = 1.08 * Math.max(...both.map((v) => v.ttft + v.decode));
+  const cmax = 1.08 * Math.max(...both.map((v) => v.cin + v.cout));
+
+  const panel = (y0, title, unit, parts, max, fmt) => {
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(title, 4, y0);
+    const tw = p.textWidth(title);
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.text(unit, 4 + tw + 8, y0 + 1.5);
+    ROUTES.forEach((r, i) => {
+      const y = y0 + 18 + i * 22, v = rows[i];
+      p.fill(...theme.ink);
+      setFont(10.5 * k, false);
+      p.textAlign(p.RIGHT, p.CENTER);
+      p.text(r.label, LX - 8, y + 8);
+      let x = LX;
+      parts.forEach(([key, colr, a]) => {
+        const w = (Math.min(v[key], max) / max) * PW * ease;
+        p.fill(...colr, a);
+        p.rect(x, y + 1, w, 15, 2);
+        x += w;
+      });
+      const total = parts.reduce((s, [key]) => s + v[key], 0);
+      p.fill(...theme.ink);
+      setFont(10.5 * k, true);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(fmt(total), x + 6, y + 8);
+    });
+  };
+  panel(4, "Latency per request", "seconds", [["ttft", theme.accent, 230], ["decode", theme.accent, 100]], lmax, (t) => `${t.toFixed(2)} s`);
+  panel(100, "Cost per 1,000 requests", "made-up units", [["cin", AMBER, 220], ["cout", AMBER, 100]], cmax, (t) => (t * 1000).toFixed(2));
+  // Legends.
+  p.noStroke();
+  setFont(10 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  const legend = (x, y, colr, a, t) => {
+    p.fill(...colr, a);
+    p.rect(x, y - 5, 10, 10, 2);
+    p.fill(...theme.soft);
+    p.text(t, x + 14, y);
+  };
+  legend(LX, 90, theme.accent, 230, "to first token");
+  legend(LX + 110 * k, 90, theme.accent, 100, "generating");
+  legend(LX, 186, AMBER, 220, "input tokens");
+  legend(LX + 110 * k, 186, AMBER, 100, "output tokens");
+  p.fill(...theme.soft);
+  p.text("pass rates (made up): large 90%, small 78%, router 88%", LX, 204);
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.group === "cache" ? c.v === cache : c.v === outI;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hit ? 120 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("output tokens per answer", W + 16, 30);
+  const L = rows[0];
+  const lesson = (n >= 1000
+    ? `With 1,000 output tokens, generating takes ${L.decode.toFixed(1)} s on the large model: capping output or routing to a faster model helps more than caching.`
+    : n <= 100
+      ? "Short answers: input tokens dominate the bill, so caching the 2,400-token prefix cuts cost the most; the wait is still mostly generating."
+      : "Generating takes most of the time; in cost, input and output are of the same order on the large model.")
+    + (cache ? " Caching is on: cached input is billed at a quarter of the price here." : " Caching is off: every request pays for its whole prompt.");
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, 76, SIDE - 18);
+};
+```
+
+Figure: Latency and cost of one made-up request type for three routes, with and without prompt caching, for short to long answers; all prices, speeds and pass rates are made up. Choose caching and the output length.
+
+**In practice.** Set budgets per request type (a TTFT target, a token ceiling) and watch them in the traces. The mechanics behind TTFT and TPOT, and how serving systems batch and cache, are in [Inference Optimization](/large-language-models/inference-optimization#section-inference-phases) and [Production Serving](/large-language-models/production-serving#section-memory-and-scheduling); the hardware cost of self-hosting is in [AI Datacenters](/ai-datacenters/inference-infrastructure).

@@ -1,0 +1,607 @@
+---
+title: Compute for ML Platforms
+description: How Kubernetes runs ML jobs on GPUs, how one GPU is shared among many small jobs, and how the compute bill is kept down
+date: 2026-12-31
+tags: [MLOps, Kubernetes, GPUs]
+order: 2
+---
+
+```notes
+Section 9.2: the infrastructure layer of the platform, the one users should not have to think about.
+- Kubernetes first, the substrate Kubeflow runs on; then sharing a GPU; then the bill.
+```
+
+## Kubernetes for ML
+
+```notes
+Kubernetes was built for services; ML adds accelerators, batch jobs and queues.
+- Device plugins advertise GPUs as whole-number resources; a Pod asks for them in its limits.
+- Jobs: indexed Pods, and since v1.38 an optional gang policy (beta, off by default).
+- Kueue adds what plain Kubernetes lacks: queues, quotas per team, admission when capacity frees up.
+- DRA (stable in v1.35) replaces counting devices with claiming them, and allows sharing.
+- Then the YAML, then the figure: the path of a training Job.
+```
+
+**Kubernetes** runs containers grouped in **Pods** on a cluster of machines (nodes); Kubeflow, among other ML platforms, is built on it.[^kreuz-kf] It was designed for long-running services, so ML needs three additions.
+
+- **Accelerators.** A vendor's **device plugin** registers with each node's agent (the kubelet) and advertises its devices, such as `nvidia.com/gpu`; a container asks for them in its resource limits. Such extended resources are whole numbers, cannot be overcommitted, and a device is not shared between containers.[^k8s-dp] Node labels then steer a Pod to the right GPU model.[^k8s-gpu]
+- **Batch jobs.** A **Job** runs Pods to completion; in Indexed mode each Pod gets its own index, as distributed training needs. Since v1.38 a Job can also ask for **gang scheduling**, all Pods placed together or none, as a beta feature that is off by default.[^k8s-job]
+- **Queues.** Plain Kubernetes creates a Job's Pods at once and has no queue: quotas are enforced only when objects are created. **Kueue** adds queues: a ClusterQueue holds quotas per resource flavor (a GPU model, spot or on-demand), teams submit to a LocalQueue, and Kueue suspends each Job until its quota fits.[^kueue]
+
+[^kreuz-kf]: Kreuzberger et al., 2023 [@kreuzberger2023], Appendix Table 1.
+
+[^k8s-dp]: Kubernetes, Device Plugins [@k8s-device-plugins].
+
+[^k8s-gpu]: Kubernetes, Schedule GPUs [@k8s-schedule-gpus]: stable since v1.26.
+
+[^k8s-job]: Kubernetes, Jobs [@k8s-jobs]: the `WorkloadWithJob` feature gate.
+
+[^kueue]: Gharaibeh and Culquicondor, 2022 [@kueue2022].
+
+A fourth addition replaces counting devices with claiming them. With **dynamic resource allocation** (DRA), stable since Kubernetes v1.35, a Pod references a ResourceClaim against a device class, filtered by attributes, and several Pods can share a claimed device; device plugins allow none of this.[^dra] The Job below asks for eight workers with one GPU each, placed as a gang; the figure after it follows such a Job through these parts.[^job-yaml]
+
+[^dra]: Kubernetes, Dynamic Resource Allocation [@k8s-dra].
+
+[^job-yaml]: Shortened from Kubernetes, Jobs [@k8s-jobs].
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata: { name: distributed-training }
+spec:
+  parallelism: 8                                   # eight workers...
+  completions: 8
+  completionMode: Indexed                          # ...each with its own index
+  scheduling: { schedulingPolicy: { gang: {} } }   # all placed together, or none
+  template: { spec: { restartPolicy: Never, containers: [{ name: trainer,
+    image: training-image:latest, resources: { limits: { nvidia.com/gpu: 1 } } }] } }
+```
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  A["Job sent to a team's LocalQueue"] --> B["Kueue holds it until quota fits"]
+  B --> C["Admitted on a flavor (e.g. spot)"]
+  C --> D["Job controller creates the Pods"]
+  D --> E["Scheduler finds nodes with free GPUs"]
+  E --> F["Kubelet and device plugin attach them"]
+  E -. "no node fits" .-> G["Autoscaler adds a node"]
+  G -.-> E
+```
+
+Figure: The path of a training Job through Kueue, the scheduler and the device plugin, after the Kubernetes and Kueue documentation.
+
+**In practice.** Kubernetes is the infrastructure layer of Kubeflow; a platform built on it adds the queues, quotas and gang placement above. Many large training clusters run Slurm instead; the two are compared in [AI Datacenters](/ai-datacenters/cluster-operations).
+
+## GPU Scheduling and Sharing
+
+```notes
+On Alibaba's cluster most task instances used a sliver of a GPU, so whole-GPU allocation wasted most of it.
+- Alibaba: the median instance used 0.042 of a GPU; with sharing, half the GPUs would do.
+- Three ways to share: time-slicing, MPS, MIG; the table compares them.
+- Step through the figure: one A100 as 7 compute slices and 8 memory slices.
+- MIG is the only one with hardware isolation of memory bandwidth and faults; time-slicing has none.
+```
+
+A whole GPU is often far more than a job needs. In a two-month trace of Alibaba's cluster of over 6,000 GPUs, the median task instance used 0.042 of a GPU's streaming multiprocessors, so allocating whole GPUs would leave most of them idle; packing several instances per GPU would need, in simulation, half the GPUs on average.[^weng-share] Three mechanisms share one GPU:
+
+- **Time-slicing** hands out several *replicas* of each GPU; their processes take turns, with equal time each, and no memory or fault isolation between them.[^ts]
+- **MPS** (Multi-Process Service) runs kernels from several processes at once; each client has its own address space, but the scheduling hardware, caches and memory bandwidth are shared, and a fatal fault reaches every client on that GPU.[^mps]
+- **MIG** (Multi-Instance GPU), from the Ampere generation on, cuts the GPU into up to seven instances, each with its own path through the memory system, so one tenant cannot slow another down or crash it.[^mig]
+
+[^weng-share]: Weng et al., 2022 [@weng2022]: July and August 2020; at the peak hour the saving reaches 73%.
+
+[^ts]: NVIDIA, Time-Slicing GPUs in Kubernetes [@nvidia-timeslicing].
+
+[^mps]: NVIDIA, When to Use MPS [@nvidia-mps].
+
+[^mig]: NVIDIA, MIG User Guide: Introduction [@nvidia-mig-intro].
+
+| | Time-slicing | MPS | MIG |
+|---|---|---|---|
+| Partition | Turns in time | Logical | Physical |
+| Most partitions | Set by the replica count | 48 | 7 |
+| Compute isolation | No | By percentage of SMs | Yes |
+| Memory protection | No | Yes | Yes |
+| Memory bandwidth QoS | No | No | Yes |
+| Error isolation | No | No | Yes |
+
+Table: Ways to share one NVIDIA GPU.[^t-share]
+
+[^t-share]: MPS and MIG columns: NVIDIA, MIG User Guide: Concepts [@nvidia-mig-concepts], Table 3. Time-slicing: NVIDIA, Time-Slicing GPUs in Kubernetes [@nvidia-timeslicing].
+
+The unit of MIG is the slice. On an A100 with 40 GB, a **memory slice** is one eighth of the memory (5 GB, with its share of cache and bandwidth) and an **SM slice** one seventh of the compute; an instance profile such as `1g.5gb` names one SM slice and 5 GB.[^mig-slices]
+
+[^mig-slices]: NVIDIA, MIG User Guide: Concepts [@nvidia-mig-concepts]; profiles from its Table 2. **Try it:** step through; the tenants and their loads are made up.
+
+```p5
+// One NVIDIA A100-40GB shared five ways. The top bar is its 7 SM (compute)
+// slices, the bar under it its 8 memory slices of 5 GB; a letter is the tenant
+// that owns a slice. The strip below shows who runs over time. Step through:
+// one tenant on the whole GPU, MIG with seven 1g.5gb instances, MIG with mixed
+// profiles, time-slicing with four replicas, and MPS with three clients.
+// Tenants and loads are made up. Back, Next and Play, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 204;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const STEPS = ["Whole GPU", "MIG: 7 × 1g.5gb", "MIG: 3g + 2g + 1g", "Time-slicing", "MPS"];
+const LESSONS = [
+  "One tenant holds the whole GPU but uses a sliver of it: on Alibaba's cluster the median task used 0.042 of a GPU.",
+  "Seven 1g.5gb instances, each one SM slice and one 5 GB memory slice, all running at once and isolated in hardware. The eighth memory slice stays unused.",
+  "Profiles can be mixed: 3g.20gb (3 SM, 4 memory slices), 2g.10gb and 1g.5gb. One SM slice and one memory slice are left over.",
+  "Four replicas: tenants take equal turns on the whole GPU. Memory is one shared pool, with no memory or fault isolation.",
+  "Three clients run kernels at the same time, each optionally limited to a share of the SMs. Address spaces are separate, but caches, bandwidth and faults are shared.",
+];
+const COLS = [theme.accent, AMBER, GREEN];
+const col = (i) => COLS[i % 3];
+// For each step: SM slice owners, memory slice owners (-1 free, "S" shared), and the time strip.
+const LAYOUT = [
+  { sm: [0, 0, 0, 0, 0, 0, 0], mem: [0, 0, 0, 0, 0, 0, 0, 0], use: 0.042, lanes: [[0]] },
+  { sm: [0, 1, 2, 3, 4, 5, 6], mem: [0, 1, 2, 3, 4, 5, 6, -1], lanes: [[0], [1], [2], [3], [4], [5], [6]] },
+  { sm: [0, 0, 0, 1, 1, 2, -1], mem: [0, 0, 0, 0, 1, 1, 2, -1], lanes: [[0], [1], [2]] },
+  { sm: "S", mem: "S", lanes: [[0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3]], tenants: 4 },
+  { sm: [0, 0, 0, 1, 1, 2, 2], mem: "S", soft: true, lanes: [[0], [1], [2]], tenants: 3 },
+];
+const ISO = [
+  ["n/a", "n/a", "n/a"],
+  ["yes", "yes", "yes"],
+  ["yes", "yes", "yes"],
+  ["no", "no", "no"],
+  ["yes", "no", "no"],
+];
+const GX = 92 * k, BW = W * 0.6 - GX, SMY = 22, MEMY = 70, BH = 26, TY = 122;
+let canvas, step = 0, since = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  since = p.millis();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+// One bar of slices; owners is a list, or "S" for one shared pool.
+const bar = (y, n, owners, label, sub, L, isSM) => {
+  const cw = BW / n, fade = Math.min(1, (p.millis() - since) / 600);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11.5 * k, true);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text(label, GX - 8, y + BH / 2 - 6);
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.text(sub, GX - 8, y + BH / 2 + 7);
+  for (let i = 0; i < n; i++) {
+    const x = GX + i * cw;
+    p.noFill();
+    p.stroke(...theme.soft, 110);
+    p.strokeWeight(1);
+    p.rect(x + 1.5, y, cw - 3, BH, 3);
+  }
+  if (owners === "S") {
+    // One pool shared by every tenant: stripes of each tenant's colour.
+    p.noStroke();
+    const t = L.tenants;
+    for (let i = 0; i < n * t; i++) {
+      p.fill(...col(i % t), 90 * fade);
+      p.rect(GX + 1.5 + (i * (BW - 3)) / (n * t), y + 2, (BW - 3) / (n * t), BH - 4);
+    }
+    p.stroke(...theme.ink, 160);
+    p.drawingContext.setLineDash([4, 3]);
+    p.noFill();
+    p.rect(GX + 1.5, y, BW - 3, BH, 3);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text("shared by all tenants", GX + BW / 2, y + BH / 2);
+    return;
+  }
+  // Group consecutive slices of the same owner into one instance.
+  let i = 0;
+  while (i < n) {
+    const o = owners[i];
+    let j = i;
+    while (j + 1 < n && owners[j + 1] === o) j++;
+    if (o >= 0) {
+      const x = GX + i * cw + 1.5, w = (j - i + 1) * cw - 3;
+      const full = L.use && isSM ? Math.max(0.05, L.use) : 1;
+      p.noStroke();
+      p.fill(...col(o), 170 * fade);
+      p.rect(x, y, w * full, BH, 3);
+      p.noFill();
+      p.stroke(...theme.ink, 200);
+      p.strokeWeight(1.6);
+      if (L.soft) p.drawingContext.setLineDash([4, 3]);
+      p.rect(x, y, w, BH, 3);
+      p.drawingContext.setLineDash([]);
+      p.noStroke();
+      p.fill(...theme.ink);
+      setFont(11 * k, true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(String.fromCharCode(65 + o), x + Math.max(10, (w * full) / 2), y + BH / 2);
+    }
+    i = j + 1;
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 3200) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  const L = LAYOUT[step];
+
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("one A100-40GB", GX, 4);
+  bar(SMY, 7, L.sm, "compute", "7 SM slices", L, true);
+  bar(MEMY, 8, L.mem, "memory", "8 slices of 5 GB", L, false);
+
+  // The time strip: who runs when.
+  const lanes = L.lanes, lh = Math.min(10, (H - TY - 22) / lanes.length);
+  p.fill(...theme.ink);
+  setFont(11.5 * k, true);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("running", GX - 8, TY);
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.text("over time →", GX - 8, TY + 14);
+  const run = Math.min(1, (p.millis() - since) / 1500);
+  lanes.forEach((lane, li) => {
+    const segW = (BW - 3) / lane.length;
+    lane.forEach((o, si) => {
+      const x = GX + 1.5 + si * segW;
+      if (x - GX > run * BW) return;
+      p.fill(...col(o), 170);
+      p.rect(x + 0.5, TY + li * (lh + 2), segW - 1, lh, 2);
+      if (lane.length > 1 && lh >= 9) {
+        p.fill(...theme.ink);
+        setFont(9 * k, true);
+        p.textAlign(p.CENTER, p.CENTER);
+        p.text(String.fromCharCode(65 + o), x + segW / 2, TY + li * (lh + 2) + lh / 2);
+      }
+    });
+  });
+
+  // Isolation, as a small table at the right of the drawing.
+  const IX = GX + BW + 18 * k, rows = ["memory protection", "bandwidth QoS", "error isolation"];
+  const iso = ISO[step];
+  p.fill(...theme.ink);
+  setFont(11.5 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("isolation", IX, SMY);
+  rows.forEach((r, i) => {
+    const y = SMY + 20 + i * 30;
+    p.fill(...theme.soft);
+    setFont(10.5 * k, false);
+    p.text(r, IX, y);
+    const v = iso[i];
+    p.fill(...(v === "yes" ? GREEN : v === "no" ? AMBER : theme.soft));
+    setFont(11.5 * k, true);
+    p.text(v, IX, y + 13);
+  });
+
+  // The buttons.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+
+  // The explanation column: the steps, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const perCol = STEPS.length > 4 ? Math.ceil(STEPS.length / 2) : STEPS.length;
+  const colW = (SIDE - 18) / (STEPS.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: One A100 shared five ways: its 7 compute and 8 memory slices, who owns them, who runs over time, and what is isolated; tenants are made up. Step through, or click a step.
+
+**In practice.** Kubernetes sees the result as resources. With NVIDIA's GPU Operator, MIG instances appear as resources such as `nvidia.com/mig-1g.5gb` (the "mixed" strategy) or as plain `nvidia.com/gpu` (the "single" strategy), and time-sliced nodes are labelled with a `-SHARED` product name, so a Pod can ask for a slice or for a whole GPU.[^gpuop] NVIDIA recommends MPS for processes that do not generate enough work to saturate a GPU on their own.[^mps-when]
+
+[^gpuop]: NVIDIA, GPU Operator with MIG [@nvidia-gpuop-mig]; NVIDIA, Time-Slicing GPUs in Kubernetes [@nvidia-timeslicing].
+
+[^mps-when]: NVIDIA, When to Use MPS [@nvidia-mps].
+
+## Cost Management
+
+```notes
+The bill is price times hours, divided by useful work; there is a lever on each.
+- Price: on-demand, reserved (up to 72% off on Azure), spot (evicted with 30 seconds' notice).
+- Hours: autoscaling and consolidation, which count requests, not real use.
+- Useful work: sharing (above), and surviving preemption (Bamboo: 2.4x cheaper than on-demand).
+- The figure: how much capacity to reserve against a week of made-up demand. Reserve a GPU if it will be busy more often than the reserved price ratio.
+```
+
+The compute bill is price × hours, divided by the useful work those hours do; a platform has a lever on each.
+
+- **Price.** Cloud capacity comes on-demand, reserved or spot. A one- or three-year reservation on Azure cuts the price by up to 72% against pay-as-you-go.[^az-res] Spot capacity is unused capacity sold cheaply, with no availability guarantee, and is evicted with 30 seconds' notice.[^az-spot]
+- **Hours.** Node autoscalers add nodes when Pods cannot be scheduled and remove underused ones, but they count resource requests, not real use: a GPU requested and left idle is still billed.[^k8s-ca]
+- **Useful work.** Sharing raises the work per GPU (above). Preemptible capacity pays only if jobs survive eviction: Bamboo fills pipeline bubbles with redundant computation, training 3.7× faster than checkpointing on preemptible instances and 2.4× cheaper than on-demand ones.[^bamboo] Brokers such as SkyPilot move jobs between clouds.[^skypilot]
+
+[^az-res]: Microsoft, What are Azure Reservations? [@azure-reservations].
+
+[^az-spot]: Microsoft, About Azure Spot Virtual Machines [@azure-spot].
+
+[^k8s-ca]: Kubernetes, Node Autoscaling [@k8s-node-autoscaling].
+
+[^bamboo]: Thorpe et al., 2023 [@thorpe2023].
+
+[^skypilot]: Yang et al., 2023 [@yang2023].
+
+How much to reserve is a classic trade-off. Suppose, for illustration, a reserved GPU-hour costs 0.4 of an on-demand one. A reserved GPU is paid for every hour, so it is worth reserving only if it will be busy more than 40% of the hours; the best reservation is the level that demand exceeds 40% of the time.[^res-try]
+
+[^res-try]: **Try it:** choose a reservation. The demand curve and the prices are made up; real discounts vary by provider, region and term.
+
+```p5
+// How much GPU capacity to reserve. A made-up week of hourly GPU demand: a
+// daily cycle of inference traffic plus a two-day training burst. Reserved
+// GPUs cost 0.4 of the on-demand price per hour, paid whether used or not;
+// demand above the reservation runs on-demand at 1.0. Choose a reservation:
+// none, the base load, the best level (demand exceeds it 40% of the hours)
+// or the peak. All numbers are made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const RATIO = 0.4, HOURS = 168;
+const LX = 44 * k, TY = 10, BY = H - 30, PW = W - LX - 8;
+let canvas, choice = 2, since = 0, fromR = 0;
+
+// A seeded random generator, so the week is the same every time.
+const rng = (seed) => () => {
+  seed |= 0;
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const rand = rng(11);
+const DEMAND = Array.from({ length: HOURS }, (_, h) => {
+  const day = 22 * Math.max(0, Math.sin(((h % 24) - 6) / 24 * 2 * Math.PI));
+  const burst = h >= 62 && h < 106 ? 46 : 0;
+  return Math.round(30 + day + burst + 6 * rand());
+});
+const cost = (r) => {
+  let onDemand = 0, idle = 0;
+  DEMAND.forEach((d) => {
+    onDemand += Math.max(0, d - r);
+    idle += Math.max(0, r - d);
+  });
+  return { reserved: r * HOURS * RATIO, onDemand, idle, total: r * HOURS * RATIO + onDemand };
+};
+const ALL_ON_DEMAND = DEMAND.reduce((a, b) => a + b, 0);
+const sorted = [...DEMAND].sort((a, b) => a - b);
+const BEST = sorted[Math.floor(HOURS * (1 - RATIO))];
+const CHOICES = [
+  { label: "None", r: 0 },
+  { label: "Base", r: sorted[0] },
+  { label: "Best", r: BEST },
+  { label: "Peak", r: sorted[HOURS - 1] },
+];
+const YMAX = 120;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pills = CHOICES.map((c, i) => ({ i, x: W + 16 + i * 60, w: 54, label: c.label }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c && c.i !== choice) {
+    fromR = CHOICES[choice].r;
+    choice = c.i;
+    since = p.millis();
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const xOf = (h) => LX + (h / HOURS) * PW, yOf = (v) => BY - (v / YMAX) * (BY - TY);
+  const r = CHOICES[choice].r;
+  const t = Math.min(1, (p.millis() - since) / 500), ease = t * t * (3 - 2 * t);
+  const prev = fromR + (r - fromR) * ease; // the line slides to the new level
+
+  // Bands under the demand curve: reserved and used (accent), above the
+  // reservation on-demand (amber), reserved but idle (hatched outline).
+  p.noStroke();
+  const cw = PW / HOURS;
+  DEMAND.forEach((d, h) => {
+    const x = xOf(h);
+    const used = Math.min(d, r);
+    p.fill(...theme.accent, 140);
+    p.rect(x, yOf(used), cw + 0.3, yOf(0) - yOf(used));
+    if (d > r) {
+      p.fill(...AMBER, 170);
+      p.rect(x, yOf(d), cw + 0.3, yOf(r) - yOf(d));
+    } else if (r > d) {
+      p.fill(...theme.soft, 45);
+      p.rect(x, yOf(r), cw + 0.3, yOf(d) - yOf(r));
+    }
+  });
+  // The demand curve.
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.4);
+  p.beginShape();
+  DEMAND.forEach((d, h) => p.vertex(xOf(h + 0.5), yOf(d)));
+  p.endShape();
+  // The reservation line.
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.drawingContext.setLineDash([6, 4]);
+  p.line(LX, yOf(prev), LX + PW, yOf(prev));
+  p.drawingContext.setLineDash([]);
+
+  // Axes.
+  p.stroke(...theme.ink);
+  p.strokeWeight(1);
+  p.line(LX, BY, LX + PW, BY);
+  p.line(LX, TY, LX, BY);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let v = 0; v <= YMAX; v += 40) p.text(v, LX - 5, yOf(v));
+  p.textAlign(p.CENTER, p.TOP);
+  ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].forEach((d, i) => p.text(d, xOf(i * 24 + 12), BY + 4));
+  p.push();
+  p.translate(10 * k, (TY + BY) / 2);
+  p.rotate(-Math.PI / 2);
+  p.text("GPUs in use", 0, -4);
+  p.pop();
+  // Legend.
+  const legend = [[theme.accent, 140, "reserved, used"], [AMBER, 170, "on-demand"], [theme.soft, 80, "reserved, idle"]];
+  let lx = LX + 8;
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  legend.forEach(([c, a, t]) => {
+    p.fill(...c, a);
+    p.rect(lx, TY, 10, 10, 2);
+    p.fill(...theme.ink);
+    p.text(t, lx + 14, TY + 5);
+    lx += 14 + p.textWidth(t) + 14;
+  });
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.i === choice;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hit ? 120 : 40);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  const c = cost(r), pct = (v) => `${Math.round((100 * v) / ALL_ON_DEMAND)}%`;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Reserve ${r} GPUs`, W + 16, 32);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const lines = [
+    `Reserved: ${pct(c.reserved)} of the all-on-demand bill`,
+    `On-demand: ${pct(c.onDemand)}`,
+    `Total: ${pct(c.total)}`,
+    `Idle reserved GPU-hours: ${Math.round(c.idle)}`,
+  ];
+  lines.forEach((t, i) => p.text(t, W + 16, 52 + i * 17, SIDE - 18));
+  const note = [
+    "No commitment: every GPU-hour is paid at the full price.",
+    "The base load is busy every hour, so reserving it is pure saving.",
+    `Demand exceeds ${BEST} GPUs in 40% of the hours: the cheapest reservation.`,
+    "Reserving the peak pays for many idle GPU-hours outside the burst.",
+  ][choice];
+  p.fill(...theme.soft);
+  p.text(note, W + 16, 126, SIDE - 18);
+};
+```
+
+Figure: A made-up week of GPU demand against a reservation: what runs reserved, what overflows to on-demand, and what sits reserved but idle, with the bill as a share of all on-demand. Choose a reservation.
+
+**In practice.** The figure suggests the usual split: reserve the steady load (serving, scheduled pipelines), run bursts on-demand, and send interruptible work (experiments, hyperparameter sweeps, checkpointed training) to spot capacity, with quotas per team so the bill can be attributed. What the GPUs cost to own, and why, is in [AI Datacenters](/ai-datacenters/economics).
