@@ -1,0 +1,499 @@
+---
+title: Failures at Scale
+description: What breaks in a cluster of tens of thousands of GPUs, how bad nodes are found and removed, and how checkpoints bound the work a failure costs
+date: 2026-12-31
+tags: [AI Datacenters, Reliability]
+order: 1
+---
+
+```notes
+Section 9.1: failures are the normal state of a large training cluster.
+- Three questions: what fails and how often; how we find the bad node; how much work a failure costs.
+- Every number on these slides comes from an operator's own report: Meta, ByteDance, Google.
+```
+
+## What Fails and How Often
+
+```notes
+Start from the synchronous job: thousands of GPUs take one step together, so one failure stops all of them.
+- Define interruption, MTTF and ETTR (effective training time ratio) slowly; they recur all chapter.
+- Llama 3: 466 interruptions in 54 days, 419 unexpected, about 78% hardware. Point at the table: GPUs and their HBM lead.
+- Only three needed a human: the rest was automation, the subject of the next two sub-sections.
+- Then the scaling law: MTTF falls as one over the number of nodes. Move to the figure.
+```
+
+A large training job is **synchronous**: every GPU finishes a step before any starts the next, so one failed GPU can stop the whole job.[^llama-sync] An **interruption** is any stop of the job, planned (a firmware upgrade) or not.
+
+> **Definition** (MTTF, ETTR). The **mean time to failure** (MTTF) of a job is the average running time between unexpected interruptions. The **effective training time ratio** (ETTR) is the share of wall-clock time spent on useful training; the rest goes to restarts, lost work and waiting.[^kok-def]
+
+In 54 days of Llama 3 405B pre-training on up to 16,384 H100 GPUs, Meta counted 466 interruptions: 47 planned and 419 unexpected, about 7.8 a day. About 78% of the unexpected ones were confirmed or suspected hardware faults, 58.7% GPU issues alone. Only three needed significant manual work, and effective training time stayed above 90%.[^llama-count] Failure modes change with age: GPUs "falling off" the PCIe bus and cable faults are seen most in a server's early life.[^meta-modes]
+
+| Root cause | Category | Interruptions |
+|---|---|---:|
+| Faulty GPU | GPU | 148 |
+| GPU HBM3 memory | GPU | 72 |
+| Software bug | Dependency | 54 |
+| Network switch or cable | Network | 35 |
+| Unplanned host maintenance | Host | 32 |
+| GPU SRAM, system processor, thermal | GPU | 42 |
+| Ten others: NIC, NCCL timeouts, SDC (6), SSD, … | Mixed | 36 |
+
+Table: Root causes of the 419 unexpected interruptions in 54 days of Llama 3 405B pre-training, grouped from the paper's Table 5.[^llama-table]
+
+[^llama-sync]: Dubey et al., 2024 [@dubey2024], §3.3.4.
+
+[^kok-def]: Kokolis et al., 2025 [@kokolis2025], who define ETTR and fit the MTTF model used below.
+
+[^llama-count]: Dubey et al., 2024 [@dubey2024]: GPUs at 700 W TDP with 80 GB HBM3.
+
+[^llama-table]: Dubey et al., 2024 [@dubey2024], Table 5.
+
+Meta's research clusters give the scaling rule. Over 11 months, 4 million jobs and 150 million A100 GPU-hours, jobs of 1,024 GPUs failed every 7.9 hours on average, against 47.7 days for jobs of 8 GPUs. Hardware failures arrive at a roughly constant rate $r_f$ per node-day, so a job on $N_\text{nodes}$ nodes sees them $N_\text{nodes}$ times as often:[^kok-mttf]
+
+$$
+\text{MTTF} = \frac{1}{N_\text{nodes}\, r_f}.
+$$
+
+> **Example** (Projecting to 16,384 GPUs). Meta measured $r_f = 6.50$ failures per 1,000 node-days on its cluster RSC-1. A 16,384-GPU job uses 2,048 nodes of 8 GPUs: $2048 \times 0.0065 = 13.3$ failures a day, an MTTF of 1.8 hours. At 131,072 GPUs it is 0.23 hours, under 14 minutes.[^kok-proj]
+
+[^kok-mttf]: Kokolis et al., 2025 [@kokolis2025], Figure 7 and §III.
+
+[^kok-proj]: Kokolis et al., 2025 [@kokolis2025]: their projections are 1.8 h and 0.23 h.
+
+[^meta-modes]: Gangidi et al., 2024 [@gangidi2024].
+
+```p5
+// Mean time to failure (MTTF) of one synchronous job against its size, both on
+// log scales. The two lines are Meta's projection MTTF = 1 / (nodes x r_f) for its
+// research clusters RSC-1 and RSC-2 (r_f = 6.50 and 2.34 failures per 1,000
+// node-days, 8 GPUs a node). The accent dot is Llama 3 405B, computed from its
+// count: 419 unexpected interruptions in 54 days on 16,384 GPUs.
+// Point at the plot, or pick a size, to read the numbers at that size.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const RATES = [["RSC-1", 6.5e-3, AMBER], ["RSC-2", 2.34e-3, GREEN]];
+const L = 58 * k + 10, R = W - 10, T = 8, B = H - 34;
+const LX0 = 3, LX1 = 17, LY0 = -1, LY1 = 4; // log2 GPUs, log10 hours
+const SIZES = [1024, 16384, 131072];
+const LLAMA = [16384, (54 * 24) / 419];
+let canvas, chosen = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const xOf = (n) => L + ((Math.log2(n) - LX0) / (LX1 - LX0)) * (R - L);
+const yOf = (h) => B - ((Math.log10(h) - LY0) / (LY1 - LY0)) * (B - T);
+const mttf = (n, rf) => 24 / ((n / 8) * rf); // hours
+const pillW = (SIDE - 30) / 3;
+const pills = SIZES.map((n, i) => ({ n, x: W + 16 + i * (pillW + 6), w: pillW }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const inPlot = (mx, my) => mx >= L && mx <= R && my >= T && my <= B;
+const fmt = (h) => (h < 1 ? `${Math.round(h * 60)} min` : h < 48 ? `${h.toFixed(1)} h` : `${(h / 24).toFixed(h < 240 ? 1 : 0)} days`);
+const comma = (n) => n.toLocaleString("en-US");
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) chosen = SIZES.indexOf(c.n);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my), over = inPlot(mx, my);
+  p.cursor(hit || over ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  // The size read out: under the mouse when it is over the plot, else the chosen pill.
+  const n = over ? Math.pow(2, Math.round(LX0 + ((mx - L) / (R - L)) * (LX1 - LX0))) : SIZES[chosen];
+
+  // Axes, grid and ticks.
+  setFont(10.5 * k, false);
+  [[1 / 6, "10 min"], [1, "1 h"], [6, "6 h"], [24, "1 day"], [168, "1 week"], [720, "1 month"], [8760, "1 year"]].forEach(([h, label]) => {
+    p.stroke(...theme.soft, 50);
+    p.strokeWeight(1);
+    p.line(L, yOf(h), R, yOf(h));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(label, L - 5, yOf(h));
+  });
+  [8, 64, 512, 4096, 32768, 131072].forEach((g) => {
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(comma(g), xOf(g), B + 4);
+  });
+  p.stroke(...theme.ink, 160);
+  p.line(L, B, R, B);
+  p.line(L, T, L, B);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("GPUs in one synchronous job (log scale)", (L + R) / 2, B + 18);
+
+  // The cursor at the size being read.
+  p.stroke(...theme.accent, 120);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(xOf(n), T, xOf(n), B);
+  p.drawingContext.setLineDash([]);
+
+  // The projection lines, one per cluster.
+  RATES.forEach(([name, rf, c]) => {
+    p.noFill();
+    p.stroke(...c);
+    p.strokeWeight(2);
+    p.beginShape();
+    for (let e = LX0; e <= LX1 + 1e-9; e += 0.25) {
+      const h = mttf(Math.pow(2, e), rf);
+      if (Math.log10(h) <= LY1) p.vertex(xOf(Math.pow(2, e)), yOf(h));
+    }
+    p.endShape();
+    p.noStroke();
+    p.fill(...c);
+    p.circle(xOf(n), yOf(mttf(n, rf)), 7);
+    // RSC-1's label below-left of its line, RSC-2's above-right, so neither line crosses them.
+    setFont(11 * k, true);
+    const label = `${name}: r = ${(rf * 1000).toFixed(2)} per 1,000 node-days`, lw = p.textWidth(label);
+    const one = name === "RSC-1", at = one ? 2048 : 64;
+    const lx = one ? xOf(at) - lw : xOf(at) + 4, ly = yOf(mttf(at, rf)) + (one ? 6 : -20);
+    p.fill(...c);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(label, lx, ly);
+  });
+
+  // Meta's two projected points, and Llama 3.
+  p.noFill();
+  p.stroke(...AMBER);
+  p.strokeWeight(1.5);
+  [[16384, 1.8], [131072, 0.23]].forEach(([g, h]) => p.circle(xOf(g), yOf(h), 12));
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(xOf(LLAMA[0]), yOf(LLAMA[1]), 9);
+  setFont(11 * k, true);
+  const lw = p.textWidth("Llama 3 405B"), lx = xOf(LLAMA[0]) - 10 - lw, ly = yOf(LLAMA[1]) - 22;
+  p.fill(...theme.paper, 220);
+  p.rect(lx - 2, ly - 1, lw + 4, 15);
+  p.fill(...theme.accent);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Llama 3 405B", lx, ly);
+
+  // The size pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  pills.forEach((c, i) => {
+    const on = !over && i === chosen;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hit ? 120 : 40);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(comma(c.n), c.x + c.w / 2, 12);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${comma(n)} GPUs, ${comma(n / 8)} nodes`, W + 16, 34);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const lines = RATES.map(([name, rf]) => `${name}: ${((n / 8) * rf).toFixed(n >= 1024 ? 1 : 3)} failures a day, one every ${fmt(mttf(n, rf))}.`);
+  if (n === LLAMA[0]) lines.push(`Llama 3 405B had 419 in 54 days: one every ${fmt(LLAMA[1])}.`);
+  else lines.push("Doubling the job halves the time between failures.");
+  let y = 56;
+  lines.forEach((t) => {
+    p.text(t, W + 16, y, SIDE - 18);
+    y += 38 * Math.max(k, 0.85);
+  });
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("Point at the plot to read any size; rings mark Meta's projections.", W + 16, H - 36, SIDE - 18);
+};
+```
+
+Figure: MTTF of one synchronous job against its size: Meta's projections for two clusters (lines, rings) and Llama 3 405B's observed rate (dot); point at the plot or pick a size.
+
+**In practice.** Operators plan for a failure every few hours: a frontier run is designed around automatic restart, not around avoiding failure. Which parts fail depends on the [compute hardware](/ai-datacenters/compute-hardware) and its age.
+
+## Detecting and Isolating Bad Nodes
+
+```notes
+The scheduler's first defence is to keep bad nodes out of jobs.
+- Meta: checks every five minutes; high-severity failures drain the node at once, others after the job.
+- Walk the flowchart: in service, checked, drained, diagnosed, back or replaced.
+- "One bad node spoils the bunch": without removal, a job restarts onto the same broken node.
+- Next slide: the three ways a node goes bad, and the hard ones are not crashes.
+```
+
+Because a job needs all its nodes at once, one bad node can stop thousands of GPUs, and a job restarted onto the same node fails again. Meta's clusters therefore run **health checks** on every node: before and after each job, and every five minutes, from GPU errors to file-system mounts. A high-severity failure (GPU not accessible, NVLink error, uncorrectable ECC, failed row remap, PCIe or InfiniBand link error, missing mount) drains the node at once and requeues its jobs; lower ones drain it once its job ends. The checks were calibrated so that fewer than 1% of successfully completed jobs ever saw one fail.[^kok-health] NVIDIA's diagnostic tool sets the depth by time: a run of under 2.5 seconds as a readiness check, about 10 minutes on an 8-GPU node after a failure, up to 2.25 hours as a post-mortem.[^dcgm-levels]
+
+[^kok-health]: Kokolis et al., 2025 [@kokolis2025], §II-A.
+
+[^dcgm-levels]: NVIDIA, DCGM Diagnostics [@nvidia-dcgm-diag]: levels r1 to r4, times measured on Hopper systems.
+
+```mermaid
+flowchart LR
+  A["In service"] -->|"job runs"| B["Checked: every 5 min, before and after each job"]
+  B -->|"pass"| A
+  B -->|"high severity"| C["Drained now: job requeued elsewhere"]
+  B -->|"low severity"| D["Drained when the job ends"]
+  C --> E["Remediation: long diagnostics"]
+  D --> E
+  E -->|"all checks pass"| A
+  E -->|"repeat offender"| F["Repaired or returned to vendor"]
+  F --> A
+```
+
+Figure: The life of a node in a training cluster: checked while in service, drained when a check fails, diagnosed, and returned or replaced (after Meta's research clusters).
+
+Crashes are the easy case. A **straggler** (fail-slow) node keeps working, slowly, and since a synchronous step waits for its slowest worker, one slow GPU slows thousands.[^llama-straggler] **Silent data corruption** (SDC) is a wrong result with no error at all: Meta's tests across hundreds of thousands of machines found hundreds of CPUs that do it.[^dixit]
+
+| | Fail-stop | Fail-slow (straggler) | Fail-silent (SDC) |
+|---|---|---|---|
+| What happens | crash, hang, device lost | runs, but slower | wrong numbers, no error |
+| How it is found | checks, heartbeats, timeouts | per-rank timings | scanners, deterministic replay |
+| How often | 78% of Llama 3's 419 were hardware[^t-llama] | 42.5% of jobs at least 10% slower[^t-lin] | every week or two at Gemini scale[^t-gemini] |
+
+Table: Three ways a node goes bad, with how each is found and how often it was seen.
+
+ByteDance's MegaScale, built for more than 10,000 GPUs, automates the loop: on a missed heartbeat it pauses the job, self-checks every node, swaps faulty nodes for healthy spares and resumes from the last checkpoint, with diagnosis in under 10 minutes. Its timing heat-maps found about 0.5% of machines persistently slow.[^megascale-loop] A later ByteDance study traced most stragglers to uneven pipeline stages, uneven sequence lengths and garbage-collection pauses, not to hardware.[^lin-causes]
+
+**In practice.** Large clusters layer quick and long checks around an automatic drain-and-replace loop, and hunt stragglers and SDC with timing data and scanners.
+
+[^llama-straggler]: Dubey et al., 2024 [@dubey2024]: "even a single straggler can slow down thousands of other GPUs".
+
+[^dixit]: Dixit et al., 2021 [@dixit2021], monitored for more than 18 months.
+
+[^t-llama]: Dubey et al., 2024 [@dubey2024].
+
+[^t-lin]: ByteDance, five months of LLM jobs: Lin et al., 2025 [@lin2025].
+
+[^t-gemini]: Gemini Team, 2023 [@gemini2023], with scanners on idle machines and hot standbys.
+
+[^megascale-loop]: Jiang et al., 2024 [@jiang2024], §4 and §6.3.
+
+[^lin-causes]: Lin et al., 2025 [@lin2025]. More in [Networking Fabric](/ai-datacenters/networking-fabric) for link faults.
+
+## Checkpointing and Recovery Time
+
+```notes
+A failure costs three things: the restart, the work since the last checkpoint, and the checkpoints themselves.
+- Write the ETTR formula; read each term out loud.
+- The Young–Daly interval balances writing too often against losing too much.
+- On the figure: pick 16,384 GPUs; with 5-minute checkpoints ETTR is only 0.70; with 10-second ones it is 0.90.
+- That is why everyone moved to asynchronous and in-memory checkpoints: Gemini went from 85% to 97% goodput.
+- Modelling this in depth belongs to AI Systems Modeling.
+```
+
+A **checkpoint** saves the model's weights and optimizer state so a job can resume after a failure. Each failure then costs the restart (scheduling, loading, warm-up, time $u_0$) plus the work since the last checkpoint, on average half an interval $\Delta$; each checkpoint costs its write time $w$. With failures every $M = \text{MTTF}$, Meta approximates the expected ETTR of a long, high-priority job as[^kok-ettr]
+
+$$
+\mathbb{E}[\text{ETTR}] \approx \frac{1 - \left(u_0 + \Delta/2\right)/M}{1 + w/\Delta},
+\qquad
+\Delta^{*} \approx \sqrt{2\,w\,M}.
+$$
+
+The interval $\Delta^*$ is the classical Young–Daly optimum: checkpoint more often and the writes dominate, less often and the lost work does.[^young-daly]
+
+> **Example** (16,384 GPUs on RSC-1). $M = 108$ min, $u_0 = 5$ min. With $w = 5$ min, $\Delta^* = \sqrt{2 \cdot 5 \cdot 108} \approx 33$ min and ETTR $\approx 0.70$. With $w = 10$ s, $\Delta^* \approx 6$ min and ETTR $\approx 0.90$. Meta draws the same conclusion: at about 12,000 GPUs, an ETTR of 0.9 needs writes of about ten seconds, or a failure rate six times lower.[^kok-12k]
+
+[^kok-ettr]: Kokolis et al., 2025 [@kokolis2025], Eq. (2) and (3); valid while $u_0 + \Delta/2 \ll M$.
+
+[^young-daly]: Further reading: Young, 1974 [@young1974], and the higher-order estimate of Daly, 2006 [@daly2006].
+
+[^kok-12k]: Kokolis et al., 2025 [@kokolis2025]. The example uses their $r_f = 6.50$ per 1,000 node-days and $u_0 = 5$ min.
+
+The lesson is to make $w$ and $u_0$ small. MegaScale copies each GPU's state to host memory in seconds and uploads it in the background; on recovery one worker per data-parallel group reads each shard and broadcasts it.[^megascale-ckpt] For Gemini, Google recovered from redundant in-memory copies of the model state, raising its largest job's goodput from 85% to 97%.[^gemini-goodput] The GEMINI system (unrelated to the model) checkpoints to peer hosts' CPU memory and recovers more than 13 times faster.[^gemini-sys] Writes stay bursty: Llama 3's checkpoints, 1 MB to 4 GB per GPU, saturate the storage fabric for short periods.[^llama-ckpt]
+
+[^megascale-ckpt]: Jiang et al., 2024 [@jiang2024], §4.4.
+
+[^gemini-goodput]: Gemini Team, 2023 [@gemini2023]; goodput is their term for the same ratio.
+
+[^gemini-sys]: Wang et al., 2023 [@wang2023gemini].
+
+[^llama-ckpt]: Dubey et al., 2024 [@dubey2024], §3.3.
+
+```p5
+// Expected ETTR against the checkpoint interval, from Meta's approximation
+// E[ETTR] = (1 - (u0 + D/2) / M) / (1 + w / D), with M = 1 / (nodes x r_f),
+// r_f = 6.50 failures per 1,000 node-days (RSC-1), 8 GPUs a node, u0 = 5 min.
+// The three curves are the three checkpoint write times; the chosen one is bold,
+// its Young-Daly optimum D* = sqrt(2 w M) marked. Pick a job size and a write
+// time; point at the plot to read the ETTR at any interval.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const RF = 6.5e-3, U0 = 5;
+const SIZES = [[1024, "1,024"], [4096, "4,096"], [16384, "16,384"]];
+const WRITES = [[5, "5 min"], [1, "1 min"], [1 / 6, "10 s"]];
+const L = 40 * k + 10, R = W - 10, T = 8, B = H - 34;
+const DX0 = 0, DX1 = 3; // log10 minutes: 1 min to 1,000 min
+let canvas, size = 2, write = 0;
+
+const setFont = (s, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(s);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (SIDE - 30) / 3;
+const pills = [
+  ...SIZES.map(([, label], i) => ({ row: 0, i, label, x: W + 16 + i * (pw + 6), y: 1, w: pw })),
+  ...WRITES.map(([, label], i) => ({ row: 1, i, label: `w = ${label}`, x: W + 16 + i * (pw + 6), y: 27, w: pw })),
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const xOf = (d) => L + ((Math.log10(d) - DX0) / (DX1 - DX0)) * (R - L);
+const dOf = (x) => Math.pow(10, DX0 + ((x - L) / (R - L)) * (DX1 - DX0));
+const yOf = (e) => B - e * (B - T);
+const M = () => 1440 / ((SIZES[size][0] / 8) * RF); // minutes
+const ettr = (d, w) => Math.max(0, (1 - (U0 + d / 2) / M()) / (1 + w / d));
+const inPlot = (mx, my) => mx >= L && mx <= R && my >= T && my <= B;
+const mins = (m) => (m < 1 ? `${Math.round(m * 60)} s` : m < 120 ? `${Math.round(m)} min` : `${(m / 60).toFixed(1)} h`);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c && c.row === 0) size = c.i;
+  if (c && c.row === 1) write = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my), over = inPlot(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Grid and axes.
+  setFont(10.5 * k, false);
+  [0, 0.25, 0.5, 0.75, 1].forEach((e) => {
+    p.stroke(...theme.soft, 50);
+    p.strokeWeight(1);
+    p.line(L, yOf(e), R, yOf(e));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(e.toFixed(2), L - 5, yOf(e));
+  });
+  [[1, "1 min"], [10, "10 min"], [60, "1 h"], [100, ""], [600, "10 h"], [1000, ""]].forEach(([d, label]) => {
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    if (label) p.text(label, xOf(d), B + 4);
+  });
+  p.stroke(...theme.ink, 160);
+  p.line(L, B, R, B);
+  p.line(L, T, L, B);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("checkpoint interval Δ (log scale)", (L + R) / 2, B + 18);
+  p.push();
+  p.translate(10, (T + B) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("expected ETTR", 0, -6);
+  p.pop();
+
+  // One curve per write time; the chosen one bold, with its optimum.
+  WRITES.forEach(([w], i) => {
+    const on = i === write;
+    p.noFill();
+    p.stroke(...(on ? theme.accent : theme.soft), on ? 255 : 110);
+    p.strokeWeight(on ? 2.2 : 1.2);
+    p.beginShape();
+    for (let e = DX0; e <= DX1 + 1e-9; e += 0.02) p.vertex(xOf(Math.pow(10, e)), yOf(ettr(Math.pow(10, e), w)));
+    p.endShape();
+  });
+  const w = WRITES[write][0], dStar = Math.sqrt(2 * w * M()), eStar = ettr(dStar, w);
+  if (dStar >= 1) {
+    p.noStroke();
+    p.fill(...AMBER);
+    p.circle(xOf(dStar), yOf(eStar), 9);
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(`Δ* = ${mins(dStar)}`, xOf(dStar), yOf(eStar) - 7);
+  }
+  // The reading under the mouse.
+  let reading = "";
+  if (over) {
+    const d = dOf(mx), e = ettr(d, w);
+    p.stroke(...theme.accent, 120);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(xOf(d), T, xOf(d), B);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.circle(xOf(d), yOf(e), 7);
+    reading = `At Δ = ${mins(d)}: ETTR ${e.toFixed(2)}.`;
+  }
+
+  // The pills: job size, then write time.
+  p.textAlign(p.CENTER, p.CENTER);
+  pills.forEach((c) => {
+    const on = c.row === 0 ? c.i === size : c.i === write;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hit ? 120 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${SIZES[size][1]} GPUs: a failure every ${mins(M())}`, W + 16, 58, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const lost = Math.round((1 - eStar) * 100);
+  p.text(
+    `Each write takes ${WRITES[write][1]}, each restart 5 min. The best interval is Δ* = √(2wM) ≈ ${mins(dStar)}, for an ETTR of ${eStar.toFixed(2)}: ${lost}% of the cluster's time is lost to failures and checkpoints.`,
+    W + 16, 96, SIDE - 18,
+  );
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...(reading ? theme.accent : theme.soft));
+  p.text(reading || "Point at the plot to read the ETTR at any interval.", W + 16, H - 34, SIDE - 18);
+};
+```
+
+Figure: Expected ETTR against checkpoint interval, from Meta's model with RSC-1's failure rate (curves for three write times; the dot is the Young–Daly optimum); pick a size and a write time.
+
+**In practice.** Large jobs keep checkpoint writes off the critical path (on Meta's research clusters, hourly checkpoints were typical for larger jobs), keep spare nodes ready, and track ETTR (or goodput) as the cluster's headline number. Modelling these trade-offs is the subject of [AI Systems Modeling](/ai-systems-modeling); the storage side is in [Storage and Data](/ai-datacenters/storage-and-data), and the parallelism being restarted in [Distributed Training](/large-language-models/distributed-training).
+
