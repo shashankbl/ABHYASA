@@ -1,0 +1,606 @@
+---
+title: Systems and Precomputation
+description: Precomputing propagation so training becomes an MLP, the libraries and distributed systems that run message passing, and PinSage at Pinterest scale
+date: 2026-12-31
+tags: [GNN, Scaling, ML Systems]
+order: 2
+---
+
+```notes
+Section 8.2: the other two answers to scale. Do the graph part once, ahead of time; or build systems that run message passing well; then a real deployment.
+- SGC and SIGN, then PyG, DGL and DistDGL, then PinSage.
+```
+
+## Decoupling Propagation: SGC and SIGN
+
+```notes
+If the graph part has no learnable weights, it can be done once, before training.
+- SGC: drop the nonlinearities of a K-layer GCN; what remains is S^K X, then logistic regression. Matches GCN on citation graphs.
+- SIGN: several precomputed operators side by side (powers of A, PPR, triangles), each with its own linear layer: an inception module for graphs.
+- After precomputation, training is an MLP on a table: no sampling, no neighbours, mini-batches of rows.
+- On the figure: drag the number of epochs, switch inference on and off, and watch where precomputation pays.
+```
+
+Sampling makes message passing cheaper. **Decoupling** removes it from training altogether. Wu et al. took a $K$-layer GCN and removed the nonlinearities between layers, so the weight matrices collapse into one:
+
+> **Definition** (SGC). The **simplified graph convolution** predicts $\hat Y = \mathrm{softmax}(S^K X \Theta)$ with $S = \tilde D^{-1/2} \tilde A \tilde D^{-1/2}$, the normalized adjacency with self-loops. The product $S^K X$ has no parameters: it is computed once, and training is logistic regression on its rows. Spectrally, $S^K$ is a fixed **low-pass filter** ([Chapter 3](/graph-neural-networks/spectral-gnns)).[^cite-wu-sgc]
+
+It matched GCN on the citation graphs (Cora 81.0% against 81.4%, Citeseer 71.9% against 70.9%, PubMed 78.9% against 79.0%) and trained up to two orders of magnitude faster than FastGCN on Reddit; on 20 Newsgroups text classification it took 19 s against GCN's 1,205 s.[^cite-wu-results]
+
+**SIGN** keeps the precomputation but restores capacity: several graph operators $A_1, \dots, A_r$ are applied to the features, each result gets its own learned layer, and the outputs are concatenated, like the parallel filters of an inception module:[^cite-frasca-sign]
+
+$$
+Z = \sigma\big([X \Theta_0,\ A_1 X \Theta_1,\ \dots,\ A_r X \Theta_r]\big), \qquad Y = \xi(Z \Omega).
+$$
+
+The operators were powers of the normalized adjacency, of a personalized-PageRank diffusion and of a triangle-based adjacency. Training then costs as much as an MLP, independent of the graph's structure. On ogbn-papers100M (111 million nodes, 1.6 billion edges, about 1.35% of them labelled) SIGN beat the other sampling-free methods by at least 1.8%, and processes only the labelled nodes; on ogbn-products, sampling methods were more accurate.[^cite-frasca-results][^fig-sign-try]
+
+[^cite-wu-sgc]: Wu et al., 2019 [@wu2019], Sections 2–3, Equation 8.
+
+[^cite-wu-results]: Wu et al., 2019 [@wu2019], Tables 2 and 4 and Figure 3 (their own runs of GCN).
+
+[^cite-frasca-sign]: Frasca et al., 2020 [@frasca2020], Section 3, Equation 4.
+
+[^cite-frasca-results]: Frasca et al., 2020 [@frasca2020], Section 4.1 and Table 3.
+
+[^fig-sign-try]: **Try it:** drag the number of epochs, and switch inference in or out. Times are per epoch and per pass, measured on 8 K80 GPUs on an AWS instance (Frasca et al., 2020, Table 4).
+
+```p5
+// Wall-clock cost on ogbn-products: preprocessing + epochs x training time per epoch
+// (+ one inference pass), from Frasca et al. (2020), Table 4 (seconds, AWS p2.8xlarge).
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 210, k = Math.min(1, W / 680);
+const M = [
+  { name: "ClusterGCN", pre: 36.93, ep: 13.34, inf: 93.0 },
+  { name: "GraphSAINT", pre: 52.06, ep: 2.89, inf: 94.76 },
+  { name: "SIGN-2", pre: 88.21, ep: 1.04, inf: 2.86 },
+  { name: "SIGN-4", pre: 160.16, ep: 1.54, inf: 3.79 },
+  { name: "SIGN-8", pre: 297.92, ep: 2.53, inf: 5.88 },
+];
+const MODES = ["Training only", "+ inference"];
+let canvas, epochs = 50, mode = 1, dragging = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18) / 2;
+const pillAt = (mx, my) => (my < 1 || my > 23 || mx < W + 16 || mx > W + SIDE - 2 ? -1 : mx < W + 16 + PW ? 0 : 1);
+const TX0 = W + 22, TX1 = W + SIDE - 12, TY = 52, EMAX = 300;
+const onTrack = (mx, my) => Math.abs(my - TY) < 10 && mx > TX0 - 10 && mx < TX1 + 10;
+const setE = (mx) => (epochs = Math.max(1, Math.round((Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0))) * EMAX) / 5) * 5));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) mode = i;
+  else if (onTrack(mx, my)) {
+    dragging = true;
+    setE(mx);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setE(mouse()[0]);
+};
+p.mouseReleased = () => (dragging = false);
+
+p.draw = () => {
+  const [mx, my] = mouse(), overT = onTrack(mx, my);
+  p.cursor(dragging ? "grabbing" : overT ? "grab" : pillAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const tot = (m) => m.pre + epochs * m.ep + (mode ? m.inf : 0);
+  const best = M.reduce((a, b) => (tot(b) < tot(a) ? b : a));
+  const top = Math.max(...M.map(tot)), AL = 80 * k, AR = W - 60 * k, rh = (H - 40) / M.length;
+  const sx = (v) => (v / top) * (AR - AL);
+  M.forEach((m, i) => {
+    const y = 8 + i * rh, bh = rh * 0.55;
+    let x = AL;
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11 * k, m === best);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(m.name, AL - 6, y + bh / 2);
+    [[m.pre, theme.soft], [epochs * m.ep, theme.accent], [mode ? m.inf : 0, AMBER]].forEach(([v, col]) => {
+      p.fill(...col);
+      p.rect(x, y, sx(v), bh);
+      x += sx(v);
+    });
+    p.fill(...(m === best ? theme.accent : theme.ink));
+    setFont(10.5 * k, m === best);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${Math.round(tot(m))} s`, x + 4, y + bh / 2);
+  });
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  const keys = [["preprocessing", theme.soft], [`${epochs} epochs of training`, theme.accent], ...(mode ? [["inference", AMBER]] : [])];
+  let lx = AL;
+  keys.forEach(([t, col]) => {
+    p.fill(...col);
+    p.text(`■ ${t}`, lx, H - 4);
+    lx += p.textWidth(`■ ${t}`) + 14;
+  });
+
+  // The explanation column: mode pills, the epochs slider, then the reading.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const over = pillAt(mx, my);
+  MODES.forEach((t, i) => {
+    const x = W + 16 + i * PW, on = i === mode;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === over ? 70 : 28);
+    p.rect(x, 1, PW - 4, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(t, x + (PW - 4) / 2, 12);
+  });
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("Epochs", W + 16, TY - 6);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(`${epochs}`, TX1, TY - 6);
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(TX0, TY, TX1, TY);
+  const kx = TX0 + (epochs / EMAX) * (TX1 - TX0);
+  p.stroke(...theme.accent);
+  p.line(TX0, TY, kx, TY);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(kx, TY, dragging || overT ? 14 : 12);
+  const s2 = M[2], gs = M[1], cross = (s2.pre - gs.pre) / (gs.ep - s2.ep);
+  const say = mode
+    ? `With one inference pass over all nodes, SIGN wins at any number of epochs: its inference is an MLP over precomputed rows (2.9 s), while the samplers propagate over the graph again (93–95 s).`
+    : `Training only: SIGN-2 pays 88 s up front but 1.0 s per epoch; GraphSAINT 52 s and 2.9 s. SIGN-2 is ahead after about ${Math.ceil(cross)} epochs.`;
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(say, W + 16, TY + 16, SIDE - 18);
+};
+```
+
+Figure: Total time on ogbn-products for two sampling methods and three SIGN variants as the number of epochs grows, with and without an inference pass (per-step times from Frasca et al., 2020); drag the epochs.
+
+**In practice.** Precomputed propagation fits the batch pipelines of industry: $A^k X$ is a few sparse matrix products, computed once (Frasca et al. suggest Apache Spark for very large graphs) and stored as extra feature columns, after which any tabular model can train on them. PyG ships SGC as `SGConv` and SIGN's precomputation as `transforms.SIGN`.[^cite-pyg-sgc] The price is a fixed, non-learned propagation: no attention over neighbours, and no help when the right operator is unknown.
+
+[^cite-pyg-sgc]: PyG documentation [@pygnn], `torch_geometric.nn` and `torch_geometric.transforms`.
+
+## GNN Systems: PyG, DGL and Distributed Training
+
+```notes
+How message passing actually runs on a GPU, and across machines.
+- PyG: edges as a 2 x E index; gather the source features per edge, compute messages, scatter them into the targets. Graphs in a batch become one block-diagonal graph.
+- DGL: the same computation as two sparse primitives, g-SpMM and g-SDDMM, which can be fused so the E x F messages are never stored.
+- Both are memory-bound: each neighbour's data is used once.
+- DistDGL: METIS partitions, halo nodes, a KVStore for features, samplers, synchronous trainers. 13 s per epoch on 100M nodes with 16 machines.
+- On the figure: step through gather, message, scatter.
+```
+
+Message passing is sparse and irregular, a poor fit for hardware built for dense matrices. **PyTorch Geometric** (PyG) stores a graph as a node-feature matrix $X \in \mathbb R^{N \times F}$ and an **edge index**, a $2 \times E$ integer tensor of (source, target) pairs in COO format. A layer **gathers** each edge's source features, computes messages $\phi$ edge-parallel, **scatters** them into their targets with a permutation-invariant reduction (sum, mean or max), and updates each node with $\gamma$; users implement `message` and `update` of a `MessagePassing` class and pick the aggregation. A mini-batch of many small graphs becomes one graph with a block-diagonal adjacency.[^cite-fey-pyg]
+
+The **Deep Graph Library** (DGL) expresses the same computations as two generalized sparse primitives: **g-SDDMM** computes a value per edge from its two end nodes (an attention score, say), and **g-SpMM** reduces edge values into nodes; the gradients are again g-SpMM and g-SDDMM. Fusing gather and reduce in one g-SpMM avoids materializing the $E \times F$ messages, which its authors give as the main reason for its speed and memory savings. Both are hard workloads: each node's data is used only by its neighbours, so the ratio of arithmetic to memory traffic is low.[^cite-wang-dgl][^fig-gather-try]
+
+[^cite-fey-pyg]: Fey and Lenssen, 2019 [@fey2019], Sections 2–3.
+
+[^cite-wang-dgl]: Wang et al., 2019 [@wang2019], Section 3 and Theorem 1. DGL runs on PyTorch, TensorFlow or MXNet.
+
+[^fig-gather-try]: **Try it:** step through, or Play. Mean aggregation over a made-up 4-node graph with 2 features; each square is one number.
+
+```p5
+// One message-passing layer as gather and scatter (PyG's scheme), with mean aggregation:
+// m_e = x[src_e] / deg_in(dst_e), out[v] = sum of m_e over edges into v.
+// Made-up graph: 4 nodes, 5 directed edges, 2 features.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 210, k = Math.min(1, W / 680);
+const X = [[1.0, 0.0], [0.0, 1.0], [0.5, 0.5], [1.0, 1.0]];
+const SRC = [1, 2, 3, 0, 3], DST = [0, 0, 0, 1, 2];
+const DEG = [0, 1, 2, 3].map((v) => DST.filter((d) => d === v).length);
+const XJ = SRC.map((s) => X[s]);
+const MSG = XJ.map((x, e) => x.map((v) => v / DEG[DST[e]]));
+const OUT = [0, 1, 2, 3].map((v) => [0, 1].map((f) => MSG.reduce((t, m, e) => t + (DST[e] === v ? m[f] : 0), 0)));
+const STEPS = ["edge_index: who sends", "Gather: x_j = x[src]", "Message: x_j / deg(dst)", "Scatter-add into dst"];
+const SAY = [
+  "Five edges as a 2 × 5 index: row src says which node sends, row dst which receives. Node 0 receives from 1, 2 and 3; node 3 receives nothing.",
+  "Gather copies each edge's source row: an E × F tensor, one row per edge. Edges are now independent, so the GPU processes them in parallel.",
+  "The message function φ runs on every edge row at once; here it divides by the receiver's in-degree, so the sum below is a mean.",
+  "Scatter-add sums each edge row into its dst row: out[0] = (x₁ + x₂ + x₃) / 3. DGL fuses gather and scatter into one g-SpMM, so the E × F rows are never stored.",
+];
+let canvas, step = 0, since = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  if (mx < x0 + 16 || mx > x0 + SIDE - 2 || my < top - 2 || my > top + count * 15 - 2) return -1;
+  return Math.floor((my - top + 2) / 15);
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => (step = Math.max(0, Math.min(STEPS.length - 1, s)));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), s = stepHit(mx, my, STEPS.length, W, 32);
+  if (s >= 0) {
+    playing = false;
+    goTo(s);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  if (playing && p.millis() - since > 2200) {
+    since = p.millis();
+    if (step < STEPS.length - 1) goTo(step + 1);
+    else playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const cw = 30 * Math.max(k, 0.8), ch = 17, rowY = (i) => 46 + i * (ch + 6);
+  const gap = (W - 4 * 2 * cw - 2 * cw - 20) / 4;
+  const BX = { x: 6, idx: 6 + 2 * cw + gap, xj: 6 + 4 * cw + gap + 4, m: 6 + 6 * cw + 2 * gap + 4, out: 6 + 8 * cw + 3 * gap + 4 };
+  const cell = (x, y, v, active, empty) => {
+    p.stroke(...(active ? theme.ink : theme.soft), active ? 255 : 120);
+    p.strokeWeight(active ? 1.6 : 1);
+    if (empty) p.noFill();
+    else p.fill(...theme.paper.map((c, i) => c + (theme.accent[i] - c) * Math.min(1, v) * 0.85));
+    p.rect(x, y, cw - 3, ch, 2);
+    if (!empty) {
+      p.noStroke();
+      p.fill(...(v > 0.55 ? theme.paper : theme.ink));
+      setFont(8.5 * Math.max(k, 0.9), false);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(v.toFixed(2).replace(/\.?0+$/, "") || "0", x + (cw - 3) / 2, y + ch / 2);
+    }
+  };
+  const label = (t, x) => {
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(t, x, 38);
+  };
+  label("x (N × F)", BX.x);
+  label("src dst", BX.idx);
+  label("x_j (E × F)", BX.xj);
+  label("messages", BX.m);
+  label("out (N × F)", BX.out);
+  // Links: gather (x row -> x_j row) and scatter (message row -> out row).
+  if (step >= 1)
+    SRC.forEach((s, e) => {
+      p.stroke(...theme.accent, step === 1 ? 170 : 60);
+      p.strokeWeight(1.2);
+      p.line(BX.x + 2 * cw - 2, rowY(s) + ch / 2, BX.idx - 4, rowY(e) + ch / 2);
+    });
+  if (step >= 3)
+    DST.forEach((d, e) => {
+      p.stroke(...theme.accent, 170);
+      p.strokeWeight(1.2);
+      p.line(BX.m + 2 * cw - 2, rowY(e) + ch / 2, BX.out - 4, rowY(d) + ch / 2);
+    });
+  X.forEach((r, i) => {
+    r.forEach((v, f) => cell(BX.x + f * cw, rowY(i), v, step === 1 && SRC.includes(i), false));
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(9.5 * k, false);
+    p.textAlign(p.RIGHT, p.CENTER);
+  });
+  SRC.forEach((s, e) => {
+    p.noStroke();
+    setFont(10.5 * k, step === 0);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.fill(...(step === 0 ? theme.accent : theme.ink));
+    p.text(`${s}`, BX.idx + cw * 0.5, rowY(e) + ch / 2);
+    p.text(`${DST[e]}`, BX.idx + cw * 1.4, rowY(e) + ch / 2);
+    XJ[e].forEach((v, f) => cell(BX.xj + f * cw, rowY(e), v, step === 1, step < 1));
+    MSG[e].forEach((v, f) => cell(BX.m + f * cw, rowY(e), v, step === 2, step < 2));
+  });
+  OUT.forEach((r, i) => r.forEach((v, f) => cell(BX.out + f * cw, rowY(i), v, step === 3, step < 3)));
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  ["node 0", "node 1", "node 2", "node 3"].forEach((t, i) => p.text(t, BX.out + 2 * cw + 2, rowY(i) + 3));
+  p.text(`in-degrees: ${DEG.join(", ")}`, BX.x, rowY(4) + 6);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const on = usable(c), active = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, active ? 255 : on ? (c === hit ? 70 : 28) : 12);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(active ? theme.paper : theme.accent), on ? 255 : 90);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 95, W + SIDE - 4, 95);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(SAY[step], W + 16, 101, SIDE - 18);
+};
+```
+
+Figure: A message-passing layer as gather, message and scatter-add on a made-up 4-node graph, the scheme PyG runs on the GPU; step through.
+
+When the graph does not fit one machine, its features alone can take terabytes, and most network traffic is neighbour features rather than gradients. **DistDGL** partitions the graph with METIS for a minimum edge cut, balancing training nodes and edges across partitions, and replicates the **halo** nodes at each partition's border in the graph structure but not their data. Each machine runs sampler servers, a key-value store for node and edge features and learnable node embeddings, and trainers that run synchronous SGD on their own mini-batches.[^cite-zheng-dist] It trained GraphSAGE on ogbn-papers100M in 13 seconds per epoch on 16 machines, with nearly linear speed-up, and ran 2.2 times faster than Euler on four.[^cite-zheng-results]
+
+[^cite-zheng-dist]: Zheng et al., 2020 [@zheng2020], Sections 1 and 3.
+
+[^cite-zheng-results]: Zheng et al., 2020 [@zheng2020], abstract and Section 4; CPU machines on AWS.
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  G["Graph"] --> P["METIS: min edge cut, balanced partitions, halo nodes"]
+  P --> M1["Machine 1: sampler server, KVStore, trainers"]
+  P --> M2["Machine 2: sampler server, KVStore, trainers"]
+  M1 -- "samples and features of remote nodes" --> M2
+  M1 <-- "all-reduce of dense gradients" --> M2
+```
+
+Figure: DistDGL (Zheng et al., 2020): each machine holds one partition and serves its samples and features (KVStore) to every trainer; trainers synchronize dense gradients.
+
+**In practice.** The libraries hide this behind a layer API, but the cost model stays: a GNN layer is memory-bound sparse work, and at scale the bottleneck is fetching neighbour features, to the GPU or across the network. Such systems in general are the subject of [ML Systems](/ml-systems); why gathers are slow, of [Computer Architecture](/computer-architecture).
+
+## Web-Scale Case Study: PinSage
+
+```notes
+PinSage at Pinterest (2018): GNN embeddings for 3 billion nodes and 18 billion edges.
+- Neighbourhoods by random walks: the top T nodes by visit count from short walks. Fixed size, and each neighbour gets an importance weight.
+- Importance pooling: weighted mean by visit counts; 46% gain offline.
+- Training: max-margin loss, hard negatives added by a curriculum (12% gain). CPU producer samples, GPU consumer computes.
+- Inference by MapReduce, under 24 hours for 3 billion items. Hit-rate 67% against 27% for the best content baseline.
+- On the figure: play random walks from the query pin; watch the top three emerge.
+```
+
+Pinterest's graph links **pins** (bookmarked images) to the **boards** users save them to: 3 billion nodes and 18 billion edges in the deployed system, trained on 7.5 billion examples. **PinSage** learns an embedding for every pin from its visual and text features and its graph neighbourhood, and recommends the pins nearest in embedding space.[^cite-ying-pin-scale]
+
+Its key change to the GNN layer is the neighbourhood. Instead of the $k$-hop neighbours, it simulates short **random walks** from a node and takes the $T$ nodes with the highest normalized visit counts; the aggregation is then a weighted mean with those counts as weights, **importance pooling**, which gave a 46% gain in offline metrics. A fixed $T$ also fixes the memory per node; $T = 50$ with two layers was the best trade-off.[^cite-ying-pin-walk][^fig-pin-try]
+
+[^cite-ying-pin-scale]: Ying et al., 2018 [@ying2018pinsage], abstract and Section 1.
+
+[^cite-ying-pin-walk]: Ying et al., 2018 [@ying2018pinsage], Sections 1 and 3.2, and Section 4.5 for $T$.
+
+[^fig-pin-try]: **Try it:** press Play, or add 100 walks at once. The pins, boards and $T = 3$ are made up (PinSage used $T = 50$).
+
+```p5
+// PinSage's importance-based neighbourhood: random walks pin -> board -> pin -> board -> pin
+// from a query pin q on a made-up pin-board graph; the top T = 3 pins by visit count
+// form q's neighbourhood, and the normalized counts are the pooling weights.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, k = Math.min(1, W / 680), T = 3;
+const PINS = ["q", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"];
+const PIN_POS = [[0.08, 0.12], [0.3, 0.12], [0.52, 0.12], [0.74, 0.12], [0.96, 0.12], [0.18, 0.88], [0.45, 0.88], [0.7, 0.88], [0.92, 0.88]];
+const BOARDS = [[0, 1, 2, 5], [0, 5, 6], [1, 3, 4, 7, 8], [2, 6, 7, 8]];
+const BOARD_X = [0.16, 0.4, 0.64, 0.86];
+const PIN_BOARDS = PINS.map((_, i) => BOARDS.map((b, j) => (b.includes(i) ? j : -1)).filter((j) => j >= 0));
+let canvas, counts = PINS.map(() => 0), walks = 0, playing = false, last = null, seed = 5, since = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const rand = () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const any = (a) => a[Math.floor(rand() * a.length)];
+const walk = () => {
+  const path = [["p", 0]];
+  let pin = 0;
+  for (let h = 0; h < 2; h++) {
+    const b = any(PIN_BOARDS[pin]);
+    pin = any(BOARDS[b]);
+    path.push(["b", b], ["p", pin]);
+    if (pin !== 0) counts[pin]++;
+  }
+  walks++;
+  return path;
+};
+const controls = [
+  { kind: "play", x: W + 16, w: 66, label: "Play" },
+  { kind: "add", x: W + 86, w: 84, label: "+100 walks" },
+  { kind: "reset", x: W + 174, w: Math.min(60, SIDE - 160), label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.kind !== "reset" || walks > 0);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my);
+  if (!usable(c)) return;
+  if (c.kind === "play") playing = !playing;
+  if (c.kind === "add") for (let i = 0; i < 100; i++) last = walk();
+  if (c.kind === "reset") {
+    counts = PINS.map(() => 0);
+    walks = 0;
+    last = null;
+    playing = false;
+    seed = 5;
+  }
+};
+
+p.draw = () => {
+  if (playing && p.millis() - since > 350) {
+    since = p.millis();
+    last = walk();
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const GW = W * 0.62, px = (i) => 14 + PIN_POS[i][0] * (GW - 28), py = (i) => 16 + PIN_POS[i][1] * (H - 32);
+  const bx = (j) => 14 + BOARD_X[j] * (GW - 28), by = H / 2;
+  const top = counts.map((c, i) => [c, i]).filter((x) => x[1] !== 0 && x[0] > 0).sort((a, b) => b[0] - a[0]).slice(0, T).map((x) => x[1]);
+  const pos = (n) => (n[0] === "p" ? [px(n[1]), py(n[1])] : [bx(n[1]), by]);
+  // Edges.
+  BOARDS.forEach((b, j) =>
+    b.forEach((i) => {
+      p.stroke(...theme.soft, 110);
+      p.strokeWeight(1);
+      p.line(px(i), py(i), bx(j), by);
+    })
+  );
+  if (last)
+    for (let s = 0; s + 1 < last.length; s++) {
+      p.stroke(...theme.accent, 220);
+      p.strokeWeight(2.4);
+      p.line(...pos(last[s]), ...pos(last[s + 1]));
+    }
+  BOARDS.forEach((_, j) => {
+    p.stroke(...theme.paper);
+    p.strokeWeight(1.5);
+    p.fill(...AMBER);
+    p.rect(bx(j) - 9, by - 9, 18, 18, 3);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10 * k, false);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`board ${j + 1}`, bx(j) + 12, by);
+  });
+  PINS.forEach((name, i) => {
+    const inTop = top.includes(i);
+    p.stroke(...theme.paper);
+    p.strokeWeight(1.5);
+    p.fill(...(i === 0 ? theme.ink : inTop ? theme.accent : theme.paper));
+    if (i && !inTop) { p.stroke(...theme.soft); p.strokeWeight(1.2); }
+    p.circle(px(i), py(i), i === 0 || inTop ? 24 : 21);
+    p.noStroke();
+    p.fill(...(i === 0 || inTop ? theme.paper : theme.ink));
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, px(i), py(i) - 1);
+  });
+  // Visit counts.
+  const CX = GW + 14, maxc = Math.max(1, ...counts), rh = (H - 30) / 8;
+  p.stroke(...theme.soft, 80);
+  p.strokeWeight(1);
+  p.line(CX - 6, 8, CX - 6, H - 8);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`visits after ${walks} walks`, CX, 2);
+  const tot = top.reduce((a, i) => a + counts[i], 0);
+  PINS.slice(1).forEach((name, j) => {
+    const i = j + 1, y = 20 + j * rh, inTop = top.includes(i), w = (counts[i] / maxc) * (W - CX - 100 * k);
+    p.fill(...theme.ink);
+    setFont(10 * k, inTop);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, CX, y + rh / 2);
+    p.fill(...(inTop ? theme.accent : theme.soft));
+    p.rect(CX + 22 * k, y + 3, w, rh - 6, 2);
+    p.fill(...theme.ink);
+    p.text(inTop ? `${counts[i]}  w=${(counts[i] / tot).toFixed(2)}` : `${counts[i]}`, CX + 26 * k + w, y + rh / 2);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const on = usable(c), active = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, active ? 255 : on ? (c === hit ? 70 : 28) : 12);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(active ? theme.paper : theme.accent), on ? 255 : 90);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  const say =
+    walks === 0
+      ? "Each walk starts at the query pin q, goes to one of its boards, to a pin on that board, and once more. Press Play to run walks one by one."
+      : `The ${T} pins visited most often (blue) become q's neighbourhood, whether or not they share a board with q. Their normalized counts w are the weights of the mean: importance pooling.`;
+  p.text(say, W + 16, 32, SIDE - 18);
+};
+```
+
+Figure: Random walks from a query pin on a made-up pin–board graph; the most visited pins become its neighbourhood and their visit counts the pooling weights; press Play.
+
+Training used a max-margin loss, $J = \mathbb E_{n_k}\max\{0,\ z_q \cdot z_{n_k} - z_q \cdot z_i + \Delta\}$, which asks a query $q$ to score a related pin $i$ above a negative $n_k$ by a margin $\Delta$, with **hard negatives** (items ranked 2,000 to 5,000 by personalized PageRank from the query) added by a **curriculum**, $n - 1$ of them in epoch $n$, for a 12% gain. A producer–consumer pipeline keeps the GPUs busy: CPUs sample neighbourhoods and gather features for the next mini-batch while 16 GPUs on one machine compute the current one. Training on a 300-million-item subgraph was as good as on the full graph and six times faster, and a MapReduce pipeline that computes each embedding once produced all 3 billion in under 24 hours.[^cite-ying-pin-train]
+
+Table: Related-pin recommendation, offline (Ying et al., 2018, Table 1): hit-rate and mean reciprocal rank.
+
+| Method | Hit-rate | MRR |
+| --- | --- | --- |
+| Visual embeddings | 17% | 0.23 |
+| Annotation embeddings | 14% | 0.19 |
+| Combined content embeddings | 27% | 0.37 |
+| Mean pooling with hard negatives | 46% | 0.56 |
+| PinSage | 67% | 0.59 |
+
+[^cite-ying-pin-train]: Ying et al., 2018 [@ying2018pinsage], Sections 3.3–3.4 and 4.5.
+
+**In practice.** PinSage's recipe (sample a bounded, weighted neighbourhood; precompute embeddings offline; serve by nearest-neighbour search) is still the pattern of graph-based recommenders; in user studies its recommendations were preferred about 60% of the time and A/B tests showed 30% to 100% more engagement.[^cite-ying-pin-ab] Recommendation is covered in [Recommender Systems](/machine-learning/recommender-systems), and other industrial GNNs in [Chapter 12](/graph-neural-networks/gnns-in-industry).
+
+[^cite-ying-pin-ab]: Ying et al., 2018 [@ying2018pinsage], Section 1.

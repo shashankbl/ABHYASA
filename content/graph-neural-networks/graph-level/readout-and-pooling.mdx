@@ -1,0 +1,558 @@
+---
+title: Readout and Pooling
+description: How a set of node vectors becomes one vector for the whole graph, flat or in stages, and what careful experiments say about pooling
+date: 2026-12-31
+tags: [GNN, Graph Classification]
+order: 1
+---
+
+```notes
+Section 7.1: from node vectors to one vector per graph.
+- Three parts: global readouts (sum, mean, max, learned); hierarchical pooling (DiffPool, TopK, SAGPool); and the evidence on whether pooling helps.
+```
+
+## Global Readouts
+
+```notes
+A graph-level task wants one answer per graph, so the node vectors must be squeezed into one.
+- Definition: a readout is a permutation-invariant function of the multiset of final node vectors.
+- Deep Sets: every such function is rho of a sum of phi, so sum plus an MLP is enough in principle.
+- GIN's ranking: sum keeps the multiset, mean the proportions, max only which kinds occur.
+- Learned readouts: a gated sum (attention per node) and Set2Set (an LSTM query reading the set several times).
+```
+
+Node classification needs a vector per node; **graph classification and regression** need one per graph: is this molecule toxic, what is its energy, which family does this protein belong to. After $K$ rounds of message passing ([Chapter 4](/graph-neural-networks/message-passing)) every node $v$ holds $h_v^{(K)}$, and a **readout** turns that collection into a single vector $h_G$ for a classifier or regressor.
+
+> **Definition** (Readout). A **readout** is a function $R$ with $h_G = R\big(\{\!\{ h_v^{(K)} : v \in V \}\!\}\big)$ on the multiset of node vectors that is **permutation invariant**: renumbering the nodes leaves $h_G$ unchanged.
+
+> **Theorem** (Deep Sets). A function on sets drawn from a countable universe is permutation invariant if and only if it can be written $\rho\big(\sum_{x \in X} \phi(x)\big)$ for suitable $\phi$ and $\rho$.[^cite-zaheer-thm]
+
+So a sum followed by an MLP can represent any readout in principle. The common fixed choices keep different things: for a multiset of node features, **sum** keeps the whole multiset, **mean** only the proportions of each kind of element, **max** only which kinds occur.[^cite-xu-rank] GIN sums each layer's node vectors and concatenates the results over all layers, $h_G = \big\Vert_{k=0}^{K} \sum_{v} h_v^{(k)}$, because early layers sometimes generalize better.[^cite-xu-concat]
+
+Learned readouts weigh the nodes. The **gated sum** of Li et al. computes $h_G = \tanh\big(\sum_v \sigma(i(h_v, x_v)) \odot \tanh(j(h_v, x_v))\big)$, where the sigmoid gate acts as soft attention deciding which nodes matter for the task.[^cite-li-gate] **Set2Set** runs an LSTM with no input for $T$ steps; at each step its state $q_t$ attends over the node vectors, $r_t = \sum_i \mathrm{softmax}_i(f(m_i, q_t))\, m_i$, and $[q_t, r_t]$ feeds the next step.[^cite-vinyals-s2s] Gilmer et al. compared it with the gated sum as the readout of their message passing networks on the QM9 molecules.[^cite-gilmer-readout]
+
+[^cite-zaheer-thm]: Zaheer et al., 2017 [@zaheer2017], Theorem 2; the same form holds for sets of a fixed size from an uncountable universe.
+
+[^cite-xu-rank]: Xu et al., 2019 [@xu2019], Figure 2 and Section 5.
+
+[^cite-xu-concat]: Xu et al., 2019 [@xu2019], Equation 4.2, after Jumping Knowledge networks.
+
+[^cite-li-gate]: Li et al., 2016 [@li2016], Section 3.3; $i$ and $j$ are neural networks on the final state and the input features.
+
+[^cite-vinyals-s2s]: Vinyals et al., 2016 [@vinyals2016], Equations 3–7.
+
+[^cite-gilmer-readout]: Gilmer et al., 2017 [@gilmer2017], Section 5.3.
+
+> **Example** (Three readouts, made up). Give each node a one-hot colour, $a = (1, 0)$ or $b = (0, 1)$. The graph with one $a$ and one $b$ and the graph with two of each have sums $(1, 1)$ and $(2, 2)$, but the same mean, $(0.5, 0.5)$, and the same max, $(1, 1)$. If the label depended on the size of the molecule, mean and max could not see it.[^fig1-try]
+
+[^fig1-try]: **Try it:** pick a pair of graphs and read which readouts tell them apart; a collision is marked "same".
+
+```p5
+// Sum, mean and max readouts of two small graphs whose nodes carry one-hot
+// colours a = (1, 0) (accent) and b = (0, 1) (amber). Three pairs to choose from.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, k = Math.min(1, W / 680);
+const PAIRS = [
+  {
+    label: "Two a vs four a",
+    g: [{ n: [0, 0], e: [[0, 1]] }, { n: [0, 0, 0, 0], e: [[0, 1], [1, 2], [2, 3], [3, 0]] }],
+    say: "Two nodes of colour a against four. Sum counts them: (2, 0) against (4, 0). Mean and max only see that every node is a, so both graphs read (1, 0).",
+  },
+  {
+    label: "a, b vs a, b, b",
+    g: [{ n: [0, 1], e: [[0, 1]] }, { n: [0, 1, 1], e: [[0, 1], [1, 2]] }],
+    say: "One a and one b against one a and two b. Sum and mean both tell them apart (the proportions differ); max only sees that both colours occur.",
+  },
+  {
+    label: "a, b vs a, a, b, b",
+    g: [{ n: [0, 1], e: [[0, 1]] }, { n: [0, 1, 0, 1], e: [[0, 1], [1, 2], [2, 3], [3, 0]] }],
+    say: "One of each against two of each: the same proportions. Only the sum differs; mean (0.5, 0.5) and max (1, 1) collide.",
+  },
+];
+let canvas, pick = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pillAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE - 2) return -1;
+  const i = Math.floor((my - 1) / 26);
+  return i >= 0 && i < PAIRS.length && my - 1 - i * 26 <= 22 ? i : -1;
+};
+const readouts = (g) => {
+  const c = [g.n.filter((x) => x === 0).length, g.n.filter((x) => x === 1).length], n = g.n.length;
+  return { sum: c, mean: c.map((x) => x / n), max: c.map((x) => (x > 0 ? 1 : 0)) };
+};
+const fmt = (x) => (Number.isInteger(x) ? `${x}` : x.toFixed(2));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) pick = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(pillAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const hue = (c) => (c === 0 ? theme.accent : AMBER);
+  const P = PAIRS[pick];
+  const GW = Math.min(150, W * 0.22);
+
+  // The two graphs.
+  P.g.forEach((g, gi) => {
+    const cx = GW / 2 + gi * (GW + 8), cy = 92, r = Math.min(GW * 0.3, 40);
+    const pos = g.n.map((_, i) => {
+      const a = (g.n.length === 2 ? Math.PI : -Math.PI / 2) + (i * 2 * Math.PI) / g.n.length;
+      return [cx + r * Math.cos(a), cy + r * Math.sin(a)];
+    });
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(12 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(gi === 0 ? "G₁" : "G₂", cx, 14);
+    p.stroke(...theme.ink, 150);
+    p.strokeWeight(1.4);
+    g.e.forEach(([u, v]) => p.line(...pos[u], ...pos[v]));
+    g.n.forEach((c, i) => {
+      p.stroke(...theme.paper);
+      p.strokeWeight(2);
+      p.fill(...hue(c));
+      p.circle(...pos[i], 20 * Math.max(k, 0.8));
+      p.noStroke();
+      p.fill(...theme.paper);
+      setFont(10.5 * k, true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(c === 0 ? "a" : "b", pos[i][0], pos[i][1] - 1);
+    });
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10.5 * k, false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`${g.n.length} nodes`, cx, 150);
+  });
+
+  // The readouts: one row per function, a two-cell vector per graph, and the verdict.
+  const R = P.g.map(readouts), TX = 2 * GW + 34, cw = 34 * Math.max(k, 0.8), ch = 20;
+  const colX = [TX + 54 * k, TX + 54 * k + 2 * cw + 18], vx = colX[1] + 2 * cw + 16;
+  p.stroke(...theme.soft, 80);
+  p.strokeWeight(1);
+  p.line(TX - 14, 10, TX - 14, H - 10);
+  p.noStroke();
+  setFont(11 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("G₁", colX[0], 22);
+  p.text("G₂", colX[1], 22);
+  ["sum", "mean", "max"].forEach((name, ri) => {
+    const y = 50 + ri * 52;
+    setFont(12 * k, true);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, TX, y + ch / 2);
+    const top = Math.max(...R.flatMap((r) => r[name]), 1);
+    R.forEach((r, gi) =>
+      r[name].forEach((v, j) => {
+        const x = colX[gi] + j * cw, col = j === 0 ? theme.accent : AMBER, t = v / top;
+        p.stroke(...theme.soft, 120);
+        p.strokeWeight(1);
+        p.fill(...theme.paper.map((c, i) => c + (col[i] - c) * t * 0.85));
+        p.rect(x, y, cw - 2, ch, 2);
+        p.noStroke();
+        p.fill(...(t > 0.55 ? theme.paper : theme.ink));
+        setFont(10.5 * k, false);
+        p.textAlign(p.CENTER, p.CENTER);
+        p.text(fmt(v), x + cw / 2 - 1, y + ch / 2);
+      })
+    );
+    const same = R[0][name].every((v, j) => Math.abs(v - R[1][name][j]) < 1e-9);
+    setFont(11.5 * k, true);
+    p.fill(...(same ? theme.soft : theme.accent));
+    p.textAlign(p.LEFT, p.CENTER);
+    if (vx < W - 4) p.text(same ? "same" : "differ", vx, y + ch / 2);
+  });
+
+  // The explanation column: the pairs as stacked pills, then what the pair shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const over = pillAt(mx, my);
+  PAIRS.forEach((pr, i) => {
+    const y = 1 + i * 26, on = i === pick;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === over ? 70 : 28);
+    p.rect(W + 16, y, SIDE - 18, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(pr.label, W + 16 + (SIDE - 18) / 2, y + 11);
+  });
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 84, W + SIDE - 4, 84);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(P.say, W + 16, 90, SIDE - 18);
+};
+```
+
+Figure: Sum, mean and max readouts of two small graphs with one-hot node colours (made-up examples after Xu et al., 2019); choose a pair and see which readouts collide.
+
+**In practice.** PyTorch Geometric ships these as `global_add_pool`, `global_mean_pool`, `global_max_pool`, `AttentionalAggregation` and `Set2Set`, each taking the node vectors and a `batch` vector that says which graph each node belongs to.[^cite-pyg-nn] The OGB baselines for molecules use plain mean pooling after five GNN layers.[^cite-ogb-mean] The expressive side of the choice (why sum matches the Weisfeiler–Leman test) is in [Chapter 6](/graph-neural-networks/expressivity).
+
+[^cite-pyg-nn]: PyG documentation [@pygnn], `torch_geometric.nn`, pooling and aggregation layers.
+
+[^cite-ogb-mean]: Hu et al., 2020 [@hu2020ogb], Section 6, with hidden size 300.
+
+```python
+from torch_geometric.nn import global_add_pool
+
+h1 = conv1(x, edge_index).relu()          # x: node features, edge_index: 2 x E
+h2 = conv2(h1, edge_index).relu()
+h_G = torch.cat([global_add_pool(h, batch) for h in (x, h1, h2)], dim=1)  # GIN-style readout
+logits = mlp(h_G)                          # one row per graph in the mini-batch
+```
+
+## Hierarchical Pooling
+
+```notes
+Images are pooled in stages (2x2 max pooling); can graphs be coarsened the same way?
+- SRC: every pooling operator selects groups, reduces each to a node, connects the new nodes.
+- DiffPool: a GNN outputs a soft assignment S; X' = S^T Z and A' = S^T A S. Dense: k|V|^2 storage.
+- TopK and SAGPool: score nodes, keep the top fraction, keep the edges among them. Sparse, O(|V| + |E|).
+- On the figure: switch between TopK and DiffPool and step through. Point out node 4, kept by TopK but left isolated.
+```
+
+A convolutional network for images pools in stages: $2 \times 2$ windows shrink the picture while the channels grow. **Hierarchical pooling** tries the same on graphs, alternating message passing with layers that coarsen the graph. Grattarola et al. describe every such layer by three functions: **selection** groups the nodes into supernodes, **reduction** turns each group into one node with features, and **connection** links the new nodes.[^cite-grattarola-src]
+
+> **Definition** (DiffPool). At layer $l$ a pooling GNN outputs a soft assignment of the $n_l$ nodes to $n_{l+1}$ clusters, and an embedding GNN gives $Z^{(l)}$:
+>
+> $$
+> S^{(l)} = \mathrm{softmax}\big(\mathrm{GNN}_{\mathrm{pool}}(A^{(l)}, X^{(l)})\big), \quad X^{(l+1)} = S^{(l)\top} Z^{(l)}, \quad A^{(l+1)} = S^{(l)\top} A^{(l)} S^{(l)}.
+> $$
+
+DiffPool adds a link-prediction loss $\Vert A^{(l)} - S^{(l)} S^{(l)\top} \Vert_F$ and the entropy of each row of $S$ to make the clusters local and sharp. With two pooling layers and clusters set to 25% of the nodes, it improved GraphSAGE by 6.27% on average over five benchmarks, though the authors note it can be unstable to train.[^cite-ying-diffpool] Its weakness is memory: $S$ is dense, so storage grows as $O(k |V|^2)$ for a pooling ratio $k$.[^cite-cangea-mem]
+
+**TopK pooling** keeps nodes instead of merging them: project the features on a learned vector $p$, $y = Xp / \Vert p \Vert$, keep the $\lceil kN \rceil$ highest-scoring nodes, gate their features by $\tanh(y)$ (which lets gradients reach $p$), and keep only the edges among them.[^cite-gao-gpool] **SAGPool** computes the score with a graph convolution, $Z = \sigma(\tilde D^{-1/2} \tilde A \tilde D^{-1/2} X \Theta_{\mathrm{att}})$, so topology as well as features decides who stays; both need only $O(|V| + |E|)$ storage.[^cite-lee-sag][^fig2-try]
+
+[^cite-grattarola-src]: Grattarola et al., 2024 [@grattarola2024], Section 2: the SRC framework.
+
+[^cite-ying-diffpool]: Ying et al., 2018 [@ying2018diffpool], Sections 3.2 and 4.
+
+[^cite-cangea-mem]: Cangea et al., 2018 [@cangea2018], Section 1; Lee et al. make the same point.
+
+[^cite-gao-gpool]: Gao and Ji, 2019 [@gao2019]; Cangea et al. use the same layer.
+
+[^cite-lee-sag]: Lee et al., 2019 [@lee2019], Equations 3–5.
+
+[^fig2-try]: **Try it:** switch between TopK and DiffPool and step through. Scores, assignments and the ratio $k = 0.5$ are made up.
+
+```p5
+// Hierarchical pooling on a made-up 9-node graph with three natural clusters.
+// TopK: score, keep the top ceil(kN) nodes (k = 0.5), keep their induced edges, gate.
+// DiffPool: soft assignment S (9 x 3), pooled supernodes, coarsened A' = S^T A S.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 230, k = Math.min(1, W / 680);
+const POS = [[0.12, 0.3], [0.08, 0.78], [0.3, 0.55], [0.52, 0.12], [0.84, 0.1], [0.7, 0.4], [0.56, 0.86], [0.88, 0.86], [0.8, 0.6]];
+const E = [[0, 1], [1, 2], [0, 2], [3, 4], [4, 5], [3, 5], [6, 7], [7, 8], [6, 8], [2, 3], [2, 6], [5, 8]];
+const SCORE = [0.9, -0.3, 1.4, 0.2, 1.1, -0.6, 0.7, -1.0, 0.5];
+const S = [[0.8, 0.1, 0.1], [0.9, 0.05, 0.05], [0.6, 0.2, 0.2], [0.15, 0.75, 0.1], [0.05, 0.9, 0.05], [0.1, 0.7, 0.2], [0.2, 0.1, 0.7], [0.05, 0.05, 0.9], [0.1, 0.25, 0.65]];
+const MODES = {
+  TopK: ["Score: y = Xp / ‖p‖", "Keep the top ⌈kN⌉ = 5", "Keep induced edges", "Gate: x ⊙ tanh(y)"],
+  DiffPool: ["Assign: S = softmax(GNN)", "Pool: X′ = SᵀZ", "Coarsen: A′ = SᵀAS", "Next layer, then read out"],
+};
+const SAY = {
+  TopK: [
+    "A learned vector p scores every node by projecting its features: y = Xp / ‖p‖. Here the scores are made up; bigger nodes score higher.",
+    "Keep the ⌈0.5 × 9⌉ = 5 highest scores: nodes 2, 4, 0, 6 and 8. The other four are dropped, features and all.",
+    "Only edges between kept nodes survive. Node 4 now stands alone: the whole top-right cluster is represented by one isolated node.",
+    "The kept features are multiplied by tanh(y), so the score enters the computation and p gets a gradient. Storage stays O(|V| + |E|).",
+  ],
+  DiffPool: [
+    "A pooling GNN gives each node a soft membership in 3 clusters (each row of S sums to 1). Colour mixes the three memberships.",
+    "Each supernode's features are the membership-weighted sum of node embeddings, X′ = SᵀZ. Size shows how much of the graph it absorbed.",
+    "The coarse adjacency A′ = SᵀAS: thick self-loops are the edges within a cluster, thin links the bridges between clusters.",
+    "The 3-node graph goes through another GNN and pooling layer, then a readout. S is a dense n × k matrix: fine for molecules, costly for big graphs.",
+  ],
+};
+let canvas, mode = "TopK", step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "mode", m: "TopK", x: W + 140, w: 50, label: "TopK" },
+  { kind: "mode", m: "DiffPool", x: W + 194, w: Math.min(66, SIDE - 180), label: "DiffPool" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  if (mx < x0 + 16 || mx > x0 + SIDE - 2 || my < top - 2 || my > top + count * 15 - 2) return -1;
+  return Math.floor((my - top + 2) / 15);
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < 4));
+const rank = SCORE.map((s, i) => [s, i]).sort((a, b) => b[0] - a[0]);
+const KEPT = new Set(rank.slice(0, 5).map((r) => r[1]));
+// A' = S^T A S for the symmetric adjacency (each undirected edge counted both ways).
+const AP = [0, 1, 2].map((a) => [0, 1, 2].map((b) => E.reduce((t, [u, v]) => t + S[u][a] * S[v][b] + S[v][a] * S[u][b], 0)));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), s = stepHit(mx, my, 4, W, 32);
+  if (s >= 0) step = s;
+  else if (usable(c)) {
+    if (c.kind === "go") step += c.go;
+    else if (c.m !== mode) {
+      mode = c.m;
+      step = 0;
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, 4, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const HUES = [theme.accent, AMBER, GREEN];
+  const GW = W * 0.56, gx = (i) => 14 + POS[i][0] * (GW - 28), gy = (i) => 14 + POS[i][1] * (H - 40);
+  const mix = (row) => [0, 1, 2].map((c) => row.reduce((t, w, j) => t + w * HUES[j][c], 0));
+  const R0 = 15 * Math.max(k, 0.75);
+
+  // The graph.
+  E.forEach(([u, v]) => {
+    const kept = KEPT.has(u) && KEPT.has(v);
+    const faded = mode === "TopK" && step >= 2 && !kept;
+    p.stroke(...theme.ink, faded ? 40 : 150);
+    p.strokeWeight(1.4);
+    if (faded) p.drawingContext.setLineDash([3, 3]);
+    p.line(gx(u), gy(u), gx(v), gy(v));
+    p.drawingContext.setLineDash([]);
+  });
+  POS.forEach((_, i) => {
+    let col = theme.soft, alpha = 255, d = R0 * 2;
+    if (mode === "TopK") {
+      d = R0 * (1.5 + 0.45 * SCORE[i]);
+      col = step >= 1 && KEPT.has(i) ? theme.accent : theme.soft;
+      if (step >= 1 && !KEPT.has(i)) alpha = 70;
+    } else col = mix(S[i]);
+    p.stroke(...theme.paper);
+    p.strokeWeight(2);
+    p.fill(...col, alpha);
+    p.circle(gx(i), gy(i), d);
+    p.noStroke();
+    p.fill(...theme.ink, alpha);
+    setFont(10 * k, true);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    const lab = mode === "TopK" && step === 3 && KEPT.has(i) ? `${i}: ${Math.tanh(SCORE[i]).toFixed(2)}` : mode === "TopK" ? `${i}: ${SCORE[i].toFixed(1)}` : `${i}`;
+    p.text(lab, gx(i) + d / 2 + 1, gy(i) - d / 2 + 4);
+  });
+
+  // The right panel of the drawing: ranking (TopK) or S and the coarse graph (DiffPool).
+  const PX = GW + 10, PW = W - PX - 6;
+  p.stroke(...theme.soft, 80);
+  p.strokeWeight(1);
+  p.line(PX - 6, 10, PX - 6, H - 10);
+  if (mode === "TopK") {
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10.5 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(step === 3 ? "gate tanh(y), kept nodes" : "scores, ranked", PX, 4);
+    const bh = Math.min(19, (H - 30) / 9), mid = PX + 26 + (PW - 30) / 2, half = (PW - 34) / 2;
+    rank.forEach(([s, i], r) => {
+      const y = 22 + r * bh, kept = KEPT.has(i), on = step >= 1;
+      const v = step === 3 ? (kept ? Math.tanh(s) : 0) : s;
+      p.fill(...theme.ink, on && !kept ? 90 : 255);
+      setFont(10 * k, false);
+      p.textAlign(p.RIGHT, p.CENTER);
+      p.text(`node ${i}`, PX + 24 + 14 * k, y + bh / 2);
+      p.fill(...(on && kept ? theme.accent : theme.soft), on && !kept ? 70 : 230);
+      const w = (v / 1.5) * half;
+      p.rect(w >= 0 ? mid : mid + w, y + 3, Math.abs(w), bh - 6, 2);
+      if (step >= 1 && r === 4) {
+        p.stroke(...theme.accent, 160);
+        p.drawingContext.setLineDash([3, 3]);
+        p.line(PX + 4, y + bh + 0.5, PX + PW, y + bh + 0.5);
+        p.drawingContext.setLineDash([]);
+        p.noStroke();
+      }
+    });
+  } else {
+    const cw = Math.min(24, PW / 3.6), chh = Math.min(15, (H - 40) / 10);
+    if (step === 0) {
+      p.noStroke();
+      p.fill(...theme.soft);
+      setFont(10.5 * k, true);
+      p.textAlign(p.LEFT, p.TOP);
+      p.text("S (9 × 3)", PX + 18, 4);
+      S.forEach((row, i) =>
+        row.forEach((w, j) => {
+          const x = PX + 18 + j * cw, y = 22 + i * chh;
+          p.stroke(...theme.soft, 120);
+          p.strokeWeight(1);
+          p.fill(...theme.paper.map((c, t) => c + (HUES[j][t] - c) * w * 0.9));
+          p.rect(x, y, cw - 2, chh - 2, 2);
+          p.noStroke();
+          p.fill(...(w > 0.55 ? theme.paper : theme.ink));
+          setFont(8.5 * Math.max(k, 0.85), false);
+          p.textAlign(p.CENTER, p.CENTER);
+          p.text(w.toFixed(2).replace(/^0/, ""), x + cw / 2 - 1, y + chh / 2 - 1);
+          if (j === 0) {
+            p.fill(...theme.soft);
+            p.textAlign(p.RIGHT, p.CENTER);
+            p.text(`${i}`, x - 4, y + chh / 2 - 1);
+          }
+        })
+      );
+    } else {
+      // Supernodes laid out as a triangle, in the same arrangement as the clusters.
+      const ctr = [0, 1, 2].map((c) => S.reduce((t, r) => t + r[c], 0));
+      const SP = [[0.18, 0.55], [0.75, 0.22], [0.75, 0.84]];
+      const sx = (c) => PX + SP[c][0] * PW, sy = (c) => SP[c][1] * H;
+      p.noStroke();
+      p.fill(...theme.soft);
+      setFont(10.5 * k, true);
+      p.textAlign(p.LEFT, p.TOP);
+      p.text(step === 1 ? "X′ = SᵀZ: 3 supernodes" : "A′ = SᵀAS", PX, 4);
+      if (step >= 2)
+        [[0, 1], [0, 2], [1, 2]].forEach(([a, b]) => {
+          p.stroke(...theme.ink, 160);
+          p.strokeWeight(1 + 1.1 * AP[a][b]);
+          p.line(sx(a), sy(a), sx(b), sy(b));
+          p.noStroke();
+          p.fill(...theme.ink);
+          setFont(10 * k, true);
+          p.textAlign(p.CENTER, p.CENTER);
+          const off = b === 2 && a === 1 ? [22, 0] : a === 0 && b === 1 ? [-4, -12] : [-4, 12];
+          p.text(AP[a][b].toFixed(2), (sx(a) + sx(b)) / 2 + off[0], (sy(a) + sy(b)) / 2 + off[1]);
+        });
+      [0, 1, 2].forEach((c) => {
+        const d = 12 + 8 * ctr[c];
+        if (step >= 2) {
+          p.noFill();
+          p.stroke(...HUES[c], 200);
+          p.strokeWeight(1 + 1.1 * AP[c][c]);
+          p.circle(sx(c), sy(c), d + 16);
+        }
+        p.stroke(...theme.paper);
+        p.strokeWeight(2);
+        p.fill(...HUES[c]);
+        p.circle(sx(c), sy(c), d);
+        p.noStroke();
+        p.fill(...theme.ink);
+        setFont(9.5 * k, false);
+        p.textAlign(c === 0 ? p.CENTER : p.LEFT, c === 0 ? p.TOP : p.CENTER);
+        const lab = step >= 2 ? `self ${AP[c][c].toFixed(2)}` : `mass ${ctr[c].toFixed(2)}`;
+        if (c === 0) p.text(lab, sx(c), sy(c) + d / 2 + 12);
+        else p.text(lab, sx(c) + d / 2 + 12, sy(c));
+      });
+    }
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const on = usable(c), active = c.kind === "mode" && c.m === mode;
+    p.noStroke();
+    p.fill(...theme.accent, active ? 255 : on ? (c === hit ? 70 : 28) : 12);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(active ? theme.paper : theme.accent), on ? 255 : 90);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  MODES[mode].forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 95, W + SIDE - 4, 95);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(SAY[mode][step], W + 16, 101, SIDE - 18);
+};
+```
+
+Figure: TopK pooling and DiffPool on a made-up 9-node graph with three clusters (scores and assignments made up; ratio 0.5); switch method and step through.
+
+Table: Three hierarchical pooling layers in the SRC terms of Grattarola et al.
+
+| | DiffPool | TopK (gPool) | SAGPool |
+| --- | --- | --- | --- |
+| Select | Soft clusters from a GNN | Top $\lceil kN \rceil$ by a projection score | Top $\lceil kN \rceil$ by a GCN score |
+| Reduce | $S^\top Z$ (weighted sums) | Kept rows, gated by $\tanh(y)$ | Kept rows, gated by the score |
+| Connect | $S^\top A S$ (dense) | Induced subgraph | Induced subgraph |
+| Storage | $O(k \vert V \vert^2)$ | $O(\vert V \vert + \vert E \vert)$ | $O(\vert V \vert + \vert E \vert)$ |
+
+**In practice.** All three are layers in PyG (`dense_diff_pool`, `TopKPooling`, `SAGPooling`). Grattarola et al., after comparing more than thirty operators, advise non-trainable sparse methods such as Graclus as the first choice, dense trainable ones such as DiffPool when optimizing for one objective, and caution against trainable sparse methods because they discard whole parts of the graph, as node 4 shows above.[^cite-grattarola-guide]
+
+[^cite-grattarola-guide]: Grattarola et al., 2024 [@grattarola2024], Section 6, guidelines.
+
+## Does Pooling Help?
+
+```notes
+The sceptical sub-section: careful ablations say local pooling is not what makes these models work.
+- Mesquita et al.: cluster the complement graph (group nodes that are NOT connected) or use random fixed assignments in DiffPool. No loss in accuracy.
+- Why: the convolutions before pooling act as low-pass filters, so node embeddings are already similar; which nodes are merged matters little.
+- Errica et al.: on D&D, PROTEINS and ENZYMES, no GNN, DiffPool included, beat a baseline that ignores the edges.
+- Lesson: ablate pooling against random or complement groupings before believing it.
+```
+
+If pooling in stages captures the hierarchy of a graph, then *which* nodes are pooled together should matter. Mesquita et al. tested this directly. In a network that alternates convolutions with Graclus clustering, they computed the clusters on the **complement graph**, so that pooled nodes are *not* neighbours; in DiffPool they replaced the learned $S$ with a fixed random matrix, drawn before training. Neither change lowered accuracy, and on every task one of the random DiffPool variants had the best mean.[^cite-mesq-main]
+
+Their explanation: the convolutions before the first pooling layer learn **low-pass filters**, which make neighbouring node embeddings alike ([Chapter 3](/graph-neural-networks/spectral-gnns)); after that, it matters little how nodes are grouped, and the convolutions carry the learning.[^cite-mesq-why] An independent benchmark points the same way: under one fair protocol, DiffPool did not beat a model that ignores the edges on D&D, PROTEINS or ENZYMES (next section).[^cite-errica-dp]
+
+Table: Accuracy (%, mean ± std) of Graclus pooling and its complement-graph variant (20 runs), and of GraphSAGE and GIN without local pooling (as reported in earlier benchmarks), from Mesquita et al. (2020), Table 1. On ZINC, a regression task, the MAE is 0.42 and 0.43.
+
+| Model | NCI1 | IMDB-B | Superpixel MNIST |
+| --- | --- | --- | --- |
+| GraphSAGE (no pooling) | 76.0 ± 1.8 | 69.9 ± 4.6 | 97.1 ± 0.02 |
+| GIN (no pooling) | 80.0 ± 1.4 | 66.8 ± 3.9 | 94.0 ± 1.30 |
+| Graclus (pool neighbours) | 80.1 ± 1.6 | 69.9 ± 3.5 | 94.3 ± 0.34 |
+| Complement (pool non-neighbours) | 80.2 ± 1.4 | 70.9 ± 3.9 | 94.5 ± 0.33 |
+
+The results do not say pooling is useless; they say that on these widely used benchmarks the *locality* of pooling is not what drives accuracy. Grattarola et al. reach a compatible verdict from a different angle: no operator was consistently better, and whether to pool at all depends on the problem.[^cite-grattarola-verdict]
+
+[^cite-mesq-main]: Mesquita et al., 2020 [@mesquita2020], Section 2, Figures 1–2 and Table 1.
+
+[^cite-mesq-why]: Mesquita et al., 2020 [@mesquita2020], Section 3: "the convolutions play a leading role".
+
+[^cite-errica-dp]: Errica et al., 2020 [@errica2020], Table 3.
+
+[^cite-grattarola-verdict]: Grattarola et al., 2024 [@grattarola2024], Section 6.
+
+**In practice.** Start with a global readout over all layers; it is cheap, sparse and hard to beat. Add hierarchical pooling only with an ablation, as Mesquita et al. urge: rerun it with random or complement-graph groupings and keep it only if the real grouping wins. Pooling earns its place where the coarse structure itself is the output, as in the graph U-Net, which unpools back to the original nodes for node-level tasks.[^cite-gao-unet]
+
+[^cite-gao-unet]: Gao and Ji, 2019 [@gao2019], whose gPool and gUnpool layers form an encoder–decoder on graphs.
