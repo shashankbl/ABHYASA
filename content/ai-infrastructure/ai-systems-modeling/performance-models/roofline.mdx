@@ -1,0 +1,773 @@
+---
+title: The Roofline Model and Its Extensions
+description: An upper bound on a kernel's speed from two hardware numbers, extended through the memory hierarchy and to instructions, and applied to the operators of an LLM
+date: 2026-12-31
+tags: [AI Systems, Performance Modeling]
+order: 1
+---
+
+```notes
+Section 3.1: the roofline, the one picture every performance engineer draws.
+- Three parts: the model and its ceilings; one roof per memory level, and instructions instead of FLOPs; the operators of an LLM in prefill and decode.
+```
+
+## The Roofline
+
+```notes
+Start from the two pipes: arithmetic and memory. A kernel can't go faster than the narrower one allows.
+- Definition: attainable = min(peak, bandwidth × intensity). The ridge point is the intensity needed to reach peak.
+- Intensity is measured after the caches: bytes of DRAM traffic, not loads.
+- Worked: a 4096 matmul on an H100 sits far right of the ridge; a matrix-vector product sits at 1.
+- On the figure: step through the ceilings, then drag the kernel's intensity and read which optimizations can still help.
+```
+
+A kernel needs two things: arithmetic, and the data to do it on. If memory can deliver only so many bytes per second, a kernel that does few operations per byte must wait for it, however fast the arithmetic units are. The **roofline model** turns this into a bound you can draw.[^cite-williams]
+
+> **Definition** (Operational intensity). The **operational intensity** $I$ of a kernel is the number of operations it performs per byte of traffic between the caches and main memory (DRAM or HBM), after the caches have filtered its loads.
+
+> **Definition** (Roofline). A machine with peak arithmetic rate $\pi$ and memory bandwidth $\beta$ runs a kernel of intensity $I$ at most at
+> $$P(I) = \min(\pi,\ \beta I).$$
+> The two limits meet at the **ridge point** $I^\ast = \pi / \beta$: left of it a kernel is **memory-bound**, right of it **compute-bound**.
+
+The roofline is drawn once per machine, on log-log axes, and every kernel is a vertical line at its intensity. The ridge says how hard the machine is to use: the farther right it sits, the more reuse a kernel needs to reach peak.[^cite-williams-ridge]
+
+> **Example** (H100). An H100 SXM lists 1,979 TFLOP/s of BF16 with sparsity, so about 989 dense, and 3.35 TB/s of HBM:[^cite-h100] $I^\ast \approx 989 / 3.35 \approx 295$ FLOP/byte. A $4096^3$ matrix product does $2 \cdot 4096^3 \approx 1.37 \times 10^{11}$ FLOPs on $3 \cdot 4096^2$ two-byte numbers ($1.0 \times 10^8$ bytes): $I \approx 1365$, compute-bound, 0.14 ms at peak against 0.03 ms of memory time. A matrix-vector product reads each two-byte weight once and does two FLOPs with it: $I \approx 1$, memory-bound, at a third of a percent of peak.
+
+[^cite-williams]: Williams et al., 2009 [@williams2009].
+
+[^cite-williams-ridge]: The ridge as a measure of difficulty, and the ceilings below, are from the same paper.
+
+[^cite-h100]: NVIDIA, 2026 [@nvidiah100].
+
+[^cite-nv-ratio]: NVIDIA, 2023 [@nvidiagpubg].
+
+The roof is reached only with every optimization in place. Below it lie **ceilings**, one per missing optimization. On the Opteron of the original paper, an unbalanced mix of adds and multiplies lowers the roof from 17.6 to 8.8 GFLOP/s, and no ILP or SIMD to 2.2; without software prefetching the bandwidth falls from 15 to 11 GB/s, without memory affinity to 4.8, with only unit-stride loops to 2.7.[^fig1-try]
+
+[^fig1-try]: **Try it:** step through, then drag the kernel's intensity and read which ceilings could hold it down.
+
+```p5
+// The roofline of the dual-socket Opteron X2 in Williams et al. (2009), with
+// its ceilings: peak 17.6 GFLOP/s, imbalanced mix 8.8, no ILP/SIMD 2.2;
+// bandwidth 15 GB/s, no software prefetch 11, no affinity 4.8, unit stride 2.7.
+// Steps: the roofline, compute ceilings, memory ceilings, a kernel. The slider
+// in the explanation column sets the kernel's operational intensity.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, PEAK = 17.6, BW = 15;
+const COMPUTE = [{ v: 8.8, name: "imbalanced mix" }, { v: 2.2, name: "no ILP or SIMD" }];
+const MEMORY = [{ v: 11, name: "no prefetching" }, { v: 4.8, name: "no affinity" }, { v: 2.7, name: "unit stride only" }];
+const STEPS = ["The roofline", "Compute ceilings", "Memory ceilings", "A kernel"];
+const k = Math.min(1, W / 680);
+const X0 = Math.log2(1 / 4), X1 = Math.log2(16), Y0 = Math.log2(0.5), Y1 = Math.log2(32);
+const AL = 54 * k, AR = W - 8, AT = 8, AB = H - 34;
+let canvas, step = 0, since = 0, playing = false, e = 4, dragging = false; // intensity 2^(e/2 - 2)
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => (step = Math.max(0, Math.min(STEPS.length - 1, s)));
+const px = (I) => AL + ((Math.log2(I) - X0) / (X1 - X0)) * (AR - AL);
+const py = (f) => AB - ((Math.log2(f) - Y0) / (Y1 - Y0)) * (AB - AT);
+const TX0 = W + 22, TX1 = W + SIDE - 12, TY = 116;
+const onTrack = (mx, my) => Math.abs(my - TY) < 10 && mx > TX0 - 10 && mx < TX1 + 10;
+const setI = (mx) => (e = Math.round(Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0))) * 12));
+const fmt = (x) => (x >= 100 ? x.toFixed(0) : x >= 1 ? x.toFixed(1) : x.toFixed(2));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  } else if (onTrack(mx, my)) {
+    dragging = true;
+    setI(mx);
+    if (step < 3) goTo(3);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setI(mouse()[0]);
+};
+p.mouseReleased = () => (dragging = false);
+
+const roofLine = (peak, bw, weight, alpha, dashed) => {
+  p.stroke(...theme.accent, alpha);
+  p.strokeWeight(weight);
+  if (dashed) p.drawingContext.setLineDash([4, 4]);
+  const lo = 2 ** X0, r = peak / bw;
+  p.line(px(lo), py(bw * lo), px(r), py(peak));
+  p.line(px(r), py(peak), px(2 ** X1), py(peak));
+  p.drawingContext.setLineDash([]);
+};
+
+p.draw = () => {
+  if (playing && p.millis() - since > 2200) {
+    since = p.millis();
+    if (step < STEPS.length - 1) goTo(step + 1);
+    else playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my), overT = onTrack(mx, my);
+  p.cursor(dragging ? "grabbing" : overT ? "grab" : usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const I = 2 ** (e / 2 - 2);
+
+  // Axes and grid.
+  setFont(10 * k, false);
+  for (let d = X0; d <= X1; d++) {
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(px(2 ** d), AT, px(2 ** d), AB);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(d < 0 ? `1/${2 ** -d}` : `${2 ** d}`, px(2 ** d), AB + 4);
+  }
+  for (let d = Y0; d <= Y1; d++) {
+    p.stroke(...theme.soft, 40);
+    p.line(AL, py(2 ** d), AR, py(2 ** d));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(d < 0 ? "0.5" : `${2 ** d}`, AL - 4, py(2 ** d));
+  }
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("operational intensity, FLOPs per DRAM byte →", (AL + AR) / 2, AB + 17);
+  p.push();
+  p.translate(4, (AT + AB) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("GFLOP/s →", 0, 0);
+  p.pop();
+
+  // Ceilings: compute ones run right from the slope, memory ones up to the roof.
+  const label = (txt, x, y, align) => {
+    p.noStroke();
+    p.fill(...theme.ink, 200);
+    setFont(10 * k, false);
+    p.textAlign(align, p.BOTTOM);
+    p.text(txt, x, y - 2);
+  };
+  if (step >= 1)
+    COMPUTE.forEach((c) => {
+      p.stroke(...theme.ink, 150);
+      p.strokeWeight(1);
+      p.drawingContext.setLineDash([4, 3]);
+      p.line(px(Math.max(2 ** X0, c.v / BW)), py(c.v), AR, py(c.v));
+      p.drawingContext.setLineDash([]);
+      label(`${c.name}: ${c.v}`, AR - 2, py(c.v), p.RIGHT);
+    });
+  if (step >= 2)
+    MEMORY.forEach((m, i) => {
+      p.stroke(...theme.ink, 150);
+      p.strokeWeight(1);
+      p.drawingContext.setLineDash([4, 3]);
+      const lo = 2 ** X0;
+      p.line(px(lo), py(m.v * lo), px(PEAK / m.v), py(PEAK));
+      p.drawingContext.setLineDash([]);
+      const at = 2 ** (X0 + 0.9 + i * 0.85);
+      p.push();
+      p.translate(px(at), py(m.v * at));
+      p.rotate(-Math.atan2(py(1) - py(2), px(2) - px(1)));
+      label(`${m.name}: ${m.v} GB/s`, 0, 0, p.LEFT);
+      p.pop();
+    });
+  roofLine(PEAK, BW, 2.2, 255, false);
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(`peak ${PEAK} GFLOP/s`, px(PEAK / BW) + 6, py(PEAK) - 3);
+  if (step < 2) {
+    p.push();
+    p.translate(px(0.5), py(BW * 0.5));
+    p.rotate(-Math.atan2(py(1) - py(2), px(2) - px(1)));
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(`${BW} GB/s`, 4, -3);
+    p.pop();
+  }
+  // The ridge.
+  p.stroke(...theme.ink, 120);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([2, 3]);
+  p.line(px(PEAK / BW), py(PEAK), px(PEAK / BW), AB);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("ridge", px(PEAK / BW) + 4, AB - 2);
+
+  // The kernel: a vertical line, its bound on the roof, and the ceilings under it.
+  const roof = Math.min(PEAK, BW * I);
+  const caps = [
+    ...COMPUTE.map((c) => ({ v: c.v, name: c.name })),
+    ...MEMORY.map((m) => ({ v: m.v * I, name: m.name })),
+  ].filter((c) => c.v < roof);
+  if (step >= 3) {
+    p.stroke(...theme.accent, 120);
+    p.strokeWeight(1);
+    p.line(px(I), AB, px(I), py(roof));
+    caps.forEach((c) => {
+      p.noStroke();
+      p.fill(...theme.ink);
+      p.circle(px(I), py(c.v), 6);
+    });
+    p.stroke(...theme.paper);
+    p.strokeWeight(1.5);
+    p.fill(...theme.accent);
+    p.circle(px(I), py(roof), 11);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const on = usable(c), active = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, active ? 255 : on ? (c === hit ? 70 : 28) : 12);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(active ? theme.paper : theme.accent), on ? 255 : 90);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 95, W + SIDE - 4, 95);
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("Kernel intensity", W + 16, TY - 6);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(`${I < 1 ? `1/${Math.round(1 / I * 100) / 100}` : fmt(I)} FLOP/B`, TX1, TY - 6);
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(TX0, TY, TX1, TY);
+  const kx = TX0 + (e / 12) * (TX1 - TX0);
+  p.stroke(...theme.accent);
+  p.line(TX0, TY, kx, TY);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(kx, TY, dragging || overT ? 14 : 12);
+  const say = [
+    `Two limits: the flat roof is peak arithmetic, ${PEAK} GFLOP/s; the slope is DRAM bandwidth, ${BW} GB/s, times intensity. They meet at the ridge, about 1 FLOP per byte.`,
+    "Compute ceilings: without a balanced mix of adds and multiplies the roof drops to 8.8 GFLOP/s; without ILP or SIMD as well, to 2.2.",
+    "Memory ceilings: without software prefetching the slope drops to 11 GB/s; without memory affinity too, to 4.8; with only unit-stride loops, to 2.7.",
+    `At ${fmt(I)} FLOP/B the roof allows ${fmt(roof)} GFLOP/s (${BW * I < PEAK ? "memory-bound" : "compute-bound"}). ` +
+      (caps.length ? `Ceilings below it: ${caps.map((c) => `${c.name} (${fmt(c.v)})`).join(", ")}.` : "No ceiling lies below the roof here."),
+  ][step];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(say, W + 16, TY + 12, SIDE - 18);
+};
+```
+
+Figure: The roofline of a dual-socket Opteron X2 with its ceilings, from Williams et al. (2009); step through the ceilings, then drag the kernel's intensity to see which optimizations could still hold it down.
+
+**In practice.** With a ridge near 300 FLOP/byte, only large matrix products run near peak on a current GPU; NVIDIA's guides sort layers into math- and memory-limited this way.[^cite-nv-ratio] [Chapter 2](/ai-systems-modeling/workload-characterization) gives the counts that place a kernel on it.
+
+## Hierarchical and Instruction Rooflines
+
+```notes
+The classic roofline has one bandwidth, DRAM's. Real kernels can be limited by L2 or L1 instead.
+- Hierarchical roofline: one slope per memory level, one intensity per level, and the kernel is bound by the lowest.
+- Read the triplet of dots: close together = streaming, a gap = reuse in that cache.
+- Worked: 1 GFLOP over 40/200/800 MB → L2 binds at 15 TFLOP/s, not the 20.7 HBM would suggest.
+- Instruction roofline: instructions and 32-byte transactions instead of FLOPs and bytes; it exposes strided access and integer-heavy code.
+- On the figure: switch kernels and read the binding level in the column.
+```
+
+The classic roofline counts only DRAM traffic. A kernel whose data fits in cache can still be held back by the cache's own bandwidth. The **hierarchical roofline** gives each level of memory its own slope, and each kernel one intensity per level.[^cite-yang]
+
+> **Definition** (Hierarchical roofline). For memory levels $\ell$ (L1, L2, HBM) with bandwidth $\beta_\ell$, a kernel that does $F$ FLOPs and moves $Q_\ell$ bytes at level $\ell$ has intensities $I_\ell = F/Q_\ell$, and
+> $$P \le \min\left(\pi,\ \min_\ell \beta_\ell I_\ell\right).$$
+
+Plotted, a kernel is a row of dots at its achieved FLOP/s, one at each level's intensity. Dots close together mean the kernel *streams*: each byte crosses every level once, as in element-wise operations. A wide gap between the L2 and HBM dots means the L2 cache catches most accesses.[^cite-yang-read] On a V100, measured ceilings were 14,336 GB/s for L1, 2,996.8 GB/s for L2 and 828.8 GB/s for HBM, under compute ceilings of 103.7 TFLOP/s on the tensor cores and 29.2 TFLOP/s in FP16 without them. In the same study, 40–50% of the kernel launches of a deep-learning code did no floating-point work at all (conversions and copies), invisible on a FLOP roofline but not in the run time.[^cite-yang-zero]
+
+[^cite-yang]: Yang et al., 2020 [@yang2020].
+
+[^cite-yang-read]: How to read the dots, and the ceilings measured with the Empirical Roofline Toolkit, are from the same study, of a climate-segmentation network.
+
+[^cite-yang-zero]: The study recommends fusing such zero-intensity kernels or overlapping them with others.
+
+> **Example** (Made-up kernel). It does 1 GFLOP and moves 40 MB from HBM, 200 MB from L2 and 800 MB from L1. Its intensities are 25, 5 and 1.25 FLOP/byte; the V100 bounds are $828.8 \times 25 = 20.7$, $2{,}996.8 \times 5 = 15.0$ and $14{,}336 \times 1.25 = 17.9$ TFLOP/s. L2 binds at 15.0, a quarter below what the HBM roofline alone would promise.[^fig2-try]
+
+[^fig2-try]: **Try it:** switch kernels; the column lists each level's bound and marks the one that binds. The kernels' traffic is made up; the ceilings are the measured V100 ones.
+
+```p5
+// A hierarchical roofline with the V100 ceilings measured by Yang et al.
+// (2020): tensor cores 103.7 TFLOP/s, FP16 29.2, FP32 15.2; L1 14,336 GB/s,
+// L2 2,996.8, HBM 828.8. A kernel is a row of three dots (L1, L2, HBM) at its
+// achieved FLOP/s, each at that level's intensity. The three kernels' traffic
+// and achieved rates are made up. Pills choose the kernel.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232;
+const ROOFS = [{ v: 103.7, name: "Tensor Core" }, { v: 29.2, name: "FP16" }, { v: 15.2, name: "FP32" }];
+const LEVELS = [{ name: "L1", bw: 14.336 }, { name: "L2", bw: 2.9968 }, { name: "HBM", bw: 0.8288 }]; // TB/s
+const KERNELS = [
+  { name: "Element-wise", flops: 1, bytes: [4.4, 4.2, 4.0], roof: 1, got: 0.85, say: "Each byte crosses every level once: the three dots nearly touch. HBM binds; caches can't help, only fusion can." },
+  { name: "Cached stencil", flops: 1, bytes: [0.8, 0.2, 0.04], roof: 1, got: 0.8, say: "A gap between the HBM and L2 dots: L2 catches most accesses. Now L2's bandwidth binds, below what HBM alone allows." },
+  { name: "Tensor GEMM", flops: 100, bytes: [2, 0.4, 0.05], roof: 0, got: 0.87, say: "Tiles reused from shared memory and registers: every dot is right of its ridge, and the tensor-core roof binds." },
+]; // GFLOP and GB per call
+const k = Math.min(1, W / 680);
+const X0 = -2, X1 = 4, Y0 = -1, Y1 = Math.log10(300);
+const AL = 46 * k, AR = W - 8, AT = 8, AB = H - 34;
+let canvas, ki = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 28) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : KERNELS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const px = (I) => AL + ((Math.log10(I) - X0) / (X1 - X0)) * (AR - AL);
+const py = (f) => AB - ((Math.log10(f) - Y0) / (Y1 - Y0)) * (AB - AT);
+const fmt = (x) => (x >= 100 ? x.toFixed(0) : x >= 10 ? x.toFixed(1) : x >= 1 ? x.toFixed(2) : x.toFixed(3));
+const levelHue = (i) => (i === 0 ? (theme.dark ? [110, 205, 150] : [36, 135, 82]) : i === 1 ? (theme.dark ? [240, 175, 85] : [196, 112, 12]) : theme.accent);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const hit = pillAt(...mouse());
+  if (hit >= 0) ki = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), over = pillAt(mx, my);
+  p.cursor(over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  setFont(10 * k, false);
+  for (let d = X0; d <= X1; d++) {
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(px(10 ** d), AT, px(10 ** d), AB);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(d < 0 ? `${10 ** d}` : (10 ** d).toLocaleString("en"), px(10 ** d), AB + 4);
+  }
+  for (let d = Y0; d <= 2; d++) {
+    p.stroke(...theme.soft, 40);
+    p.line(AL, py(10 ** d), AR, py(10 ** d));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${10 ** d}`, AL - 4, py(10 ** d));
+  }
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("arithmetic intensity at each level, FLOPs per byte →", (AL + AR) / 2, AB + 17);
+  p.push();
+  p.translate(4, (AT + AB) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("TFLOP/s →", 0, 0);
+  p.pop();
+
+  // Compute roofs (flat) and one bandwidth slope per level, each up to the top roof.
+  const top = ROOFS[0].v;
+  ROOFS.forEach((r, i) => {
+    p.stroke(...theme.ink, i === 0 ? 200 : 110);
+    p.strokeWeight(i === 0 ? 1.6 : 1);
+    if (i) p.drawingContext.setLineDash([4, 3]);
+    p.line(px(r.v / LEVELS[0].bw), py(r.v), AR, py(r.v));
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.ink, i === 0 ? 255 : 170);
+    setFont(10 * k, i === 0);
+    p.textAlign(p.RIGHT, p.BOTTOM);
+    p.text(`${r.name}: ${r.v}`, AR - 2, py(r.v) - 2);
+  });
+  LEVELS.forEach((l, i) => {
+    const lo = Math.max(10 ** X0, 10 ** Y0 / l.bw); // where the slope enters the plot
+    p.stroke(...levelHue(i));
+    p.strokeWeight(1.6);
+    p.line(px(lo), py(l.bw * lo), px(top / l.bw), py(top));
+    const at = [0.025, 0.2, 0.9][i];
+    p.noStroke();
+    p.fill(...levelHue(i));
+    setFont(10.5 * k, true);
+    p.push();
+    p.translate(px(at), py(l.bw * at));
+    p.rotate(-Math.atan2(py(1) - py(10), px(10) - px(1)));
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(`${l.name} ${(l.bw * 1000).toLocaleString("en", { maximumFractionDigits: 1 })} GB/s`, 2, -3);
+    p.pop();
+  });
+
+  // The chosen kernel: three dots at its achieved rate.
+  const K = KERNELS[ki];
+  const bounds = LEVELS.map((l, i) => l.bw * (K.flops / K.bytes[i]));
+  const cap = ROOFS[K.roof].v, bound = Math.min(cap, ...bounds), got = bound * K.got;
+  const binds = bounds.findIndex((b) => b === bound);
+  p.stroke(...theme.ink, 90);
+  p.strokeWeight(1);
+  p.line(px(K.flops / K.bytes[0]), py(got), px(K.flops / K.bytes[2]), py(got));
+  LEVELS.forEach((l, i) => {
+    p.stroke(...theme.paper);
+    p.strokeWeight(1.5);
+    p.fill(...levelHue(i));
+    p.circle(px(K.flops / K.bytes[i]), py(got), 11);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  KERNELS.forEach((q, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === ki ? 255 : i === over ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === ki ? theme.paper : theme.accent));
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.name, pillX(i) + PILL / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  let y = 32;
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`${K.flops} GFLOP per call. Bounds, TFLOP/s:`, W + 16, y);
+  y += 17;
+  LEVELS.forEach((l, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === binds);
+    p.fill(...(i === binds ? theme.accent : theme.ink));
+    p.text(`${l.name}: ${fmt(K.flops / K.bytes[i])} FLOP/B → ${fmt(bounds[i])}`, W + 16, y);
+    y += 15;
+  });
+  setFont(11.5 * Math.max(k, 0.85), binds < 0);
+  p.fill(...(binds < 0 ? theme.accent : theme.ink));
+  p.text(`${ROOFS[K.roof].name} roof: ${cap}`, W + 16, y);
+  y += 22;
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, y - 6, W + SIDE - 4, y - 6);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(K.say, W + 16, y, SIDE - 18);
+};
+```
+
+Figure: A hierarchical roofline with the V100 ceilings measured by Yang et al. (2020) and three made-up kernels; pick a kernel and read which level's bandwidth binds it.
+
+The FLOP is the wrong unit for code that is mostly integer arithmetic, address computation or data shuffling. The **instruction roofline** counts warp instructions per second (GIPS) against **transactions**, 32-byte units of memory traffic, so that its ceilings come from the instruction issue rate and the transactions per second each level serves.[^cite-ding] Its intensity, instructions per transaction, also exposes *access patterns*: 32 threads loading consecutive 4-byte words touch 128 bytes, four transactions, while a strided warp load can create up to 32.[^cite-leinhauser] On AMD's MI60, with 64 compute units issuing one wavefront instruction per cycle, the peak is 115.2 GIPS.
+
+[^cite-ding]: Ding et al., 2022 [@ding2022]. The model also reveals shared-memory bank conflicts and thread predication.
+
+[^cite-leinhauser]: Leinhauser et al., 2022 [@leinhauser2022], who port the model to AMD GPUs.
+
+Table: Three rooflines and what each reveals.
+
+| Model | Vertical axis | Horizontal axis | Reveals |
+| --- | --- | --- | --- |
+| Classic | FLOP/s | FLOPs per DRAM byte | Compute- or memory-bound |
+| Hierarchical | FLOP/s | FLOPs per byte at each level | Which cache level limits; data locality |
+| Instruction | Warp GIPS | Instructions per transaction | Integer-heavy code, strided access, bank conflicts |
+
+**In practice.** Yang et al. collect every number of a hierarchical roofline with NVIDIA's profiler, Nsight Compute, per kernel. In their deep-learning profile the dominant kernel sat under the tensor-core roof while most others streamed, their dots close together, which is the case for fusing them ([Hardware-Aware Kernels](/large-language-models/distributed-training#section-hardware-aware-kernels)).
+
+## Rooflines for LLM Operators
+
+```notes
+Apply the roofline to one decoder layer of Llama-2-7B, as Yuan et al. did on an A6000.
+- Prefill: projections and MLP at about 1,000 FLOP/byte, far right of the ridge; attention score matmuls at 114, memory-bound without fusion.
+- Decode with batch 1: every operator at intensity about 1. The whole layer is memory-bound.
+- Drag the batch: projections move right (weights shared across the batch); attention stays at 1 (each sequence has its own KV cache).
+- Python: a dozen lines reproduce the table.
+```
+
+Inference of a decoder-only LLM has two phases: **prefill** processes the whole prompt at once, and **decode** generates one token per step for each sequence ([The Two Phases of Inference](/large-language-models/inference-optimization#section-inference-phases)). The same operators then sit at very different places on the roofline.[^cite-yuan]
+
+Take a layer of Llama-2-7B ($d = 4096$, MLP width 11,008, 32 heads, FP16) on an A6000 (155 TFLOP/s, 768 GB/s; ridge about 200). In prefill of 2,048 tokens, a projection multiplies a $2048 \times 4096$ activation by a $4096 \times 4096$ weight: 69 GFLOP on 67 MB, $I = 1{,}024$. The score product $QK^\top$ does 34 GFLOP but writes a $32 \times 2048 \times 2048$ score tensor, so $I = 114$: memory-bound, unless fused as in FlashAttention. In decode, each projection multiplies the weight by *one* vector: 34 MFLOP on 34 MB, $I = 1$. All of decode is memory-bound, and decode runs once per output token.[^cite-yuan-table]
+
+[^cite-yuan]: Yuan et al., 2024 [@yuan2024]; the split into a compute-intensive prompt phase and a memory-intensive token phase is also measured by Patel et al., 2024 [@patel2024].
+
+[^cite-yuan-table]: The operator counts are from Yuan et al.'s Table 1 (sequence 2,048, batch 1), which the code below reproduces.
+
+A batch of $B$ sequences in decode shares each weight, so the projections reach $I \approx B$. Attention does not: every sequence has its own key-value cache, read once per step, so its intensity stays near 1 at any batch size.[^cite-pope] At small batches the weights dominate the bytes; at large batches and long contexts, the KV cache does.[^fig3-try]
+
+[^cite-pope]: Pope et al., 2022 [@pope2022], who call the time to read weights and KV cache the **memory time**.
+
+[^fig3-try]: **Try it:** switch phases, drag the prompt length or the batch, and point at an operator. Time per operator is $\max(F/\pi, Q/\beta)$; the layer counts two norms and two adds.
+
+```p5
+// One decoder layer of Llama-2-7B (d = 4096, MLP 11,008, 32 heads, FP16) on
+// an NVIDIA A6000 roofline (155 TFLOP/s, 768 GB/s), after Yuan et al. (2024),
+// whose Table 1 (prompt 2,048, batch 1) these formulas reproduce. Prefill:
+// the slider sets the prompt length. Decode: context 2,048, the slider sets
+// the batch. Operator time = max(OPs / peak, bytes / bandwidth).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236, PEAK = 155e12, BW = 768e9, D = 4096, FF = 11008, HEADS = 32, CTX = 2048, LAYERS = 32;
+const k = Math.min(1, W / 680);
+const X0 = -1, X1 = 4, Y0 = 11, Y1 = Math.log10(400e12);
+const AL = 58 * k, AR = W - 8, AT = 8, AB = H - 34;
+let canvas, phase = 0, e = [4, 0], dragging = false; // prompt 2^(7+e), batch 2^e
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : [0, 1].findIndex((i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const TX0 = W + 22, TX1 = W + SIDE - 12, TY = 50;
+const onTrack = (mx, my) => Math.abs(my - TY) < 10 && mx > TX0 - 10 && mx < TX1 + 10;
+const MAXE = [6, 8];
+const setE = (mx) => (e[phase] = Math.round(Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0))) * MAXE[phase]));
+const px = (I) => AL + ((Math.log10(I) - X0) / (X1 - X0)) * (AR - AL);
+const py = (f) => AB - ((Math.log10(f) - Y0) / (Y1 - Y0)) * (AB - AT);
+const si = (x, u) => (x >= 1e12 ? `${(x / 1e12).toFixed(1)} T${u}` : x >= 1e9 ? `${(x / 1e9).toFixed(1)} G${u}` : x >= 1e6 ? `${(x / 1e6).toFixed(1)} M${u}` : `${(x / 1e3).toFixed(0)} K${u}`);
+
+// Operators: [name, count per layer, OPs, bytes] for a phase.
+const ops = () => {
+  if (phase === 0) {
+    const L = 2 ** (7 + e[0]);
+    return [
+      ["q, k, v, o projections", 4, 2 * L * D * D, 2 * D * D + 4 * L * D],
+      ["gate, up, down (MLP)", 3, 2 * L * D * FF, 2 * D * FF + 2 * L * D + 2 * L * FF],
+      ["QKᵀ and SV products", 2, 2 * L * L * D, 4 * L * D + 2 * HEADS * L * L],
+      ["softmax", 1, 5 * HEADS * L * L, 4 * HEADS * L * L],
+      ["norm", 2, 7 * L * D, 4 * L * D],
+      ["add", 2, L * D, 4 * L * D],
+    ];
+  }
+  const B = 2 ** e[1];
+  return [
+    ["q, k, v, o projections", 4, 2 * B * D * D, 2 * D * D + 4 * B * D],
+    ["gate, up, down (MLP)", 3, 2 * B * D * FF, 2 * D * FF + 2 * B * D + 2 * B * FF],
+    ["QKᵀ and SV products", 2, B * 2 * CTX * D, B * (2 * D + 2 * CTX * D + 2 * HEADS * CTX)],
+    ["softmax", 1, B * 5 * HEADS * CTX, B * 4 * HEADS * CTX],
+    ["norm", 2, B * 7 * D, B * 4 * D],
+    ["add", 2, B * D, B * 4 * D],
+  ];
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(24);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  if (hit >= 0) phase = hit;
+  else if (onTrack(mx, my)) {
+    dragging = true;
+    setE(mx);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setE(mouse()[0]);
+};
+p.mouseReleased = () => (dragging = false);
+
+p.draw = () => {
+  const [mx, my] = mouse(), overP = pillAt(mx, my), overT = onTrack(mx, my);
+  const list = ops().map(([name, n, f, q]) => ({ name, n, f, q, I: f / q, t: Math.max(f / PEAK, q / BW) }));
+  list.forEach((o) => (o.perf = Math.min(PEAK, BW * o.I)));
+  const overOp = list.findIndex((o) => Math.hypot(mx - px(o.I), my - py(o.perf)) < 9);
+  p.cursor(dragging ? "grabbing" : overT ? "grab" : overP >= 0 || overOp >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  setFont(10 * k, false);
+  for (let d = X0; d <= X1; d++) {
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(px(10 ** d), AT, px(10 ** d), AB);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(d < 0 ? "0.1" : (10 ** d).toLocaleString("en"), px(10 ** d), AB + 4);
+  }
+  for (let d = Y0; d <= 14; d++) {
+    p.stroke(...theme.soft, 40);
+    p.line(AL, py(10 ** d), AR, py(10 ** d));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(["100 G", "1 T", "10 T", "100 T"][d - 11], AL - 4, py(10 ** d));
+  }
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("arithmetic intensity, OPs per byte →", (AL + AR) / 2, AB + 17);
+  p.push();
+  p.translate(4, (AT + AB) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("OP/s →", 0, 0);
+  p.pop();
+
+  const ridge = PEAK / BW, lo = 10 ** X0;
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.line(px(lo), py(BW * lo), px(ridge), py(PEAK));
+  p.line(px(ridge), py(PEAK), AR, py(PEAK));
+  p.stroke(...theme.ink, 110);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([2, 3]);
+  p.line(px(ridge), py(PEAK), px(ridge), AB);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("A6000: 155 TFLOP/s, 768 GB/s", px(lo) + 4, py(PEAK) - 3);
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.text(`ridge ${Math.round(ridge)}`, px(ridge) + 4, AB - 2);
+
+  // Dots; operators whose dots nearly coincide share one stacked label.
+  const groups = [];
+  list.forEach((o, i) => {
+    const g = groups.find((g) => Math.hypot(px(o.I) - g.x, py(o.perf) - g.y) < 34);
+    if (g) g.items.push(i);
+    else groups.push({ x: px(o.I), y: py(o.perf), items: [i] });
+  });
+  list.forEach((o, i) => {
+    p.stroke(...theme.paper);
+    p.strokeWeight(1.5);
+    p.fill(...(o.I < ridge ? theme.accent : theme.dark ? [110, 205, 150] : [36, 135, 82]));
+    p.circle(px(o.I), py(o.perf), i === overOp ? 13 : 9);
+  });
+  p.noStroke();
+  groups.forEach((g, gi) => {
+    const right = g.items.length > 1 ? false : gi % 2 === 1; // a stack sits up and left, clear of the slope
+    const lines = g.items.map((i) => list[i].name);
+    const up = g.items.length > 1 || gi % 2 === 0;
+    lines.forEach((name, li) => {
+      setFont(10 * k, g.items[li] === overOp);
+      p.fill(...theme.ink);
+      p.textAlign(right ? p.LEFT : p.RIGHT, p.CENTER);
+      const y = up ? g.y - 8 - (lines.length - 1 - li) * 12 : g.y + 10;
+      p.text(name, g.x + (right ? 8 : -8), y);
+    });
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  ["Prefill", "Decode"].forEach((name, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === phase ? 255 : i === overP ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === phase ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, pillX(i) + PILL / 2, 12);
+  });
+  const val = phase === 0 ? 2 ** (7 + e[0]) : 2 ** e[1];
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(phase === 0 ? "Prompt length" : "Batch (context 2,048)", W + 16, TY - 6);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(val.toLocaleString("en"), TX1, TY - 6);
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(TX0, TY, TX1, TY);
+  const kx = TX0 + (e[phase] / MAXE[phase]) * (TX1 - TX0);
+  p.stroke(...theme.accent);
+  p.line(TX0, TY, kx, TY);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(kx, TY, dragging || overT ? 14 : 12);
+
+  const layer = list.reduce((s, o) => s + o.n * o.t, 0);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  let say;
+  if (overOp >= 0) {
+    const o = list[overOp];
+    say = `${o.name}: ${si(o.f, "OP")} on ${si(o.q, "B")}, intensity ${o.I >= 10 ? Math.round(o.I).toLocaleString("en") : o.I.toFixed(2)}, ${o.I < ridge ? "memory" : "compute"}-bound: ${(o.t * 1e3).toFixed(3)} ms each, ×${o.n} per layer, ${Math.round((100 * o.n * o.t) / layer)}% of the layer.`;
+  } else if (phase === 0) {
+    say = `A layer takes ${(layer * 1e3).toFixed(2)} ms; the 32 layers process the ${val.toLocaleString("en")}-token prompt in ${(layer * LAYERS * 1e3).toFixed(0)} ms. Point at an operator for its numbers.`;
+  } else {
+    say = `A step takes ${(layer * 1e3).toFixed(2)} ms per layer, ${(layer * LAYERS * 1e3).toFixed(1)} ms for 32 layers: ${Math.round(val / (layer * LAYERS)).toLocaleString("en")} tokens/s in all. The projections move right with the batch; attention stays at 1.`;
+  }
+  p.text(say, W + 16, TY + 14, SIDE - 18);
+};
+```
+
+Figure: One decoder layer of Llama-2-7B on an A6000 roofline, after Yuan et al. (2024): switch between prefill and decode, drag the prompt length or batch, and point at an operator (green: compute-bound; blue: memory-bound).
+
+The counts take a few lines. The code reproduces the table's prefill and decode rows and the time of one layer:
+
+```python
+d, ff, h, L = 4096, 11008, 32, 2048          # Llama-2-7B, FP16 (2 bytes)
+peak, bw = 155e12, 768e9                      # A6000: OP/s, bytes/s
+
+def matmul(m, k, n):                          # OPs and bytes of an (m×k)(k×n) product
+    return 2 * m * k * n, 2 * (m * k + k * n + m * n)
+
+prefill = {"proj": matmul(L, d, d), "mlp": matmul(L, d, ff),
+           "qk": (2 * L * L * d, 4 * L * d + 2 * h * L * L)}
+decode = {"proj": matmul(1, d, d), "mlp": matmul(1, d, ff),
+          "qk": (2 * L * d, 2 * d + 2 * L * d + 2 * h * L)}
+for name, (ops, nbytes) in {**prefill, **decode}.items():
+    print(name, round(ops / nbytes, 1), max(ops / peak, nbytes / bw))
+```
+
+**In practice.** This picture explains most of LLM serving: batching many requests (decode moves right), quantizing weights (fewer bytes), paged and compressed KV caches (attention's bytes), and running prefill and decode on different machines, as Splitwise does ([Production Serving](/large-language-models/production-serving#section-memory-and-scheduling)). [Chapter 7](/ai-systems-modeling/inference-modeling) builds full latency and throughput models on it.

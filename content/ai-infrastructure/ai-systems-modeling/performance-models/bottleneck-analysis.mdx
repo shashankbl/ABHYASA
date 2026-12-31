@@ -1,0 +1,659 @@
+---
+title: Bottlenecks and Overlap
+description: Which of compute, memory and communication limits each phase, how much overlap can hide, and what more processors buy
+date: 2026-12-31
+tags: [AI Systems, Performance Modeling]
+order: 2
+---
+
+```notes
+Section 3.2: from one kernel to a step made of many.
+- Three parts: three limits instead of two; how to add up the times of several operations when they overlap; and what happens when we add processors.
+```
+
+## Compute-, Memory- and Communication-Bound Phases
+
+```notes
+Add a third clock to the roofline: the network.
+- Each phase has a compute time, a memory time and a communication time; the largest is its bound.
+- NVIDIA's own rule: time = max(math time, memory time), plus a latency limit for small work.
+- Worked: one tensor-parallel layer on H100s. At 8 GPUs compute and communication are nearly equal.
+- On the figure: drag the tokens from 1 up; memory-bound first, then compute. Raise the TP degree: compute shrinks, communication doesn't.
+```
+
+A training or inference step is a sequence of **phases**: matrix products, element-wise kernels, attention, collectives over the network. Each phase uses three resources: the arithmetic units, the memory system and the links to other chips. Give each its own time,
+
+$$
+T_\text{comp} = \frac{F}{\pi}, \qquad T_\text{mem} = \frac{Q}{\beta}, \qquad T_\text{comm} = \alpha + \frac{V}{\beta_\text{net}},
+$$
+
+for $F$ FLOPs, $Q$ bytes of memory traffic and $V$ bytes sent, with $\alpha$ a fixed start-up latency. If a phase overlaps its own work perfectly, it takes the largest of the three, and is said to be **compute-**, **memory-** or **communication-bound** accordingly. NVIDIA's performance guide states the first two as $\max(T_\text{math}, T_\text{mem})$, and adds a third limit, **latency**, for work too small to fill the processor.[^cite-nv-limits] [Chapter 5](/ai-systems-modeling/communication-modeling) derives $T_\text{comm}$ for each collective.
+
+[^cite-nv-limits]: NVIDIA, 2023 [@nvidiagpubg]. Its examples: a linear layer of batch 512 is math-limited on a V100, the same layer at batch 1 memory-limited.
+
+> **Example** (A tensor-parallel layer, illustrative). A Transformer layer of width $d = 8192$ has about $12 d^2$ weights and does $24 d^2$ FLOPs per token in its forward pass. Split it over $t$ GPUs as in Megatron-LM, which needs two all-reduces of the activations per forward pass.[^cite-megatron-ar] With $T = 4096$ tokens on H100s (989 TFLOP/s, 3.35 TB/s) and $t = 8$: compute is $24 d^2 T / t / \pi = 0.83$ ms; reading the weights takes $24 d^2 / t / \beta = 0.06$ ms; and if each all-reduce moves about $2 (t-1)/t$ times its $2Td$-byte buffer over an assumed 400 GB/s of link bandwidth, communication takes 0.59 ms.[^fig4-try]
+
+[^cite-megatron-ar]: Shoeybi et al., 2019 [@shoeybi2019]: two all-reduces in the forward pass of a layer and two in the backward.
+
+[^cite-ptd]: Narayanan et al., 2021 [@narayanan2021].
+
+[^fig4-try]: **Try it:** drag the tokens per step and change $t$. Compute and weight reads shrink as $1/t$; the all-reduced activations do not, so communication takes over, as Pope et al. (2022) observe for inference [@pope2022]. The link bandwidth is an assumption, not a measurement.
+
+```p5
+// Three clocks for the forward pass of one Transformer layer (d = 8192,
+// 12 d^2 weights, 24 d^2 FLOPs per token) split over t H100s (989 TFLOP/s,
+// 3.35 TB/s): compute, reading the weights, and two all-reduces of the
+// T x d activations, each moving 2(t-1)/t of the buffer over an assumed
+// 400 GB/s. Log-log plot against tokens T; the thick line is the bound,
+// the largest of the three. The slider sets T; the pills set t.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 228, D = 8192, PEAK = 989e12, BW = 3.35e12, LINK = 400e9;
+const TPS = [1, 2, 4, 8];
+const k = Math.min(1, W / 680);
+const X0 = 0, X1 = 14, Y0 = -6, Y1 = -1; // log2 tokens, log10 seconds
+const AL = 50 * k, AR = W - 8, AT = 8, AB = H - 34;
+let canvas, ti = 3, e = 12, dragging = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 36) / 4, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : TPS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const TX0 = W + 22, TX1 = W + SIDE - 12, TY = 50;
+const onTrack = (mx, my) => Math.abs(my - TY) < 10 && mx > TX0 - 10 && mx < TX1 + 10;
+const setE = (mx) => (e = Math.round(Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0))) * X1));
+const px = (lt) => AL + ((lt - X0) / (X1 - X0)) * (AR - AL);
+const py = (s) => AB - ((Math.log10(Math.max(s, 1e-7)) - Y0) / (Y1 - Y0)) * (AB - AT);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const times = (T, t) => ({
+  comp: (24 * D * D * T) / t / PEAK,
+  mem: (24 * D * D) / t / BW,
+  comm: t === 1 ? 0 : (2 * ((2 * (t - 1)) / t) * T * D * 2) / LINK,
+});
+const ms = (s) => (s >= 1e-3 ? `${(s * 1e3).toFixed(2)} ms` : `${(s * 1e6).toFixed(1)} µs`);
+const tick = (d) => ["1 µs", "10 µs", "100 µs", "1 ms", "10 ms", "100 ms"][d + 6];
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(24);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  if (hit >= 0) ti = hit;
+  else if (onTrack(mx, my)) {
+    dragging = true;
+    setE(mx);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setE(mouse()[0]);
+};
+p.mouseReleased = () => (dragging = false);
+
+p.draw = () => {
+  const [mx, my] = mouse(), overP = pillAt(mx, my), overT = onTrack(mx, my);
+  p.cursor(dragging ? "grabbing" : overT ? "grab" : overP >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const t = TPS[ti], T = 2 ** e;
+
+  setFont(10 * k, false);
+  for (let d = X0; d <= X1; d += 2) {
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(px(d), AT, px(d), AB);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text((2 ** d).toLocaleString("en"), px(d), AB + 4);
+  }
+  for (let d = Y0; d <= Y1; d++) {
+    p.stroke(...theme.soft, 40);
+    p.line(AL, py(10 ** d), AR, py(10 ** d));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(tick(d), AL - 4, py(10 ** d));
+  }
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("tokens per step, T →", (AL + AR) / 2, AB + 17);
+
+  // The three times and their maximum, against T.
+  const curve = (f, c, w) => {
+    p.noFill();
+    p.stroke(...c);
+    p.strokeWeight(w);
+    p.beginShape();
+    for (let d = X0; d <= X1 + 1e-9; d += 0.25) {
+      const v = f(times(2 ** d, t));
+      if (v >= 10 ** Y0) p.vertex(px(d), py(v)); // keep inside the plot
+    }
+    p.endShape();
+  };
+  curve((s) => Math.max(s.comp, s.mem, s.comm), [...theme.ink, 60], 7);
+  curve((s) => s.comp, green(), 1.8);
+  curve((s) => s.mem, amber(), 1.8);
+  if (t > 1) curve((s) => s.comm, theme.accent, 1.8);
+  // Labels at the right: compute above its line, communication below.
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.fill(...green());
+  p.text("compute", px(X1 - 0.3), py(times(2 ** (X1 - 0.3), t).comp) - 6);
+  p.fill(...amber());
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("memory (weights)", px(0.4), py(times(1, t).mem) - 4);
+  if (t > 1) {
+    p.fill(...theme.accent);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("communication", px(X1 - 3.4), py(times(2 ** (X1 - 3.4), t).comm) + 6);
+  }
+
+  const now = times(T, t), bound = Math.max(now.comp, now.mem, now.comm);
+  p.stroke(...theme.ink, 120);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(px(e), AT, px(e), AB);
+  p.drawingContext.setLineDash([]);
+  p.stroke(...theme.paper);
+  p.strokeWeight(1.5);
+  p.fill(...theme.ink);
+  p.circle(px(e), py(bound), 10);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  TPS.forEach((v, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === ti ? 255 : i === overP ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === ti ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`t = ${v}`, pillX(i) + PILL / 2, 12);
+  });
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("Tokens per step", W + 16, TY - 6);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(T.toLocaleString("en"), TX1, TY - 6);
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(TX0, TY, TX1, TY);
+  const kx = TX0 + (e / X1) * (TX1 - TX0);
+  p.stroke(...theme.accent);
+  p.line(TX0, TY, kx, TY);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(kx, TY, dragging || overT ? 14 : 12);
+
+  const rows = [["Compute", now.comp, green()], ["Memory", now.mem, amber()], ["Communication", now.comm, theme.accent]];
+  p.textAlign(p.LEFT, p.TOP);
+  rows.forEach(([name, v, c], i) => {
+    const top = v === bound;
+    setFont(11.5 * Math.max(k, 0.85), top);
+    p.fill(...c);
+    p.text(`${name}: ${v ? ms(v) : "none"}`, W + 16, 66 + i * 15);
+  });
+  const name = bound === now.comp ? "compute" : bound === now.mem ? "memory" : "communication";
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `The layer is ${name}-bound: ${ms(bound)} if the three overlap, ${ms(now.comp + now.mem + now.comm)} if they run one after another. ` +
+      (t > 1 ? `Communication is ${Math.round((100 * now.comm) / now.comp)}% of compute.` : "One GPU: nothing to communicate."),
+    W + 16,
+    116,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: Compute, memory and communication time of one tensor-parallel Transformer layer on H100s (an illustrative model with an assumed link bandwidth); drag the tokens per step and change the number of GPUs $t$.
+
+**In practice.** The same layer is memory-bound when decoding a few tokens and compute-bound in training, and adding GPUs turns it communication-bound. This is why Megatron-LM keeps tensor parallelism inside a server, on NVLink, and sends only pipeline and data parallelism over the slower links between servers.[^cite-ptd] [Chapter 6](/ai-systems-modeling/training-modeling) assembles these phases into a model of a training step.
+
+## Overlap: Max-of-Sums vs Sum-of-Max
+
+```notes
+How to add up a step of several operations.
+- Sum of max: each op overlaps its own resources; ops run one after another. What per-kernel rooflines give.
+- Max of sums: every resource kept busy across the whole step: a lower bound.
+- No overlap at all: the sum of everything: an upper bound.
+- Proposition: max of sums ≤ sum of max ≤ sum of sums. One-line proof.
+- Worked: the layer from (a): 1.42 ms vs 0.83 ms. Chunking closes the gap: 0.83 + 0.59/k.
+- CoCoNet: overlapping a matmul with its all-reduce hid 80% of the matmul's time, 1.36× faster.
+```
+
+A step runs operations $i = 1, \dots, n$, each needing $c_i$ of compute time, $m_i$ of memory time and $n_i$ of communication time. How they add up depends on what may overlap.
+
+> **Definition** (Three compositions). With no overlap at all, the step takes $\sum_i (c_i + m_i + n_i)$. If each operation overlaps its own resources but operations run one after another, it takes the **sum of maxima** $\sum_i \max(c_i, m_i, n_i)$, which is what a per-kernel roofline predicts. If every resource is kept busy across operation boundaries, it takes the **maximum of sums** $\max\left(\sum_i c_i, \sum_i m_i, \sum_i n_i\right)$.
+
+> **Proposition.** $\max\left(\sum_i c_i, \sum_i m_i, \sum_i n_i\right) \le \sum_i \max(c_i, m_i, n_i) \le \sum_i (c_i + m_i + n_i)$.
+
+> **Proof.** Each $c_i \le \max(c_i, m_i, n_i)$, so $\sum_i c_i \le \sum_i \max(c_i, m_i, n_i)$, and likewise for $m$ and $n$; take the largest of the three sums. The second inequality holds term by term. $\square$
+
+The maximum of sums is a **lower bound** no schedule can beat; the sum of maxima is what a step gets when each operation waits for the one before it. The gap between them is the prize of overlapping *across* operations, and dependencies decide how much of it can be won.
+
+> **Example** (The layer above). With $t = 8$, the matrix products take $c_1 = 0.83$ ms ($m_1 = 0.06$) and the all-reduces $n_2 = 0.59$ ms. The sum of maxima is $0.83 + 0.59 = 1.42$ ms; the maximum of sums, $0.83$ ms. But the all-reduce needs the product's output. Cut the output into $k$ chunks and send each as soon as it is computed: the step then takes about $0.83 + 0.59/k$ ms, the last chunk's transfer being all that is left exposed.
+
+[^cite-coconet]: Jangda et al., 2022 [@jangda2022]. Overlapping the product with the all-reduce chunk by chunk took about 2,000 lines of CUDA by hand, which their compiler generates.
+
+[^cite-ddp]: Li et al., 2020 [@li2020].
+
+[^fig5-try]: **Try it:** switch between running in sequence, in $k$ chunks and the ideal; drag $k$. Times are from the example above.
+
+This is what CoCoNet does for tensor-parallel layers: on 16 V100s, overlapping a matrix product with its all-reduce in chunks hid 80% of the product's time and ran 1.36 times faster than in sequence.[^cite-coconet] The figure plays the example out on a timeline.[^fig5-try]
+
+```p5
+// A matrix product (0.83 ms of compute) followed by the all-reduce of its
+// output (0.59 ms on the network), from the tensor-parallel example. In
+// sequence the times add; in k chunks, each chunk is sent as soon as it is
+// computed, so the network starts early and only the last chunk's transfer is
+// exposed; the ideal is the larger of the two. Pills choose the schedule, the
+// slider sets k.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196, C = 0.83, N = 0.59;
+const MODES = ["Sequence", "Chunks", "Ideal"];
+const k = Math.min(1, W / 680);
+const AL = 92 * k, AR = W - 10, TMAX = 1.5;
+const LANES = [{ name: "compute", y: 40 }, { name: "network", y: 92 }];
+const LH = 34, AXIS = 146;
+let canvas, mode = 1, chunks = 4, dragging = false, startAt = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : MODES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const TX0 = W + 22, TX1 = W + SIDE - 12, TY = 50;
+const onTrack = (mx, my) => Math.abs(my - TY) < 10 && mx > TX0 - 10 && mx < TX1 + 10;
+const setK = (mx) => {
+  chunks = 1 + Math.round(Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0))) * 15);
+  if (mode !== 1) mode = 1;
+  startAt = p.millis();
+};
+const tx = (t) => AL + (t / TMAX) * (AR - AL);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+
+// The blocks of each lane: [start, end] in ms.
+const schedule = () => {
+  if (mode === 0) return [[[0, C]], [[C, C + N]]];
+  if (mode === 2) return [[[0, C]], [[0, N]]];
+  const comp = [], net = [];
+  let free = 0;
+  for (let i = 0; i < chunks; i++) {
+    const a = (i * C) / chunks, b = ((i + 1) * C) / chunks;
+    comp.push([a, b]);
+    const s = Math.max(b, free);
+    net.push([s, s + N / chunks]);
+    free = s + N / chunks;
+  }
+  return [comp, net];
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  if (hit >= 0) {
+    mode = hit;
+    startAt = p.millis();
+  } else if (onTrack(mx, my)) {
+    dragging = true;
+    setK(mx);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setK(mouse()[0]);
+};
+p.mouseReleased = () => (dragging = false);
+
+p.draw = () => {
+  const [mx, my] = mouse(), overP = pillAt(mx, my), overT = onTrack(mx, my);
+  p.cursor(dragging ? "grabbing" : overT ? "grab" : overP >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const lanes = schedule();
+  const end = Math.max(...lanes.flat().map((b) => b[1]));
+  const now = Math.min(TMAX, ((p.millis() - startAt) / 1600) * TMAX); // the blocks fill in over 1.6 s
+
+  // Lanes and their blocks, filled up to "now".
+  LANES.forEach((lane, li) => {
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(lane.name, AL - 8, lane.y + LH / 2);
+    p.stroke(...theme.soft, 60);
+    p.strokeWeight(1);
+    p.noFill();
+    p.rect(AL, lane.y, AR - AL, LH);
+    lanes[li].forEach(([a, b], i) => {
+      const c = li === 0 ? green() : theme.accent;
+      p.stroke(...theme.paper);
+      p.strokeWeight(1);
+      p.fill(...c, 45);
+      p.rect(tx(a), lane.y + 3, tx(b) - tx(a), LH - 6, 3);
+      if (now > a) {
+        p.fill(...c, i % 2 ? 200 : 255);
+        p.rect(tx(a), lane.y + 3, tx(Math.min(b, now)) - tx(a), LH - 6, 3);
+      }
+    });
+  });
+
+  // The time axis and the two bounds.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(AL, AXIS, AR, AXIS);
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= TMAX + 1e-9; t += 0.25) {
+    p.text(t.toFixed(2), tx(t), AXIS + 4);
+    p.stroke(...theme.soft, 60);
+    p.line(tx(t), AXIS - 3, tx(t), AXIS);
+    p.noStroke();
+  }
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false);
+  p.text("time, ms →", (AL + AR) / 2, AXIS + 18);
+  const mark = (t, txt, c, up) => {
+    p.stroke(...c);
+    p.strokeWeight(1.2);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(tx(t), 28, tx(t), AXIS);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...c);
+    setFont(10.5 * k, true);
+    p.textAlign(p.RIGHT, p.TOP);
+    p.text(txt, tx(t) - 4, 14);
+  };
+  mark(C, "max of sums 0.83", theme.ink, true);
+  mark(C + N, "sum of max 1.42", theme.ink, false);
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.line(tx(end), 32, tx(end), AXIS);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  MODES.forEach((name, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === mode ? 255 : i === overP ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === mode ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, pillX(i) + PILL / 2, 12);
+  });
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink, mode === 1 ? 255 : 120);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("Chunks k", W + 16, TY - 6);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent, mode === 1 ? 255 : 120);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(`${chunks}`, TX1, TY - 6);
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(TX0, TY, TX1, TY);
+  const kx = TX0 + ((chunks - 1) / 15) * (TX1 - TX0);
+  p.stroke(...theme.accent, mode === 1 ? 255 : 120);
+  p.line(TX0, TY, kx, TY);
+  p.noStroke();
+  p.fill(...theme.accent, mode === 1 ? 255 : 120);
+  p.circle(kx, TY, dragging || overT ? 14 : 12);
+  const say = [
+    `In sequence the network waits for the whole product: ${(C + N).toFixed(2)} ms, the sum of the maxima.`,
+    `Each of ${chunks} chunks is sent as soon as it is computed. The network starts early; only the last chunk's ${(N / chunks).toFixed(2)} ms is exposed: ${end.toFixed(2)} ms in all.`,
+    `The ideal keeps both busy from the start: ${C.toFixed(2)} ms, the maximum of the sums. Dependencies make it out of reach, but many chunks come close.`,
+  ][mode];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(say, W + 16, TY + 14, SIDE - 18);
+};
+```
+
+Figure: A matrix product and the all-reduce of its output on two timelines (times from the example above): in sequence, in $k$ chunks, and the ideal; drag $k$ and watch the step close in on the maximum of sums.
+
+**In practice.** Frameworks chase the maximum of sums: PyTorch's distributed data parallel, for one, reduces buckets of gradients while the backward pass is still computing the rest.[^cite-ddp] A model should report both bounds; the measured step falls between them, and where it falls says how good the overlap is. [Chapter 6](/ai-systems-modeling/training-modeling) uses both.
+
+## Amdahl, Gustafson and Strong vs Weak Scaling
+
+```notes
+What more processors buy. Parallel Programming covers the laws; here, what they mean for ML.
+- Amdahl: fixed problem, serial fraction s caps the speed-up at 1/s. Strong scaling.
+- Gustafson: the problem grows with N; scaled speed-up s + (1 − s)N. Weak scaling.
+- In training: strong = fixed global batch; weak = fixed batch per GPU.
+- Megatron-LM: 76% weak-scaling efficiency on 512 GPUs. Worked: 15.1 PF / (512 × 39 TF).
+- Serial fractions in ML: pipeline bubbles, communication that doesn't shrink, the critical batch size.
+- On the figure: drag s, point at N.
+```
+
+How much faster does a job run on $N$ processors? The answer depends on what is held fixed. The two classic laws are derived in [Parallel Programming](/parallel-programming); we restate them and apply them to training.
+
+> **Theorem** (Amdahl's law). If a fraction $s$ of a fixed job's time on one processor is serial and the rest divides perfectly over $N$ processors, the speed-up is
+> $$S_\text{A}(N) = \frac{1}{s + (1 - s)/N} \le \frac{1}{s}.$$
+
+> **Theorem** (Gustafson's law). If instead the parallel part grows with $N$, so that the job takes the same time on $N$ processors with a fraction $s$ of it serial, the **scaled speed-up** over one processor is
+> $$S_\text{G}(N) = s + (1 - s) N.$$
+
+Amdahl's argument, from 1967, says that even a small serial fraction caps the speed-up.[^cite-amdahl] Gustafson answered in 1988 that the cap assumes a problem of fixed size, "which is virtually never the case": with problems scaled to the machine, Sandia reached speed-ups above 1,000 on 1,024 processors with serial fractions of 0.4–0.8%.[^cite-gustafson] The two laws are the two ways of measuring scaling. **Strong scaling** holds the problem fixed and adds processors (Amdahl); **weak scaling** grows the problem with them (Gustafson). The **parallel efficiency** is $E(N) = S(N)/N$.
+
+[^cite-amdahl]: Amdahl, 1967 [@amdahl1967].
+
+[^cite-gustafson]: Gustafson, 1988 [@gustafson1988].
+
+In training, strong scaling means a fixed global batch spread over more GPUs: each GPU's share shrinks, its kernels move left on the roofline, and communication grows as a share of the step. Weak scaling holds the batch per GPU and grows the global batch with $N$.[^cite-shoeybi-weak]
+
+> **Example** (Megatron-LM). One V100 sustained 39 TFLOP/s, 30% of its peak; 512 GPUs with 8-way model parallelism sustained 15.1 PFLOP/s. The weak-scaling efficiency is $15.1 \times 10^{15} / (512 \times 39 \times 10^{12}) \approx 0.76$, the 76% the paper reports.[^cite-shoeybi-76] Read through Gustafson's law, $E \approx 1 - s$: the step behaves as if a quarter of it were serial.
+
+[^cite-shoeybi-weak]: Shoeybi et al. (2019) call this weak scaling and observe near-linear scaling of data parallelism under it.
+
+[^cite-shoeybi-76]: Shoeybi et al., 2019 [@shoeybi2019]. Later, Narayanan et al. (2021) reached 502 PFLOP/s on 3,072 GPUs, 52% of each GPU's peak [@narayanan2021].
+
+The serial fraction of a training job is rarely code that runs on one processor. It is time that does not shrink as GPUs are added: the pipeline **bubble**, a fraction $(p-1)/m$ of the step for $p$ stages and $m$ micro-batches;[^cite-bubble] collectives whose volume per GPU stays constant; and stragglers. Weak scaling has its own limit: past a **critical batch size**, which the gradient noise scale predicts, a larger batch no longer cuts the number of steps proportionally.[^cite-mccandlish][^fig6-try]
+
+[^cite-bubble]: Narayanan et al., 2021 [@narayanan2021], for the simple pipeline schedule; interleaving divides it by the number of chunks per stage.
+
+[^cite-mccandlish]: McCandlish et al., 2018 [@mccandlish2018].
+
+[^fig6-try]: **Try it:** drag the serial fraction and point along the axis. The point is Megatron-LM's 512-GPU result.
+
+```p5
+// Speed-up against processors N on log-log axes: Amdahl's law (fixed problem,
+// strong scaling), Gustafson's law (scaled problem, weak scaling) and the
+// ideal. The slider sets the serial fraction s; pointing on the plot picks N.
+// The point is Megatron-LM's weak-scaling result: 76% efficiency on 512 GPUs
+// (Shoeybi et al., 2019).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 224;
+const FRACS = [0, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25];
+const k = Math.min(1, W / 680);
+const X1 = 12; // log2 N
+const AL = 46 * k, AR = W - 10, AT = 8, AB = H - 34;
+let canvas, fi = 4, dragging = false, pickN = 9;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const TX0 = W + 22, TX1 = W + SIDE - 12, TY = 22;
+const onTrack = (mx, my) => Math.abs(my - TY) < 10 && mx > TX0 - 10 && mx < TX1 + 10;
+const setF = (mx) => (fi = Math.round(Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0))) * (FRACS.length - 1)));
+const px = (l) => AL + (l / X1) * (AR - AL);
+const py = (l) => AB - (l / X1) * (AB - AT);
+const amdahl = (N, s) => 1 / (s + (1 - s) / N);
+const gustafson = (N, s) => s + (1 - s) * N;
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const fmt = (x) => (x >= 100 ? Math.round(x).toLocaleString("en") : x.toFixed(1));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(24);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (onTrack(mx, my)) {
+    dragging = true;
+    setF(mx);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setF(mouse()[0]);
+};
+p.mouseReleased = () => (dragging = false);
+
+p.draw = () => {
+  const [mx, my] = mouse(), overT = onTrack(mx, my);
+  const inPlot = mx > AL && mx < AR && my > AT && my < AB;
+  if (inPlot) pickN = Math.round(((mx - AL) / (AR - AL)) * X1);
+  p.cursor(dragging ? "grabbing" : overT ? "grab" : inPlot ? p.CROSS : p.ARROW);
+  p.background(...theme.paper);
+  const s = FRACS[fi], N = 2 ** pickN;
+
+  setFont(10 * k, false);
+  for (let d = 0; d <= X1; d += 2) {
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(px(d), AT, px(d), AB);
+    p.line(AL, py(d), AR, py(d));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text((2 ** d).toLocaleString("en"), px(d), AB + 4);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text((2 ** d).toLocaleString("en"), AL - 4, py(d));
+  }
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("processors N →", (AL + AR) / 2, AB + 17);
+  p.push();
+  p.translate(4, (AT + AB) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("speed-up →", 0, 0);
+  p.pop();
+
+  const curve = (f, c, w, dash) => {
+    p.noFill();
+    p.stroke(...c);
+    p.strokeWeight(w);
+    if (dash) p.drawingContext.setLineDash([4, 4]);
+    p.beginShape();
+    for (let l = 0; l <= X1 + 1e-9; l += 0.1) p.vertex(px(l), py(Math.log2(Math.max(1, f(2 ** l)))));
+    p.endShape();
+    p.drawingContext.setLineDash([]);
+  };
+  curve((n) => n, [...theme.ink, 120], 1, true);
+  curve((n) => gustafson(n, s), green(), 2);
+  curve((n) => amdahl(n, s), theme.accent, 2);
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.fill(...green());
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text("Gustafson (weak)", px(X1 - 2.5) - 4, py(Math.log2(gustafson(2 ** (X1 - 2.5), s))) - 4);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("Amdahl (strong)", px(X1) - 4, py(Math.log2(amdahl(2 ** X1, s))) + 4);
+
+  // Megatron-LM's point: 512 GPUs at 76% efficiency.
+  p.stroke(...theme.paper);
+  p.strokeWeight(1.5);
+  p.fill(...amber());
+  p.circle(px(9), py(Math.log2(512 * 0.756)), 10);
+  p.noStroke();
+  setFont(10 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Megatron-LM, 512 GPUs", px(9) + 7, py(Math.log2(512 * 0.756)) + 3);
+
+  // The picked N.
+  p.stroke(...theme.ink, 110);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([2, 3]);
+  p.line(px(pickN), AT, px(pickN), AB);
+  p.drawingContext.setLineDash([]);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("Serial fraction s", W + 16, TY - 6);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(`${(s * 100).toFixed(s < 0.01 && s > 0 ? 1 : 0)}%`, TX1, TY - 6);
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(TX0, TY, TX1, TY);
+  const kx = TX0 + (fi / (FRACS.length - 1)) * (TX1 - TX0);
+  p.stroke(...theme.accent);
+  p.line(TX0, TY, kx, TY);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(kx, TY, dragging || overT ? 14 : 12);
+  const a = amdahl(N, s), g = gustafson(N, s);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.ink);
+  p.text(`At N = ${N.toLocaleString("en")}:`, W + 16, 40);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.accent);
+  p.text(`Amdahl: ${fmt(a)}×, efficiency ${Math.round((100 * a) / N)}%`, W + 16, 56);
+  p.fill(...green());
+  p.text(`Gustafson: ${fmt(g)}×, efficiency ${Math.round((100 * g) / N)}%`, W + 16, 71);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    s === 0
+      ? "With nothing serial, both laws give the ideal line."
+      : `A serial ${(s * 100).toFixed(s < 0.01 ? 1 : 0)}% caps a fixed job at ${fmt(1 / s)}×, however many processors; a job that grows with N keeps ${Math.round((1 - s) * 100)}% efficiency. Point along the axis to change N.`,
+    W + 16,
+    94,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: Amdahl's and Gustafson's laws for a serial fraction $s$, with Megatron-LM's 512-GPU weak-scaling result; drag $s$ and point along the axis to read the speed-up and efficiency.
+
+**In practice.** Weak scaling lasts only as long as the global batch may grow. Past the critical batch size, more GPUs must split a batch that no longer grows, which is strong scaling, where every extra GPU buys less. Reporting both the speed-up and the efficiency, and saying which is held fixed, avoids most misleading scaling plots. [Chapter 10](/ai-systems-modeling/scaling-and-forecasting) takes the question to whole clusters.
