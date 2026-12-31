@@ -1,0 +1,323 @@
+---
+title: Learning to Optimize Systems
+description: "Reinforcement learning for sequences of system decisions (placing a model's operations on devices, scheduling jobs on a cluster) and what a decade of such work has shown about its limits"
+date: 2026-12-31
+tags: [ML Systems, Learned Systems]
+order: 2
+---
+
+```notes
+Section 10.2: from learned components to learned policies.
+- A policy makes a sequence of decisions and learns from their outcome: reinforcement learning.
+- Two landmark uses: device placement (Google, 2017) and cluster scheduling (Decima, 2019).
+- Then the sober part: where learned policies fall short, and the one place they clearly ship.
+```
+
+## Device Placement with RL
+
+```notes
+Mirhoseini et al. (ICML 2017): where should each operation of a TensorFlow graph run?
+- Experts placed layers by hand; graph partitioners like Scotch did poorly.
+- The method: a sequence-to-sequence policy reads groups of operations and outputs a device for each; run the placement, time it, REINFORCE.
+- Figure: click nodes to move them between GPUs. One GPU 20, by branch 15, the best of all 256 placements 14; a random placement is 25 at the median.
+- Results: up to 20% faster than experts in real training, 19.3% on NMT; but 12 to 27 hours of search on up to 160 workers. Placeto generalizes across graphs.
+```
+
+A model too big or too slow for one device is split across several, and someone must decide where each operation runs. Splitting along the graph's parallel branches helps; but every edge between devices costs a transfer, and memory limits forbid some splits. Experts did this by hand. **Mirhoseini et al.** learned it: a **policy** $\pi(P \mid G; \theta)$, an attentional sequence-to-sequence network, reads the graph's operations (merged into co-location groups) and outputs a device for each; the placement is run for a few steps and timed, and the policy is trained with REINFORCE to minimize the expected square root of the running time $R(P)$, a moving-average baseline $B$ reducing variance:[^dp-method]
+
+$$
+\nabla_\theta J(\theta) \approx \frac{1}{K} \sum_{i=1}^{K} \left(R(P_i) - B\right) \nabla_\theta \log p(P_i \mid G; \theta).
+$$
+
+Placements that run out of memory get a large constant as their reward. In real training the learned placements were up to 20% faster than experts' (19.3% on neural machine translation), but the search took 12 to 27 hours per model on up to 20 controllers with 4 or 8 workers each.[^dp-res] **Placeto** made the policy reusable: a graph neural network embeds the graph and the policy improves a placement one node at a time, needing up to 6.1 times fewer training steps and placing unseen graphs of a family without retraining.[^dp-placeto] The figure is the problem in miniature, small enough to try every placement.[^dp-fig]
+
+[^dp-method]: Mirhoseini et al., 2017 [@mirhoseini2017], §3.
+
+[^dp-res]: Mirhoseini et al., 2017 [@mirhoseini2017], §1 and §3–4.
+
+[^dp-placeto]: Addanki et al., 2019 [@addanki2019], abstract.
+
+[^dp-fig]: Try it: click an operation to move it to the other GPU, or pick a placement. The graph, its times (inside the boxes) and the transfer costs (2 per unit of tensor; the thick edge carries 3) are made up.
+
+```p5
+// A made-up graph of eight operations on two GPUs: an input, two parallel
+// branches of three operations, and a merge. Each box shows its compute time;
+// an edge between GPUs costs a transfer (2 per unit; the thick edge carries 3
+// units). Below, the timeline of each GPU runs the operations in order, each
+// starting when its inputs (and transfers) are ready and its GPU is free. The
+// step time is when the merge finishes. Click a box to move it; pick a
+// placement. "best" is the fastest of all 256 placements, found exhaustively.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const OPS = [
+  { id: "in", c: 1, p: [], col: 0, row: 0.5 },
+  { id: "a1", c: 2, p: [["in", 1]], col: 1, row: 0 },
+  { id: "a2", c: 4, p: [["a1", 1]], col: 2, row: 0 },
+  { id: "a3", c: 3, p: [["a2", 1]], col: 3, row: 0 },
+  { id: "b1", c: 5, p: [["in", 1]], col: 1, row: 1 },
+  { id: "b2", c: 1, p: [["b1", 3]], col: 2, row: 1 },
+  { id: "b3", c: 2, p: [["b2", 1]], col: 3, row: 1 },
+  { id: "m", c: 2, p: [["a3", 1], ["b3", 1]], col: 4, row: 0.5 },
+];
+const IDX = Object.fromEntries(OPS.map((o, i) => [o.id, i]));
+const TMAX = 26, BW = 56 * k + 14, BH = 24;
+const GL = 8, GR = W - 8, GT = 6, GB = 104, TL = 44 * k + 14, TT = 126, ROWH = 24;
+let canvas, place = [0, 0, 0, 0, 1, 1, 1, 0];
+
+// List scheduling on two GPUs, in a fixed topological order.
+const run = (pl) => {
+  const free = [0, 0], start = [], fin = [];
+  OPS.forEach((o, i) => {
+    let ready = 0;
+    o.p.forEach(([q, b]) => { const j = IDX[q]; ready = Math.max(ready, fin[j] + (pl[j] !== pl[i] ? 2 * b : 0)); });
+    start[i] = Math.max(ready, free[pl[i]]);
+    fin[i] = start[i] + o.c;
+    free[pl[i]] = fin[i];
+  });
+  return { start, fin, step: fin[OPS.length - 1] };
+};
+let best = null;
+const ALL = [];
+for (let m = 0; m < 256; m++) {
+  const pl = OPS.map((_, i) => (m >> i) & 1), t = run(pl).step;
+  ALL.push(t);
+  if (!best || t < best.t || (t === best.t && pl[0] === 0 && best.pl[0] === 1)) best = { pl, t };
+}
+ALL.sort((a, b) => a - b);
+const PLACES = [
+  [OPS.map(() => 0), "one GPU"],
+  [[0, 0, 0, 0, 1, 1, 1, 0], "by branch"],
+  [best.pl, "best"],
+];
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (SIDE - 30) / 3;
+const pills = PLACES.map(([pl, label], i) => ({ pl, label, x: W + 16 + i * (pw + 6), y: 1, w: pw }));
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const nodeXY = (o) => [GL + BW / 2 + (o.col / 4) * (GR - GL - BW), GT + BH / 2 + o.row * (GB - GT - BH)];
+const nodeAt = (mx, my) => OPS.findIndex((o) => { const [x, y] = nodeXY(o); return Math.abs(mx - x) <= BW / 2 && Math.abs(my - y) <= BH / 2; });
+const same = (a, b) => a.every((v, i) => v === b[i]);
+const tx_ = (t) => TL + (t / TMAX) * (GR - TL);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my), n = nodeAt(mx, my);
+  if (c) place = c.pl.slice();
+  else if (n >= 0) place[n] = 1 - place[n];
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my), n = nodeAt(mx, my);
+  p.cursor(hit || n >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const res = run(place), hue = (d) => (d === 0 ? theme.accent : AMBER);
+
+  // Edges: dashed where a transfer crosses between GPUs.
+  OPS.forEach((o, i) => o.p.forEach(([q, b]) => {
+    const j = IDX[q], [x1, y1] = nodeXY(OPS[j]), [x2, y2] = nodeXY(o), cross = place[i] !== place[j];
+    p.stroke(...(cross ? theme.ink : theme.soft), cross ? 220 : 160);
+    p.strokeWeight(1 + 1.2 * b);
+    if (cross) p.drawingContext.setLineDash([5, 4]);
+    p.line(x1 + BW / 2, y1, x2 - BW / 2, y2);
+    p.drawingContext.setLineDash([]);
+  }));
+  p.strokeWeight(1);
+
+  // Operations, coloured by GPU.
+  OPS.forEach((o, i) => {
+    const [x, y] = nodeXY(o);
+    p.noStroke();
+    p.fill(...hue(place[i]), i === n ? 255 : 215);
+    p.rect(x - BW / 2, y - BH / 2, BW, BH, 5);
+    p.fill(...theme.paper);
+    setFont(11.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${o.id}  ${o.c}`, x, y);
+  });
+
+  // The two GPUs' timelines.
+  setFont(10.5 * k, false);
+  for (let t = 0; t <= TMAX; t += 2) {
+    p.stroke(...theme.soft, 40);
+    p.line(tx_(t), TT, tx_(t), TT + 2 * ROWH);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    if (t % 4 === 0) p.text(t, tx_(t), TT + 2 * ROWH + 4);
+  }
+  [0, 1].forEach((d) => {
+    p.noStroke();
+    p.fill(...hue(d));
+    setFont(11 * k, true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`GPU ${d}`, TL - 6, TT + d * ROWH + ROWH / 2);
+  });
+  OPS.forEach((o, i) => {
+    const d = place[i];
+    p.noStroke();
+    p.fill(...hue(d), 200);
+    p.rect(tx_(res.start[i]) + 0.5, TT + d * ROWH + 3, tx_(res.fin[i]) - tx_(res.start[i]) - 1, ROWH - 6, 2);
+    p.fill(...theme.paper);
+    setFont(10 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(o.id, (tx_(res.start[i]) + tx_(res.fin[i])) / 2, TT + d * ROWH + ROWH / 2);
+  });
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.5);
+  p.line(tx_(res.step), TT - 4, tx_(res.step), TT + 2 * ROWH + 2);
+  p.strokeWeight(1);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("time", (TL + GR) / 2, TT + 2 * ROWH + 18);
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  pills.forEach((c) => {
+    const on = same(c.pl, place);
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hit ? 120 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const tx = W + 16, tw = SIDE - 18, rank = ALL.filter((t) => t < res.step).length;
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Step time ${res.step}`, tx, 32, tw);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    same(place, PLACES[0][0])
+      ? "Everything on GPU 0: no transfers, but the two branches run one after the other."
+      : same(place, PLACES[1][0])
+        ? "The expert's split: one branch per GPU. The branches overlap, at the cost of two transfers."
+        : same(place, best.pl)
+          ? "The fastest of all 256 placements: the merge goes with the slower branch, saving the transfer that would delay it."
+          : rank === 0
+            ? "As fast as any placement."
+            : `${rank} of the 256 placements are faster. Dashed edges are transfers; the thick one, b1 to b2, is costly to cut.`,
+    tx, 52, tw,
+  );
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text(`A random placement: median ${ALL[127]}. Real graphs have thousands of operations, too many to enumerate: the policy learns to search.`, tx, H - 62, tw);
+};
+```
+
+Figure: A made-up graph of eight operations on two GPUs, coloured by GPU, with each GPU's timeline below; click an operation to move it, or pick a placement, and compare step times.
+
+**In practice.** Large models are now split by structured parallelism (data, tensor, pipeline) chosen by planners and cost models, not per-operation RL: see [Chapter 5](/ml-systems/large-model-systems) and the [LLM notes](/large-language-models/distributed-training).
+
+## Learned Scheduling: Decima
+
+```notes
+Decima (SIGCOMM 2019): learn a cluster scheduler for Spark jobs, which are DAGs of stages.
+- Two decisions at each event: which stage runs next, and how many executors its job may use (the parallelism limit).
+- Figure: the pipeline. A graph neural network summarizes each stage, each job and the whole cluster; the reward is minus jobs in the system times time, which by Little's law minimizes average JCT.
+- Training tricks: memoryless early termination as a curriculum; an input-dependent baseline because job arrivals add variance.
+- Result: at least 21% lower average JCT than tuned heuristics; 2 times at high load.
+```
+
+Data-processing jobs (Spark queries, say) are DAGs of **stages**, each a set of parallel tasks. A scheduler that knows the DAG can run stages on the critical path first, and give each job only as much parallelism as it uses well; hand-tuned heuristics capture this only partly. **Decima** learns the policy with reinforcement learning. At each scheduling event (a stage finishes, a job arrives) it picks a stage to run next and a **parallelism limit**, the number of executors that stage's job may hold.[^dc-actions]
+
+> **Definition** (Decima's reward). After the $k$-th action, the reward is $r_k = -(t_k - t_{k-1}) J_k$, with $J_k$ the number of jobs in the system during $[t_{k-1}, t_k)$. Maximizing the total minimizes the time-average number of jobs in the system, and so, by Little's law, the average JCT.
+
+Off-the-shelf RL failed for three reasons, each with a fix.[^dc-design] **Scale**: the state is a variable set of DAGs, so a graph neural network computes an embedding for every stage, every job and the cluster, and the same small networks score every runnable stage. **Unbounded episodes**: early in training a poor policy builds a backlog it never recovers from, so episodes are cut short at first, at a memoryless random time (a fixed time would let the policy learn to defer big jobs past it), and lengthened gradually. **Input-driven variance**: the return depends as much on which jobs happened to arrive as on the actions, so the baseline is computed for the same arrival sequence.
+
+[^dc-actions]: Mao et al., 2019 [@mao2019decima], §3 and §5.2.
+
+[^dc-design]: Mao et al., 2019 [@mao2019decima], §1 and §5.1–5.3; the input-dependent baseline is from Mao et al., 2019 [@mao2019variance].
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  S["Job DAGs,<br/>free executors"] --> G["Graph neural network<br/>stage, job, global embeddings"]
+  G --> A["Action<br/>next stage, parallelism limit"]
+  A --> X["Spark runs it"]
+  X --> R["Reward<br/>−(jobs × time)"]
+  R -. "policy gradient" .-> G
+```
+
+Figure: Decima's loop: a graph neural network embeds the cluster's job DAGs, the policy picks a stage and its job's parallelism limit, and the reward (fewer jobs waiting) trains it.
+
+On a 25-node Spark cluster running TPC-H queries, Decima cut average JCT by at least 21% against hand-tuned heuristics, and by up to 2 times under high load. Variance reduction was essential: at cluster loads above 75%, it alone improved the learned policy's average JCT by 2 times.[^dc-res]
+
+[^dc-res]: Mao et al., 2019 [@mao2019decima], abstract and §7.
+
+**In practice.** Decima's training techniques, growing episodes and input-dependent baselines, apply wherever RL meets queues; the GPU schedulers of [Chapter 9](/ml-systems/cluster-scheduling) remain hand-designed, with learned models only inside them (throughput, goodput).
+
+## Limits and Pitfalls
+
+```notes
+The honest part. Learned systems papers show large gains; follow-up work keeps finding the same five weaknesses.
+- Walk the table: weak baselines, friendly data, drift, the cost of learning, and opaque failures.
+- The macro-placement case: an independent assessment found simulated annealing and human baselines ahead of the RL placer, and its proxy cost only weakly related to final chip quality.
+- What ships: learned components advising a trusted heuristic, with a fallback. MLGO in LLVM is the clean example.
+```
+
+Learned components and policies beat hand-tuned heuristics in their papers; independent re-evaluations keep finding the same weaknesses.
+
+| Pitfall | Example |
+|---|---|
+| Weak baselines | an assessment of RL macro placement for chips found a stronger simulated annealing, and human designs, better than the RL placer, with far less compute[^lp-chip] |
+| Optimizing a proxy | the same study found the proxy cost the RL agent optimized only weakly correlated with final power, performance and area[^lp-proxy] |
+| Friendly data | learned indexes look best on synthetic data, which is often easy to learn; SOSD benchmarks on real datasets[^lp-synth] |
+| Drift and updates | learned cardinality estimators could not keep up with frequent updates, and erred unpredictably when correlation or skew shifted[^lp-drift] |
+| Tail catastrophes | learned query optimizers that win on average produced 100-times regressions on some queries[^lp-tail] |
+| Cost of learning | device placement searched 12 to 27 hours per model on many machines; learned estimators cost more to train and query[^lp-cost] |
+| Noisy rewards | in input-driven systems (queues, networks) the return depends on the input sequence, so standard baselines leave high variance[^lp-var] |
+
+Table: Recurring weaknesses of learned system components and policies.
+
+[^lp-chip]: Cheng et al., 2023 [@cheng2023], §VIII. The original authors report production use on blocks with over 500 macros (as quoted there); the debate continues.
+
+[^lp-proxy]: Cheng et al., 2023 [@cheng2023], §VIII.
+
+[^lp-synth]: Marcus et al., 2020 [@marcus2020sosd], §1.
+
+[^lp-drift]: Wang et al., 2021 [@wang2021], abstract.
+
+[^lp-tail]: Marcus et al., 2020 [@marcus2020bao], §1.
+
+[^lp-cost]: Mirhoseini et al., 2017 [@mirhoseini2017], §3; Wang et al., 2021 [@wang2021], abstract.
+
+[^lp-var]: Mao et al., 2019 [@mao2019variance], §1.
+
+Systems problems also differ from games, where RL succeeded first: their states are large and variable, their rewards noisy, their simulators imperfect, and training must not disrupt a live system. **Park** collected twelve such problems behind one interface so RL methods could be compared on them.[^lp-park]
+
+What ships follows the pattern of Bao: a learned model advises inside a trusted framework that bounds the damage. **MLGO** replaced LLVM's inlining-for-size heuristic with a policy trained by policy gradient and evolution strategies; it cut code size by up to 7% against `-Oz`, generalized across code bases and months of their development, and is in the main LLVM repository.[^lp-mlgo]
+
+[^lp-park]: Mao et al., 2019 [@mao2019park], abstract.
+
+[^lp-mlgo]: Trofin et al., 2021 [@trofin2021], abstract.
+
+**In practice.** Before trusting a learned component, check it against a tuned classical baseline on real data, measure its tail, its cost to retrain and its behaviour after drift, and keep a fallback. Monitoring for drift is part of [MLOps](/mlops).
