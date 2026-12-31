@@ -1,0 +1,407 @@
+---
+title: Orchestrating Huge Jobs
+description: "The systems layer above the parallel plan: Pathways' single controller that gang-schedules thousands of TPUs, MegaScale's production stack for more than 10,000 GPUs, and the checkpointing and redundancy designs that keep such jobs running through hundreds of failures."
+date: 2026-12-31
+tags: [ML Systems]
+order: 2
+---
+
+```notes
+Section 5.2: once the plan exists, something has to run it on thousands of chips, for weeks.
+- Pathways: who controls the job, one program or thousands of copies of it?
+- MegaScale: what it takes in practice to reach 55% MFU on 12,288 GPUs.
+- Fault tolerance: what fails, and three designs for not losing the run.
+```
+
+## Pathways: A Single Controller
+
+```notes
+The controller question: one client driving everything, or every host running the same program?
+- Multi-controller (JAX, PyTorch SPMD): dispatch is cheap over PCIe, but only one program shape.
+- Single-controller (TF v1): flexible, but dispatch crosses the datacenter network.
+- Pathways: single controller, made fast by gang scheduling and parallel asynchronous dispatch.
+- On the figure: shrink the compute time below the host-side work; sequential dispatch stalls, parallel does not.
+- PaLM: 6,144 TPU v4 chips across two pods, 46.2% MFU, no pipelines.
+```
+
+Most large training jobs are **multi-controller**: every host runs a copy of the same Python program and drives its own accelerators over PCIe, as in JAX or PyTorch's SPMD style. Dispatch is cheap, but the model is one program running in lockstep; pipelines, sparse models and sharing accelerators between jobs need their own coordination code. A **single-controller** system, like TensorFlow v1, has one client drive the whole computation as a dataflow graph, which is flexible but puts the client's messages on the datacenter network, far from the accelerators.[^pw-why] **Pathways** (Google, MLSys 2022) aims for the flexibility of the second at the speed of the first.
+
+[^pw-why]: Barham et al., 2022 [@barham2022], Section 2.
+
+Its client builds a **sharded dataflow graph** of compiled functions, whose operators consume and produce futures. A **resource manager** hands out *virtual slices* of **islands**, groups of TPUs joined by their fast interconnect, and maps them to physical devices; a centralized **scheduler** per island **gang-schedules** each function's shards so that they start together, which collectives require. The key mechanism is **parallel asynchronous dispatch**: because compiled functions are *regular*, with input and output shapes known in advance, the hosts of later functions can allocate buffers and prepare their launches while earlier functions are still being enqueued, rather than one after another.[^pw-design]
+
+[^pw-design]: Barham et al., 2022 [@barham2022], Sections 4.1–4.5. Pathways falls back to sequential dispatch when a function's resources depend on data. **Try it:** drag to change the compute time; the host-side work is fixed. Times are illustrative.
+
+```p5
+// Sequential vs parallel asynchronous dispatch for a chain of three compiled
+// functions A -> B -> C on three hosts (after Barham et al. 2022, Figure 4).
+// Each host spends a fixed time h preparing its function (scheduling,
+// allocation, coordination), then its accelerators compute for c. Sequential:
+// host B starts preparing only once A is enqueued. Parallel: all hosts prepare
+// at once, because the functions' shapes are known ahead. Times illustrative.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const HW = 4; // host-side work per function, illustrative units
+let canvas, mode = 0, c = 2, dragging = false;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const NAMES = ["Sequential", "Parallel"];
+const pW = (SIDE - 18 - 4) / 2;
+const pillAt = (mx, my) => {
+  if (my < 1 || my > 23) return -1;
+  const i = Math.floor((mx - W - 16) / (pW + 4));
+  return i >= 0 && i < 2 && mx - W - 16 - i * (pW + 4) <= pW ? i : -1;
+};
+// The schedule: for each function, [host start, host end, device start, device end].
+const plan = (m) => {
+  const out = [];
+  let hostFree = 0, devEnd = 0;
+  for (let i = 0; i < 3; i++) {
+    const hs = m === 0 ? hostFree : 0, he = hs + HW;
+    const ds = Math.max(he, devEnd), de = ds + c;
+    out.push([hs, he, ds, de]); hostFree = he; devEnd = de;
+  }
+  return out;
+};
+const SPAN = 3 * HW + 3 * 12;
+const X0 = 62 * k + 8, X1 = W - 10, tx = (t) => X0 + (t / SPAN) * (X1 - X0);
+const SY = 168, onSlider = (mx, my) => my >= SY - 10 && my <= SY + 12 && mx >= X0 - 6 && mx <= X1 + 6;
+const setC = (mx) => { c = Math.max(0.5, Math.min(12, Math.round(((mx - X0) / (X1 - X0)) * 24) / 2)); };
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) mode = i;
+  else if (onSlider(mx, my)) { dragging = true; setC(mx); }
+};
+p.mouseDragged = () => { if (dragging) setC(mouse()[0]); };
+p.mouseReleased = () => { dragging = false; };
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(pillAt(mx, my) >= 0 ? p.HAND : dragging ? "grabbing" : onSlider(mx, my) ? "grab" : p.ARROW);
+  p.background(...theme.paper);
+  const sch = plan(mode), other = plan(1 - mode), end = sch[2][3], endO = other[2][3];
+  const laneH = 21, Y0 = 18;
+  ["A", "B", "C"].forEach((f, i) => {
+    const [hs, he, ds, de] = sch[i], y = Y0 + i * (2 * laneH + 6);
+    p.noStroke(); p.fill(...theme.soft); setFont(10 * k + 1, false); p.textAlign(p.LEFT, p.CENTER);
+    p.text(`host ${f}`, 4, y + laneH / 2); p.text(`TPUs ${f}`, 4, y + laneH * 1.5);
+    p.fill(...amber(), 170); p.rect(tx(hs), y + 2, tx(he) - tx(hs), laneH - 4, 3);
+    p.fill(...theme.accent, 210); p.rect(tx(ds), y + laneH + 2, Math.max(2, tx(de) - tx(ds)), laneH - 4, 3);
+    p.fill(...theme.paper); setFont(9.5 * k + 1, true); p.textAlign(p.CENTER, p.CENTER);
+    p.text("prepare " + f, (tx(hs) + tx(he)) / 2, y + laneH / 2);
+    if (tx(de) - tx(ds) > 26) p.text("run " + f, (tx(ds) + tx(de)) / 2, y + laneH * 1.5);
+  });
+  // End times: this mode solid, the other dashed.
+  const yb = Y0 + 3 * (2 * laneH + 6) - 4;
+  p.stroke(...theme.accent); p.strokeWeight(1.5); p.line(tx(end), Y0, tx(end), yb);
+  p.stroke(...theme.ink, 120); p.strokeWeight(1); p.drawingContext.setLineDash([3, 3]); p.line(tx(endO), Y0, tx(endO), yb); p.drawingContext.setLineDash([]);
+  p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k + 1, false); p.textAlign(p.LEFT, p.TOP);
+  p.text("time →", X0, 2);
+  // The slider for the compute time.
+  p.stroke(...theme.soft, 140); p.strokeWeight(2); p.line(X0, SY, X1, SY);
+  p.noStroke(); p.fill(...theme.accent); p.circle(X0 + (c / 12) * (X1 - X0), SY, 12);
+  p.fill(...theme.soft); setFont(10 * k + 1, false); p.textAlign(p.LEFT, p.TOP);
+  p.text(`compute time per function: ${c} (host-side work: ${HW})`, X0, SY + 10);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  NAMES.forEach((name, i) => {
+    const x = W + 16 + i * (pW + 4), on = i === mode, hot = pillAt(mx, my) === i;
+    p.noStroke(); p.fill(...theme.accent, on ? 255 : hot ? 70 : 30); p.rect(x, 1, pW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent)); setFont(11.5 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, x + pW / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...theme.accent);
+  p.text(`Done at ${end} (dashed: ${endO})`, W + 16, 34);
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  const say = mode === 0
+    ? c < HW ? "Each host waits for the one before it to enqueue: the host-side work is the critical path and the TPUs idle between functions." : "The compute is longer than the host-side work, so preparing the next function hides behind it: sequential dispatch is enough."
+    : "All three hosts prepare at once, since every shape is known in advance; the TPUs run the chain back to back.";
+  p.text(say, W + 16, 54, SIDE - 18);
+  p.fill(...theme.soft); p.text("Drag the dot to change the compute time.", W + 16, H - 30, SIDE - 18);
+};
+```
+
+Figure: Sequential and parallel asynchronous dispatch of three chained functions on three hosts, after Pathways' Figure 4 (illustrative times); choose the dispatch mode and drag to change the compute time.
+
+**In practice.** On 2,048 TPUs Pathways matched JAX's multi-controller throughput, about 100% accelerator utilization, for SPMD programs, and computations of 35 ms or more hid all of its single-controller overhead at that scale (2.3 ms on 128 TPUs). It also kept similar throughput for Transformers pipelined over 16 stages or split across two islands joined by the datacenter network.[^pw-result] Google trained PaLM 540B on it: 6,144 TPU v4 chips in two pods, with no pipeline parallelism, at 46.2% model FLOPs utilization.[^pw-palm]
+
+[^pw-result]: Barham et al., 2022 [@barham2022], abstract and Section 5.1.
+[^pw-palm]: Chowdhery et al., 2023 [@chowdhery2023], Sections 1 and 4: data parallelism across the two pods, model and data parallelism within each.
+
+## MegaScale and Production Training Systems
+
+```notes
+What a production system adds on top of Megatron: many small optimizations, measured one by one.
+- 55.2% MFU on 12,288 GPUs for a 175B model, 1.34x Megatron-LM.
+- Step through the ablation: algorithm changes, overlap of communication, kernels, data pipeline, LAMB.
+- Initialization: 1047 s to under 5 s on 2,048 GPUs; matters for restarts.
+- Robustness: heartbeats, self-checks, fast checkpoints: next slide's topic.
+```
+
+A research system shows that a plan works; a production system has to make it work every day, at the largest scale the company owns. **MegaScale** (ByteDance, NSDI 2024) is built on Megatron-LM and reports what it took to train on more than 10,000 GPUs. Its changes span the whole stack: the model (a **parallel transformer block**, in which attention and the MLP run side by side, and **sliding-window attention**), the optimizer (**LAMB**, which allowed a 4× larger batch without loss of accuracy and so a longer steady phase in the pipeline), **overlapping communication** with computation in all three kinds of parallelism, **fused operators** (FlashAttention-2; LayerNorm and GeLU kernels fused), a **data pipeline** that prefetches and loads in a tree, and the network (topology, congestion control, retransmission timeouts).[^ms-design]
+
+[^ms-design]: Jiang et al., 2024 [@jiang2024], Sections 3 and 4.
+
+Startup mattered too: creating the communication groups for Megatron-LM on 2,048 GPUs took about 1,047 seconds; replacing PyTorch's blocking TCPStore with Redis cut it to 361 s, and ordering the groups to avoid global barriers to under 5 s, and to under 30 s on more than 10,000 GPUs. A job that restarts after every failure pays this cost every time.[^ms-init]
+
+[^ms-init]: Jiang et al., 2024 [@jiang2024], Section 3.5. **Try it:** step through the ablation, 175B model on 256 GPUs; the networking optimizations are on in every bar.
+
+```p5
+// MegaScale's MFU ablation (Jiang et al. 2024, Table 3): a 175B model on 256
+// GPUs, batch 256 (768 in the last step). Each step adds one group of
+// optimizations to the Megatron-LM baseline; bars are cumulative MFU.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const STEPS = ["Megatron-LM", "Model changes", "Overlap comms", "Fused operators", "Data pipeline etc.", "LAMB, batch 768"];
+const MFU = [47.7, 53.3, 59.5, 61.2, 62.3, 65.3];
+const SAY = [
+  "The baseline: Megatron-LM at 47.7% MFU, with MegaScale's network tuning already on.",
+  "Parallel transformer block and sliding-window attention: +5.6 points, with comparable loss after 100B tokens.",
+  "Overlapping the collectives of data, tensor and pipeline parallelism with computation: +6.2, the largest gain.",
+  "FlashAttention-2 and fused LayerNorm and GeLU kernels: +1.7.",
+  "Prefetching and tree-based loading of data, and removing code that made ranks straggle: +1.1.",
+  "LAMB lets the batch grow from 256 to 768, so the interleaved pipeline spends longer in its steady phase: +3.0, 65.3% in all.",
+];
+let canvas, step = 0;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [{ go: -1, x: W + 16, w: 56, label: "Back" }, { go: 1, x: W + 78, w: 56, label: "Next" }];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const PL = 40 * k + 8, PR = W - 8, PT = 14, PB = H - 34;
+const ly = (v) => PB - ((v - 40) / 30) * (PB - PT);
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step += c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(usable(controlAt(mx, my)) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  p.stroke(...theme.soft, 140); p.strokeWeight(1); p.line(PL, PB, PR, PB);
+  p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k + 1, false); p.textAlign(p.RIGHT, p.CENTER);
+  [40, 50, 60, 70].forEach((v) => { p.text(v + "%", PL - 4, ly(v)); p.stroke(...theme.soft, 40); p.line(PL, ly(v), PR, ly(v)); p.noStroke(); });
+  p.textAlign(p.LEFT, p.TOP); p.text("model FLOPs utilization (axis from 40%)", PL + 4, 0);
+  const n = STEPS.length, bw = (PR - PL) / n;
+  for (let i = 0; i <= step; i++) {
+    const x = PL + i * bw + bw * 0.15, w = bw * 0.7, prev = i === 0 ? 40 : MFU[i - 1];
+    p.noStroke();
+    p.fill(...theme.soft, 70); p.rect(x, ly(prev), w, PB - ly(prev));
+    p.fill(...(i === 0 ? theme.soft : i === step ? theme.accent : amber()), i === 0 ? 170 : 210);
+    p.rect(x, ly(MFU[i]), w, ly(prev) - ly(MFU[i]), 2, 2, 0, 0);
+    p.fill(...theme.ink); setFont(10.5 * k + 1, i === step); p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(MFU[i].toFixed(1) + "%", x + w / 2, ly(MFU[i]) - 2);
+    p.fill(...theme.soft); setFont(9 * k + 1, false); p.textAlign(p.CENTER, p.TOP);
+    p.text(STEPS[i], x + w / 2, PB + 4, w + bw * 0.3);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const ok = usable(c), hot = ok && controlAt(mx, my) === c;
+    p.noStroke(); p.fill(...theme.accent, !ok ? 28 : hot ? 255 : 200); p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(ok ? theme.paper : theme.accent)); setFont(12 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, 12);
+  });
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft)); p.textAlign(p.LEFT, p.TOP);
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15, colW - 2);
+  });
+  const ly0 = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120); p.line(W + 16, ly0 - 5, W + SIDE - 4, ly0 - 5); p.noStroke();
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(SAY[step], W + 16, ly0, SIDE - 18);
+};
+```
+
+Figure: MegaScale's ablation, a 175B model on 256 GPUs: each step adds one group of optimizations to Megatron-LM, from 47.7% to 65.3% MFU; step through, or click a step.
+
+**In practice.** At full scale the gains held: training a 175B model on 12,288 GPUs, MegaScale reached 55.2% MFU against Megatron-LM's 41.2%, 1.34× faster, which would cut the time to train on 300B tokens from 2.37 to 1.75 days.[^ms-scale] Meta's Llama 3 405B, trained on up to 16K H100 GPUs, reports a similar list of production concerns: a fork of NCCL (NCCLX) for its network, PyTorch's NCCL flight recorder for diagnosing hangs, and tools to find stragglers.[^ms-llama] How such systems are scheduled alongside other jobs is in [Cluster Scheduling for ML](/ml-systems/cluster-scheduling).
+
+[^ms-scale]: Jiang et al., 2024 [@jiang2024], Table 2: batch 6,144.
+[^ms-llama]: Grattafiori et al., 2024 [@grattafiori2024], Sections 3.3.1 and 3.3.4.
+
+## Fault Tolerance in Training Systems
+
+```notes
+At this scale failure is routine, so the system is judged by what a failure costs.
+- Llama 3: 419 unexpected interruptions in 54 days, 78% hardware; still over 90% effective training time.
+- Design 1, restart faster: MegaScale's two-stage checkpoint and one reader per data-parallel group.
+- Design 2, checkpoint to memory: Gemini, every iteration, 13x faster recovery.
+- Design 3, don't restart: Oobleck's pipeline templates. Click nodes on the figure to fail them.
+```
+
+A synchronous job is only as reliable as its least reliable GPU: when one fails, every other waits, and usually the whole job restarts from its last checkpoint. During a 54-day period of Llama 3 405B's pre-training on 16K GPUs, Meta counted 466 job interruptions: 47 planned (firmware and kernel upgrades, configuration changes) and 419 unexpected, of which about 78% were confirmed or suspected hardware faults, GPUs alone 58.7%. Significant manual intervention was needed only three times, and the run kept more than 90% **effective training time**, the share of elapsed time spent on useful training.[^ft-llama] Failure rates and the arithmetic of checkpoint intervals are covered in [AI Datacenters](/ai-datacenters/cluster-operations) and [AI Systems Modeling](/ai-systems-modeling/reliability-and-goodput); here are three system designs that lower the cost of each failure.
+
+[^ft-llama]: Grattafiori et al., 2024 [@grattafiori2024], Section 3.3.4 and Table 5.
+
+Table: Three ways a training system limits what a failure costs, with results reported by their authors.[^ft-table]
+
+| Design | Idea | Reported result |
+|:--|:--|:--|
+| Faster restart (MegaScale) | heartbeats and self-checks find the bad node; checkpoints go to host memory in seconds, then to HDFS in the background; one worker per data-parallel group reads the checkpoint and broadcasts it | over 100 restarts in a weeks-long run; over 90% of faults handled automatically; diagnosis under 10 min; back to the pre-failure step within 15 min |
+| In-memory checkpoints (Gemini) | checkpoint to the CPU memory of the training hosts, placed to maximize the chance that a copy survives, with checkpoint traffic scheduled around training's | recovery more than 13× faster; a checkpoint every iteration with no loss of throughput |
+| Redundancy (Oobleck) | $f + 1$ pipeline replicas built from precomputed templates; a failed pipeline is rebuilt from the others' copies of the model | survives $f$ simultaneous failures without a checkpoint; outperformed Bamboo and Varuna by up to 29.6× |
+
+[^ft-table]: Jiang et al., 2024 [@jiang2024], Sections 4 and 6.3; Wang et al., 2023 [@wang2023], abstract; Jang et al., 2023 [@jang2023], abstract.
+
+**Oobleck**'s design is the least familiar. Before training, it plans **pipeline templates**: ways to run the whole model on $n_0, n_0 + 1, \ldots$ nodes, consecutive sizes, which guarantees that some combination of templates can use any number of nodes down to $(f+1)\,n_0$. It runs at least $f+1$ pipeline replicas, so every layer has $f + 1$ copies. When a node fails, its pipeline is **reinstantiated** from the template one node smaller and copies the missing layers from a replica; a pipeline left with too few nodes **borrows** one from another, or is **merged** with another; the global batch is redistributed in proportion to each pipeline's speed.[^ft-oobleck]
+
+[^ft-oobleck]: Jang et al., 2023 [@jang2023], Sections 4.1 and 5. **Try it:** click nodes to fail them. 13 nodes, $f = 2$, $n_0 = 2$, so templates of 2 to 9 nodes; the starting layout and the batch shares, proportional to nodes, are illustrative.
+
+```p5
+// Oobleck's reconfiguration (Jang et al. 2023, Section 5.1) on 13 nodes with
+// f = 2 and n0 = 2: templates of 2..9 nodes (n_max = N - f n0). Three
+// pipelines to start. A failed node shrinks its pipeline to the next template;
+// a pipeline left with one node borrows a node from the largest pipeline that
+// can spare one, or else merges into the smallest; below (f + 1) n0 = 6 nodes
+// the job must restart from a checkpoint. Batch shares proportional to nodes.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 172;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const F = 2, N0 = 2, START = [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11, 12]];
+let canvas, pipes, failed, say;
+const reset = () => {
+  pipes = START.map((q) => q.slice()); failed = [];
+  say = "Three pipelines of 4, 4 and 5 nodes, each a whole replica of the model: every layer has three copies, so any two nodes can fail.";
+};
+reset();
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const RB = { x: W + 16, w: 60 };
+const resetHit = (mx, my) => my >= 1 && my <= 23 && mx >= RB.x && mx <= RB.x + RB.w;
+const B = Math.min(36, (W - 120 * k) / 9.6), ROW = 40, TOP = 6;
+const nodeXY = (pi, j) => [110 * k + 8 + j * (B + 4), TOP + pi * ROW];
+const nodeAt = (mx, my) => {
+  for (let pi = 0; pi < pipes.length; pi++) for (let j = 0; j < pipes[pi].length; j++) {
+    const [x, y] = nodeXY(pi, j);
+    if (mx >= x && mx <= x + B && my >= y && my <= y + B * 0.8) return [pi, j];
+  }
+  return null;
+};
+const live = () => pipes.reduce((a, q) => a + q.length, 0);
+
+const fail = (pi, j) => {
+  if (live() < (F + 1) * N0) return;
+  const id = pipes[pi][j];
+  pipes[pi].splice(j, 1); failed.push(id);
+  const n = pipes[pi].length;
+  if (live() < (F + 1) * N0) {
+    say = `Node ${id} failed, leaving ${live()} nodes, fewer than (f + 1)·n0 = 6: three replicas no longer fit, so the job restarts from a checkpoint. Press Reset.`;
+  } else if (n >= N0) {
+    say = `Node ${id} failed. Its pipeline is rebuilt from the ${n}-node template and copies its missing layers from another replica; no checkpoint is read.`;
+  } else {
+    const donor = pipes.map((q, i) => [q.length, i]).filter(([len, i]) => i !== pi && len > N0).sort((a, b) => b[0] - a[0])[0];
+    if (donor) {
+      pipes[pi].push(pipes[donor[1]].pop());
+      say = `Node ${id} failed, leaving a 1-node pipeline, below the smallest template. It borrows a node from a ${donor[0]}-node pipeline; both are rebuilt from templates.`;
+    } else {
+      const into = pipes.map((q, i) => [q.length, i]).filter(([, i]) => i !== pi).sort((a, b) => a[0] - b[0])[0][1];
+      pipes[into].push(...pipes[pi]); pipes.splice(pi, 1);
+      say = `Node ${id} failed and no pipeline can spare a node, so the survivor merges with another pipeline into a ${pipes[into > pi ? into - 1 : into].length}-node one.`;
+    }
+  }
+};
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  if (resetHit(mx, my) && failed.length) { reset(); return; }
+  const hit = nodeAt(mx, my);
+  if (hit) fail(...hit);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = nodeAt(mx, my), alive = live() >= (F + 1) * N0;
+  p.cursor((hit && alive) || (resetHit(mx, my) && failed.length) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const HUE = [theme.accent, amber(), green()], total = live();
+  pipes.forEach((q, pi) => {
+    const [, y] = nodeXY(pi, 0);
+    p.noStroke(); p.fill(...theme.ink); setFont(11 * k + 1, true); p.textAlign(p.LEFT, p.TOP);
+    p.text(`pipeline ${pi + 1}`, 6, y + 2);
+    p.fill(...theme.soft); setFont(9.5 * k + 1, false);
+    p.text(alive ? `${q.length}-node template` : "stopped", 6, y + 16);
+    q.forEach((id, j) => {
+      const [x] = nodeXY(pi, j), hot = hit && hit[0] === pi && hit[1] === j && alive;
+      p.stroke(...(hot ? theme.ink : HUE[pi % 3])); p.strokeWeight(hot ? 2 : 1);
+      p.fill(...HUE[pi % 3], hot ? 255 : 200); p.rect(x, y, B, B * 0.8, 4);
+      p.noStroke(); p.fill(...theme.paper); setFont(10.5 * k + 1, true); p.textAlign(p.CENTER, p.CENTER);
+      p.text(String(id), x + B / 2, y + B * 0.4);
+    });
+    // Batch share, proportional to nodes.
+    const share = q.length / total;
+    p.fill(...theme.soft); setFont(10 * k + 1, false); p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${Math.round(share * 100)}% of batch`, W - 6, y + B * 0.4);
+  });
+  // Failed nodes.
+  const fy = TOP + 3 * ROW + 2;
+  p.noStroke(); p.fill(...theme.soft); setFont(10 * k + 1, false); p.textAlign(p.LEFT, p.TOP);
+  p.text("failed", 6, fy + 2);
+  failed.forEach((id, j) => {
+    const x = 110 * k + 8 + j * (B * 0.7 + 4);
+    p.noFill(); p.stroke(...theme.soft); p.strokeWeight(1); p.drawingContext.setLineDash([3, 3]);
+    p.rect(x, fy, B * 0.7, B * 0.6, 3); p.drawingContext.setLineDash([]);
+    p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k + 1, false); p.textAlign(p.CENTER, p.CENTER);
+    p.text(String(id), x + B * 0.35, fy + B * 0.3);
+  });
+  p.fill(...theme.soft); setFont(10 * k + 1, false); p.textAlign(p.LEFT, p.TOP);
+  p.text(`${total} of 13 nodes working; templates of 2 to 9 nodes`, 6, H - 14);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  const ok = failed.length > 0, hotR = ok && resetHit(mx, my);
+  p.noStroke(); p.fill(...theme.accent, !ok ? 28 : hotR ? 255 : 200); p.rect(RB.x, 1, RB.w, 22, 4);
+  p.fill(...(ok ? theme.paper : theme.accent)); setFont(12 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+  p.text("Reset", RB.x + RB.w / 2, 12);
+  p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...theme.accent);
+  p.text(`${pipes.length} pipelines, ${failed.length} failed`, W + 16, 32);
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(say, W + 16, 50, SIDE - 18);
+  p.fill(...theme.soft); p.text("Click a node to make it fail.", W + 16, H - 16, SIDE - 18);
+};
+```
+
+Figure: Oobleck's reconfiguration on 13 nodes with $f = 2$: a failed node shrinks its pipeline to a smaller template, a pipeline too small borrows a node or merges, and below six nodes the job falls back to a checkpoint; click nodes to fail them.
+
+**In practice.** The designs combine: checkpoint-and-restart stays the backstop, made cheaper by MegaScale's and Gemini's methods, while redundancy pays a steady price in throughput to avoid restarts.[^ft-practice] Spare nodes come from the [cluster scheduler](/ml-systems/cluster-scheduling), checkpoint intervals from the models of [Goodput](/ai-systems-modeling/reliability-and-goodput#section-goodput).
+
+[^ft-practice]: Jang et al., 2023 [@jang2023], Section 2.2, on Varuna and Bamboo.
