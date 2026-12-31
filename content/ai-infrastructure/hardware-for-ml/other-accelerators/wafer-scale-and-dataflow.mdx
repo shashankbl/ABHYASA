@@ -1,0 +1,636 @@
+---
+title: Wafer-Scale and Dataflow Designs
+description: Three designs that break with the GPU's pattern of kernels and caches, a chip as large as a wafer, a reconfigurable dataflow chip, and a processor scheduled cycle by cycle by its compiler
+date: 2026-12-31
+tags: [Hardware for ML]
+order: 1
+---
+
+```notes
+Section 5.1: three designs that each attack the memory problem in a different place.
+- Cerebras: make the chip so large that the model's working set lives in SRAM on it.
+- SambaNova: lay the model's graph out in space so intermediate results never leave the chip.
+- Groq: remove everything unpredictable, so the compiler knows where every byte is on every cycle.
+```
+
+## Wafer-Scale Engines
+
+```notes
+The largest chip ever sold: one per wafer.
+- A normal die is limited by the lithography reticle, about 800 mm² (H100: 814 mm²).
+- Cerebras keeps the whole wafer: 46,225 mm², the dies joined across the scribe lines.
+- WSE-1: 380,000 cores with 48 KB of SRAM each, 18 GB in all, a 2D mesh; 20 kW for the system.
+- Table: three generations; WSE-3 has 900,000 cores and 44 GB of SRAM.
+- Next slide: why a chip this size can yield at all.
+```
+
+A processor die is normally limited by the **reticle**, the largest area a lithography scanner exposes at once: an H100 die is 814 mm².[^cite-h100area] A larger system is built from many such dies, and every byte that crosses between them pays in energy and latency. Cerebras instead keeps the whole wafer as one chip, the **Wafer-Scale Engine** (WSE). Its first version, in the CS-1 system, filled 462 cm² of a single wafer with 1.2 trillion transistors: a 7 × 12 array of 84 identical dies, joined across the lines where a wafer is normally cut, so that crossing a die boundary costs nothing extra. It held 380,000 cores, each with 48 KB of its own SRAM (18 GB in all) and a router into a 2D mesh; the system drew 20 kW.[^cite-cs1] Cerebras describes the design as fine-grained dataflow cores that skip zeros (unstructured sparsity), SRAM distributed beside every core so the datapaths get full memory bandwidth, and an interconnect built for ML training.[^cite-lie]
+
+[^cite-h100area]: Kundu et al., 2025 [@kundu2025].
+[^cite-cs1]: Rocki et al., 2020 [@rocki2020].
+[^cite-lie]: Lie, 2023 [@lie2023].
+
+| | WSE-1 (CS-1) | WSE-2 (CS-2) | WSE-3 (CS-3) |
+| --- | --- | --- | --- |
+| Transistors | 1.2 trillion[^t-wse1] | 2.6 trillion[^t-wse2] | 4 trillion[^t-wse3] |
+| Cores | 380,000 | 850,000[^t-wse2b] | 900,000 |
+| On-chip SRAM | 18 GB | 40 GB[^t-wse2c] | 44 GB |
+| SRAM bandwidth | — | 20 PB/s | 21 PB/s |
+| Peak compute | — | 7.5 PFLOPS, 16-bit | 125 PFLOPS (basis not stated) |
+
+[^t-wse1]: Rocki et al., 2020 [@rocki2020].
+[^t-wse2]: As summarized by Kundu et al., 2025 [@kundu2025], with the bandwidths.
+[^t-wse2b]: He et al., 2025 [@he2025].
+[^t-wse2c]: Dey et al., 2023 [@dey2023], with the 7.5 PFLOPS half-precision peak.
+[^t-wse3]: As summarized by Kundu et al., 2025 [@kundu2025], who do not say whether the 125 PFLOPS assumes sparsity; TSMC 5 nm.
+
+Table: Three generations of the Wafer-Scale Engine; each is a whole 46,225 mm² wafer.
+
+A wafer always has defects. The WSE survives them by making the unit a defect disables tiny: a WSE-3 core is 0.05 mm² against 6.2 mm² for an H100 streaming multiprocessor, so at 0.001 defects per mm² the 46 defects expected on a WSE-3 cost about 2.2 mm² of cores, against 361 mm² for the 59 on a wafer of 72 H100 dies.[^cite-yield]
+
+[^cite-yield]: Kundu et al., 2025 [@kundu2025]; the figure's defect positions are random and only illustrative.
+
+```p5
+// Why a wafer-sized chip can yield: defects land at random on a 300 mm wafer.
+// Cut into GPU-sized dies, every die a defect hits is lost (unless it has
+// spares); kept whole as one wafer-scale chip with tiny cores, each defect
+// costs one 0.05 mm² core. Defect positions are seeded random, illustrative;
+// the core sizes and the 0.001 per mm² density follow Kundu et al. (2025).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200, k = Math.min(1, W / 680);
+const MODES = ["GPU-sized dies", "One wafer chip"];
+const DENS = [0.0005, 0.001, 0.002];
+const R = (H - 12) / 2, CX = R + 8, CY = H / 2, S = (2 * R) / 300; // px per mm
+const DIE = Math.sqrt(814), CHIP = Math.sqrt(46225);
+let canvas, mode = 0, dens = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Defects: a fixed, seeded list of points on the wafer (mm from its centre);
+// a density uses the first n of them, so raising it only adds defects.
+let seed = 7;
+const rand = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+const AREA = Math.PI * 150 * 150;
+const ALL = [];
+while (ALL.length < Math.ceil(0.002 * AREA)) {
+  const x = 300 * rand() - 150, y = 300 * rand() - 150;
+  if (x * x + y * y < 147 * 147) ALL.push([x, y]);
+}
+const defects = () => ALL.slice(0, Math.round(DENS[dens] * AREA));
+// GPU-sized dies: squares of 814 mm² that fit inside the wafer's usable edge.
+const DIES = [];
+for (let i = -6; i < 6; i++)
+  for (let j = -6; j < 6; j++) {
+    const x0 = i * DIE, y0 = j * DIE;
+    const corners = [[x0, y0], [x0 + DIE, y0], [x0, y0 + DIE], [x0 + DIE, y0 + DIE]];
+    if (corners.every(([x, y]) => x * x + y * y < 147 * 147)) DIES.push([x0, y0]);
+  }
+const inBox = ([x, y], x0, y0, s) => x >= x0 && x < x0 + s && y >= y0 && y < y0 + s;
+
+const PW1 = (SIDE - 18 - 6) / 2, PW2 = (SIDE - 18 - 12) / 3;
+const pills = [
+  ...MODES.map((label, i) => ({ row: 0, i, x: W + 16 + i * (PW1 + 6), y: 1, w: PW1, label })),
+  ...DENS.map((d, i) => ({ row: 1, i, x: W + 16 + i * (PW2 + 6), y: 28, w: PW2, label: `${d}/mm²` })),
+];
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+const on = (b) => (b.row === 0 ? mode : dens) === b.i;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (!b) return;
+  if (b.row === 0) mode = b.i;
+  else dens = b.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const px = (x) => CX + x * S, py = (y) => CY + y * S;
+  const ds = defects();
+
+  // The wafer.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.fill(...theme.soft, 18);
+  p.circle(CX, CY, 2 * R);
+
+  let lost = 0, inside = 0;
+  if (mode === 0) {
+    // Every die a defect lands on is lost (amber); the rest are good (green).
+    DIES.forEach(([x0, y0]) => {
+      const bad = ds.some((d) => inBox(d, x0, y0, DIE));
+      if (bad) lost++;
+      p.stroke(...theme.paper);
+      p.fill(...(bad ? amber : green), bad ? 150 : 70);
+      p.rect(px(x0), py(y0), DIE * S, DIE * S, 1);
+    });
+  } else {
+    // One square chip; a faint grid of its 84 dies, which are joined, not cut.
+    const x0 = -CHIP / 2, y0 = -CHIP / 2;
+    p.stroke(...theme.accent);
+    p.fill(...theme.accent, 30);
+    p.rect(px(x0), py(y0), CHIP * S, CHIP * S, 2);
+    p.stroke(...theme.accent, 50);
+    for (let i = 1; i < 12; i++) p.line(px(x0 + (i * CHIP) / 12), py(y0), px(x0 + (i * CHIP) / 12), py(-y0));
+    for (let j = 1; j < 7; j++) p.line(px(x0), py(y0 + (j * CHIP) / 7), px(-x0), py(y0 + (j * CHIP) / 7));
+    inside = ds.filter((d) => inBox(d, x0, y0, CHIP)).length;
+  }
+  // The defects.
+  p.noStroke();
+  p.fill(...(theme.dark ? theme.ink : [60, 20, 0]));
+  ds.forEach(([x, y]) => p.circle(px(x), py(y), 3.2));
+
+  // A legend beside the wafer.
+  const lx = CX + R + 18 * k;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * k, true);
+  p.fill(...theme.soft);
+  p.text("300 mm wafer", lx, 8);
+  setFont(11 * k, false);
+  const rows = mode === 0
+    ? [[green, "good die"], [amber, "die hit by a defect"], [theme.ink, "defect"]]
+    : [[theme.accent, "one 46,225 mm² chip"], [theme.ink, "defect: one core off"]];
+  rows.forEach(([c, label], i) => {
+    p.fill(...c, c === theme.ink ? 255 : 150);
+    if (c === theme.ink) p.circle(lx + 5, 34 + i * 18, 4);
+    else p.rect(lx, 28 + i * 18, 11, 11, 2);
+    p.fill(...theme.ink);
+    p.text(label, lx + 18, 28 + i * 18);
+  });
+  setFont(12 * k, true);
+  p.fill(...theme.ink);
+  if (mode === 0) {
+    p.text(`${DIES.length - lost} of ${DIES.length} dies good`, lx, 104);
+    setFont(11 * k, false);
+    p.fill(...theme.soft);
+    p.text(`${ds.length} defects on the wafer`, lx, 122);
+  } else {
+    p.text(`${inside} defects on the chip`, lx, 104);
+    setFont(11 * k, false);
+    p.fill(...theme.soft);
+    p.text(`${(inside * 0.05).toFixed(2)} mm² of cores lost`, lx, 122);
+  }
+
+  // The explanation column: the choices, then what they show.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    p.fill(...theme.accent, on(b) ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on(b) ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 58, W + SIDE - 4, 58);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  const lesson = mode === 0
+    ? `Cut into 814 mm² dies, the wafer loses ${lost} of ${DIES.length} dies (${Math.round((100 * lost) / DIES.length)}%) if any defect scraps a die. A chip of the whole wafer would almost never be perfect.`
+    : `Kept whole, the wafer is one chip of tiny cores. Each defect switches off one 0.05 mm² core: ${(inside * 0.05).toFixed(2)} mm² in all, ${((100 * inside * 0.05) / 46225).toFixed(4)}% of the chip. Spare cores take over.`;
+  p.text(lesson, W + 16, 66, SIDE - 18);
+};
+```
+
+Figure: The same random defects on a 300 mm wafer, cut into GPU-sized dies or kept as one wafer-scale chip of tiny cores (illustrative positions; core size and density from Kundu et al.); switch the view and the defect density.
+
+**In practice.** Cerebras-GPT was trained on 16 CS-2 systems in **weight streaming** mode, with the weights streamed in from servers outside the wafer, so a model need not fit in its SRAM;[^cite-ws] for inference, the SRAM can hold the weights themselves ([Section 6.2](/hardware-for-ml/memory#section-beyond-hbm)).
+
+[^cite-ws]: Dey et al., 2023 [@dey2023].
+
+## Reconfigurable Dataflow
+
+```notes
+A chip that is rewired for each model rather than programmed kernel by kernel.
+- Plasticine (ISCA 2017): Pattern Compute Units and Pattern Memory Units in a grid; 113 mm², 28 nm.
+- SambaNova SN40L (MICRO 2024): 1,040 PCUs and 1,040 PMUs, 638 BF16 TFLOPS, three memory tiers.
+- The figure: the same four operators run kernel by kernel, partly fused, fully fused; FLOPs per byte rise from 39.5 to 410.
+- A100's ridge is about 150 FLOPs per byte: only full fusion is compute-bound.
+```
+
+A GPU runs a model as a sequence of **kernels**, each reading its inputs from HBM and writing its outputs back. A **reconfigurable dataflow** chip instead maps the model's graph onto its fabric in space: each operator gets its own compute units, intermediate results flow between them through on-chip buffers, and only the graph's inputs and outputs touch off-chip memory. The idea comes from Plasticine, a research design built of **Pattern Compute Units** (pipelines of reconfigurable SIMD units) and **Pattern Memory Units** (banked scratchpads with their own address generators): 113 mm² in 28 nm, 49 W at 1 GHz, and in simulation up to 76.9× the performance per watt of an FPGA.[^cite-plasticine]
+
+[^cite-plasticine]: Prabhakar et al., 2017 [@prabhakar2017].
+
+SambaNova's SN40L is its commercial descendant: in TSMC 5 nm, 1,040 PCUs and 1,040 PMUs give 638 BF16 TFLOPS per socket. It adds a three-tier memory: 520 MiB of SRAM in the PMUs, 64 GiB of HBM on the package and up to 1.5 TiB of DDR DRAM on pluggable modules. Fusing a whole graph raises its **operational intensity**, the FLOPs done per byte moved off-chip; the figure follows the paper's example.[^cite-sn40l]
+
+[^cite-sn40l]: Prabhakar et al., 2024 [@prabhakar2024]; the figure's intensities and the A100 ridge of about 300/2 = 150 FLOPs per byte are theirs.
+
+```p5
+// The same small graph (GEMM, Mul, Transpose, GEMM: a simplified Monarch FFT
+// step, after Prabhakar et al., 2024) run three ways: kernel by kernel, with
+// the first three operators fused, and fully fused in space. Intensities are
+// the paper's Table I; the A100 ridge of 150 FLOPs per byte is the paper's.
+// Back and Next step through; the steps listed on the right are clickable too.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 230, k = Math.min(1, W / 680);
+const STEPS = ["Kernel by kernel", "Partly fused", "Fully fused in space"];
+const OPS = ["GEMM 0", "Mul", "Transpose", "GEMM 1"];
+const OI = [39.5, 102.6, 410.4], RIDGE = 150;
+const DW = W * 0.64, BX = DW + 30 * k, BW = W - BX - 6; // graph area, then the bars
+const OY = 66, MY = 176; // operators' row, HBM's row
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const opX = (i) => 8 + (i + 0.5) * ((DW - 16) / 4);
+const BOXW = Math.min(76 * k + 8, (DW - 16) / 4 - 10);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), s = stepHit(mx, my, STEPS.length, W, 32);
+  if (s >= 0) step = s;
+  else if (usable(c)) step += c.go;
+};
+
+// A dot that travels along a line, to show data moving.
+const flow = (x1, y1, x2, y2, c, phase) => {
+  p.stroke(...c, 150);
+  p.strokeWeight(1.4);
+  p.line(x1, y1, x2, y2);
+  const t = ((p.millis() / 1400 + phase) % 1 + 1) % 1;
+  p.noStroke();
+  p.fill(...c);
+  p.circle(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, 5);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+
+  // The chip (top) and HBM (bottom).
+  p.noFill();
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.rect(2, 30, DW - 4, 76, 6);
+  p.fill(...amber, 40);
+  p.stroke(...amber, 160);
+  p.rect(2, MY - 12, DW - 4, 26, 5);
+  p.noStroke();
+  setFont(11 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("On the chip", 8, 14);
+  p.fill(...amber);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("HBM (off-chip)", DW / 2, MY + 1);
+
+  // Which operators share one fused group on the chip at this step.
+  const groups = step === 0 ? [[0], [1], [2], [3]] : step === 1 ? [[0, 1, 2], [3]] : [[0, 1, 2, 3]];
+  groups.forEach((g, gi) => {
+    const x1 = opX(g[0]) - BOXW / 2 - 4, x2 = opX(g[g.length - 1]) + BOXW / 2 + 4;
+    if (g.length > 1) {
+      p.noFill();
+      p.stroke(...theme.accent, 150);
+      p.drawingContext.setLineDash([4, 3]);
+      p.rect(x1, OY - 24, x2 - x1, 48, 6);
+      p.drawingContext.setLineDash([]);
+    }
+    // Into the group from HBM, out of it to HBM.
+    flow(opX(g[0]) - 10, MY - 12, opX(g[0]) - 10, OY + 14, amber, gi * 0.25);
+    flow(opX(g[g.length - 1]) + 10, OY + 14, opX(g[g.length - 1]) + 10, MY - 12, amber, gi * 0.25 + 0.5);
+    // Inside a group, operator to operator through on-chip buffers.
+    for (let j = 0; j + 1 < g.length; j++) flow(opX(g[j]) + BOXW / 2, OY, opX(g[j + 1]) - BOXW / 2, OY, theme.accent, j * 0.3);
+  });
+  OPS.forEach((name, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.2);
+    p.fill(...theme.paper);
+    p.rect(opX(i) - BOXW / 2, OY - 14, BOXW, 28, 4);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, opX(i), OY);
+  });
+  const trips = groups.length * 2;
+  setFont(11 * k, false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`${trips} trips to HBM`, 8, MY + 22);
+
+  // The bars: operational intensity at each step, against the A100's ridge.
+  const top = 500, Y0 = H - 22, Y1 = 22, y = (v) => Y0 - ((Y0 - Y1) * v) / top;
+  setFont(11 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("FLOPs per byte", BX, 0);
+  const bw = (BW - 16) / 3;
+  OI.forEach((v, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === step ? 255 : 60);
+    p.rect(BX + 4 + i * (bw + 4), y(v), bw, Y0 - y(v), 3, 3, 0, 0);
+    setFont(10.5 * k, i === step);
+    p.fill(...(i === step ? theme.accent : theme.soft));
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(v, BX + 4 + i * (bw + 4) + bw / 2, y(v) - 2);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(i + 1, BX + 4 + i * (bw + 4) + bw / 2, Y0 + 4);
+  });
+  p.stroke(...theme.ink, 160);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(BX, y(RIDGE), BX + BW, y(RIDGE));
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10 * k, false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("A100 ridge, 150", BX + 2, y(RIDGE) - 2);
+  p.stroke(...theme.soft, 120);
+  p.line(BX, Y0, BX + BW, Y0);
+
+  // The explanation column: buttons, the steps, and what this one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const TEXT = [
+    "Each operator is its own kernel: it reads its input from HBM and writes its output back. 39.5 FLOPs per byte: memory-bound on an A100.",
+    "A GPU can fuse GEMM, Mul and Transpose into one kernel, but the transpose then has to cross SMs; the result still goes to HBM before the last GEMM. 102.6 FLOPs per byte: still memory-bound.",
+    "A dataflow chip gives each operator its own units and streams tiles between them through on-chip buffers. Only the input and output touch HBM: 410.4 FLOPs per byte, compute-bound.",
+  ];
+  p.text(TEXT[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: One small graph run kernel by kernel, partly fused and fully fused in space, with its operational intensity against an A100's ridge point (example and numbers from Prabhakar et al., 2024); step through, or click a step.
+
+**In practice.** The SN40L serves many smaller expert models at once (SambaNova's **composition of experts**), switching between them from its DDR tier: on eight sockets it reports model switching 15 to 31 times faster and an overall speedup of 3.7× over a DGX H100 for that workload.[^cite-coe] Dataflow mapping is modelled in [AI Systems Modeling](/ai-systems-modeling/accelerator-modeling#section-dataflow-models).
+
+[^cite-coe]: Prabhakar et al., 2024 [@prabhakar2024]; vendor-measured, for composition-of-experts inference only.
+
+## Deterministic Streaming Processors
+
+```notes
+Groq's Tensor Streaming Processor: no caches, no arbiters, every cycle planned.
+- Functional slices across the chip: matrix (MXM), switch (SXM), memory (MEM), vector (VXM).
+- Data moves as 320-byte vectors on streams, one slice per cycle, east or west.
+- Step through: install weights, stream activations, multiply, vector ops, write back.
+- The bottom strip: the same arrival cycle on every run, unlike a chip with caches.
+- ISCA 2020: 25 × 29 mm in 14 nm, 900 MHz; ResNet-50 at 20,400 images/s at batch 1.
+```
+
+Groq's **Tensor Streaming Processor** (TSP) removes everything in a processor that reacts at run time: there are no caches and no arbiters, so the compiler knows on which cycle every value will be where.[^cite-tsp] The chip is **functionally sliced**: instead of many identical cores, each vertical slice does one kind of work. Matrix units (MXM) sit at the east and west edges, switch units (SXM) for transposes and shifts inside them, SRAM memory slices (MEM) between those and the vector unit (VXM) in the centre. Data moves across the slices as **streams** of 320-byte vectors: 64 streams, 32 flowing each way, advancing one slice per cycle at 20 TiB/s in all. The 88 memory blocks deliver 55 TiB/s; each of the four MXM planes is a 320 × 320 array of multiply-accumulators.[^cite-bert]
+
+[^cite-tsp]: Abts et al., 2020 [@abts2020].
+[^cite-bert]: Ahmed et al., 2022 [@ahmed2022]; the figure's cycle numbers are made up.
+
+```p5
+// The TSP's functional slices (after Ahmed et al., 2022) and one matrix
+// multiplication followed by a GELU, stepped through. Vectors move one slice
+// per cycle; the cycle numbers are made up, but on a TSP they are fixed at
+// compile time, so every run gives the same ones (bottom strip).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236, k = Math.min(1, W / 680);
+const SLICES = ["MXM", "SXM", "MEM", "VXM", "MEM", "SXM", "MXM"];
+const STEPS = ["Install weights", "Stream activations", "Multiply", "Vector operations", "Write back"];
+// For each step: the slice a vector leaves, the slice it reaches, and the
+// (made-up) cycle on which it arrives.
+const MOVES = [[2, 0, 112], [2, 0, 436], [0, 3, 441], [3, 3, 454], [3, 4, 456]];
+const TOP = 30, BOT = 150, STRIP = 176;
+let canvas, step = 0, since = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  since = p.millis();
+};
+const SW = (W - 8) / SLICES.length;
+const sx = (i) => 4 + (i + 0.5) * SW;
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), s = stepHit(mx, my, STEPS.length, W, 32);
+  if (s >= 0) goTo(s);
+  else if (usable(c)) goTo(step + c.go);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const [from, to, cycle] = MOVES[step];
+
+  // The slices, west to east; the ones at work this step are filled.
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.text("West", 4, 6);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("East", W - 4, 6);
+  SLICES.forEach((name, i) => {
+    const busy = i === from || i === to || (step === 2 && i === 6);
+    const hue = name === "MEM" ? amber : name === "MXM" ? theme.accent : name === "VXM" ? green : theme.soft;
+    p.stroke(...hue, 150);
+    p.strokeWeight(1);
+    p.fill(...hue, busy ? 70 : 18);
+    p.rect(sx(i) - SW / 2 + 3, TOP, SW - 6, BOT - TOP, 4);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(12 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, sx(i), TOP + 14);
+  });
+  // The streams: lanes across the chip.
+  p.stroke(...theme.soft, 90);
+  for (let j = 0; j < 4; j++) p.line(6, 66 + j * 20, W - 6, 66 + j * 20);
+
+  // The vector in motion: a small block moving one slice per cycle.
+  const t = ease((p.millis() - since) / 1200);
+  const x = sx(from) + (sx(to) - sx(from)) * t, lane = step < 2 ? 66 : step === 2 ? 86 : 106;
+  const label = ["weights", "activations", "int32 results", "GELU", "int8 out"][step];
+  p.noStroke();
+  p.fill(...(step < 2 ? amber : step === 2 ? theme.accent : green));
+  p.rect(x - 22 * k, lane - 7, 44 * k, 14, 3);
+  setFont(10 * k, true);
+  p.fill(...theme.paper);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(label, x, lane);
+  if (step === 2) {
+    // The east MXM works on the other half at the same time.
+    p.fill(...theme.accent, 120);
+    const x2 = sx(6) + (sx(3) - sx(6)) * t;
+    p.rect(x2 - 22 * k, 126 - 7, 44 * k, 14, 3);
+  }
+
+  // The strip: arrival cycle of this step on five runs, TSP against a chip
+  // with caches and arbiters (made-up jitter).
+  const SX0 = 110 * k, SX1 = W - 10, span = 60;
+  const cx = (c) => SX0 + ((SX1 - SX0) * (c - cycle + span / 2)) / span;
+  p.stroke(...theme.soft, 110);
+  p.line(SX0, STRIP + 4, SX1, STRIP + 4);
+  p.line(SX0, STRIP + 34, SX1, STRIP + 34);
+  setFont(10.5 * k, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("TSP, 5 runs", SX0 - 8, STRIP + 4);
+  p.text("With caches", SX0 - 8, STRIP + 34);
+  const JIT = [-17, 4, -6, 22, 11];
+  for (let r = 0; r < 5; r++) {
+    p.fill(...theme.accent);
+    p.circle(cx(cycle), STRIP + 4, 8 - r);
+    p.fill(...amber, 200);
+    p.circle(cx(cycle + JIT[r] * (0.6 + 0.1 * step)), STRIP + 34, 7);
+  }
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(`cycle ${cycle}`, cx(cycle), STRIP + 12);
+
+  // The explanation column: buttons, the steps, and what this one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = 3, colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15, colW - 4);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const TEXT = [
+    "A memory slice sends a 320 × 320 block of int8 weights west, and the MXM installs it.",
+    "Activations stream from memory into the MXM, one 320-byte vector per cycle.",
+    "Each MXM plane turns every incoming vector into 320 int32 sums and sends them east, toward the VXM.",
+    "The VXM's ALUs are chained: dequantize, GELU, quantize, one result vector per cycle, with nothing stored in between.",
+    "The result goes back into memory. The compiler planned every arrival: the cycle is the same on every run.",
+  ];
+  p.text(TEXT[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The TSP's functional slices from west to east, and one matrix multiplication and GELU streamed through them (cycle numbers and the cached chip's spread are made up); step through, or click a step.
+
+The first TSP, a 25 × 29 mm chip in 14 nm running at 900 MHz, delivered more than 1 TeraOp/s per mm² and classified 20,400 ResNet-50 images per second at a batch size of one.[^cite-tsp2] Each TSP holds 220 MiB of SRAM and no DRAM; systems join up to 10,440 of them, whose SRAM forms more than 2 TB of global memory reachable in under 3 µs, over links scheduled by the compiler like everything else.[^cite-tsp2022]
+
+[^cite-tsp2]: Abts et al., 2020 [@abts2020].
+[^cite-tsp2022]: Abts et al., 2022 [@abts2022].
+
+**In practice.** Determinism pays where tail latency matters: a TSP ran BERT about 6× faster than a current GPU, with deterministic latency.[^cite-bert2] Groq, the company behind the TSP, now runs an inference cloud on chips it calls LPUs.[^cite-groq] What it costs to hold a model in SRAM alone is the subject of [Section 6.2](/hardware-for-ml/memory#section-beyond-hbm).
+
+[^cite-groq]: Groq, 2026 [@groq2026].
+
+[^cite-bert2]: Ahmed et al., 2022 [@ahmed2022].
