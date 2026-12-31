@@ -1,0 +1,457 @@
+---
+title: Dataflow Graphs
+description: TensorFlow's one graph for computation and state, control flow built from dataflow primitives, and the placement of a graph's operations on devices
+date: 2026-12-31
+tags: [ML Systems, Dataflow]
+order: 1
+---
+
+```notes
+Section 3.1: the graph-first design, from the paper that made it the default for a few years.
+- Three parts: TensorFlow's model of operations, tensors and state; loops and branches inside the graph; deciding which device runs what.
+```
+
+## TensorFlow's Dataflow Model
+
+```notes
+Problem: DistBelief built the parameter server's update rules into the system, so a new optimizer meant changing the system.
+- Key idea: one graph holds everything, including the parameters (as stateful operations) and the rules that update them.
+- A step names what to fetch; the runtime prunes the graph to what that needs, and caches the result per device.
+- On the figure: switch the fetch and watch which operations survive the pruning. Point out that Dequeue doesn't pull in the input pipeline.
+- Results: within 6% of Torch on one GPU; synchronous coordination is the scaling limit; backup workers trim the tail.
+```
+
+Google's earlier system for training large networks, DistBelief, built the management of shared parameters and their update rules into the system itself, so trying a new optimizer meant changing the system. TensorFlow (OSDI 2016) put everything in one graph instead: the input pipeline, the model, its parameters, the rules that update them and the checkpoints.[^cite-abadi]
+
+> **Definition** (Dataflow graph). A TensorFlow program is a directed graph whose vertices are **operations** and whose edges carry **tensors**, dense $n$-dimensional arrays. An operation takes $m \ge 0$ tensors and produces $n \ge 0$; it may own **mutable state** that outlives one execution of the graph, such as a `Variable` holding parameters or a `FIFOQueue` holding input batches.
+
+> **Definition** (Step). A client runs a **step** by naming edges to **feed** and edges to **fetch**. The runtime prunes the graph to the operations the fetches depend on and runs only those; several steps may run at once on overlapping subgraphs, and they coordinate through the shared state.[^cite-abadi-step]
+
+The design differs from batch dataflow systems such as MapReduce in exactly these two ways: concurrent executions on overlapping subgraphs, and vertices that hold state.[^cite-abadi-batch] Because the runtime sees a whole step before running it, the pruned, placed and partitioned subgraphs can be cached on their devices, and a repeated step on a large graph starts with one small message to each task. The price is that the program *describes* a computation rather than running it: the graph permits compiler optimizations and simplifies deployment, but hinders rapid prototyping and run-time dynamism, in the words of the team that later added eager execution to TensorFlow.[^cite-agrawal-cost] [Section 3.2](#section-runtimes) is the other answer.
+
+[^cite-abadi]: Abadi et al., 2016 [@abadi2016].
+
+[^cite-abadi-step]: Abadi et al., 2016 [@abadi2016]; the caching of subgraphs per device is in the same section.
+
+[^cite-abadi-batch]: Abadi et al., 2016 [@abadi2016], Section 3.
+
+[^cite-agrawal-cost]: Agrawal et al., 2019 [@agrawal2019].
+
+The schematic training program of the paper has four such subgraphs. Pick what a step fetches, and the graph shrinks to what that fetch needs.[^fig1-try]
+
+[^fig1-try]: **Try it:** choose a fetch. Amber operations hold state; dashed edges pass a reference to that state, not a value.
+
+```p5
+// TensorFlow's partial execution, after Figure 1 of Abadi et al. (2016): one
+// graph holds the input pipeline, the model, its parameters and their update,
+// and a checkpoint. A step names what to fetch; the runtime keeps only the
+// operations that fetch depends on. Stateful operations are amber; dashed
+// edges pass a reference (handle) to state.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200, k = Math.min(1, W / 680);
+const COLS = [0.075, 0.245, 0.415, 0.585, 0.755, 0.925], ROWS = [0.17, 0.5, 0.83];
+const NODES = {
+  save: [0, 0, "Checkpoint"], vw: [1, 0, "Variable W", 1], readw: [2, 0, "Read W"], upd: [5, 0, "Update W"],
+  queue: [1, 1, "FIFOQueue", 1], deq: [2, 1, "Dequeue"], fwd: [3, 1, "Forward"], loss: [4, 1, "Loss"], grad: [5, 1, "Gradients"],
+  read: [0, 2, "Read files"], decode: [1, 2, "Decode"], enq: [2, 2, "Enqueue"],
+};
+const EDGES = [
+  ["read", "decode"], ["decode", "enq"], ["queue", "enq", 1], ["queue", "deq", 1], ["deq", "fwd"], ["vw", "readw", 1],
+  ["readw", "fwd"], ["fwd", "loss"], ["loss", "grad"], ["grad", "upd"], ["vw", "upd", 1], ["vw", "save", 1],
+];
+const FETCHES = [
+  { label: "Loss", target: "loss",
+    say: "Fetching the loss keeps 6 of the 12 operations. Dequeue pops a batch already in the queue's buffer, so the input pipeline that fills it does not run in this step." },
+  { label: "Train step", target: "upd",
+    say: "Fetching the update keeps 8. Update W writes the variable in place, so the next step's Read W sees the new value: state carries over between steps." },
+  { label: "Input", target: "enq",
+    say: "A separate step fills the queue: 4 operations, run concurrently with training. Enqueue blocks when the queue is full, which pushes back on the reader." },
+  { label: "Checkpoint", target: "save",
+    say: "A periodic step saves W: 2 operations. It shares the variable with training but none of its computation." },
+];
+let canvas, chosen = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + (i % 2) * (PILL + 6), pillY = (i) => 20 + Math.floor(i / 2) * 28;
+const pillAt = (mx, my) => FETCHES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL && my >= pillY(i) && my <= pillY(i) + 22);
+const pos = (id) => [COLS[NODES[id][0]] * W, ROWS[NODES[id][1]] * (H - 16)];
+const BW = () => Math.min(98, W * 0.15), BH = 24;
+const needed = (target) => {
+  const keep = new Set([target]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    EDGES.forEach(([a, b]) => {
+      if (keep.has(b) && !keep.has(a)) {
+        keep.add(a);
+        grew = true;
+      }
+    });
+  }
+  return keep;
+};
+const arrow = (a, b, dashed, col, alpha) => {
+  const [x1, y1] = pos(a), [x2, y2] = pos(b), dx = x2 - x1, dy = y2 - y1;
+  const clip = (t0) => Math.min(Math.abs(dx) > 0 ? BW() / 2 / Math.abs(dx) : 9, Math.abs(dy) > 0 ? BH / 2 / Math.abs(dy) : 9);
+  const t = clip(), sx = x1 + dx * t, sy = y1 + dy * t, ex = x2 - dx * (t + 4 / Math.hypot(dx, dy)), ey = y2 - dy * (t + 4 / Math.hypot(dx, dy));
+  p.stroke(...col, alpha);
+  p.strokeWeight(1.3);
+  if (dashed) p.drawingContext.setLineDash([4, 3]);
+  p.line(sx, sy, ex, ey);
+  p.drawingContext.setLineDash([]);
+  const ang = Math.atan2(dy, dx);
+  p.noStroke();
+  p.fill(...col, alpha);
+  p.triangle(ex + 5 * Math.cos(ang), ey + 5 * Math.sin(ang), ex - 3 * Math.cos(ang - 1.2), ey - 3 * Math.sin(ang - 1.2), ex - 3 * Math.cos(ang + 1.2), ey - 3 * Math.sin(ang + 1.2));
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) chosen = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const keep = needed(FETCHES[chosen].target);
+
+  EDGES.forEach(([a, b, ref]) => {
+    const on = keep.has(a) && keep.has(b);
+    arrow(a, b, ref, on ? (ref ? amber() : theme.accent) : theme.soft, on ? 230 : 70);
+  });
+  Object.entries(NODES).forEach(([id, [, , label, state]]) => {
+    const [x, y] = pos(id), on = keep.has(id), col = state ? amber() : theme.accent, target = id === FETCHES[chosen].target;
+    p.fill(...theme.paper);
+    p.stroke(...(on ? col : theme.soft), on ? 255 : 90);
+    p.strokeWeight(target ? 2.6 : on ? 1.6 : 1);
+    p.rect(x - BW() / 2, y - BH / 2, BW(), BH, 5);
+    p.noStroke();
+    p.fill(...(on ? (state ? amber() : theme.ink) : theme.soft), on ? 255 : 150);
+    setFont(11 * Math.max(k, 0.85), on);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(label, x, y);
+  });
+  p.fill(...theme.soft);
+  setFont(10 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(`Fetch: ${FETCHES[chosen].label.toLowerCase()} (thick outline). Kept: ${keep.size} of 12 operations.`, 0, H - 1);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Fetch", W + 16, 2);
+  FETCHES.forEach((f, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === chosen ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), pillY(i), PILL, 22, 4);
+    p.fill(...(i === chosen ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(f.label, pillX(i) + PILL / 2, pillY(i) + 11);
+  });
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 80, W + SIDE - 4, 80);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(FETCHES[chosen].say, W + 16, 88, SIDE - 18);
+};
+```
+
+Figure: The schematic training program of Abadi et al. (2016), one graph with an input pipeline, a model, its parameter and its checkpoint; choose what a step fetches to see the operations the runtime keeps.
+
+On one GPU, TensorFlow came within 6% of Torch, as both call cuDNN. Across machines coordination was the limit: a synchronous null step took 1.8 ms with one worker and 8.8 ms with 100; Inception-v3 reached 2,300 images per second on 200 workers; and four **backup workers**, whose late gradients are dropped, gave a 50-worker job its shortest step, 1.93 s.[^cite-abadi-eval]
+
+[^cite-abadi-eval]: Abadi et al., 2016 [@abadi2016], Section 6.
+
+**In practice.** Graphs outlived graph-first APIs: TensorFlow 2 traces Python functions into graphs, as TensorFlow Eager proposed,[^cite-agrawal] and PyTorch 2 captures FX graphs for its compiler.[^cite-ansel] Lowering them to kernels is [AI Model Engineering](/ai-model-engineering).
+
+[^cite-agrawal]: Agrawal et al., 2019 [@agrawal2019].
+
+[^cite-ansel]: Ansel et al., 2024 [@ansel2024].
+
+## Control Flow in Graphs
+
+```notes
+Problem: RNNs, mixtures of experts and beam search need loops and branches decided by values computed inside the step.
+- Two old workarounds: a Python loop that runs one step per iteration (round trips, no parallelism), or static unrolling (fixed length, memory for every copy).
+- Key idea: five primitives from the dynamic dataflow machines of the 1980s; every value carries a tag naming its frame and iteration.
+- Walk the figure: Enter, Merge, predicate, Switch, body, NextIteration back to Merge; Switch's false side to Exit.
+- Results: 3–8% slower than unrolling, twice the sequence length, 5x from parallel iterations.
+```
+
+Recurrent networks, mixtures of experts and beam search need loops and branches whose decisions depend on values computed inside the step. A framework can leave them to the host language, running a Python loop that launches one step per iteration, which costs a round trip each time and hides the loop from the runtime; or it can unroll the loop to a fixed length, which fixes the sequence length and keeps every copy's tensors in memory. Of more than 11.7 million distinct graphs of machine-learning jobs at Google over a year, about 65% contained a conditional and about 5% a loop.[^cite-yu]
+
+TensorFlow builds control flow from five primitives taken from the dynamic dataflow machines of Dennis and of Arvind and Culler, so that a branch or a loop body can be partitioned across devices like any other part of the graph.[^cite-yu-prims]
+
+> **Definition** (Control-flow primitives). **Switch** forwards a value to one of two outputs according to a boolean; **Merge** forwards whichever input is available; **Enter** passes a value into a child **frame** (one execution context per loop iteration), **Exit** passes it back to the parent, and **NextIteration** passes it to the next iteration's frame. Every value carries a **tag** naming its frame and iteration, so an operation runs at most once per frame, and the untaken output of a Switch carries a **dead** value that propagates until a Merge.
+
+[^cite-yu]: Yu et al., 2018 [@yu2018].
+
+[^cite-yu-prims]: Yu et al., 2018 [@yu2018], Section 4.1.
+
+```mermaid
+%%{init: {"themeVariables": {"fontSize": "14px"}, "flowchart": {"useMaxWidth": false, "nodeSpacing": 18, "rankSpacing": 26, "padding": 6, "wrappingWidth": 240}}}%%
+flowchart LR
+  X["x from outside"] --> EN["Enter"]
+  EN --> M["Merge"]
+  M --> P["predicate"]
+  M --> S["Switch"]
+  P --> S
+  S -- "true" --> B["loop body"]
+  B --> N["NextIteration"]
+  N --> M
+  S -- "false" --> EX["Exit"]
+  EX --> Y["result"]
+```
+
+Figure: The dataflow graph of a while-loop with one loop variable, after Yu et al. (2018): the predicate decides at Switch whether the value goes round again or leaves through Exit.
+
+When a loop body is split across devices, a Recv on an untaken branch would wait forever, so the dead signal travels from Send to Recv; and each device running part of a loop receives the predicate's boolean every iteration from a small control-loop state machine added to its partition. The measured costs are small:[^cite-yu-eval]
+a. against static unrolling, a single-layer LSTM with sequences of 200 runs 3% to 8% slower, less as the batch grows;
+b. with 2048 units and batch 256, the loop handles sequences of 256 where unrolling runs out of memory at 128;
+c. letting iterations overlap (`parallel_iterations`) gives 5 times more iterations per second than running them one at a time;
+d. swapping tensors to host memory on separate streams trains sequences of 1000 on one GPU, where it runs out of memory a little over 500, with no overhead.
+
+[^cite-yu-eval]: Yu et al., 2018 [@yu2018], Section 6.
+
+[^cite-yu-grad]: Yu et al., 2018 [@yu2018], Section 5.
+
+**In practice.** TensorFlow compiles `cond` and `while_loop` into these primitives, and the same paper differentiates a loop with another loop that runs the body's gradient in reverse, while the forward loop pushes each value the gradient needs onto a stack.[^cite-yu-grad] Autodiff itself is the subject of [Chapter 2](/ml-systems/automatic-differentiation).
+
+## Placement and Partitioning
+
+```notes
+Placement: which device runs each operation. TensorFlow's runtime respects colocation and user constraints, then cuts every cross-device edge into Send/Recv.
+- Learned placement (2017): a policy proposes placements, measured step time is the reward. Up to 20% faster than experts, but a day of search.
+- Compilers moved the question from operations to tensors: GSPMD's annotations, Alpa's two-level search.
+- On the figure: compare the presets, then click an operation to move it. The point: transfers eat the gain unless the devices work in parallel.
+```
+
+Once a graph is built, each operation must run somewhere. TensorFlow's runtime computes the devices that have a kernel for each operation, groups operations that must be **colocated** (a stateful operation and those that use its state), and honours partial constraints from the user, such as "a GPU in any task" or "parameters on the parameter-server tasks". It then cuts every edge that crosses a device boundary into a **Send** and a **Recv** joined by a rendezvous key.[^cite-abadi-place]
+
+> **Definition** (Placement). Given a graph with costs per operation and per edge, and a set of devices with memory limits, **placement** assigns each operation to a device to minimize step time. Parallel branches gain from being spread; every cut edge costs a transfer.
+
+By hand, placement is a heuristic, and a general graph partitioner (Scotch) gave disappointing placements for these networks. Mirhoseini et al. trained a sequence-to-sequence policy that proposes placements and is rewarded by their measured step time: its placements ran up to 20% faster than human experts' in real training, and cut the training of a translation model from 229.6 to 165.7 hours, but the search itself took 12 to 27 hours on up to 20 controllers.[^cite-mirhoseini] Compilers then moved the question from operations to tensors. GSPMD lets the user annotate how a few tensors are split over a mesh of devices, propagates the shardings through the graph and emits one program for every device, reaching 50% to 62% of peak on up to 2048 TPUv3 cores for models up to a trillion parameters.[^cite-xu] Alpa searches two levels, pipeline stages between groups of devices and sharding within a group, and matched the hand-tuned Megatron-LM on GPT models.[^cite-zheng] [Chapter 5](/ml-systems/large-model-systems) takes up these parallelisms in detail.
+
+[^cite-abadi-place]: Abadi et al., 2016 [@abadi2016], Section 3.3.
+
+[^cite-mirhoseini]: Mirhoseini et al., 2017 [@mirhoseini2017].
+
+[^cite-xu]: Xu et al., 2021 [@xu2021].
+
+[^cite-zheng]: Zheng et al., 2022 [@zheng2022].
+
+The figure places a small two-branch network on two GPUs. The costs are made up; a cut edge costs 1.5 ms on a shared link.[^fig2-try]
+
+[^fig2-try]: **Try it:** compare the three presets, then click an operation to move it to the other GPU and read the new step time.
+
+```p5
+// Placing a two-branch network on two GPUs. Each operation has a made-up cost
+// in ms; an edge between GPUs becomes a Send/Recv transfer of 1.5 ms on one
+// shared link. The schedule runs each GPU's operations in topological order,
+// starting each as soon as its inputs (and its GPU) are ready.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 230, k = Math.min(1, W / 680), XFER = 1.5, TMAX = 20;
+const OPS = [
+  { id: "stem", label: "Stem", cost: 4, deps: [], x: 0.08, y: 0.5 },
+  { id: "a1", label: "Branch 1a", cost: 3, deps: ["stem"], x: 0.3, y: 0.2 },
+  { id: "b1", label: "Branch 2a", cost: 3, deps: ["stem"], x: 0.3, y: 0.8 },
+  { id: "a2", label: "Branch 1b", cost: 3, deps: ["a1"], x: 0.52, y: 0.2 },
+  { id: "b2", label: "Branch 2b", cost: 3, deps: ["b1"], x: 0.52, y: 0.8 },
+  { id: "cat", label: "Concat", cost: 1, deps: ["a2", "b2"], x: 0.73, y: 0.5 },
+  { id: "fc", label: "Classifier", cost: 2, deps: ["cat"], x: 0.92, y: 0.5 },
+];
+const PRESETS = [
+  { label: "One GPU", place: [0, 0, 0, 0, 0, 0, 0], say: "Everything on GPU 0: no transfers, but the branches take turns. Step time is the sum of the costs." },
+  { label: "By layer", place: [0, 0, 0, 1, 1, 1, 1], say: "The first half on GPU 0, the rest on GPU 1: the GPUs overlap only a little, and two transfers sit on the path." },
+  { label: "By branch", place: [0, 0, 1, 0, 1, 0, 0], say: "One branch per GPU: they run side by side, and two transfers (out and back) are the price." },
+];
+let canvas, place = PRESETS[2].place.slice(), chosen = 2;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const devCol = (d) => (d === 0 ? theme.accent : green());
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : PRESETS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const GH = 96, BW = () => Math.min(84, W * 0.14), BH = 22;
+const opPos = (o) => [o.x * W, 8 + o.y * (GH - 16)];
+const opAt = (mx, my) => OPS.findIndex((o) => {
+  const [x, y] = opPos(o);
+  return Math.abs(mx - x) <= BW() / 2 && Math.abs(my - y) <= BH / 2;
+});
+const schedule = () => {
+  const end = {}, start = {}, devFree = [0, 0], xfers = [];
+  let link = 0;
+  OPS.forEach((o, i) => {
+    const d = place[i];
+    let ready = 0;
+    o.deps.forEach((dep) => {
+      const j = OPS.findIndex((q) => q.id === dep);
+      if (place[j] === d) ready = Math.max(ready, end[dep]);
+      else {
+        const s = Math.max(end[dep], link);
+        link = s + XFER;
+        xfers.push({ s, e: link, from: place[j] });
+        ready = Math.max(ready, link);
+      }
+    });
+    start[o.id] = Math.max(ready, devFree[d]);
+    end[o.id] = start[o.id] + o.cost;
+    devFree[d] = end[o.id];
+  });
+  return { start, end, xfers, step: Math.max(...Object.values(end)) };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my), o = opAt(mx, my);
+  if (i >= 0) {
+    chosen = i;
+    place = PRESETS[i].place.slice();
+  } else if (o >= 0) {
+    place[o] = 1 - place[o];
+    chosen = PRESETS.findIndex((pr) => pr.place.every((v, j) => v === place[j]));
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), over = opAt(mx, my);
+  p.cursor(hit >= 0 || over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const sch = schedule();
+
+  // The graph, each operation coloured by its GPU; cut edges dashed.
+  OPS.forEach((o, i) => o.deps.forEach((dep) => {
+    const j = OPS.findIndex((q) => q.id === dep), [x1, y1] = opPos(OPS[j]), [x2, y2] = opPos(o), cut = place[i] !== place[j];
+    p.stroke(...(cut ? theme.ink : theme.soft), cut ? 220 : 140);
+    p.strokeWeight(cut ? 1.6 : 1.2);
+    if (cut) p.drawingContext.setLineDash([4, 3]);
+    p.line(x1 + BW() / 2, y1, x2 - BW() / 2, y2);
+    p.drawingContext.setLineDash([]);
+  }));
+  OPS.forEach((o, i) => {
+    const [x, y] = opPos(o), c = devCol(place[i]);
+    p.stroke(...c);
+    p.strokeWeight(i === over ? 2.6 : 1.6);
+    p.fill(...c, 40);
+    p.rect(x - BW() / 2, y - BH / 2, BW(), BH, 5);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * Math.max(k, 0.85), false);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${o.label} ${o.cost}`, x, y);
+  });
+
+  // The schedule: one row per GPU and one for the link.
+  const T0 = GH + 14, RH = 24, AL = 50 * k + 10, AR = W - 6, tx = (t) => AL + (t / TMAX) * (AR - AL);
+  const rows = ["GPU 0", "GPU 1", "Link"];
+  rows.forEach((name, r) => {
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, AL - 6, T0 + r * RH + RH / 2);
+    p.stroke(...theme.soft, 60);
+    p.strokeWeight(1);
+    p.line(AL, T0 + r * RH + RH - 1, AR, T0 + r * RH + RH - 1);
+  });
+  OPS.forEach((o, i) => {
+    const c = devCol(place[i]), y = T0 + place[i] * RH + 3;
+    p.stroke(...theme.paper);
+    p.strokeWeight(1);
+    p.fill(...c, 200);
+    p.rect(tx(sch.start[o.id]), y, tx(sch.end[o.id]) - tx(sch.start[o.id]), RH - 7, 3);
+    p.noStroke();
+    p.fill(...theme.paper);
+    setFont(9.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    const short = o.label.replace("Branch ", "");
+    if (tx(sch.end[o.id]) - tx(sch.start[o.id]) > p.textWidth(short) + 6) p.text(short, (tx(sch.start[o.id]) + tx(sch.end[o.id])) / 2, y + (RH - 7) / 2);
+  });
+  sch.xfers.forEach((x) => {
+    p.noStroke();
+    p.fill(...theme.ink, 150);
+    p.rect(tx(x.s), T0 + 2 * RH + 3, tx(x.e) - tx(x.s), RH - 7, 3);
+  });
+  for (let t = 0; t <= TMAX; t += 4) {
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(9.5 * Math.max(k, 0.85), false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`${t}`, tx(t), T0 + 3 * RH + 2);
+  }
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("time, ms", tx(TMAX), T0 + 3 * RH + 14);
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.line(tx(sch.step), T0 - 4, tx(sch.step), T0 + 3 * RH);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  PRESETS.forEach((pr, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === chosen ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === chosen ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(pr.label, pillX(i) + PILL / 2, 12);
+  });
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(13 * Math.max(k, 0.85), true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`Step time ${sch.step.toFixed(1)} ms`, W + 16, 34);
+  p.fill(...theme.ink);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.text(`${sch.xfers.length} transfer${sch.xfers.length === 1 ? "" : "s"}, ${(sch.xfers.length * XFER).toFixed(1)} ms on the link; one GPU alone: 19.0 ms.`, W + 16, 54, SIDE - 18);
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 90, W + SIDE - 4, 90);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(chosen >= 0 ? PRESETS[chosen].say : "Your own placement. Watch the dashed (cut) edges: each is a transfer on the link, and the next operation waits for it.", W + 16, 98, SIDE - 18);
+};
+```
+
+Figure: A two-branch network (made-up costs in ms) placed on two GPUs, with the resulting schedule; choose a preset or click an operation to move it.
+
+**In practice.** Large models are partitioned by sharding annotations on tensors, as in GSPMD and Alpa, rather than by assigning single operations to devices. [AI Systems Modeling](/ai-systems-modeling) has the cost models such a search needs.

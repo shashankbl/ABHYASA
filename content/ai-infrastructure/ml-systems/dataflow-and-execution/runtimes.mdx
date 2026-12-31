@@ -1,0 +1,709 @@
+---
+title: Runtimes and Scheduling
+description: How an eager runtime keeps a GPU busy by queuing work asynchronously, what launching a kernel costs and how CUDA Graphs remove it, and how memory for a step's tensors is planned
+date: 2026-12-31
+tags: [ML Systems, Runtimes]
+order: 2
+---
+
+```notes
+Section 3.2: the runtime, the part of a framework that actually issues work to the device.
+- Three parts: eager execution with asynchronous queues; the cost of each kernel launch and CUDA Graphs; memory planning, from a caching allocator to an offset plan computed ahead of time.
+```
+
+## Eager Runtimes and Asynchronous Execution
+
+```notes
+Problem: a graph-first framework is hard to debug; running each operation as Python reaches it is easy to debug but Python is slow.
+- Key idea (PyTorch 2019): Python resolves control flow on the host and only enqueues kernels; the GPU runs them in order, later.
+- The CPU runs ahead; the GPU stays busy as long as each kernel takes longer than its dispatch.
+- On the figure: large kernels first (queue grows), then small kernels (GPU starves), then switch on the sync.
+- Result: within 17% of the fastest framework on every benchmark in the paper.
+```
+
+PyTorch (NeurIPS 2019) took the opposite road to TensorFlow's graph: the model is an ordinary Python program, and each operation runs when Python reaches it, so print statements, standard debuggers and Python's own `if` and `for` all work. But running deep learning efficiently from a Python interpreter is, in the authors' words, notoriously challenging. The way out is to separate the **control flow**, which Python and C++ resolve on the host, from the **data flow**, the resulting linear sequence of operators, which runs on the device.[^cite-paszke]
+
+> **Definition** (Asynchronous execution). The host **enqueues** each operator's kernel on a CUDA **stream**, a queue the GPU executes in order, and returns at once. The host waits for the device only at a **synchronization point**, such as copying a result to the CPU.
+
+Because each device runs its queue in order and the library synchronizes on every copy between CPU and GPU, the effect is invisible: the program behaves as if each operation ran when called.[^cite-ptdocs-async] In the paper's trace of ResNet-50, the GPU spent about three times as long executing each operator as the CPU spent queuing it, so the CPU ran ahead and the GPU was almost never idle; on every benchmark of the paper PyTorch came within 17% of the fastest framework, since all of them call the same cuDNN and cuBLAS kernels.[^cite-paszke-eval] The scheme has one condition: kernels must outlast their dispatch.[^fig3-try]
+
+[^cite-paszke]: Paszke et al., 2019 [@paszke2019].
+
+[^cite-ptdocs-async]: PyTorch, 2026 [@ptcuda].
+
+[^cite-paszke-eval]: Paszke et al., 2019 [@paszke2019], Section 6.
+
+[^fig3-try]: **Try it:** choose the kernel size, then add a synchronization (a `.item()` call) after operator 8. Times are made up.
+
+```p5
+// Asynchronous execution in an eager runtime. The CPU dispatches 12 operators,
+// 10 µs each (made up); each kernel joins the GPU's queue and runs when the GPU
+// is free. "Large" kernels take 30 µs (three times their dispatch, as in the
+// PyTorch paper's ResNet-50 trace), "small" ones 5 µs. A sync after operator 8
+// makes the CPU wait until the GPU has finished it.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, k = Math.min(1, W / 680), N = 12, C = 10, SYNC_AT = 7, COPY = 3;
+const SIZES = [{ label: "Large kernels", g: 30 }, { label: "Small kernels", g: 5 }];
+const SYNCS = [{ label: "No sync" }, { label: "Sync at 8" }];
+let canvas, size = 0, sync = 0;
+
+const setFont = (sz, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(sz);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my, y0) => (my < y0 || my > y0 + 22 ? -1 : [0, 1].find((i) => mx >= pillX(i) && mx <= pillX(i) + PILL) ?? -1);
+const simulate = () => {
+  const g = SIZES[size].g, ops = [];
+  let cpu = 0, gpuFree = 0, wait = null;
+  for (let i = 0; i < N; i++) {
+    const d0 = cpu;
+    cpu += C;
+    const gs = Math.max(cpu, gpuFree), ge = gs + g;
+    gpuFree = ge;
+    ops.push({ d0, d1: cpu, gs, ge });
+    if (sync && i === SYNC_AT) {
+      const w0 = cpu;
+      cpu = Math.max(cpu, ge) + COPY;
+      wait = { w0, w1: cpu - COPY, c1: cpu };
+    }
+  }
+  const step = Math.max(gpuFree, cpu);
+  let depth = 0;
+  ops.forEach((o, i) => (depth = Math.max(depth, ops.filter((q, j) => j < i && q.ge > o.d1).length)));
+  return { ops, wait, step, busy: (N * g) / step, depth };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const a = pillAt(mx, my, 1), b = pillAt(mx, my, 29);
+  if (a >= 0) size = a;
+  if (b >= 0) sync = b;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), ha = pillAt(mx, my, 1), hb = pillAt(mx, my, 29);
+  p.cursor(ha >= 0 || hb >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const s = simulate(), TMAX = Math.ceil((s.step * 1.04) / 20) * 20;
+  const AL = 62 * k + 12, AR = W - 8, tx = (t) => AL + (t / TMAX) * (AR - AL);
+  const CY = 36, GY = 118, RH = 30;
+
+  // Rows.
+  [["CPU", CY, "dispatch"], ["GPU", GY, "in order"]].forEach(([name, y, sub]) => {
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, AL - 8, y + RH / 2 - 6);
+    p.fill(...theme.soft);
+    setFont(9.5 * Math.max(k, 0.85), false);
+    p.text(sub, AL - 8, y + RH / 2 + 7);
+    p.stroke(...theme.soft, 60);
+    p.strokeWeight(1);
+    p.line(AL, y + RH, AR, y + RH);
+  });
+  // Dispatch → kernel links, as in the paper's trace.
+  s.ops.forEach((o) => {
+    p.stroke(...theme.accent, 70);
+    p.strokeWeight(1);
+    p.line(tx(o.d1), CY + RH, tx(o.gs), GY);
+  });
+  s.ops.forEach((o, i) => {
+    p.stroke(...theme.paper);
+    p.strokeWeight(1);
+    p.fill(...theme.accent, 110);
+    p.rect(tx(o.d0), CY + 4, tx(o.d1) - tx(o.d0), RH - 8, 2);
+    p.fill(...theme.accent, 230);
+    p.rect(tx(o.gs), GY + 4, tx(o.ge) - tx(o.gs), RH - 8, 2);
+    p.noStroke();
+    p.fill(...theme.paper);
+    setFont(9 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    if (tx(o.ge) - tx(o.gs) > 12) p.text(i + 1, (tx(o.gs) + tx(o.ge)) / 2, GY + RH / 2);
+    p.fill(...theme.ink);
+    if (tx(o.d1) - tx(o.d0) > 12) p.text(i + 1, (tx(o.d0) + tx(o.d1)) / 2, CY + RH / 2);
+  });
+  if (s.wait) {
+    p.noStroke();
+    p.fill(...amber(), 60);
+    p.rect(tx(s.wait.w0), CY + 4, tx(s.wait.w1) - tx(s.wait.w0), RH - 8, 2);
+    p.fill(...amber());
+    p.rect(tx(s.wait.w1), CY + 4, Math.max(2, tx(s.wait.c1) - tx(s.wait.w1)), RH - 8, 1);
+    setFont(10 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(".item() waits", (tx(s.wait.w0) + tx(s.wait.w1)) / 2, CY + 2);
+  }
+  // Idle gaps on the GPU.
+  let last = 0;
+  s.ops.forEach((o) => {
+    if (o.gs - last > 0.01) {
+      p.noStroke();
+      p.fill(...theme.soft, 45);
+      p.rect(tx(last), GY + 10, tx(o.gs) - tx(last), RH - 20);
+    }
+    last = o.ge;
+  });
+  for (let t = 0; t <= TMAX; t += TMAX / 5) {
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(9.5 * Math.max(k, 0.85), false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`${Math.round(t)}`, tx(t), GY + RH + 4);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("µs", tx(TMAX) - 2, GY + RH + 16);
+  p.fill(...theme.soft);
+  p.text("grey: the GPU waits for work", AL, GY + RH + 18);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  [[SIZES, size, 1, ha], [SYNCS, sync, 29, hb]].forEach(([list, cur, y0, hov]) => list.forEach((c, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === cur ? 255 : i === hov ? 70 : 28);
+    p.rect(pillX(i), y0, PILL, 22, 4);
+    p.fill(...(i === cur ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, pillX(i) + PILL / 2, y0 + 11);
+  }));
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`Step ${Math.round(s.step)} µs, GPU busy ${Math.round(s.busy * 100)}%`, W + 16, 60);
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 82, W + SIDE - 4, 82);
+  const say = size === 0
+    ? (sync ? "The .item() call needs a value on the CPU, so the CPU stops until the GPU has worked through the queue up to operator 8. Afterwards the GPU idles while the CPU dispatches again: a bubble." :
+      `Each kernel takes three times its dispatch. The CPU runs ahead (up to ${s.depth} kernels queued) and the GPU never waits: Python's cost is hidden.`)
+    : (sync ? "Small kernels and a sync: the GPU was already waiting on the CPU, so the sync adds only a short wait and the copy. The step is as long as the CPU's work." :
+      "Each kernel takes half its dispatch, so the GPU waits for every launch and the step costs what the CPU costs. Bigger batches, fusion or graphs are the cures.");
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(say, W + 16, 90, SIDE - 18);
+};
+```
+
+Figure: An eager runtime queuing 12 operators on a GPU stream (made-up times); choose large or small kernels and add a synchronization to see when the GPU waits.
+
+**In practice.** Any call that brings a value to the CPU, such as `.item()` on a loss, is a synchronization point, and a training loop that logs every step pays for it. TensorFlow Eager kept graphs as an option for the same reason: staging a whole update with its `function` decorator raised examples per second by at least an order of magnitude on a CPU benchmark of small operations.[^cite-agrawal-l2hmc]
+
+[^cite-agrawal-l2hmc]: Agrawal et al., 2019 [@agrawal2019], Section 6.
+
+## Kernel Launch Overheads and CUDA Graphs
+
+```notes
+Problem: every kernel launch costs host time in the framework and the driver; with small kernels the GPU starves.
+- Nimble measured it: at batch 1, GPUs idle up to 91% of the time under PyTorch; same kernels with the scheduling stripped: 2.37x on ResNet-50.
+- Key idea: record the kernels once, replay them with one launch. CUDA Graphs: define, instantiate, execute.
+- On the figure: step through eager, capture, instantiate, replay; compare the step times.
+- Trade-off: static shapes, no syncs, fixed memory addresses.
+```
+
+Launching a kernel is not free. When a kernel is placed on a stream, the host driver prepares it before the GPU can start, and for a short kernel that preparation can be a significant fraction of the end-to-end time.[^cite-cuda-guide] A framework adds its own scheduling on top: checking the input shapes, computing the output shapes, choosing a kernel, allocating memory and preparing the arguments. Nimble measured the sum. At batch size 1, TensorFlow and PyTorch left the GPU idle for up to 71% and 91% of an inference; a C++ program that ran the same kernels as PyTorch, with shapes and memory addresses fixed in advance, ran ResNet-50 2.37 times faster.[^cite-kwon]
+
+> **Definition** (CUDA Graph). A **CUDA Graph** is a set of operations (kernels, copies, memsets) with dependencies between them, defined separately from its execution. It is **instantiated** once, which validates it and does most of the setup, into an executable graph that can be **launched** on a stream any number of times.[^cite-cuda-guide-def]
+
+A graph is usually built by **stream capture**: the work a program issues to a capturing stream is recorded rather than run. Nimble captured one pass of a network this way, ahead of time, and replayed it, adding several streams for independent branches: compared with PyTorch, inference ran up to 22.34 times and training up to 3.61 times faster.[^cite-kwon-eval] In PyTorch, a replay submits the whole graph with a single `cudaGraphLaunch`, skipping the Python, C++ and driver layers; its compiler can use graphs automatically where static analysis shows it is safe, and removing them lowers its mean speed-up on HuggingFace models on an A100 from 1.91 to 1.81 times eager in inference, and from 1.45 to 1.37 in training.[^cite-ansel-cg] The figure walks through the three stages.[^fig4-try]
+
+[^cite-cuda-guide]: NVIDIA, 2026 [@cudaguide].
+
+[^cite-kwon]: Kwon et al., 2020 [@kwon2020].
+
+[^cite-cuda-guide-def]: NVIDIA, 2026 [@cudaguide], Section 4.2.
+
+[^cite-kwon-eval]: Kwon et al., 2020 [@kwon2020], Sections 4 and 5.
+
+[^cite-ansel-cg]: PyTorch, 2026 [@ptcuda]; Ansel et al., 2024 [@ansel2024], Table 4.
+
+[^fig4-try]: **Try it:** step through. Eight short kernels; launch and kernel times are made up.
+
+```p5
+// Eager launches against a CUDA Graph. Eight short kernels of 4 µs each; in
+// eager mode each costs 7 µs of host time (framework dispatch + driver launch)
+// before the GPU can run it. The graph is captured once (the host issues the
+// same work, nothing runs), instantiated once, then replayed with one launch
+// of 6 µs, after which the kernels run back to back. All times made up.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 230, k = Math.min(1, W / 680), K = 8, G = 4, L = 7, R = 6, INST = 20, TMAX = 70;
+const STEPS = ["Eager launches", "Capture", "Instantiate", "Replay"];
+let canvas, step = 0, since = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  since = p.millis();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  if (playing && p.millis() - since > 2400) {
+    if (step < STEPS.length - 1) goTo(step + 1);
+    else playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const grow = Math.min(1, (p.millis() - since) / 1200); // animation of the current step
+
+  // The graph: a chain of eight kernel nodes, recorded during capture.
+  const NY = 22, nx = (i) => 30 + i * ((W - 60) / (K - 1));
+  const recorded = step === 0 ? 0 : step === 1 ? Math.floor(grow * K + 0.001) : K;
+  for (let i = 0; i < K; i++) {
+    const on = i < recorded, exec = step >= 2;
+    if (i > 0) {
+      p.stroke(...(on ? theme.accent : theme.soft), on ? 200 : 60);
+      p.strokeWeight(1.2);
+      p.line(nx(i - 1) + 9, NY, nx(i) - 9, NY);
+    }
+    p.stroke(...(on ? theme.accent : theme.soft), on ? 255 : 80);
+    p.strokeWeight(exec ? 2.2 : 1.2);
+    p.fill(...(exec ? theme.accent : theme.paper), exec ? 60 : 255);
+    p.circle(nx(i), NY, 18);
+    p.noStroke();
+    p.fill(...(on ? theme.ink : theme.soft));
+    setFont(9.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`k${i + 1}`, nx(i), NY);
+  }
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(step === 0 ? "no graph: each kernel is launched on its own" : step === 1 ? "the graph being recorded" : "executable graph (instantiated)", 22, NY + 13);
+
+  // Timelines.
+  const AL = 70 * k + 12, AR = W - 8, tx = (t) => AL + (t / TMAX) * (AR - AL), RH = 26;
+  const rows = [
+    ["Eager", "CPU", 66], ["", "GPU", 66 + RH],
+    [step === 1 ? "Capture" : step === 2 ? "Instantiate" : "Replay", "CPU", 140], ["", "GPU", 140 + RH],
+  ];
+  rows.forEach(([group, name, y], r) => {
+    if (r >= 2 && step === 0) return;
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(group ? `${group} ${name}` : name, AL - 6, y + RH / 2);
+    p.stroke(...theme.soft, 60);
+    p.strokeWeight(1);
+    p.line(AL, y + RH, AR, y + RH);
+  });
+  const bar = (t0, t1, y, col, alpha, label) => {
+    p.stroke(...theme.paper);
+    p.strokeWeight(1);
+    p.fill(...col, alpha);
+    p.rect(tx(t0), y + 4, tx(t1) - tx(t0), RH - 8, 2);
+    if (label && tx(t1) - tx(t0) > 30) {
+      p.noStroke();
+      p.fill(...theme.ink);
+      setFont(9.5 * Math.max(k, 0.85), false);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(label, (tx(t0) + tx(t1)) / 2, y + RH / 2);
+    }
+  };
+  // Eager: launch i on the CPU, then kernel i on the GPU.
+  let gpu = 0;
+  for (let i = 0; i < K; i++) {
+    bar(i * L, (i + 1) * L, 66, theme.accent, 90, "");
+    const gs = Math.max((i + 1) * L, gpu);
+    bar(gs, gs + G, 66 + RH, theme.accent, 230, "");
+    gpu = gs + G;
+  }
+  const eager = gpu;
+  if (step === 1) {
+    const n = Math.floor(grow * K + 0.001);
+    for (let i = 0; i < n; i++) bar(i * L, (i + 1) * L, 140, theme.soft, 120, "");
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10 * Math.max(k, 0.85), false);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text("nothing runs while capturing", AL + 6, 140 + RH + RH / 2);
+  } else if (step === 2) {
+    bar(0, INST * grow, 140, theme.soft, 150, "instantiate, once");
+  } else if (step === 3) {
+    bar(0, R, 140, theme.accent, 90, "");
+    for (let i = 0; i < K; i++) bar(R + i * G, R + (i + 1) * G, 140 + RH, theme.accent, 230, "");
+    p.stroke(...theme.accent);
+    p.strokeWeight(2);
+    p.line(tx(R + K * G), 136, tx(R + K * G), 140 + 2 * RH);
+  }
+  p.stroke(...theme.accent, step === 3 ? 255 : 120);
+  p.strokeWeight(2);
+  p.line(tx(eager), 62, tx(eager), 66 + 2 * RH);
+  for (let t = 0; t <= TMAX; t += 10) {
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(9.5 * Math.max(k, 0.85), false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`${t}`, tx(t), 140 + 2 * RH + 3);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("µs", tx(TMAX) - 2, 140 + 2 * RH + 15);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const on = usable(c), active = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, active ? 255 : on ? (c === hit ? 70 : 28) : 12);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(active ? theme.paper : theme.accent), on ? 255 : 90);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 95, W + SIDE - 4, 95);
+  const say = [
+    `Each kernel needs ${L} µs of host work before it can start, and runs for ${G}. The GPU waits most of the time: the step takes ${eager} µs for ${K * G} µs of work.`,
+    "Stream capture: the program issues the same kernels to a capturing stream. They are recorded as graph nodes, with their arguments and memory addresses, and none of them runs.",
+    "Instantiation validates the graph and does the launch setup for all eight kernels once. This cost is paid when the graph is built, not on every step.",
+    `A replay is one launch (${R} µs); the kernels then run back to back. The step takes ${R + K * G} µs instead of ${eager}, ${(eager / (R + K * G)).toFixed(1)} times faster, if shapes and addresses stay the same.`,
+  ][step];
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(say, W + 16, 103, SIDE - 18);
+};
+```
+
+Figure: Eight short kernels launched one by one, then captured into a CUDA Graph, instantiated once and replayed with a single launch (made-up times); step through and compare the two step times.
+
+A captured graph is frozen. Every replay reads and writes the same memory addresses, so the inputs must be copied into the captured tensors first; shapes cannot change; and operations that synchronize the CPU with the GPU, such as `.item()`, and control flow that depends on data cannot be captured.[^cite-ptdocs-constraints]
+
+[^cite-ptdocs-constraints]: PyTorch, 2026 [@ptcuda], "CUDA Graphs: Constraints".
+
+**In practice.** CUDA Graphs pay most where kernels are shortest, as in Nimble's batch-1 inference; where shapes vary, each shape needs a graph of its own. Serving systems are the subject of [Production Serving](/large-language-models/production-serving) and [Chapter 7](/ml-systems/serving-systems).
+
+## Memory Planning
+
+```notes
+Problem: every operator allocates an output, and cudaMalloc/cudaFree are slow; cudaFree can block until queued work finishes.
+- Runtime answer: PyTorch's caching allocator keeps freed blocks and reuses them.
+- Static answer: when the graph is known, plan offsets ahead of time from each tensor's lifetime.
+- On the figure: one buffer each (38 MB), then greedy by size (18 MB), then the lower bound.
+- Results: MXNet 2x in training, 4x in inference; Pisarchyk and Lee reach the lower bound on most networks.
+```
+
+Almost every operator allocates a tensor for its output, so allocation must be fast. On a GPU, `cudaFree` may block its caller until all previously queued work has finished, which would undo asynchronous execution. PyTorch therefore keeps its own **caching allocator**: it requests memory from CUDA incrementally, keeps freed blocks and reassigns them to later allocations without calling CUDA, rounds sizes up to multiples of 512 bytes against fragmentation, and keeps one pool per stream, so a block freed by the CPU (which runs ahead) is reused only by work that the stream orders after its last use. In a ResNet-50 trace, the first iteration is slowed by `cudaMalloc` and `cudaFree`; later ones reuse cached blocks. Reference counting returns a tensor's memory the moment its last reference goes.[^cite-paszke-alloc]
+
+When the whole graph is known in advance, the runtime can do better than reuse on demand: each tensor's **lifetime**, from the operator that writes it to the last that reads it, is known, so tensors whose lifetimes do not overlap can share memory. MXNet's two linear-time heuristics, reusing a buffer once its reference count reaches zero and sharing between operations that cannot run in parallel, together cut the memory of internal tensors by 2 times in training and 4 times in inference.[^cite-chen-mxnet]
+
+> **Definition** (Offset calculation). Given each intermediate tensor's size and lifetime, assign each an **offset** in one arena such that tensors alive at the same operator never overlap, minimizing the arena's size. An operator's **breadth** is the total size of the tensors alive at it; no plan can need less than the largest breadth.
+
+[^cite-paszke-alloc]: Paszke et al., 2019 [@paszke2019], Sections 5.3, 5.5 and 6.2.
+
+[^cite-chen-mxnet]: Chen et al., 2015 [@chen2015].
+
+Pisarchyk and Lee's **greedy by size** places tensors largest first, each in the smallest gap that is free for its whole lifetime, and otherwise above the highest tensor it overlaps.[^cite-pisarchyk] On six networks it reached the lower bound on all but DeepLab, where it came within 8%; intermediate tensors had taken 37% of Inception v3's 147 MB and 63% of MobileNet v2's 41 MB at run time.[^cite-pisarchyk-eval] Such a plan holds for inference only: in training, the forward pass's tensors stay alive until the backward pass uses them.[^fig5-try]
+
+[^cite-pisarchyk]: Pisarchyk and Lee, 2020 [@pisarchyk2020].
+
+[^cite-pisarchyk-eval]: Pisarchyk and Lee, 2020 [@pisarchyk2020], Sections 1 and 6.
+
+[^fig5-try]: **Try it:** step through; time runs left to right, memory upward. Sizes are made up.
+
+```p5
+// Offset calculation for eight intermediate tensors (made-up sizes in MB and
+// lifetimes in operators). Step 2 gives each its own buffer (38 MB); step 3
+// places them by Pisarchyk and Lee's greedy by size, largest first, each in
+// the smallest gap free over its whole lifetime (18 MB); step 4 shows the
+// breadth at each operator, whose maximum (18 MB) is the lower bound.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 230, k = Math.min(1, W / 680), OPS = 9, MMAX = 42, NAIVE = 38;
+const T = [
+  { n: "A", s: 4, a: 0, b: 1 }, { n: "B", s: 8, a: 1, b: 4 }, { n: "C", s: 2, a: 2, b: 3 }, { n: "D", s: 6, a: 3, b: 5 },
+  { n: "E", s: 4, a: 4, b: 6 }, { n: "F", s: 8, a: 5, b: 7 }, { n: "G", s: 2, a: 6, b: 7 }, { n: "H", s: 4, a: 7, b: 8 },
+];
+const STEPS = ["Lifetimes", "A buffer each", "Largest first", "The lower bound"];
+let canvas, step = 0, since = 0, playing = false;
+
+// Naive offsets (stacked in order) and greedy-by-size offsets.
+let acc = 0;
+T.forEach((t) => {
+  t.naive = acc;
+  acc += t.s;
+});
+const order = T.map((_, i) => i).sort((i, j) => T[j].s - T[i].s || i - j);
+const placed = [];
+order.forEach((i, r) => {
+  const t = T[i];
+  let prev = 0, best = null, gap = Infinity;
+  placed.slice().sort((x, y) => T[x].off - T[y].off || x - y).forEach((j) => {
+    const x = T[j];
+    if (Math.max(t.a, x.a) <= Math.min(t.b, x.b)) {
+      const g = x.off - prev;
+      if (g >= t.s && g < gap) {
+        gap = g;
+        best = prev;
+      }
+      prev = Math.max(prev, x.off + x.s);
+    }
+  });
+  t.off = best === null ? prev : best;
+  t.rank = r;
+  placed.push(i);
+});
+const arena = Math.max(...T.map((t) => t.off + t.s));
+const breadth = [...Array(OPS).keys()].map((o) => T.filter((t) => t.a <= o && o <= t.b).reduce((a, t) => a + t.s, 0));
+const bound = Math.max(...breadth);
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  since = p.millis();
+};
+const ease = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  const el = p.millis() - since;
+  if (playing && el > (step === 2 ? 3600 : 2200)) {
+    if (step < STEPS.length - 1) goTo(step + 1);
+    else playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AL = 40 * k + 14, AR = W - 8, AT = 6, AB = H - 30;
+  const ox = (o) => AL + (o / OPS) * (AR - AL), my2 = (m) => AB - (m / MMAX) * (AB - AT);
+
+  // Axes.
+  for (let o = 0; o <= OPS; o++) {
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(ox(o), AT, ox(o), AB);
+    if (o < OPS) {
+      p.noStroke();
+      p.fill(...theme.soft);
+      setFont(9.5 * Math.max(k, 0.85), false);
+      p.textAlign(p.CENTER, p.TOP);
+      p.text(o, (ox(o) + ox(o + 1)) / 2, AB + 3);
+    }
+  }
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10 * Math.max(k, 0.85), false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("operator →", (AL + AR) / 2, AB + 15);
+  [0, 10, 20, 30, 40].forEach((m) => {
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${m}`, AL - 4, my2(m));
+  });
+  p.push();
+  p.translate(6, (AT + AB) / 2);
+  p.rotate(-Math.PI / 2);
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("MB →", 0, 0);
+  p.pop();
+
+  // Tensors.
+  const shown = (t) => {
+    if (step === 0) return { y: t.naive + t.s / 2 - 0.6, h: 1.2 };
+    if (step === 1) return { y: t.naive, h: t.s };
+    if (step === 2) {
+      const f = ease((el - t.rank * 380) / 320);
+      return { y: t.naive + (t.off - t.naive) * f, h: t.s, f };
+    }
+    return { y: t.off, h: t.s };
+  };
+  const moving = step === 2 ? order.findIndex((i) => ease((el - T[i].rank * 380) / 320) < 1) : -1;
+  T.forEach((t, i) => {
+    const { y, h, f } = shown(t), active = step === 2 && order[moving] === i;
+    const done = step >= 3 || (step === 2 && f >= 1);
+    p.stroke(...theme.paper);
+    p.strokeWeight(1);
+    p.fill(...theme.accent, step === 0 ? 230 : active ? 255 : done ? 170 : 90);
+    p.rect(ox(t.a) + 1, my2(y + h), ox(t.b + 1) - ox(t.a) - 2, Math.max(2, my2(y) - my2(y + h)), 2);
+    p.noStroke();
+    p.fill(...(step === 0 || !(active || done) ? theme.ink : theme.paper));
+    setFont(9.5 * Math.max(k, 0.85), true);
+    p.textAlign(step === 0 ? p.LEFT : p.CENTER, step === 0 ? p.BOTTOM : p.CENTER);
+    if (step === 0) p.text(`${t.n} ${t.s} MB`, ox(t.a) + 3, my2(y + h) - 1);
+    else p.text(`${t.n} ${t.s}`, (ox(t.a) + ox(t.b + 1)) / 2, (my2(y) + my2(y + h)) / 2);
+  });
+  // Arena top.
+  const top = step === 1 ? NAIVE : step === 2 ? Math.max(...T.map((t) => shown(t).y + t.s)) : step === 3 ? arena : null;
+  if (top !== null) {
+    p.stroke(...theme.ink, 200);
+    p.strokeWeight(1.4);
+    p.drawingContext.setLineDash([5, 3]);
+    p.line(AL, my2(top), AR, my2(top));
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10 * Math.max(k, 0.85), true);
+    p.textAlign(p.RIGHT, p.BOTTOM);
+    p.text(`arena ${top.toFixed(0)} MB`, AR - 2, my2(top) - 2);
+  }
+  // Breadth profile.
+  if (step === 3) {
+    p.noFill();
+    p.stroke(...theme.accent);
+    p.strokeWeight(2.2);
+    p.beginShape();
+    breadth.forEach((b, o) => {
+      p.vertex(ox(o), my2(b));
+      p.vertex(ox(o + 1), my2(b));
+    });
+    p.endShape();
+    p.noStroke();
+    p.fill(...theme.accent);
+    setFont(10 * Math.max(k, 0.85), true);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text("breadth", ox(7) + 3, my2(breadth[7]) - 2);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const on = usable(c), active = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, active ? 255 : on ? (c === hit ? 70 : 28) : 12);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(active ? theme.paper : theme.accent), on ? 255 : 90);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 95, W + SIDE - 4, 95);
+  const n = step === 2 ? (moving < 0 ? T.length : moving) : 0;
+  const say = [
+    "Eight intermediate tensors of a small network. Each lives from the operator that writes it to the last one that reads it; the plan must keep overlapping lives apart.",
+    `One buffer per tensor needs ${NAIVE} MB, although at most ${bound} MB is ever alive at the same operator.`,
+    `Largest first (B, F, D, …), each into the lowest gap free over its whole life. Placed ${n} of 8; the arena is ${Math.max(...T.map((t) => shown(t).y + t.s)).toFixed(0)} MB.`,
+    `The breadth (line) is the memory alive at each operator; its maximum, ${bound} MB at operators 4 and 5, is a lower bound. Greedy by size reaches it: ${arena} MB.`,
+  ][step];
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(say, W + 16, 103, SIDE - 18);
+};
+```
+
+Figure: Planning one arena for eight intermediate tensors (made-up sizes): a buffer each needs 38 MB, greedy by size needs 18 MB, which is the lower bound; step through.
+
+**In practice.** Inference engines for phones and embedded devices, the setting of Pisarchyk and Lee's paper, plan one arena ahead of time; PyTorch relies on its caching allocator instead, and CUDA Graphs give each capture a private pool so its fixed addresses stay reserved.[^cite-ptdocs-pool] Training's larger problem, the activations kept for the backward pass, is [Chapter 8](/ml-systems/memory-management).
+
+[^cite-ptdocs-pool]: PyTorch, 2026 [@ptcuda], "Graph memory management".
