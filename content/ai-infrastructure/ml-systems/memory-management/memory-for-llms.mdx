@@ -1,0 +1,269 @@
+---
+title: Memory for Large Models
+description: "Where the memory of large-model training and serving goes, the systems that manage the KV cache (vLLM, vAttention, SGLang, CachedAttention, Mooncake), and the unified and tiered memory of newer hardware (CUDA unified memory, Grace Hopper, FlexGen)."
+date: 2026-12-31
+tags: [ML Systems]
+order: 2
+---
+
+```notes
+Section 8.2: the same problem at the scale of large language models.
+- Training: model state and activations; serving: weights and the KV cache.
+- Five systems that manage the KV cache, each choosing where it lives and how it is found.
+- And hardware that blurs the line between GPU and CPU memory.
+```
+
+## Where the Memory Goes
+
+```notes
+Count the bytes before managing them.
+- Training: 16 bytes per parameter of model state (ZeRO), plus activations that grow with batch and sequence.
+- GPT-2 1.5B: 3 GB of weights, 24 GB of model state, about 60 GB of activations at batch 32.
+- Activations per Transformer layer: sbh(34 + 5as/h) bytes; selective recomputation removes the second term.
+- Serving: weights plus the KV cache. OPT-13B on a 40 GB A100: 65% weights, about 30% KV cache.
+- Figure: how many requests fit, reserving the maximum or allocating what is used.
+```
+
+ZeRO's analysis divides training memory into **model states** (parameters, gradients, optimizer state) and **residual states** (activations, temporary buffers, fragmented memory); the formulas for each are in [Memory Accounting](/ai-systems-modeling/workload-characterization#section-memory-accounting).[^cite-zero-2] One model shows the proportions:
+
+[^cite-zero-2]: Rajbhandari et al., 2020 [@rajbhandari2020], Section 3.
+
+Table: Training memory of a 1.5B-parameter GPT-2 with mixed precision and Adam, sequence length 1K, batch 32, as given in the ZeRO paper.[^cite-zero-3]
+
+| Item | Memory | Note |
+| --- | --- | --- |
+| FP16 parameters | 3 GB | 2 bytes per parameter |
+| Model states | 24 GB | 16 bytes per parameter |
+| Activations | about 60 GB | about 8 GB with activation checkpointing |
+| A fused FP32 gradient buffer | 6 GB | a temporary buffer |
+| Fragmentation | | out of memory with over 30% still free, in extreme cases |
+
+[^cite-zero-3]: Rajbhandari et al., 2020 [@rajbhandari2020], Sections 3.1–3.2.
+
+For a Transformer layer with sequence length $s$, micro-batch $b$, hidden size $h$ and $a$ attention heads, Korthikanti et al. count the activations stored in 16-bit precision as $sbh\,(34 + 5as/h)$ bytes. The second term, the attention scores and their softmax and dropout, is large but cheap to recompute: for GPT-3, $5as/h = 80$, so **selective activation recomputation** of that part alone saves 70% of activation memory for a 2.7% FLOPs overhead.[^cite-korth-2]
+
+[^cite-korth-2]: Korthikanti et al., 2022 [@korthikanti2022], Equation 1 and Section 5.
+
+Serving keeps the weights and adds the **KV cache**, which grows with every request and every token. For OPT-13B on a 40 GB A100, the weights take about 65% of memory and the KV cache about 30%; each token's cache is 800 KB, so a request reserved at the model's maximum of 2048 tokens takes 1.6 GB.[^cite-vllm-5] How many requests fit then depends on how the cache is allocated.[^cite-try-kv]
+
+[^cite-vllm-5]: Kwon et al., 2023 [@kwon2023], Sections 1 and 3, Figure 1.
+[^cite-try-kv]: Try it: weights (26 GB) and KV per token (800 KB) are OPT-13B's; the 2 GB for activations and buffers is illustrative.
+
+```p5
+// How many requests' KV caches fit on one GPU serving OPT-13B (26 GB of FP16
+// weights, 800 KB of KV cache per token; 2 GB for everything else, made up):
+// reserving the maximum length (2048 tokens) for every request, against
+// allocating only the tokens each request actually holds. Pick the GPU; point
+// at a length.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const CAPS = [40, 80], WEIGHTS = 26, OTHER = 2, KV = 0.0008, LMAX = 2048, LX0 = 256;
+const YMAX = [60, 260], YSTEP = [10, 50];
+const L0 = 44 * k, R0 = W - 10, T0 = 12, B0 = H - 32;
+const xOf = (L) => L0 + ((L - LX0) / (LMAX - LX0)) * (R0 - L0);
+let canvas, ci = 0, len = 512;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 4) / 2;
+const pills = CAPS.map((c, i) => ({ i, x: W + 16 + i * (PW + 4), y: 17 }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + PW && my >= q.y && my <= q.y + 22);
+const inPlot = (mx, my) => mx >= L0 && mx <= R0 && my >= T0 && my <= B0;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) ci = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), cap = CAPS[ci], ymax = YMAX[ci];
+  p.cursor(hit ? p.HAND : inPlot(mx, my) ? p.CROSS : p.ARROW);
+  if (inPlot(mx, my)) len = Math.round(LX0 + ((mx - L0) / (R0 - L0)) * (LMAX - LX0));
+  p.background(...theme.paper);
+  const budget = cap - WEIGHTS - OTHER;
+  const onDemand = (L) => Math.floor(budget / (KV * L)), reserved = Math.floor(budget / (KV * LMAX));
+  const yOf = (n) => B0 - (Math.min(n, ymax) / ymax) * (B0 - T0);
+
+  // Axes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  [256, 512, 1024, 1536, 2048].forEach((L) => p.text(`${L}`, xOf(L), B0 + 4));
+  p.text("tokens each request holds", (L0 + R0) / 2, B0 + 16);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let n = 0; n <= ymax; n += YSTEP[ci]) p.text(`${n}`, L0 - 5, yOf(n));
+  p.push();
+  p.translate(10, (T0 + B0) / 2);
+  p.rotate(-p.HALF_PI);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("requests that fit", 0, 0);
+  p.pop();
+
+  // The two policies.
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2.2);
+  p.beginShape();
+  for (let L = LX0; L <= LMAX; L += 16) p.vertex(xOf(L), yOf(onDemand(L)));
+  p.endShape();
+  p.stroke(...AMBER);
+  p.line(xOf(LX0), yOf(reserved), xOf(LMAX), yOf(reserved));
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.fill(...theme.accent);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("allocate what is used", xOf(1300), yOf(onDemand(1300)) - 4);
+  p.fill(...AMBER);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text("reserve 2048 tokens", R0, yOf(reserved) - 4);
+
+  // The length being read.
+  p.stroke(...theme.accent, 110);
+  p.strokeWeight(1);
+  p.line(xOf(len), T0, xOf(len), B0);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(xOf(len), yOf(onDemand(len)), 8);
+  p.fill(...AMBER);
+  p.circle(xOf(len), yOf(reserved), 7);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.soft);
+  p.text("GPU memory", W + 16, 2);
+  pills.forEach((q) => {
+    const on = q.i === ci;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${CAPS[q.i]} GB`, q.x + PW / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 47, W + SIDE - 4, 47);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${len} tokens per request`, W + 16, 53);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `${cap} GB − 26 GB of weights − 2 GB leaves ${budget} GB for KV caches. Reserving 1.6 GB per request fits ${reserved}, whatever their length; ` +
+      `allocating ${len} × 800 KB = ${((KV * len) * 1000).toFixed(0)} MB each fits ${onDemand(len)}, ${(onDemand(len) / reserved).toFixed(1)}× as many.`,
+    W + 16, 73, SIDE - 18,
+  );
+};
+```
+
+Figure: Requests whose KV caches fit beside OPT-13B's weights on one GPU (model sizes from the vLLM paper; the 2 GB overhead is made up): reserving the maximum length against allocating on demand; choose the GPU and point at a length.
+
+**In practice.** Training systems attack model state (sharding it, [Chapter 5](/ml-systems/large-model-systems)) and activations (recomputing them, [GPU Memory](#section-gpu-memory)); serving systems attack the KV cache, which is the subject of the next part.
+
+## KV-Cache Management Systems
+
+```notes
+Five systems, five answers to: where does the KV cache live, and how is it found again?
+- vLLM: GPU blocks and a block table; vAttention: the same goal through the GPU's virtual memory, so kernels need not change.
+- SGLang: keep finished caches in a radix tree for reuse.
+- CachedAttention: keep a conversation's cache between turns in DRAM and SSD.
+- Mooncake: a cluster-wide pool of KV cache in CPU memory and SSDs, scheduled around.
+```
+
+Once the KV cache is the dominant use of serving memory, two questions shape a system: how to allocate it inside the GPU, and how long to keep it. **vAttention** (ASPLOS 2025) revisits the first. PagedAttention allocates physical memory on demand but in doing so makes the cache non-contiguous in virtual memory, so every attention kernel must be rewritten to follow a block table, and the serving framework must implement its own memory manager: vLLM's paged kernel was up to 2.8× slower than FlashAttention-2, and paged prefill kernels up to 37% (FlashAttention-2) and 42% (FlashInfer) slower than their non-paged versions.[^cite-vatt-1] vAttention instead reserves a contiguous virtual range for each request's maximum context and maps physical pages into it as tokens arrive, with the GPU's virtual-memory APIs; unmodified kernels then work. It hides the latency of mapping by allocating ahead and overlapping with compute, and adds 64 KB pages to the driver because CUDA offers only 2 MB ones.[^cite-vatt-2]
+
+[^cite-vatt-1]: Prabhu et al., 2025 [@prabhu2025vattention], Section 1 and Table 1.
+[^cite-vatt-2]: Prabhu et al., 2025 [@prabhu2025vattention], Sections 1 and 5–6.
+
+The second question, how long to keep a cache, separates the rest. A cache kept after its request ends can save the prefill of the next request that shares its prefix; since GPU memory is small, keeping more means moving it to larger, slower memory.
+
+Table: Systems that manage the KV cache: where it lives, the key idea, and the reported result.
+
+| System | Where the cache lives | Key idea | Reported result |
+| --- | --- | --- | --- |
+| vLLM (SOSP 2023) | GPU, 16-token blocks | block table, allocation on demand, copy-on-write sharing | 96% of KV memory holds tokens; 2–4× throughput[^tab-vllm] |
+| vAttention (ASPLOS 2025) | GPU, contiguous virtual range | map physical pages on demand; kernels unchanged | up to 1.23× throughput over paged kernels[^tab-vatt] |
+| SGLang (NeurIPS 2024) | GPU, radix tree | keep finished caches, reuse longest prefix, LRU eviction | hit rates 50–99%; up to 6.4× throughput[^tab-sgl] |
+| CachedAttention (ATC 2024) | GPU, host DRAM and SSD | save each conversation's cache between turns; preload layer by layer | time to first token −87%, cost −70%[^tab-ca] |
+| Mooncake (serving Kimi) | CPU DRAM and SSDs across the cluster | a KV-cache pool between prefill and decoding clusters; KV-centric scheduling | 75% more requests on real workloads[^tab-mc] |
+
+[^tab-vllm]: Kwon et al., 2023 [@kwon2023], Figure 2 and abstract.
+[^tab-vatt]: Prabhu et al., 2025 [@prabhu2025vattention], abstract.
+[^tab-sgl]: Zheng et al., 2024 [@zheng2024sglang], abstract and Section 6.
+[^tab-ca]: Gao et al., 2024 [@gao2024cachedattention], abstract.
+[^tab-mc]: Qin et al., 2024 [@qin2024mooncake], abstract.
+
+**CachedAttention** (USENIX ATC 2024) targets conversations: 73% of ShareGPT conversations have several turns, and up to 99% of their prefill cost is recomputing the history's KV cache. It saves each session's cache in a hierarchy of host memory and SSDs, preloads it layer by layer so that loading overlaps the computation of earlier layers, saves asynchronously, and places caches using hints from the request scheduler.[^cite-ca-1] **Mooncake**, the serving platform of Moonshot AI's Kimi, makes the KV cache the centre of the design: prefill and decoding run on separate clusters, the underused CPU memory, SSDs and RDMA network of the GPU servers form a distributed cache of KV blocks, and a scheduler chooses each request's nodes to reuse as much cached prefix as possible within the latency objectives, rejecting early the requests it predicts cannot meet their SLOs when overloaded.[^cite-mc-1]
+
+[^cite-ca-1]: Gao et al., 2024 [@gao2024cachedattention], Sections 1–4.
+[^cite-mc-1]: Qin et al., 2024 [@qin2024mooncake], abstract and Sections 1–3.
+
+**In practice.** The KV cache has become a first-class object with an address, a lifetime and a tier, like a page in an operating system; the serving side of the story is [Chapter 7](/ml-systems/serving-systems).
+
+## Unified and Tiered Memory
+
+```notes
+When the GPU's memory is not enough, use the CPU's, and let the hardware help.
+- CUDA unified memory: one address space; pages migrate to the processor that touches them; oversubscription allowed.
+- HMM (software, PCIe GPUs) and ATS (hardware, NVLink-C2C on Grace Hopper): all system memory becomes GPU-accessible.
+- GH200: 96–144 GB HBM at 4–4.9 TB/s, 480 GB LPDDR5X at 500 GB/s, joined by a 900 GB/s link.
+- FlexGen: offloading for throughput: OPT-175B on one 16 GB T4, by searching where each tensor lives.
+```
+
+Offloading systems such as ZeRO-Offload move data explicitly. **Unified memory** lets the hardware and driver do it instead: CPU and GPUs share one address space, and **managed memory** migrates, page by page or (with hardware coherence) cache line by cache line, to the processor that uses it; an application may allocate more managed memory than the GPU holds (**oversubscription**), and hints such as `cudaMemAdvise` and `cudaMemPrefetchAsync` steer placement.[^cite-um-1] On Linux, **Heterogeneous Memory Management** (HMM) extends this, in software, to all system memory for PCIe GPUs; with the NVLink chip-to-chip (C2C) link of Grace Hopper and Grace Blackwell, **Address Translation Services** (ATS) do it in hardware, so the GPU can use any CPU allocation directly.[^cite-um-2]
+
+[^cite-um-1]: NVIDIA, CUDA Programming Guide, Unified and System Memory [@nvidia-um].
+[^cite-um-2]: NVIDIA, CUDA Programming Guide [@nvidia-um], Sections 2.6.2.2.1–2.6.2.2.2.
+
+This turns the CPU's memory into a second, slower tier for the GPU. On a GH200 Grace Hopper Superchip the two tiers and the link between them are:
+
+Table: Memory tiers of one NVIDIA GH200 Grace Hopper Superchip, from NVIDIA's tuning guide.[^cite-grace]
+
+| Tier | Capacity | Bandwidth |
+| --- | --- | --- |
+| GPU HBM3 / HBM3e | 96 GB / 144 GB | up to 4 TB/s / 4.9 TB/s |
+| CPU LPDDR5X | up to 480 GB | up to 500 GB/s |
+| NVLink-C2C between them | | up to 900 GB/s, 7× a PCIe Gen 5 x16 link |
+
+[^cite-grace]: NVIDIA, Grace Performance Tuning Guide [@nvidia-grace]: GH200 specifications and the NVLink-C2C section.
+
+```mermaid
+%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"useMaxWidth": false, "nodeSpacing": 14, "rankSpacing": 34, "padding": 6, "wrappingWidth": 150}}}%%
+flowchart LR
+  H["GPU HBM: weights, active KV cache, activations"] <-- "NVLink-C2C, up to 900 GB/s, coherent" --> D["CPU LPDDR5X: offloaded optimizer state, cold KV cache"]
+  D <-- "PCIe / NVMe" --> S["SSD: checkpoints, KV cache of idle sessions"]
+```
+
+Figure: Tiered memory around one GPU: each step down is larger and slower; what each tier holds follows the systems in this chapter (ZeRO-Offload and ZeRO-Infinity, CachedAttention, Mooncake).
+
+Throughput-oriented inference is the clearest use. **FlexGen** (ICML 2023) runs large models for batch jobs where latency does not matter, on a single GPU, by aggregating GPU, CPU and disk memory: it formulates where each tensor (weights, activations, KV cache) lives and in what order blocks are computed as a linear program, and compresses weights and KV cache to 4 bits. On one 16 GB T4 with 208 GB of CPU memory and a 1.5 TB SSD it ran OPT-175B at up to 100× the maximum throughput of earlier offloading systems, reaching 1 token/s.[^cite-flexgen] The trade-off of every tier is the one ZeRO-Infinity quantified: a slower tier is free capacity only as long as its traffic hides behind computation.
+
+[^cite-flexgen]: Sheng et al., 2023 [@sheng2023flexgen], abstract and Figure 1.
+
+**In practice.** Tightly coupled CPU-GPU memory makes the line between offloading and simply using more memory a matter of bandwidth; how much bandwidth a given placement needs is modeled in [AI Systems Modeling](/ai-systems-modeling), and the hardware itself is in [Hardware for ML](/hardware-for-ml).

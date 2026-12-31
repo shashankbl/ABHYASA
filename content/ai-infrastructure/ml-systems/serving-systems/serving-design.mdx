@@ -1,0 +1,648 @@
+---
+title: Designing a Serving System
+description: "How a serving system turns trained models into answers within a deadline: Clipper's layers and adaptive batching, Clockwork's predictable scheduling, and the multiplexing and autoscaling of AlpaServe and INFaaS."
+date: 2026-12-31
+tags: [ML Systems]
+order: 1
+---
+
+```notes
+Section 7.1: the serving system before large language models.
+- Three designs, each answering a different question.
+- Clipper: how to put one system in front of many frameworks, and batch without breaking the latency target.
+- Clockwork: how to meet tight tail-latency targets, by making every step predictable.
+- AlpaServe and INFaaS: how to share devices among many models and follow the load.
+```
+
+## Clipper: A Layered Serving System
+
+```notes
+Clipper, NSDI 2017: the first general-purpose serving system from the systems community.
+- Problem: many frameworks, a latency target, and the best model changes over time.
+- Two layers: model abstraction (cache, adaptive batching, containers) and model selection (bandits, stragglers).
+- The narrow waist: one batch-prediction call that every container implements.
+- Measured: batching up to 26 times the throughput; 4 replicas 3.95 times; on par with TensorFlow Serving.
+```
+
+In 2016 a team that wanted to serve a model had to assemble the pieces itself: a framework, an RPC layer, its own batching, and code to switch models when a better one was trained. **Clipper** (NSDI 2017) put one system between applications and the frameworks that run models.[^cite-clipper-1]
+
+> **Definition** (Prediction serving system). A **prediction serving system** receives queries from applications, evaluates trained models on them and returns predictions within a **latency objective** (an SLO, such as 20 ms per query), while sustaining the query rate. Its **throughput** is the number of queries answered per second.
+
+Clipper has two layers.[^cite-clipper-2] The **model abstraction layer** hides the frameworks: a prediction cache for repeated queries (evicted with CLOCK), an adaptive batching queue per container, and **model containers**, each a Docker process behind one narrow interface, `pred_batch(inputs)`, that returns a list of predictions. Containers hold no state after start-up, so they can be replicated across machines and GPUs. The **model selection layer** sends each query to one or more models and combines their answers with bandit algorithms (Exp3 picks a single model, Exp4 weights an ensemble), learning from the application's feedback. It also bounds latency: at the deadline it answers with the models that have replied, on the principle that a late prediction is worse than an inaccurate one.[^cite-clipper-3]
+
+[^cite-clipper-1]: Crankshaw et al., 2017 [@crankshaw2017].
+[^cite-clipper-2]: Crankshaw et al., 2017 [@crankshaw2017], Sections 3–5.
+[^cite-clipper-3]: Crankshaw et al., 2017 [@crankshaw2017], Section 5.2.2. Missing predictions are replaced by their average, and the confidence score drops.
+
+**Adaptive batching** is the key mechanism. Batching amortizes the RPC and copy costs and lets the framework use the GPU or BLAS on many inputs at once; Clipper measured up to 26× the throughput (a Scikit-Learn linear SVM under a 20 ms SLO), and the largest batch that fits a 20 ms SLO differed 241× between a linear and a kernel SVM.[^cite-clipper-4] So no fixed batch size suits every model. Clipper finds it online with **additive increase, multiplicative decrease** (AIMD): grow the maximum batch by a fixed step while batches finish within the SLO, cut it by 10% when one does not.[^cite-clipper-5]
+
+[^cite-clipper-4]: Crankshaw et al., 2017 [@crankshaw2017], Section 4.3 and Figures 3–4.
+[^cite-clipper-5]: Crankshaw et al., 2017 [@crankshaw2017], Section 4.3.1. Quantile regression on the P99 latency did as well, but AIMD is simpler and adapts to changes such as a garbage-collection pause.
+
+```p5
+// Clipper's adaptive batching (AIMD) on a made-up model whose batch takes
+// 2 ms + 0.15 ms per query: the maximum batch grows by 8 while a batch meets
+// the SLO and is cut by 10% when one misses it. Rounds 50–61 double the cost
+// per query (a pause), and AIMD follows. Pick the SLO; point at a round.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const SLOS = [10, 20, 40], ROUNDS = 90, P0 = 50, P1 = 62, C0 = 2, C1 = 0.15, ADD = 8;
+const slow = (t) => t >= P0 && t < P1;
+const lat = (b, t) => C0 + C1 * b * (slow(t) ? 2 : 1);
+const run = (slo) => {
+  const out = [];
+  let b = 1;
+  for (let t = 0; t < ROUNDS; t++) {
+    const l = lat(b, t);
+    out.push({ b, l });
+    b = l > slo ? Math.max(1, Math.floor(b * 0.9)) : b + ADD;
+  }
+  return out;
+};
+const RUNS = SLOS.map(run);
+const BMAX = 300, RMAX = 2.2;
+const L0 = 40 * k, R0 = W - 8, T0 = 8, B0 = 118, T1 = 140, B1 = H - 28;
+const xOf = (t) => L0 + (t / (ROUNDS - 1)) * (R0 - L0);
+const yB = (b) => B0 - (Math.min(b, BMAX) / BMAX) * (B0 - T0);
+const yR = (r) => B1 - (Math.min(r, RMAX) / RMAX) * (B1 - T1);
+let canvas, si = 1, at = 40;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 8) / 3;
+const pills = SLOS.map((s, i) => ({ i, x: W + 16 + i * (PW + 4), y: 17 }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + PW && my >= q.y && my <= q.y + 22);
+const inPlot = (mx, my) => mx >= L0 && mx <= R0 && my >= 0 && my <= H;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) si = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), slo = SLOS[si], R = RUNS[si];
+  p.cursor(hit ? p.HAND : inPlot(mx, my) ? p.CROSS : p.ARROW);
+  if (inPlot(mx, my)) at = Math.round(((mx - L0) / (R0 - L0)) * (ROUNDS - 1));
+  p.background(...theme.paper);
+
+  // The pause, shaded across both plots.
+  p.noStroke();
+  p.fill(...AMBER, theme.dark ? 30 : 22);
+  p.rect(xOf(P0 - 0.5), T0, xOf(P1 - 0.5) - xOf(P0 - 0.5), B1 - T0);
+  setFont(10 * k, true);
+  p.fill(...AMBER);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("pause", (xOf(P0 - 0.5) + xOf(P1 - 0.5)) / 2, T0 + 2);
+
+  // Axes and labels.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.line(L0, B1, R0, B1);
+  p.line(L0, T1, L0, B1);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 100, 200, 300].forEach((v) => p.text(`${v}`, L0 - 4, yB(v)));
+  [0, 1, 2].forEach((v) => p.text(`${v}×`, L0 - 4, yR(v)));
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t < ROUNDS; t += 10) p.text(`${t}`, xOf(t), B1 + 4);
+  p.text("round", (L0 + R0) / 2, B1 + 15);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(10 * k, true);
+  p.fill(...theme.accent);
+  p.text("maximum batch size", L0 + 6, T0);
+  p.fill(...theme.soft);
+  p.text("batch latency ÷ SLO", L0 + 6, T1 - 14);
+
+  // The best batch for this SLO (dashed), normal and during the pause.
+  const best = (t) => (slo - C0) / (C1 * (slow(t) ? 2 : 1));
+  p.stroke(...theme.soft);
+  p.drawingContext.setLineDash([4, 3]);
+  for (let t = 0; t < ROUNDS - 1; t++) p.line(xOf(t), yB(best(t)), xOf(t + 1), yB(best(t + 1)));
+  p.line(L0, yR(1), R0, yR(1));
+  p.drawingContext.setLineDash([]);
+
+  // The batch size and the latency it gives.
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.beginShape();
+  R.forEach((r, t) => p.vertex(xOf(t), yB(r.b)));
+  p.endShape();
+  p.noStroke();
+  R.forEach((r, t) => {
+    const over = r.l > slo;
+    p.fill(...(over ? AMBER : theme.ink), over ? 255 : 150);
+    p.circle(xOf(t), yR(r.l / slo), over ? 4.5 : 3);
+  });
+
+  // The round being read.
+  const r = R[at];
+  p.stroke(...theme.accent, 110);
+  p.strokeWeight(1);
+  p.line(xOf(at), T0, xOf(at), B1);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(xOf(at), yB(r.b), 8);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.soft);
+  p.text("Latency SLO", W + 16, 2);
+  pills.forEach((q) => {
+    const on = q.i === si;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${SLOS[q.i]} ms`, q.x + PW / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 47, W + SIDE - 4, 47);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Round ${at}${slow(at) ? " (pause)" : ""}`, W + 16, 53);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const over = r.l > slo;
+  p.text(
+    `Batch ${r.b} takes ${r.l.toFixed(1)} ms: ${over ? "over the SLO, so the next is 10% smaller" : "within the SLO, so the next adds 8"}. ` +
+      `Throughput ${Math.round((r.b / r.l) * 1000).toLocaleString("en-US")} queries/s, against ${Math.round(1000 / (C0 + C1))} one at a time. ` +
+      `The best batch here is ${Math.floor(best(at))} (dashed).`,
+    W + 16, 73, SIDE - 18,
+  );
+};
+```
+
+Figure: AIMD batching on a made-up model (2 ms per batch plus 0.15 ms per query, doubled per query during the pause): the batch climbs to the largest that meets the SLO and saws around it; choose an SLO and point at a round.
+
+Replicating containers on four GPU machines raised throughput 3.95×, from 19,500 to 77,000 queries/s, over 10 Gbps Ethernet; over 1 Gbps the network saturated as soon as a second machine was added; against TensorFlow Serving, Clipper reached comparable throughput and latency while adding model selection.[^cite-clipper-6]
+
+[^cite-clipper-6]: Crankshaw et al., 2017 [@crankshaw2017], Sections 4.4.1 and 6.
+
+**In practice.** Clipper's split, a frontend that queues, batches and routes, and backends that only run models, recurs in every system of this chapter. Its weakness is that the SLO is a goal pursued by feedback, not a bound: the next design makes it one.
+
+## Predictable Latency: Clockwork
+
+```notes
+Clockwork, OSDI 2020: tight tail latency by design.
+- Observation: a DNN inference is a fixed sequence of operations, so its time on a GPU is predictable.
+- Variability comes from choices made at lower layers; consolidate them all in a central controller.
+- Workers run exactly one inference at a time, with LOAD and INFER actions and an earliest/latest window.
+- Measured: 100 ms targets for 99.9999% of requests, thousands of models; Clipper and INFaaS collapse below 100 ms.
+- Figure: step through; r4 is rejected up front rather than served late.
+```
+
+Reactive systems treat latency variance as a fact and fight it with over-provisioning. **Clockwork** (OSDI 2020) starts from the observation that a DNN inference is a fixed sequence of operations on fixed-size inputs, so its execution time on a GPU is **predictable**; variance enters only when a lower layer makes a choice, such as the GPU scheduling several kernels at once, or a cache deciding what to keep.[^cite-cw-1] The design principle is **consolidating choice**: take those choices away from the lower layers and give them all to one controller that plans ahead.
+
+[^cite-cw-1]: Gujarati et al., 2020 [@gujarati2020], Sections 2–3.
+
+> **Definition** (Goodput). The **goodput** of a serving system is the rate of requests that complete within their SLO; requests that time out or finish late do not count.[^cite-cw-2]
+
+[^cite-cw-2]: Gujarati et al., 2020 [@gujarati2020], Section 6.1.
+
+A Clockwork **worker** runs one inference at a time on each GPU, which cut execution-time variability by two orders of magnitude at little cost in throughput. It treats GPU memory as a cache of models: loading ResNet50's weights from host memory took about 8.3 ms, longer than the 2.9 ms inference itself, so loads are explicit **LOAD** and **UNLOAD** actions. The central **controller** keeps a profile of each action's duration and sends each worker LOAD and INFER actions with an **earliest** and a **latest** start time; a worker that cannot start an action within its window cancels it, which gets it back on schedule after an unexpected delay.[^cite-cw-3] The controller only runs a request if it expects to meet the SLO.
+
+[^cite-cw-3]: Gujarati et al., 2020 [@gujarati2020], Sections 4.4–4.5. The kernels are compiled ahead of time with TVM for batch sizes 1, 2, 4, 8 and 16.
+
+The result: Clockwork served thousands of models while meeting 100 ms latency targets for 99.9999% of requests, and kept serving SLOs below 100 ms, where the goodput of Clipper and INFaaS, which treat the SLO as a goal for reactive policies, collapsed.[^cite-cw-4] The trade-off sits in the windows: narrow ones pack a worker's schedule tightly but risk cancelled actions and missed SLOs; wide ones leave capacity unused.[^cite-cw-5]
+
+[^cite-cw-4]: Gujarati et al., 2020 [@gujarati2020], abstract and Section 6.1, Figure 5.
+[^cite-cw-5]: Gujarati et al., 2020 [@gujarati2020], Section 4.5.
+
+```p5
+// A Clockwork controller planning one worker: four requests with a made-up
+// 12 ms SLO; model A is in GPU memory, B and C are not. Durations are the
+// paper's ResNet50 figures (LOAD 8.3 ms, INFER 2.9 ms). Steps: requests,
+// profiles, plan (with earliest/latest windows), admit or reject, execute.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const LOADT = 8.3, INF = 2.9, SLO = 12, TMAX = 22;
+const REQ = [
+  { id: "r1", m: "A", at: 0 },
+  { id: "r2", m: "B", at: 1 },
+  { id: "r3", m: "A", at: 2 },
+  { id: "r4", m: "C", at: 6 },
+];
+// lane 0 is the PCIe link (LOAD), lane 1 the GPU (INFER); lo/hi is the window.
+const PLAN = [
+  { lane: 0, kind: "LOAD", m: "B", r: 1, s: 1, d: LOADT, lo: 1, hi: 1.8 },
+  { lane: 1, kind: "INFER", m: "A", r: 0, s: 0, d: INF, lo: 0, hi: 9.1 },
+  { lane: 1, kind: "INFER", m: "A", r: 2, s: 2.9, d: INF, lo: 2.9, hi: 11.1 },
+  { lane: 1, kind: "INFER", m: "B", r: 1, s: 9.3, d: INF, lo: 9.3, hi: 10.1 },
+];
+const REJ = [
+  { lane: 0, kind: "LOAD", m: "C", s: 9.3, d: LOADT },
+  { lane: 1, kind: "INFER", m: "C", s: 17.6, d: INF },
+];
+const STEPS = ["Requests", "Profiles", "Plan", "Admit", "Execute"];
+const L0 = 56 * k, R0 = W - 8, RY = 10, LANE = [64, 118], LH = 24, AX = 174;
+const xOf = (t) => L0 + (t / TMAX) * (R0 - L0);
+const reqY = (i) => RY + i * 13;
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const colW = (SIDE - 18) / 2, STEPY = 32, PER = Math.ceil(STEPS.length / 2);
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < STEPY - 2 || my > STEPY + PER * 15 - 2) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * PER + Math.floor((my - STEPY + 2) / 15);
+  return i < STEPS.length ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+const box = (a, style) => {
+  const x0 = xOf(a.s), x1 = xOf(a.s + a.d), y = LANE[a.lane];
+  const col = style === "rej" ? AMBER : theme.accent;
+  if (style === "run") {
+    p.noStroke();
+    p.fill(...col, a.lane === 0 ? 150 : 220);
+  } else {
+    p.noFill();
+    p.stroke(...col);
+    p.strokeWeight(1.4);
+    p.drawingContext.setLineDash([4, 3]);
+  }
+  p.rect(x0, y, x1 - x0, LH, 3);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...(style === "run" ? theme.paper : col));
+  setFont(10 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  const who = a.r === undefined ? (a.m ? "r4" : "") : REQ[a.r].id;
+  p.text(`${a.kind} ${a.m}${a.kind === "INFER" && who ? " · " + who : ""}`, (x0 + x1) / 2, y + LH / 2);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Time axis.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, AX, R0, AX);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= TMAX; t += 2) p.text(`${t}`, xOf(t), AX + 3);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("ms", R0, AX + 12);
+
+  // Lanes.
+  setFont(10.5 * k, true);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.fill(...theme.ink);
+  p.text("PCIe", L0 - 6, LANE[0] + LH / 2);
+  p.text("GPU", L0 - 6, LANE[1] + LH / 2);
+  p.noStroke();
+  p.fill(...theme.soft, 25);
+  p.rect(L0, LANE[0], R0 - L0, LH, 3);
+  p.rect(L0, LANE[1], R0 - L0, LH, 3);
+  p.noStroke();
+  setFont(9 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("GPU memory holds model A", L0 + 2, LANE[1] - 13);
+
+  // Requests: arrival dot, SLO span, deadline tick.
+  REQ.forEach((q, i) => {
+    const y = reqY(i), rej = step >= 3 && i === 3, done = step >= 4 && !rej;
+    const col = rej ? AMBER : done ? GREEN : theme.ink;
+    p.stroke(...col, 120);
+    p.strokeWeight(1);
+    p.line(xOf(q.at), y, xOf(q.at + SLO), y);
+    p.line(xOf(q.at + SLO), y - 4, xOf(q.at + SLO), y + 4);
+    p.noStroke();
+    p.fill(...col);
+    p.circle(xOf(q.at), y, 6);
+    setFont(10 * k, true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${q.id} (${q.m})`, L0 - 6, y);
+    if (done) {
+      const end = PLAN.filter((a) => a.r === i && a.kind === "INFER")[0];
+      setFont(9.5 * k, false);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(`${(end.s + end.d - q.at).toFixed(1)} ms`, xOf(q.at + SLO) + 5, y);
+    }
+    if (rej) {
+      setFont(9.5 * k, true);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text("rejected", xOf(q.at + SLO) + 5, y);
+    }
+  });
+
+  // Step 2: the profile, as two sample boxes.
+  if (step === 1) {
+    box({ lane: 0, kind: "LOAD", m: "", s: 0.2, d: LOADT }, "plan");
+    box({ lane: 1, kind: "INFER", m: "", s: 0.2, d: INF }, "plan");
+    setFont(10 * k, false);
+    p.fill(...theme.accent);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text("8.3 ms", xOf(0.2 + LOADT) + 6, LANE[0] + LH / 2);
+    p.text("2.9 ms", xOf(0.2 + INF) + 6, LANE[1] + LH / 2);
+  }
+  // Steps 3–5: the plan, its windows, the rejected plan, and the run.
+  if (step >= 2) {
+    PLAN.forEach((a) => {
+      box(a, step >= 4 ? "run" : "plan");
+      if (step < 4) {
+        const j = PLAN.filter((b) => b.lane === a.lane).indexOf(a), y = LANE[a.lane] + LH + 5 + j * 5;
+        p.stroke(...theme.accent, 160);
+        p.strokeWeight(2.5);
+        p.line(xOf(a.lo), y, xOf(a.hi), y);
+      }
+    });
+  }
+  if (step === 3) REJ.forEach((a) => box(a, "rej"));
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / PER) * colW, STEPY + (i % PER) * 15);
+  });
+  const ly = STEPY + PER * 15 + 6;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 4, W + SIDE - 4, ly - 4);
+  p.noStroke();
+  const lessons = [
+    `Four requests arrive, each with a 12 ms SLO (the line ends at its deadline). Only model A is in GPU memory.`,
+    `The controller knows how long each action takes: loading weights over PCIe 8.3 ms, one inference 2.9 ms.`,
+    `It plans every action, one INFER at a time on the GPU. The bar under each is its window: start no earlier, no later. B's inference must wait for B's load.`,
+    `r4 needs model C. Its load can only follow B's, so it would finish at 20.5 ms, past its deadline at 18: it is rejected at once, not served late.`,
+    `The worker runs the plan as given. r1, r2 and r3 finish in 2.9, 11.2 and 3.8 ms, all within the SLO.`,
+  ];
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A Clockwork-style plan for one worker (request times and the 12 ms SLO are made up; action durations are the paper's ResNet50 figures): step through, or click a step.
+
+**In practice.** Clockwork's lesson, that a predictable component lets a scheduler plan instead of react, recurs in LLM serving, where DistServe's simulator matches measured latencies thanks to the same predictability, which it credits to Clockwork among others ([LLM Serving Systems](#section-llm-serving-systems)).[^cite-cw-ds]
+
+[^cite-cw-ds]: Zhong et al., 2024 [@zhong2024distserve], Section 4.1.
+
+## Model Multiplexing and Autoscaling
+
+```notes
+Two systems that share devices among many models.
+- AlpaServe, OSDI 2023: split a model over GPUs even when it fits on one, so a burst for one model can use every GPU.
+- Worked example from the paper: 4 requests, 10% overhead: mean latency 2.5y becomes 1.85y.
+- The trade-off: overhead per request versus multiplexing; it pays only when traffic is bursty.
+- INFaaS, ATC 2021: the developer names the requirement, the system picks the model variant and hardware.
+```
+
+A provider serves many models, and their traffic comes in bursts: AlpaServe's authors saw spikes of up to 50× the average in common traces. Provisioning each model for its peak leaves GPUs idle most of the time.[^cite-alpa-1] **Statistical multiplexing** shares devices among models, so a burst for one can use capacity the others are not using.
+
+[^cite-alpa-1]: Li et al., 2023 [@li2023alpaserve], Section 1.
+
+**AlpaServe** (OSDI 2023) found a way to multiplex even when every model fits on one GPU: split each model across several GPUs with model parallelism and place several models on the same group. Each request then pays a parallelism overhead, but a burst for one model is served by the whole group. In the paper's example, four requests arrive at once for a model whose inference takes $y$: on a dedicated GPU they finish at $y, 2y, 3y, 4y$ (mean $2.5y$); as a two-stage pipeline over two GPUs with a 10% overhead, at $1.1y, 1.6y, 2.1y, 2.6y$ (mean $1.85y$).[^cite-alpa-2] With less bursty traffic the overhead wins instead, so AlpaServe searches placements and parallel configurations with a simulator; on production traces it served up to 10× higher request rates, or 6× burstier traffic, within the SLO for over 99% of requests.[^cite-alpa-3]
+
+[^cite-alpa-2]: Li et al., 2023 [@li2023alpaserve], Section 1 and Figure 1.
+[^cite-alpa-3]: Li et al., 2023 [@li2023alpaserve], abstract and Section 6, on a 64-GPU cluster.
+
+```p5
+// AlpaServe's example: a burst of n requests for model A on two GPUs, each
+// inference taking y. Top: one model per GPU (GPU 2 holds model B and sits
+// idle). Bottom: both models split into two pipeline stages over both GPUs,
+// each request paying an overhead o. Pick the burst and the overhead.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const BURSTS = [1, 2, 4, 8], OVER = [0, 0.1, 0.3, 0.6], TMAX = 8.6;
+const L0 = 52 * k, R0 = W - 8, LH = 22, AX = H - 24;
+const PANEL = [{ y: 18, title: "One model per GPU" }, { y: 104, title: "Both models split over both GPUs" }];
+const xOf = (t) => L0 + (t / TMAX) * (R0 - L0);
+let canvas, bi = 2, oi = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 12) / 4;
+const pills = [
+  ...BURSTS.map((v, i) => ({ g: 0, i, x: W + 16 + i * (PW + 4), y: 17, label: `${v}` })),
+  ...OVER.map((v, i) => ({ g: 1, i, x: W + 16 + i * (PW + 4), y: 63, label: `${Math.round(v * 100)}%` })),
+];
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + PW && my >= q.y && my <= q.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q && q.g === 0) bi = q.i;
+  if (q && q.g === 1) oi = q.i;
+};
+
+const block = (x0, x1, y, i, alpha) => {
+  p.noStroke();
+  p.fill(...theme.accent, alpha * (i % 2 ? 0.7 : 1));
+  p.rect(x0, y, Math.max(1, x1 - x0 - 1), LH, 3);
+  if (x1 - x0 > 14) {
+    p.fill(...theme.paper);
+    setFont(10 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${i + 1}`, (x0 + x1) / 2, y + LH / 2);
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), n = BURSTS[bi], o = OVER[oi];
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  const ded = [...Array(n)].map((_, i) => i + 1);
+  const par = [...Array(n)].map((_, i) => 1 + o + 0.5 * i);
+  const mean = (a) => a.reduce((s, v) => s + v, 0) / a.length;
+
+  PANEL.forEach((pn, pi) => {
+    p.noStroke();
+    setFont(10.5 * k, true);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(pn.title, L0, pn.y - 2);
+    ["GPU 1", "GPU 2"].forEach((g, li) => {
+      const y = pn.y + li * (LH + 4);
+      p.fill(...theme.soft, 30);
+      p.rect(L0, y, R0 - L0, LH, 3);
+      p.fill(...theme.soft);
+      setFont(10 * k, false);
+      p.textAlign(p.RIGHT, p.CENTER);
+      p.text(g, L0 - 6, y + LH / 2);
+    });
+  });
+  // Dedicated: GPU 1 runs the burst one by one; GPU 2 holds model B, idle.
+  ded.forEach((end, i) => block(xOf(end - 1), xOf(end), PANEL[0].y, i, 230));
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("model B: idle", L0 + 6, PANEL[0].y + LH + 4 + LH / 2);
+  // Split: stage 1 on GPU 1, then the overhead, then stage 2 on GPU 2.
+  par.forEach((end, i) => {
+    const s1 = 0.5 * i, y = PANEL[1].y;
+    block(xOf(s1), xOf(s1 + 0.5), y, i, 230);
+    block(xOf(end - 0.5), xOf(end), y + LH + 4, i, 230);
+    if (o > 0) {
+      p.stroke(...AMBER);
+      p.strokeWeight(1.2);
+      p.line(xOf(s1 + 0.5), y + LH + 1, xOf(end - 0.5), y + LH + 3);
+    }
+  });
+  // Mean completion times.
+  [[ded, PANEL[0].y], [par, PANEL[1].y]].forEach(([ends, y]) => {
+    const m = mean(ends);
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.5);
+    p.line(xOf(m), y - 3, xOf(m), y + 2 * LH + 7);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`mean ${m.toFixed(2)}y`, xOf(m) + 4, y + 2 * LH + 6);
+  });
+  // Axis.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, AX, R0, AX);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= 8; t++) p.text(`${t}y`, xOf(t), AX + 3);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.soft);
+  p.text("Requests in the burst", W + 16, 2);
+  p.text("Parallelism overhead", W + 16, 48);
+  pills.forEach((q) => {
+    const on = q.g === 0 ? q.i === bi : q.i === oi;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + PW / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 93, W + SIDE - 4, 93);
+  p.noStroke();
+  const md = mean(ded), mp = mean(par), win = mp < md - 1e-9 ? "split" : mp > md + 1e-9 ? "dedicated" : "tie";
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(win === "tie" ? "A tie" : win === "split" ? `Splitting wins: ${(md / mp).toFixed(2)}×` : `Dedicated wins: ${(mp / md).toFixed(2)}×`, W + 16, 99);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `Dedicated: request i finishes at i·y. Split: each stage takes y/2, so after the first (${(1 + o).toFixed(1)}y with the overhead) one finishes every y/2. ` +
+      (win === "split" ? `The burst uses both GPUs.` : `With ${n === 1 ? "a single request" : "this little burst"} the overhead costs more than sharing gains.`),
+    W + 16, 119, SIDE - 18,
+  );
+};
+```
+
+Figure: AlpaServe's two placements for a burst of requests to one model (in units of one inference, $y$; the case of 4 requests and 10% overhead is the paper's): choose the burst size and the overhead, and compare the mean completion times.
+
+The same idea, letting the system rather than the developer choose, drives **INFaaS** (USENIX ATC 2021). A trained model has many **model-variants**, versions that differ in hardware, batch size, compilation and accuracy; the developer states only the latency and accuracy needed, and INFaaS picks a variant per query and scales at two levels, adding machines and switching variants within a machine.[^cite-infaas-1] The search space it navigates is wide:
+
+[^cite-infaas-1]: Romero et al., 2021 [@romero2021], Sections 1 and 3.
+
+Table: The spread among 166 model-variants that INFaaS generated from 21 image-classification models (TensorRT, batch sizes, CPUs, GPUs and Inferentia).[^cite-infaas-2]
+
+| Dimension | Lowest | Highest | Ratio |
+| --- | --- | --- | --- |
+| Accuracy | 56.6% | 82.5% | 1.46× |
+| Model loading latency | 590 ms | 11 s | 18.7× |
+| Latency of one query | 1.5 ms | 5.7 s | 3,700× |
+
+[^cite-infaas-2]: Romero et al., 2021 [@romero2021], Section 1. Against fixed-variant systems on AWS EC2, INFaaS reported 1.3× the throughput, 1.6× fewer SLO violations and up to 21.6× lower cost.
+
+**In practice.** Many models share a base: Hugging Face served more than 9,000 fine-tuned versions of BERT when AlpaServe was written, so multiplexing them, rather than giving each its own device, decides the cost.[^cite-alpa-4] How a scheduler shares a whole cluster among jobs is [Chapter 9](/ml-systems/cluster-scheduling).
+
+[^cite-alpa-4]: Li et al., 2023 [@li2023alpaserve], Section 2.

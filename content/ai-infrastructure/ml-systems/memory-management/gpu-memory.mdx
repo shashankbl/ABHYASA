@@ -1,0 +1,492 @@
+---
+title: GPU Memory
+description: "How ML systems manage the GPU's own memory: caching allocators and the fragmentation they cause, rematerialization that trades compute for memory (Chen et al., Checkmate), and swapping and offloading to CPU memory and SSDs (vDNN, ZeRO-Offload, ZeRO-Infinity)."
+date: 2026-12-31
+tags: [ML Systems]
+order: 1
+---
+
+```notes
+Section 8.1: three answers to "it does not fit".
+- Allocate better: keep a pool, and fight fragmentation.
+- Store less: throw activations away and recompute them.
+- Store elsewhere: move what is not needed now to CPU memory or an SSD.
+```
+
+## Caching Allocators and Fragmentation
+
+```notes
+Why frameworks do not call cudaMalloc for every tensor, and what that costs.
+- The native allocator is slow and synchronizes; frameworks keep a pool and split its blocks.
+- allocated vs reserved: nvidia-smi shows reserved.
+- Fragmentation: free memory in pieces too small to use. GMLake: 1 minus active over reserved.
+- Fix by virtual memory: grow one segment (expandable_segments) or stitch pieces (GMLake).
+- Figure: step through; at step 4 there are 8 GB free and a 5 GB request fails.
+```
+
+A training step allocates and frees thousands of tensors. Calling the GPU's native allocator for each is too slow (GMLake cites an overhead of around 10×), and freeing through it synchronizes the device, so frameworks such as PyTorch and TensorFlow keep their own pool.[^cite-gml-1]
+
+[^cite-gml-1]: Guo et al., 2024 [@guo2024gmlake], abstract and Section 2.
+
+> **Definition** (Caching allocator). A **caching allocator** obtains large **segments** from the driver (`cudaMalloc`) and serves tensor requests from them. A freed tensor's block returns to the allocator's cache, not to the driver, and a later request takes the best-fitting cached block, **splitting** it if it is larger; adjacent free blocks are merged again (best fit with coalescing).[^cite-gml-2]
+
+[^cite-gml-2]: Guo et al., 2024 [@guo2024gmlake], Section 2, describing the allocator of PyTorch and TensorFlow.
+
+This makes allocation and deallocation fast, without device synchronizations, but it has two visible effects. Memory the allocator holds but no tensor uses still appears as used to other processes and in `nvidia-smi`; PyTorch reports the two numbers separately, `memory_allocated()` for tensors and `memory_reserved()` for everything the allocator holds, and `empty_cache()` returns the unused cached segments to the driver.[^cite-pt-1] And splitting causes **fragmentation**.
+
+[^cite-pt-1]: PyTorch documentation, CUDA semantics, memory management [@pytorch-cuda].
+
+> **Definition** (Fragmentation ratio). GMLake measures fragmentation as $1 - \text{peak active memory} / \text{peak reserved memory}$: the share of reserved memory that no live tensor occupies at the peak.[^cite-gml-3]
+
+[^cite-gml-3]: Guo et al., 2024 [@guo2024gmlake], Section 5.
+
+Fragmentation grows when allocation sizes are irregular. PyTorch's documentation gives the classic case: a batch one larger than before makes each tensor slightly too big for its old segment, a new segment is allocated, and the old ones fill with free slivers too small to use, repeated once per layer.[^cite-pt-2] GMLake measured up to 30% fragmentation when training LLMs with recomputation, offloading, distributed training or LoRA, all of which allocate irregularly.[^cite-gml-4]
+
+[^cite-pt-2]: PyTorch documentation, CUDA semantics, `expandable_segments` [@pytorch-cuda].
+[^cite-gml-4]: Guo et al., 2024 [@guo2024gmlake], Section 1.
+
+The remedy in both is the GPU's **virtual memory management**: reserve a range of virtual addresses, then map physical chunks into it. PyTorch's `expandable_segments` option keeps one segment per stream and grows it by mapping more memory at its end, so new tensors tile into it; GMLake **stitches** non-contiguous free blocks into one contiguous virtual block, cutting GPU memory use by 9.2 GB on average (up to 25 GB) and fragmentation by 15% (up to 33%) across eight LLMs on 80 GB A100s.[^cite-gml-5][^cite-try-alloc]
+
+[^cite-gml-5]: Guo et al., 2024 [@guo2024gmlake], abstract; PyTorch documentation [@pytorch-cuda].
+[^cite-try-alloc]: Try it: sizes are made up; the counters follow PyTorch's names.
+
+```p5
+// A caching allocator on a made-up 16 GB GPU. Step 1 allocates two 6 GB
+// tensors (two segments), step 2 frees them (they stay cached), step 3 splits
+// each cached block for a 4 GB tensor, step 4 asks for 5 GB: 8 GB are free but
+// no piece is 5 GB, step 5 stitches pieces into one virtual range.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 156;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const CAP = 16, L0 = 10, R0 = W - 10, U = (R0 - L0) / CAP;
+const BY = 24, BH = 34, VY = 84, VH = 24;
+const xOf = (g) => L0 + g * U;
+// Blocks in physical memory per step: [start, length, kind, label]; segments outline them.
+const SEGS = [[0, 6], [6, 6]];
+const STATES = [
+  { blocks: [[0, 6, "used", "X 6"], [6, 6, "used", "Y 6"]], segs: SEGS, alloc: 12, res: 12 },
+  { blocks: [[0, 6, "cache", "free 6"], [6, 6, "cache", "free 6"]], segs: SEGS, alloc: 0, res: 12 },
+  { blocks: [[0, 4, "used", "A 4"], [4, 2, "cache", "2"], [6, 4, "used", "B 4"], [10, 2, "cache", "2"]], segs: SEGS, alloc: 8, res: 12 },
+  { blocks: [[0, 4, "used", "A 4"], [4, 2, "cache", "2"], [6, 4, "used", "B 4"], [10, 2, "cache", "2"]], segs: SEGS, alloc: 8, res: 12, want: 5 },
+  {
+    blocks: [[0, 4, "used", "A 4"], [4, 2, "used", "C"], [6, 4, "used", "B 4"], [10, 2, "used", "C"], [12, 1, "used", "C"]],
+    segs: [[0, 6], [6, 6], [12, 1]], alloc: 13, res: 13, stitch: [[4, 2], [10, 2], [12, 1]],
+  },
+];
+const STEPS = ["Allocate", "Free", "Split", "Fragment", "Stitch"];
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const colW = (SIDE - 18) / 2, STEPY = 32, PER = Math.ceil(STEPS.length / 2);
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < STEPY - 2 || my > STEPY + PER * 15 - 2) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * PER + Math.floor((my - STEPY + 2) / 15);
+  return i < STEPS.length ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepAt(mx, my), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), s = STATES[step];
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("Physical GPU memory, 16 GB", L0, BY - 6);
+  // Unreserved memory: a dashed outline over the whole bar.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([3, 3]);
+  p.noFill();
+  p.rect(L0, BY, R0 - L0, BH, 3);
+  p.drawingContext.setLineDash([]);
+  // Blocks.
+  s.blocks.forEach(([g, n, kind, label]) => {
+    const x = xOf(g), w = n * U;
+    p.noStroke();
+    if (kind === "used") p.fill(...theme.accent, label === "C" ? 150 : 220);
+    else p.fill(...theme.soft, 55);
+    p.rect(x + 1, BY + 1, w - 2, BH - 2, 2);
+    p.fill(...(kind === "used" ? theme.paper : theme.ink));
+    setFont(10.5 * k, kind === "used");
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(label, x + w / 2, BY + BH / 2);
+  });
+  // Segments: what the allocator obtained from the driver.
+  s.segs.forEach(([g, n]) => {
+    p.noFill();
+    p.stroke(...theme.ink);
+    p.strokeWeight(2);
+    p.rect(xOf(g), BY, n * U, BH, 3);
+  });
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let g = 0; g <= CAP; g += 2) p.text(`${g}`, xOf(g), BY + BH + 3);
+  const freeDev = CAP - s.res;
+  if (freeDev > 0) {
+    setFont(10 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`unreserved ${freeDev}`, xOf(s.res + freeDev / 2), BY + BH / 2);
+  }
+
+  // Step 4: the request that cannot be placed. Step 5: the stitched range.
+  if (s.want) {
+    p.noFill();
+    p.stroke(...AMBER);
+    p.strokeWeight(1.6);
+    p.drawingContext.setLineDash([4, 3]);
+    p.rect(xOf(5.5), VY, s.want * U, VH, 3);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...AMBER);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text("C needs 5: no piece fits", xOf(5.5 + s.want / 2), VY + VH / 2);
+  }
+  if (s.stitch) {
+    let v = 5.5;
+    s.stitch.forEach(([g, n]) => {
+      p.stroke(...theme.accent, 160);
+      p.strokeWeight(1.2);
+      p.line(xOf(v + n / 2), VY, xOf(g + n / 2), BY + BH);
+      v += n;
+    });
+    p.noStroke();
+    p.fill(...theme.accent, 220);
+    p.rect(xOf(5.5), VY, 5 * U, VH, 3);
+    p.fill(...theme.paper);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text("C: 5 GB, contiguous in virtual memory", xOf(8), VY + VH / 2);
+  }
+
+  // Counters, as PyTorch names them.
+  const pieces = s.blocks.filter((b) => b[2] === "cache").map((b) => b[1]).concat(freeDev > 0 ? [freeDev] : []);
+  const free = pieces.reduce((a, b) => a + b, 0), big = pieces.length ? Math.max(...pieces) : 0;
+  const rows = [
+    ["memory_allocated", `${s.alloc} GB`],
+    ["memory_reserved", `${s.res} GB`],
+    ["free in total", `${free} GB`],
+    ["largest free piece", `${big} GB`],
+  ];
+  rows.forEach(([name, v], i) => {
+    const x = L0 + i * ((R0 - L0) / 4);
+    setFont(9.5 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(name, x, H - 34);
+    setFont(12 * k, true);
+    p.fill(...(i === 3 && s.want ? AMBER : theme.ink));
+    p.text(v, x, H - 20);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / PER) * colW, STEPY + (i % PER) * 15);
+  });
+  const ly = STEPY + PER * 15 + 6;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 4, W + SIDE - 4, ly - 4);
+  p.noStroke();
+  const lessons = [
+    `Two 6 GB tensors: the allocator asks the driver for two segments (bold outlines) of exactly that size.`,
+    `The tensors are freed, but their blocks stay in the allocator's cache: 0 GB allocated, 12 GB reserved, and other processes see 12 GB in use.`,
+    `The next step needs two 4 GB tensors. Each takes a cached 6 GB block and splits it, leaving a 2 GB sliver.`,
+    `Now 5 GB: 8 GB are free, but in pieces of 2, 2 and 4. No cached block fits, and the driver has only 4 left: out of memory. Fragmentation is 1 − 8/12 = 33%.`,
+    `With virtual memory, the allocator maps the two slivers and 1 GB of new memory behind one contiguous range of addresses (GMLake's stitching).`,
+  ];
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A caching allocator on a made-up 16 GB GPU: blocks are split, freed memory stays reserved, a request fails with enough memory free in total, and stitching through virtual memory places it; step through, or click a step.
+
+**In practice.** When a PyTorch job runs out of memory with much memory reserved but unallocated, fragmentation is the suspect; the documented knobs are `max_split_size_mb`, which stops large blocks from being split, and `expandable_segments`.[^cite-pt-3]
+
+[^cite-pt-3]: PyTorch documentation, `PYTORCH_ALLOC_CONF` options [@pytorch-cuda].
+
+## Rematerialization: Sublinear Memory and Checkmate
+
+```notes
+Store less: drop activations in the forward pass and recompute them in the backward pass.
+- Chen et al. 2016: split n layers into segments, keep only segment boundaries: memory k + n/k, minimized at the square root of n.
+- Cost: about one extra forward pass. Measured: a 1,000-layer ResNet from 48 GB to 7 GB.
+- Checkmate 2020: real graphs are not chains and layers do not cost the same: solve it as an integer program.
+- Optimal schedules in under an hour; up to 5.1 times larger inputs.
+- Figure: pick the number of segments; 4 is the minimum for 16 layers.
+```
+
+Training stores every layer's activations in the forward pass for use in the backward pass, and for deep networks those activations, not the weights, dominate memory. **Rematerialization** (also called **checkpointing**) discards some of them and recomputes them when the backward pass needs them.[^cite-chen-1]
+
+[^cite-chen-1]: Chen et al., 2016 [@chen2016], Sections 1 and 4. How the backward pass uses activations is in [Chapter 2](/ml-systems/automatic-differentiation).
+
+> **Proposition** (Sublinear memory, Chen et al.). Split a chain of $n$ layers into $k$ segments and keep only each segment's output. The backward pass recomputes one segment at a time, so the activation memory is $O(n/k)$ for the segment being recomputed plus $O(k)$ for the stored outputs. With $k = \sqrt{n}$ this is $O(\sqrt{n})$, for the cost of one extra forward pass. Applied recursively, memory falls to $O(\log n)$ for $O(n \log n)$ extra forward computation.[^cite-chen-2]
+
+[^cite-chen-2]: Chen et al., 2016 [@chen2016], abstract and Section 4.1, Equation 1.
+
+With it, Chen et al. trained a 1,000-layer residual network on ImageNet in 7 GB instead of 48 GB.[^cite-chen-3] The rule assumes a chain of equal layers. **Checkmate** (MLSys 2020) drops both assumptions: it states rematerialization on an arbitrary dataflow graph, with costs profiled on the target accelerator, as a **mixed integer linear program** whose variables say, for every stage of the schedule, which tensors are computed and which are kept. Off-the-shelf solvers find optimal schedules in under an hour, and a two-phase rounding of the linear relaxation gives near-optimal ones fast; the schedules let real networks train on inputs up to 5.1× larger.[^cite-cm-1] The trade-off is solve time, paid once and amortized over millions of training iterations.[^cite-try-remat]
+
+[^cite-chen-3]: Chen et al., 2016 [@chen2016], abstract.
+[^cite-cm-1]: Jain et al., 2020 [@jain2020checkmate], abstract and Sections 4–5.
+[^cite-try-remat]: Try it: memory counts one layer's activations as 1; extra compute is the share of a forward pass recomputed. Illustrative.
+
+```p5
+// Rematerialization on a chain of 16 equal layers (Chen et al.'s rule): with
+// k segments only the k segment outputs are kept; the backward pass recomputes
+// one segment (16/k layers) at a time. Peak activation memory k + 16/k, extra
+// compute (16 − k)/16 of a forward pass. Pick k.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 172;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const N = 16, OPTS = [0, 2, 4, 8]; // 0: store everything
+const L0 = 92 * k, R0 = W - 10, CG = 3, CW = (R0 - L0 - (N - 1) * CG) / N, CY = 26, CH = 22;
+const BY = 92, BHT = 18, MMAX = 17;
+let canvas, oi = 2;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 12) / 4;
+const pills = OPTS.map((v, i) => ({ i, x: W + 16 + i * (PW + 4), y: 17, label: v === 0 ? "all" : `${v}` }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + PW && my >= q.y && my <= q.y + 22);
+const cost = (kk) => (kk === 0 ? { mem: N, extra: 0 } : { mem: kk + N / kk, extra: (N - kk) / N });
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) oi = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), kk = OPTS[oi], c = cost(kk);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const seg = kk === 0 ? 1 : N / kk;
+
+  // The chain: kept outputs filled, dropped ones dashed; the segment being
+  // recomputed (the last one, as the backward pass starts) highlighted.
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10.5 * k, true);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("forward", L0 - 8, CY + CH / 2);
+  p.text("backward", L0 - 8, CY + CH + 18);
+  for (let i = 0; i < N; i++) {
+    const x = L0 + i * (CW + CG), kept = kk === 0 || (i + 1) % seg === 0;
+    if (kept) {
+      p.noStroke();
+      p.fill(...theme.accent, 210);
+    } else {
+      p.noFill();
+      p.stroke(...theme.soft);
+      p.strokeWeight(1);
+      p.drawingContext.setLineDash([3, 2]);
+    }
+    p.rect(x, CY, CW, CH, 2);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...(kept ? theme.paper : theme.soft));
+    setFont(9 * k, false);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${i + 1}`, x + CW / 2, CY + CH / 2);
+  }
+  if (kk > 0) {
+    const x0 = L0 + (N - seg) * (CW + CG), x1 = L0 + N * (CW + CG) - CG;
+    p.noStroke();
+    p.fill(...AMBER, 200);
+    p.rect(x0, CY + CH + 10, x1 - x0, 16, 2);
+    setFont(9.5 * k, true);
+    const label = `recompute ${seg} layer${seg > 1 ? "s" : ""}`;
+    if (p.textWidth(label) + 8 < x1 - x0) {
+      p.fill(...theme.paper);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(label, (x0 + x1) / 2, CY + CH + 18);
+    } else {
+      p.fill(...AMBER);
+      p.textAlign(p.RIGHT, p.CENTER);
+      p.text(label, x0 - 6, CY + CH + 18);
+    }
+  } else {
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(9.5 * k, false);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text("nothing to recompute", L0, CY + CH + 18);
+  }
+
+  // Bars: peak activation memory and extra compute.
+  const bars = [
+    { name: "peak memory", v: c.mem, max: MMAX, label: `${c.mem} layers' worth`, col: theme.accent },
+    { name: "extra forward", v: c.extra, max: 1, label: `${Math.round(c.extra * 100)}% of a forward pass`, col: AMBER },
+  ];
+  bars.forEach((b, i) => {
+    const y = BY + i * (BHT + 16);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * k, true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(b.name, L0 - 8, y + BHT / 2);
+    p.fill(...theme.soft, 35);
+    p.rect(L0, y, R0 - L0, BHT, 3);
+    p.fill(...b.col, 210);
+    p.rect(L0, y, Math.max(2, ((R0 - L0) * b.v) / b.max), BHT, 3);
+    setFont(10 * k, false);
+    const bw = Math.max(2, ((R0 - L0) * b.v) / b.max);
+    if (bw > (R0 - L0) * 0.7) {
+      p.fill(...theme.paper);
+      p.textAlign(p.RIGHT, p.CENTER);
+      p.text(b.label, L0 + bw - 8, y + BHT / 2);
+    } else {
+      p.fill(...theme.ink);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(b.label, L0 + bw + 6, y + BHT / 2);
+    }
+  });
+  // The store-everything reference on the memory bar.
+  p.stroke(...theme.ink);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([3, 3]);
+  const xr = L0 + ((R0 - L0) * N) / MMAX;
+  p.line(xr, BY - 4, xr, BY + BHT + 4);
+  p.drawingContext.setLineDash([]);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.soft);
+  p.text("Segments k", W + 16, 2);
+  pills.forEach((q) => {
+    const on = q.i === oi;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + PW / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 47, W + SIDE - 4, 47);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    kk === 0
+      ? `Keep all 16 activations (dashed line): no recomputation, the most memory.`
+      : `Keep ${kk} outputs and recompute ${seg} layer${seg > 1 ? "s" : ""} at a time: ${kk} + ${seg} = ${c.mem}. ` +
+          (kk === 4 ? `The minimum: k = √16 = 4 halves the memory.` : `More segments store more; fewer recompute bigger segments. Try 4 = √16.`),
+    W + 16, 53, SIDE - 18,
+  );
+};
+```
+
+Figure: Rematerialization on a chain of 16 equal layers (illustrative units): kept outputs are filled, dropped ones dashed, and the backward pass recomputes one segment at a time; choose the number of segments.
+
+**In practice.** For Transformers, most prior work checkpointed activations at Transformer-layer boundaries;[^cite-korth-1] the selective variant that recomputes only the cheap, memory-heavy parts of attention is in [Memory for Large Models](#section-memory-for-llms).
+
+[^cite-korth-1]: Korthikanti et al., 2022 [@korthikanti2022], Section 1.
+
+## Swapping and Offloading
+
+```notes
+Store elsewhere: the CPU has far more memory than the GPU, and an SSD more still.
+- vDNN 2016: move activations to host memory during the forward pass, prefetch them back for the backward pass.
+- ZeRO-Offload 2021: a graph argument for what to move: gradients, optimizer state and the optimizer step go to the CPU; parameters and forward/backward stay.
+- 13B parameters on one V100 at 40 TFLOPS.
+- ZeRO-Infinity: GPU, CPU and NVMe together, with bandwidth requirements worked out per kind of state.
+```
+
+The CPU's memory is larger than the GPU's, and an NVMe SSD larger still; **offloading** keeps data there and moves it to the GPU when needed, overlapping the transfers with computation. **vDNN** (MICRO 2016) did it for activations: during the forward pass it moves each layer's feature maps to host memory and prefetches them back for the backward pass. It cut the average GPU memory of AlexNet by up to 89%, OverFeat 91% and GoogLeNet 95%, and trained VGG-16 at batch 256, which needs 28 GB, on a 12 GB GPU with 18% lost to an ideal GPU with enough memory.[^cite-vdnn]
+
+[^cite-vdnn]: Rhu et al., 2016 [@rhu2016], abstract.
+
+For large models the state that does not fit is the **model state**. With mixed precision and Adam, each parameter needs 2 bytes of FP16 weights, 2 of FP16 gradients and 12 of FP32 optimizer state (weights, momentum, variance): 16 bytes, so a 1.5B-parameter GPT-2 whose weights take 3 GB needs 24 GB.[^cite-zero-1] **ZeRO-Offload** (USENIX ATC 2021) decides what to move with a data-flow argument: the forward and backward passes cost $O(MB)$ for $M$ parameters and batch $B$, the optimizer step only $O(M)$, so the expensive passes stay on the GPU with the FP16 weights, while gradients, optimizer state and the optimizer step go to the CPU. The partition it derives moves the least data, $4M$ bytes per step, and keeps the most memory off the GPU.[^cite-zo-1]
+
+[^cite-zero-1]: Rajbhandari et al., 2020 [@rajbhandari2020], Section 3.1.
+[^cite-zo-1]: Ren et al., 2021 [@ren2021], Sections 1 and 3: 2M bytes of FP16 gradients down and 2M of FP16 weights back.
+
+```mermaid
+%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"useMaxWidth": false, "nodeSpacing": 16, "rankSpacing": 40, "padding": 6, "wrappingWidth": 170}}}%%
+flowchart LR
+  subgraph GPU["GPU"]
+    FB["Forward and backward, O(MB), with FP16 weights"]
+  end
+  subgraph CPU["CPU memory"]
+    OPT["Adam step, O(M): FP32 weights, momentum, variance"]
+  end
+  FB -- "FP16 gradients, 2M bytes" --> OPT
+  OPT -- "updated FP16 weights, 2M bytes" --> FB
+```
+
+Figure: ZeRO-Offload's partition of one training step: the passes that grow with the batch stay on the GPU; the optimizer and its state, 12 of the 16 bytes per parameter, live in CPU memory.
+
+It trained 13B-parameter models on one V100, 10× more than PyTorch alone, at 40 TFLOPS for a 10B model, using a CPU Adam about 6× faster than existing implementations and, optionally, a one-step delayed update that overlaps the CPU step with the next GPU step.[^cite-zo-2] **ZeRO-Infinity** (SC21) adds NVMe and sets the requirements by kind of state: parameters and gradients need over 70 GB/s to keep a GPU above 50% efficient, optimizer states about 4× more, activation checkpoints only a few GB/s. With bandwidth-centric partitioning, an offload engine and memory-centric tiling of large operators, it trained a 32-trillion-parameter model on 512 V100s and can fine-tune a trillion-parameter model on one DGX-2 node.[^cite-zi-1] The trade-off throughout is bandwidth: offloading works when the transfer hides behind computation, which needs large batches or enough parallel links.
+
+[^cite-zo-2]: Ren et al., 2021 [@ren2021], abstract and Section 5.
+[^cite-zi-1]: Rajbhandari et al., 2021 [@rajbhandari2021], abstract and Sections 4–5, Figures 1 and 3.
+
+**In practice.** Offloading is the tool for fitting a model on too little hardware, for fine-tuning or for throughput-bound inference (FlexGen in [Memory for Large Models](#section-memory-for-llms)); sharding the same state across many GPUs instead is ZeRO's main use, covered in [Chapter 5](/ml-systems/large-model-systems).
