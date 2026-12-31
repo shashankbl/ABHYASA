@@ -1,0 +1,283 @@
+---
+title: Counting FLOPs
+description: The arithmetic of a transformer, from the FLOPs of one layer to the 6ND rule for training and 2N per generated token, and when attention's quadratic term matters.
+date: 2026-12-31
+tags: [AI Systems, Modeling]
+order: 1
+---
+
+```notes
+Section 2.1: count the arithmetic.
+- One rule underneath it all: a matrix product of m×k by k×n costs 2mkn FLOPs.
+- Per layer, then per token, then per training run.
+- Then the one term that grows with the sequence: attention.
+```
+
+## FLOPs per Layer
+
+```notes
+Start from the matmul rule: 2mkn, a multiply and an add per term.
+- Walk the table: the four weight matmuls of attention, the two of the MLP, and the two attention matmuls that don't touch weights.
+- The weights give 24Bsh², attention's own matmuls 4Bs²h.
+- Worked in Python for one GPT-3 layer: 3.6 GFLOPs per token from weights, 0.1 from attention.
+```
+
+> **Definition** (FLOP count of a matrix product). Multiplying an $m \times k$ matrix by a $k \times n$ matrix takes $mn$ dot products of length $k$, each $k$ multiplications and $k$ additions: $2mkn$ floating-point operations (FLOPs).[^matmul]
+
+[^matmul]: The convention of counting a multiply-add as 2 FLOPs: Narayanan et al., 2021 [@narayanan2021]; Kaplan et al., 2020 [@kaplan2020].
+
+A transformer layer is almost all matrix products. For a batch of $B$ sequences of $s$ tokens and hidden size $h$, with the usual MLP of width $4h$, Megatron-LM's count of one layer's forward pass is:[^megatron-layer]
+
+[^megatron-layer]: Narayanan et al., 2021 [@narayanan2021]. Normalizations, softmax, activations and biases add a few FLOPs per element and are left out, as in Kaplan et al. [@kaplan2020].
+
+| Operation | Matrix product | Forward FLOPs |
+|---|---|---|
+| Query, key, value projections | $(Bs \times h)(h \times 3h)$ | $6Bsh^2$ |
+| Attention scores $QK^\top$ | per sequence $(s \times h)(h \times s)$ | $2Bs^2h$ |
+| Attention over values | per sequence $(s \times s)(s \times h)$ | $2Bs^2h$ |
+| Output projection | $(Bs \times h)(h \times h)$ | $2Bsh^2$ |
+| MLP, up and down | $(Bs \times h)(h \times 4h)$, $(Bs \times 4h)(4h \times h)$ | $16Bsh^2$ |
+| **Layer total** | | $24Bsh^2 + 4Bs^2h$ |
+
+Table: Forward-pass FLOPs of one transformer layer (multi-head attention, MLP width $4h$).
+
+The first term comes from the weights, the second from tokens meeting tokens. Their ratio per token is $4s^2h / 24sh^2 = s/6h$, so attention's own matmuls are small whenever the sequence is short next to six times the width. For one layer of GPT-3 175B ($h = 12{,}288$, $s = 2{,}048$):
+
+```python
+def layer_flops(B, s, h):
+    """Forward FLOPs of one layer: weights (24Bsh^2) and attention (4Bs^2h)."""
+    return 24 * B * s * h**2, 4 * B * s**2 * h
+
+w, a = layer_flops(1, 2048, 12288)
+print(f"{w / 2048:.2e} {a / 2048:.2e} {a / w:.1%}")  # 3.62e+09 1.01e+08 2.8%: per token
+```
+
+Modern models change the constants, not the method. Llama 3 uses a SwiGLU MLP with three weight matrices and grouped-query attention with 8 key-value heads, so its key and value projections are narrower than its queries;[^llama-arch] the weight FLOPs are still 2 per weight per token.
+
+[^llama-arch]: Grattafiori et al., 2024 [@grattafiori2024].
+
+**In practice.** MFU is computed from counts like these, made from the shapes, rather than from hardware counters, whose numbers depend on how they are read and on what the compiler did;[^count-why] the same per-operation counts are what [Accelerator Modeling](/ai-systems-modeling/accelerator-modeling) feeds to a model of the chip. The layer itself is explained in [Transformer Mechanics](/large-language-models/transformer-mechanics).
+
+[^count-why]: Chowdhery et al., 2022 [@chowdhery2022].
+
+## The 6ND Rule for Training and 2N for Inference
+
+```notes
+Derive the rule everyone uses.
+- Forward: each weight is used once per token, one multiply-add: 2N.
+- Backward: two matmuls per forward matmul, gradients for the inputs and for the weights: 4N.
+- So 6N per token, 6ND per run. Recompute adds a forward: 8N. Inference: 2N per token.
+- Check it: GPT-3 3.15e23 vs 3.14e23 reported; Llama 3 405B 3.79e25 vs 3.8e25; Chinchilla's careful count within 10%.
+```
+
+Count per weight instead of per layer. In the forward pass every weight $w_{ij}$ multiplies one input value per token and adds the product to a sum: 2 FLOPs per weight per token, $2N$ for a model of $N$ weights.
+
+> **Proposition** (6ND). Training a dense model with $N$ parameters on $D$ tokens takes about $C \approx 6ND$ FLOPs, leaving out attention's own matmuls.
+
+> **Proof** (sketch). Take one weight matrix, $\mathbf{y} = \mathbf{W}\mathbf{x}$, with $|\mathbf{W}|$ entries. The forward pass costs $2|\mathbf{W}|$ per token. The backward pass needs two products of the same size: the gradient for the input, $\mathbf{W}^\top \partial\mathbf{y}$, to pass back to the layer below, and the gradient for the weights, $\partial\mathbf{y}\,\mathbf{x}^\top$, to update $\mathbf{W}$: $4|\mathbf{W}|$. Summing $6|\mathbf{W}|$ over all matrices gives $6N$ per token and $6ND$ for $D$ tokens.
+
+This is the estimate of Kaplan et al., who also note that it drops the terms that grow with the context.[^kaplan-c] Recomputing activations (next section) repeats the forward pass, so the hardware does $8N$ per token.[^recompute-8] Inference has no backward pass: generating a token costs $2N$ FLOPs, plus attention over the context.[^pope-2n]
+
+[^kaplan-c]: Kaplan et al., 2020 [@kaplan2020].
+[^recompute-8]: Narayanan et al., 2021 [@narayanan2021].
+[^pope-2n]: Pope et al., 2022 [@pope2022].
+
+| Run | $N$ | $D$ | $6ND$ | Reported |
+|---|---|---|---|---|
+| GPT-3[^c-gpt3] | 175B | 300B | $3.15 \times 10^{23}$ | $3.14 \times 10^{23}$ |
+| Llama 3 405B[^c-llama] | 405B | 15.6T | $3.79 \times 10^{25}$ | $3.8 \times 10^{25}$ |
+| Chinchilla's six models, 73M to 6.8B[^c-chin] | | | | 0.99 to 1.10 × $6ND$, counted in full |
+
+Table: The 6ND rule against published compute budgets.
+
+[^c-gpt3]: Tokens: Narayanan et al., 2021 [@narayanan2021]; total computation: Patterson et al., 2021 [@patterson2021].
+[^c-llama]: Grattafiori et al., 2024 [@grattafiori2024].
+[^c-chin]: Their own count includes embeddings, attention and the softmax: Hoffmann et al., 2022 [@hoffmann2022].
+
+```python
+def train_flops(N, D, recompute=False):
+    return (8 if recompute else 6) * N * D   # per token: 2N forward, 4N backward (+2N)
+
+def decode_flops(N, tokens):
+    return 2 * N * tokens                    # forward only, attention left out
+
+print(f"{train_flops(405e9, 15.6e12):.2e}")  # 3.79e+25, Llama 3 405B (reported 3.8e25)
+print(f"{decode_flops(70e9, 1000):.1e}")     # 1.4e+14 FLOPs for 1,000 tokens of a 70B model
+```
+
+**In practice.** $6ND$ is how compute budgets are planned and compared: scaling laws are written in it ([Scaling Laws](/large-language-models/optimization-and-scaling#section-scaling-laws), and Chapter 10, [Scaling and Forecasting](/ai-systems-modeling/scaling-and-forecasting)), and $6N$ per token is the FLOP count inside MFU. By the same argument, for a mixture-of-experts model $N$ is the number of parameters *used* per token, not the total.
+
+## Attention's Quadratic Term
+
+```notes
+The one term 6ND leaves out grows with the sequence.
+- Per token, attention costs 4·L·s·d forward; weights cost 2N ≈ 24·L·d². Ratio s/6d.
+- PaLM at 2,048 tokens: 1.1%. Llama 3 405B at 8K: 8%; at 128K: more than the weights.
+- Figure: pick a model, slide along the sequence length; switch to causal to halve it.
+- Small models cross over first: the ratio is s over width.
+```
+
+The weight FLOPs per token do not depend on the sequence length $s$; attention's do. Each token's query meets $s$ keys and averages $s$ values, $4sd$ FLOPs per layer forward ($d$ the model width), so per token:
+
+$$
+\frac{\text{attention}}{\text{weights}} = \frac{4Lsd}{2N} \approx \frac{4Lsd}{24Ld^2} = \frac{s}{6d}, \quad \text{using } N \approx 12Ld^2.
+$$
+
+Kaplan et al. counted only the score term and set the threshold at $d > s/12$;[^kaplan-th] PaLM's MFU counts both, $12LHQT$ per token for training.[^palm-attn] At PaLM's 2,048 tokens that is 1.1% of $6N$. Llama 3 405B trained at 8,192 tokens and then at 131,072:[^llama-seq] at 8K attention adds 8% to the forward pass, at 128K it outweighs the weights.[^try-attn]
+
+[^kaplan-th]: Kaplan et al., 2020 [@kaplan2020].
+[^palm-attn]: Chowdhery et al., 2022 [@chowdhery2022].
+[^llama-seq]: Shapes and sequence lengths: Grattafiori et al., 2024 [@grattafiori2024].
+[^try-attn]: Try it: shares computed from the published shapes; "causal" halves the attention term, as kernels that skip masked blocks do.
+
+```p5
+// The share of a transformer's forward FLOPs spent in attention's own matmuls
+// (scores and the weighted sum of values) as the sequence grows, for the three
+// Llama 3 models (shapes from the paper). Weights: 2 FLOPs per weight per token;
+// attention: 4·L·s·d per token (full count), or half of that (causal). Point
+// along the curve to read it; pick a model and the count.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const MODELS = [
+  { name: "8B", L: 32, d: 4096, f: 14336, kv: 8 },
+  { name: "70B", L: 80, d: 8192, f: 28672, kv: 8 },
+  { name: "405B", L: 126, d: 16384, f: 53248, kv: 8 },
+].map((m) => ({ ...m, N: m.L * (2 * m.d * m.d + 2 * m.d * m.kv * 128 + 3 * m.d * m.f) }));
+const S0 = 9, S1 = 20; // log2 of the sequence length: 512 to 1M
+const L0 = 46 * k, R0 = W - 12, T0 = 10, B0 = H - 34;
+const xOf = (lg) => L0 + ((lg - S0) / (S1 - S0)) * (R0 - L0);
+const yOf = (share) => B0 - share * (B0 - T0);
+const lgAt = (mx) => S0 + ((mx - L0) / (R0 - L0)) * (S1 - S0);
+const fmtS = (s) => (s >= 1048576 ? `${s / 1048576}M` : s >= 1024 ? `${Math.round(s / 1024)}K` : `${Math.round(s)}`);
+let canvas, mi = 2, causal = false, lg = 13;
+
+const flops = (m, s) => {
+  const w = 2 * m.N, a = (4 * m.L * s * m.d) / (causal ? 2 : 1);
+  return { w, a, share: a / (a + w) };
+};
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 8) / 3, PW2 = (SIDE - 18 - 4) / 2;
+const pills = [
+  ...MODELS.map((m, i) => ({ row: 0, i, x: W + 16 + i * (PW + 4), y: 17, w: PW, label: m.name })),
+  ...["Full count", "Causal"].map((label, i) => ({ row: 1, i, x: W + 16 + i * (PW2 + 4), y: 61, w: PW2, label })),
+];
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+const inPlot = (mx, my) => mx >= L0 && mx <= R0 && my >= T0 && my <= B0;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q && q.row === 0) mi = q.i;
+  if (q && q.row === 1) causal = q.i === 1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : inPlot(mx, my) ? p.CROSS : p.ARROW);
+  if (inPlot(mx, my)) lg = Math.max(S0, Math.min(S1, lgAt(mx)));
+  p.background(...theme.paper);
+
+  // Axes, and Llama 3's two training lengths.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let e = S0; e <= S1; e += 2) p.text(fmtS(2 ** e), xOf(e), B0 + 4);
+  p.text("sequence length (tokens)", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let v = 0; v <= 1.0001; v += 0.25) p.text(`${Math.round(v * 100)}%`, L0 - 5, yOf(v));
+  [[13, "8K"], [17, "128K"]].forEach(([e, name]) => {
+    p.stroke(...theme.soft, 120);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(xOf(e), T0, xOf(e), B0);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`Llama 3: ${name}`, xOf(e) + 3, T0);
+  });
+
+  // One curve per model; the chosen one in the accent.
+  MODELS.forEach((m, i) => {
+    const on = i === mi;
+    p.noFill();
+    p.stroke(...(on ? theme.accent : theme.soft), on ? 255 : 150);
+    p.strokeWeight(on ? 2.2 : 1.2);
+    p.beginShape();
+    for (let e = S0; e <= S1 + 1e-9; e += 0.1) p.vertex(xOf(e), yOf(flops(m, 2 ** e).share));
+    p.endShape();
+    const e = 15, y = yOf(flops(m, 2 ** e).share); // labels where the curves are apart
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.soft));
+    setFont(10.5 * k, on);
+    p.textAlign(p.RIGHT, p.BOTTOM);
+    p.text(m.name, xOf(e) - 3, y - 3);
+  });
+  // The point being read.
+  const m = MODELS[mi], s = 2 ** lg, f = flops(m, s);
+  p.stroke(...theme.accent, 120);
+  p.line(xOf(lg), T0, xOf(lg), B0);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(xOf(lg), yOf(f.share), 8);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.soft);
+  p.text("Llama 3 model", W + 16, 2);
+  p.text("Attention FLOPs", W + 16, 46);
+  pills.forEach((q) => {
+    const on = q.row === 0 ? q.i === mi : (q.i === 1) === causal;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 92, W + SIDE - 4, 92);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${m.name} at ${fmtS(s)} tokens`, W + 16, 98);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `Per token: ${(f.w / 1e9).toFixed(0)} GFLOPs in the weights, ${(f.a / 1e9).toFixed(f.a < 1e10 ? 1 : 0)} in attention, ` +
+      `${Math.round(f.share * 100)}% of the forward pass. Attention equals the weights at ${fmtS((2 * m.N * (causal ? 2 : 1)) / (4 * m.L * m.d))} tokens.`,
+    W + 16, 118, SIDE - 18,
+  );
+};
+```
+
+Figure: Share of the forward FLOPs spent in attention's own matmuls as the sequence grows, for the three Llama 3 models (shapes from the paper); point along the curves, pick a model, and switch to the causal count.
+
+**In practice.** Below a few thousand tokens, $6ND$ and $2N$ are enough; for long-context training and long prompts, attention's term must be counted, and the smaller the model the sooner, since the ratio is $s/6d$. FlashAttention does not reduce these FLOPs; it reduces the reads and writes between HBM and on-chip memory,[^flash] which is the subject of the next section's last part. Sub-quadratic alternatives are surveyed in [Frontier Architectures](/large-language-models/frontier-architectures#section-sub-quadratic-and-hybrid).
+
+[^flash]: Dao et al., 2022 [@dao2022].
