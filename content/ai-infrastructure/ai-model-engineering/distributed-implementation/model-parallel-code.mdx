@@ -1,0 +1,380 @@
+---
+title: Model Parallelism in Code
+description: "Splitting the model itself: tensor parallelism inside a layer, written with Megatron's conjugate operators or PyTorch's parallel styles; pipeline schedules and what their bubbles and stashed activations cost; and how Llama 3 and TorchTitan combine these with FSDP on one device mesh."
+date: 2026-12-31
+tags: [AI Model Engineering]
+order: 2
+---
+
+```notes
+Section 7.2: when sharding the data dimension isn't enough, split the model.
+- Tensor parallelism: inside a layer; fast, but chatty, so inside a server.
+- Pipelines: across layers; cheap to communicate, but bubbles and stashed activations.
+- Then the combination: a device mesh with one dimension per kind of parallelism.
+```
+
+## Tensor Parallelism
+
+```notes
+Megatron's trick, then the same thing in PyTorch's API.
+- MLP: split A by columns, so GeLU needs no communication; split B by rows; sum at the end.
+- f and g: conjugate operators. f is identity forward, all-reduce backward; g the reverse.
+- Two all-reduces forward, two backward, per layer: on the critical path, so keep TP on NVLink.
+- PyTorch: a plan of ColwiseParallel and RowwiseParallel per Linear; DTensor does the communication.
+- The LLM notes have the step-by-step figure; here, the flow and the code.
+```
+
+> **Definition** (Tensor parallelism). **Tensor parallelism** (TP) splits the weight matrices inside a layer across $t$ devices, so each computes part of every matrix multiplication and the devices exchange partial results within the layer.
+
+Megatron-LM's version is built around the transformer's MLP, $Z = \text{GeLU}(XA)\,B$. Splitting $A$ by **columns**, $A = [A_1, A_2]$, lets each GPU apply the nonlinearity to its own half, $Y_i = \text{GeLU}(XA_i)$, with no communication, since GeLU acts elementwise; splitting $B$ by **rows** then gives each GPU a partial sum $Y_i B_i$, and one all-reduce adds them. Two conjugate operators carry this out: $f$ is the identity in forward and an all-reduce in backward, $g$ an all-reduce in forward and the identity in backward. Attention is split by heads in the same way, with its output projection split by rows, so a transformer layer needs two all-reduces in forward and two in backward. With 8-way tensor parallelism inside each server and 64-way data parallelism, the authors trained an 8.3B-parameter model on 512 GPUs at 15.1 PFLOPS, 76% scaling efficiency.[^tp-megatron] The LLM notes [step through the split](/large-language-models/distributed-training#section-parallelism).
+
+[^tp-megatron]: Shoeybi et al., 2019 [@shoeybi2019]: scaling efficiency against a single GPU's 39 TFLOPS.
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  X["X, whole on both GPUs"] --> F["f: identity forward, all-reduce backward"]
+  F --> A1["GPU 0: Y1 = GeLU(X A1)"] --> B1["GPU 0: Y1 B1"]
+  F --> A2["GPU 1: Y2 = GeLU(X A2)"] --> B2["GPU 1: Y2 B2"]
+  B1 --> G["g: all-reduce forward, identity backward"]
+  B2 --> G
+  G --> Z["Z = Y1 B1 + Y2 B2"]
+```
+
+Figure: Megatron's tensor-parallel MLP on two GPUs: $A$ split by columns, $B$ by rows, and the two conjugate operators $f$ and $g$ where the halves meet.
+
+The operator $f$ is four lines of PyTorch, as the paper shows; $g$ swaps the two methods.[^tp-f] In PyTorch's own API the plan is declared rather than written: `ColwiseParallel` and `RowwiseParallel` turn a module's weights into sharded `DTensor`s and insert the collectives.[^tp-docs]
+
+```python
+class f(torch.autograd.Function):          # Megatron's f (Shoeybi et al., Code 1)
+    @staticmethod
+    def forward(ctx, x): return x
+    @staticmethod
+    def backward(ctx, grad): dist.all_reduce(grad); return grad
+
+plan = {"attention.wq": ColwiseParallel(use_local_output=False),   # also wk, wv
+        "attention.wo": RowwiseParallel(),
+        "feed_forward.w1": ColwiseParallel(), "feed_forward.w3": ColwiseParallel(),
+        "feed_forward.w2": RowwiseParallel()}
+for block in model.layers:
+    parallelize_module(block, tp_mesh, plan)   # tp_mesh: the 8 GPUs of a server
+```
+
+[^tp-f]: Shoeybi et al., 2019 [@shoeybi2019], Code 1, written there without the decorators.
+[^tp-docs]: PyTorch, *Tensor Parallelism* tutorial [@pytorch-tp-tutorial]: `use_local_output=False` keeps the projections' outputs as `DTensor`s, so the reshape into heads sees the local number of heads; adding **sequence parallelism** shards the norms on the sequence dimension too.
+
+**In practice.** Tensor parallelism's collectives sit on the critical path of every layer, so it is run over NVLink inside one server, at a degree of 8 or less.[^tp-titan] Every large-model framework has it (Megatron-LM, TorchTitan, DeepSpeed); it also makes each GPU's matrix multiplications smaller, which is why it helps only once FSDP alone stops scaling.
+
+[^tp-titan]: Liang et al., 2025 [@liang2025], Section 3.3.2.
+
+## Pipeline Schedules
+
+```notes
+Split the layers into stages; the problem is keeping every stage busy.
+- GPipe: micro-batches, all forwards then all backwards; bubble negligible when m >= 4p.
+- PipeDream: 1F1B, one forward one backward in steady state.
+- Narayanan: bubble (p-1)/m for both; 1F1B stashes at most p micro-batches instead of m.
+- Interleaving: v chunks per GPU divides the bubble by v; more point-to-point traffic. Llama 3 used it.
+- On the figure: drag m; switch p. Bars on the right: what each stage must keep.
+```
+
+**Pipeline parallelism** gives each of $p$ devices a **stage**, a run of consecutive layers, and passes activations forward and gradients back between neighbours. One batch at a time would leave all but one stage idle, so **GPipe** splits each batch into $m$ **micro-batches**: every stage runs all forwards, then all backwards, then the optimizer steps. The idle time at the start and the end, the **bubble**, is $O\big(\tfrac{p-1}{m+p-1}\big)$ of the step, negligible in GPipe's experiments once $m \ge 4p$.[^pp-gpipe] **PipeDream**'s **1F1B** schedule instead lets each stage alternate one forward and one backward in its steady state.[^pp-pipedream] Narayanan et al. measured the bubble as a fraction of the ideal time:
+
+$$
+\text{bubble fraction} = \frac{p-1}{m} \quad \text{(GPipe and 1F1B)}, \qquad \frac{1}{v}\cdot\frac{p-1}{m} \quad \text{(interleaved, } v \text{ chunks per device)}.
+$$
+
+The bubble is the same for 1F1B with a flush at the end of each batch (**PipeDream-Flush**), but a stage keeps the activations of at most $p$ micro-batches, not $m$.[^pp-flush] Interleaving gives each device $v$ smaller chunks (layers 1, 2, 9, 10 on the first of four devices, say), dividing the bubble by $v$ at the price of more communication, and needs $m$ to be a multiple of $p$.[^pp-narayanan]
+
+[^pp-gpipe]: Huang et al., 2019 [@huang2019], with $K$ for the number of partitions.
+[^pp-pipedream]: Harlap et al., 2018 [@harlap2018]. Without flushes, PipeDream keeps several versions of the weights (weight stashing).
+[^pp-flush]: Narayanan et al., 2021 [@narayanan2021b] introduced PipeDream-Flush; the counts are from Narayanan et al., 2021 [@narayanan2021].
+[^pp-narayanan]: Narayanan et al., 2021 [@narayanan2021], Section 2.2. **Try it:** drag along the curves to change $m$, and choose $p$. Curves from the formulas; the stash counts are of a 1F1B stage $i$, which runs $p - i$ forwards before its first backward.
+
+```p5
+// Pipeline bubbles and stashed activations, from the formulas of Narayanan et
+// al. (2021). Left: the idle share of a step, b / (1 + b) with bubble fraction
+// b = (p - 1) / (v m), against the number of micro-batches m (log scale), for
+// v = 1 (GPipe and 1F1B) and interleaved v = 2, 4. Right: micro-batches whose
+// activations each stage must keep: m for GPipe, min(m, p - i) for 1F1B.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const PS = [4, 8];
+let canvas, pi = 0, m = 8, dragging = false;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PL = 46 * k + 6, PR = W * 0.55, PT = 18, PB = H - 34;
+const lx = (mm) => PL + (Math.log2(mm) / 6) * (PR - PL);
+const ly = (f) => PB - f * (PB - PT);
+const idle = (P, mm, v) => { const b = (P - 1) / (v * mm); return b / (1 + b); };
+const pW = (SIDE - 18 - 4) / 2;
+const pillAt = (mx, my) => {
+  if (my < 1 || my > 23) return -1;
+  const i = Math.floor((mx - W - 16) / (pW + 4));
+  return i >= 0 && i < 2 && mx - W - 16 - i * (pW + 4) <= pW ? i : -1;
+};
+const onPlot = (mx, my) => mx >= PL - 6 && mx <= PR + 6 && my >= PT - 6 && my <= PB + 6;
+const setM = (mx) => { m = Math.max(1, Math.min(64, Math.round(2 ** ((6 * (mx - PL)) / (PR - PL))))); };
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) pi = i;
+  else if (onPlot(mx, my)) { dragging = true; setM(mx); }
+};
+p.mouseDragged = () => { if (dragging) setM(mouse()[0]); };
+p.mouseReleased = () => { dragging = false; };
+
+p.draw = () => {
+  const [mx, my] = mouse(), P = PS[pi];
+  p.cursor(pillAt(mx, my) >= 0 ? p.HAND : dragging ? "grabbing" : onPlot(mx, my) ? "grab" : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes.
+  p.stroke(...theme.soft, 140); p.strokeWeight(1); p.line(PL, PB, PR, PB); p.line(PL, PT, PL, PB);
+  p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 0.5, 1].forEach((f) => p.text(Math.round(f * 100) + "%", PL - 4, ly(f)));
+  p.textAlign(p.CENTER, p.TOP);
+  [1, 4, 16, 64].forEach((mm) => p.text(String(mm), lx(mm), PB + 4));
+  p.text("micro-batches per step, m", (PL + PR) / 2, PB + 17);
+  p.textAlign(p.LEFT, p.TOP); p.text("idle share of the step", PL + 4, 2);
+
+  // The three curves.
+  const curves = [[1, theme.accent, "GPipe, 1F1B"], [2, amber(), "interleaved, v = 2"], [4, green(), "v = 4"]];
+  curves.forEach(([v, c]) => {
+    p.noFill(); p.stroke(...c); p.strokeWeight(2); p.beginShape();
+    for (let x = 0; x <= 60; x++) { const mm = 2 ** (x / 10); p.vertex(lx(mm), ly(idle(P, mm, v))); }
+    p.endShape();
+  });
+  // The chosen m, with a dot and value on each curve.
+  p.stroke(...theme.ink, 120); p.strokeWeight(1); p.drawingContext.setLineDash([3, 3]);
+  p.line(lx(m), PT, lx(m), PB); p.drawingContext.setLineDash([]);
+  curves.forEach(([v, c, name], i) => {
+    const y = ly(idle(P, m, v));
+    p.fill(...theme.paper); p.stroke(...c); p.strokeWeight(2); p.circle(lx(m), y, 8);
+    p.noStroke(); p.fill(...c); setFont(10 * k, true); p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${name}: ${Math.round(idle(P, m, v) * 100)}%`, PR, PT + 6 + i * 14);
+  });
+
+  // Stashed micro-batches per stage.
+  const X0 = PR + 34 * k, X1 = W - 6, top = Math.max(m, P), colW = (X1 - X0) / P;
+  const by = (n) => (n / top) * (PB - PT - 14);
+  p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k, false); p.textAlign(p.LEFT, p.TOP);
+  p.text("micro-batches each stage keeps", X0, 2);
+  for (let i = 0; i < P; i++) {
+    const x = X0 + i * colW, bw = Math.min(14, colW * 0.36), g = m, o = Math.min(m, P - i);
+    p.fill(...amber(), 170); p.rect(x + colW / 2 - bw - 1, PB - by(g), bw, by(g), 2, 2, 0, 0);
+    p.fill(...theme.accent, 200); p.rect(x + colW / 2 + 1, PB - by(o), bw, by(o), 2, 2, 0, 0);
+    p.fill(...theme.soft); p.textAlign(p.CENTER, p.TOP); setFont(9 * k, false);
+    p.text(String(i + 1), x + colW / 2, PB + 4);
+  }
+  p.stroke(...theme.soft, 140); p.line(X0, PB, X1, PB); p.noStroke();
+  p.fill(...theme.soft); setFont(9.5 * k, false); p.textAlign(p.CENTER, p.TOP);
+  p.text("stage", (X0 + X1) / 2, PB + 17);
+  p.textAlign(p.LEFT, p.TOP); setFont(9.5 * k, true);
+  p.fill(...amber()); p.text("GPipe", X0, 16); p.fill(...theme.accent); p.text("1F1B", X0 + 44 * k, 16);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  PS.forEach((v, i) => {
+    const x = W + 16 + i * (pW + 4), on = i === pi, hot = pillAt(mx, my) === i;
+    p.noStroke(); p.fill(...theme.accent, on ? 255 : hot ? 70 : 30); p.rect(x, 1, pW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent)); setFont(11.5 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(`p = ${v} stages`, x + pW / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...theme.accent);
+  p.text(`p = ${P}, m = ${m}`, W + 16, 34);
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  const multiple = m % P === 0 ? "" : ` (interleaving needs m to be a multiple of ${P})`;
+  p.text(`Bubble fraction (p − 1)/m = ${((P - 1) / m).toFixed(2)}: the pipeline idles ${Math.round(idle(P, m, 1) * 100)}% of the step, ${Math.round(idle(P, m, 2) * 100)}% interleaved with v = 2${multiple}. GPipe keeps ${m} micro-batches on every stage; 1F1B at most ${Math.min(m, P)}, on the first.`, W + 16, 54, SIDE - 18);
+  p.fill(...theme.soft); p.text("Drag along the curves.", W + 16, H - 16, SIDE - 18);
+};
+```
+
+Figure: The pipeline bubble against the number of micro-batches $m$, and the micro-batches whose activations each stage keeps, from Narayanan et al.'s formulas; drag to change $m$, and choose the number of stages $p$.
+
+PyTorch's `torch.distributed.pipelining` separates the two halves: a `PipelineStage` wraps this rank's part of the model (built on the meta device, with the other layers deleted), and a schedule (`ScheduleGPipe`, `Schedule1F1B`, `ScheduleInterleaved1F1B`, zero-bubble variants and others) runs the micro-batches: the first stage passes in the batch, the last the targets, and the others call `step()` with neither.[^pp-docs]
+
+```python
+stage = PipelineStage(my_part, stage_index=rank, num_stages=P, device=dev)
+schedule = Schedule1F1B(stage, n_microbatches=8, loss_fn=loss_fn)
+if rank == 0:       schedule.step(x)               # split into 8 micro-batches
+elif rank == P - 1: schedule.step(target=y, losses=losses)
+else:               schedule.step()
+```
+
+[^pp-docs]: PyTorch, *Pipeline Parallelism* [@pytorch-pipelining].
+
+**In practice.** Pipelines take the slowest links, since only activations cross a stage boundary. Real schedules need care at the edges: Llama 3 found the first stage short of memory (embedding plus warm-up micro-batches) and the last slowed by the loss, so it gave both one transformer layer less, used an interleaved schedule with a flexible number of micro-batches, and pre-trained on 8K-token sequences without activation checkpointing.[^pp-llama]
+
+[^pp-llama]: Grattafiori et al., 2024 [@grattafiori2024], Section 3.3.2.
+
+## Putting It Together: 3D and 4D Parallelism
+
+```notes
+How the pieces compose, and how the published runs set the degrees.
+- One DeviceMesh, one named dimension per parallelism; each API gets its sub-mesh.
+- Order from inside out by bandwidth: TP, then CP, then PP, then DP (Llama 3's order).
+- On the figure: GPU 0's four partners; only the DP partner is in the other server.
+- The table: Llama 3's three configurations; MFU 38-43%.
+- TorchTitan's rules of thumb: FSDP alone to about 512 GPUs, TP capped at 8, PP for the largest scale.
+```
+
+Each kind of parallelism gets one dimension of a **device mesh**, an $n$-dimensional array of GPUs; every API is handed its own slice. The order of the dimensions decides who talks to whom: the innermost dimension groups neighbouring ranks, which sit in the same server. Llama 3 ordered its four dimensions $[\text{TP}, \text{CP}, \text{PP}, \text{DP}]$ from the inside out, by how much bandwidth and how little latency each needs; DP, as FSDP, is outermost because it can prefetch its all-gathers and tolerate the slower network.[^4d-llama] Context parallelism (CP) splits the sequence; Llama 3's version all-gathers keys and values.
+
+[^4d-llama]: Grattafiori et al., 2024 [@grattafiori2024], Section 3.3.2 and Figure 5. **Try it:** click a GPU, or step through the dimensions.
+
+```p5
+// Llama 3's Figure 5 example: 16 GPUs in two servers of 8, with |TP| = |CP|
+// = |PP| = |DP| = 2 in the order [TP, CP, PP, DP], innermost first. GPU r sits
+// at [r mod 2, floor(r/2) mod 2, floor(r/4) mod 2, floor(r/8)]; its partner in
+// a dimension differs from it in that coordinate only.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const STEPS = ["TP", "CP", "PP", "DP", "All four"];
+const SAY = [
+  "Tensor-parallel partners split every weight matrix and exchange partial results inside each layer: the most traffic, so they are neighbours in one server.",
+  "Context-parallel partners hold different parts of the sequence and all-gather keys and values for attention.",
+  "Pipeline partners hold consecutive stages and pass activations and gradients point to point.",
+  "FSDP partners hold the same layers and see different data. Their all-gathers can be prefetched, so they take the slow link between servers.",
+  "Rank r is [r mod 2, ⌊r/2⌋ mod 2, ⌊r/4⌋ mod 2, ⌊r/8⌋]: the innermost coordinate changes fastest, so only DP leaves the server.",
+];
+let canvas, step = 4, sel = 0;
+const coord = (r) => [r % 2, (r >> 1) % 2, (r >> 2) % 2, r >> 3];
+const partner = (r, d) => r ^ (1 << d);
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [{ go: -1, x: W + 16, w: 56, label: "Back" }, { go: 1, x: W + 78, w: 56, label: "Next" }];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+// GPU boxes: two servers side by side, each 2 rows of 4.
+const gap = 26 * k, srvW = (W - 8 - gap) / 2, cell = Math.min(54, (srvW - 30) / 4), GY = 44;
+const gpuXY = (r) => {
+  const s = r >> 3, j = r % 8, x0 = 4 + s * (srvW + gap) + (srvW - 4 * cell - 18) / 2;
+  return [x0 + (j % 4) * (cell + 6) + cell / 2, GY + 24 + Math.floor(j / 4) * (cell + 26) + cell / 2];
+};
+const gpuAt = (mx, my) => {
+  for (let r = 0; r < 16; r++) { const [x, y] = gpuXY(r); if (Math.abs(mx - x) <= cell / 2 && Math.abs(my - y) <= cell / 2) return r; }
+  return -1;
+};
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32), g = gpuAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step += c.go;
+  else if (g >= 0) sel = g;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(usable(controlAt(mx, my)) || stepHit(mx, my, STEPS.length, W, 32) >= 0 || gpuAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const HUE = [theme.accent, amber(), green(), theme.ink];
+  const dims = step === 4 ? [0, 1, 2, 3] : [step];
+
+  // The two servers.
+  for (let s = 0; s < 2; s++) {
+    const x = 4 + s * (srvW + gap);
+    p.noFill(); p.stroke(...theme.soft, 150); p.strokeWeight(1); p.rect(x, GY, srvW, 2 * cell + 56, 6);
+    p.noStroke(); p.fill(...theme.soft); setFont(10 * k, true); p.textAlign(p.LEFT, p.TOP);
+    p.text(`server ${s}: NVLink inside`, x + 8, GY + 5);
+  }
+  p.fill(...theme.soft); setFont(10 * k, false); p.textAlign(p.CENTER, p.TOP);
+  p.text("network between servers", W / 2, GY + 2 * cell + 64);
+
+  // Links from the selected GPU to its partner in each shown dimension.
+  dims.forEach((d) => {
+    const [x0, y0] = gpuXY(sel), [x1, y1] = gpuXY(partner(sel, d)), bend = d === 3 ? -40 : d === 1 ? 18 : 0;
+    p.noFill(); p.stroke(...HUE[d]); p.strokeWeight(2.4);
+    if (d === 3) p.drawingContext.setLineDash([5, 4]);
+    p.bezier(x0, y0, (x0 + x1) / 2, Math.min(y0, y1) + bend - (d === 2 ? 0 : 10), (x0 + x1) / 2, Math.min(y0, y1) + bend - (d === 2 ? 0 : 10), x1, y1);
+    p.drawingContext.setLineDash([]);
+  });
+  for (let r = 0; r < 16; r++) {
+    const [x, y] = gpuXY(r), d = dims.find((dd) => partner(sel, dd) === r);
+    const mine = r === sel, part = d !== undefined;
+    p.stroke(...(mine ? theme.accent : part ? HUE[d] : theme.soft)); p.strokeWeight(mine || part ? 2 : 1);
+    p.fill(...(mine ? theme.accent : theme.paper), mine ? 255 : 255);
+    p.rect(x - cell / 2, y - cell / 2, cell, cell, 4);
+    p.noStroke(); p.fill(...(mine ? theme.paper : theme.ink)); setFont(11 * k, true); p.textAlign(p.CENTER, p.CENTER);
+    p.text("GPU " + r, x, y - 7);
+    setFont(8.5 * k, false); p.fill(...(mine ? theme.paper : theme.soft));
+    p.text(coord(r).join(" · "), x, y + 9);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const ok = usable(c), hot = ok && controlAt(mx, my) === c;
+    p.noStroke(); p.fill(...theme.accent, !ok ? 28 : hot ? 255 : 200); p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(ok ? theme.paper : theme.accent)); setFont(12 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, 12);
+  });
+  const perCol = 3, colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft)); p.textAlign(p.LEFT, p.TOP);
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly0 = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120); p.line(W + 16, ly0 - 5, W + SIDE - 4, ly0 - 5); p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), true); p.fill(...theme.accent);
+  p.text(`GPU ${sel} = [${coord(sel).join(", ")}]`, W + 16, ly0);
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(SAY[step], W + 16, ly0 + 18, SIDE - 18);
+};
+```
+
+Figure: Llama 3's 4D layout on 16 GPUs in two servers, each GPU labelled with its coordinates [TP, CP, PP, DP]; step through the dimensions to see the selected GPU's partner in each, or click another GPU.
+
+In PyTorch the mesh is one call, and each API takes its slice; TorchTitan applies tensor parallelism first and then FSDP to each block and to the whole model, with bfloat16 for all-gathers and compute and float32 for reduce-scatters and the optimizer.[^4d-titan] Table 1 gives the configurations Llama 3 405B was pre-trained with.
+
+```python
+mesh = init_device_mesh("cuda", (dp, tp), mesh_dim_names=("dp", "tp"))
+parallelize_module(model, mesh["tp"], tp_plan)            # inside each server
+for block in model.layers:
+    fully_shard(block, mesh=mesh["dp"], mp_policy=mp)     # across servers
+fully_shard(model, mesh=mesh["dp"], mp_policy=mp)
+```
+
+[^4d-titan]: Liang et al., 2025 [@liang2025], Appendix A; PyTorch, *Getting started with DeviceMesh* [@pytorch-devicemesh].
+
+Table: Llama 3 405B pre-training configurations, all with 16M tokens per batch.[^4d-table]
+
+| GPUs | TP | CP | PP | DP | Sequence length | TFLOPs per GPU | BF16 MFU |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8,192 | 8 | 1 | 16 | 64 | 8,192 | 430 | 43% |
+| 16,384 | 8 | 1 | 16 | 128 | 8,192 | 400 | 41% |
+| 16,384 | 8 | 16 | 16 | 8 | 131,072 | 380 | 38% |
+
+[^4d-table]: Grattafiori et al., 2024 [@grattafiori2024], Table 4. MFU fell from 43% to 41% at 16K GPUs because each DP group got a smaller batch, to keep 16M tokens per batch.
+
+**In practice.** TorchTitan's authors give a rule of thumb: FSDP alone up to about 512 GPUs; add tensor parallelism (degree 8, inside a server) beyond that; add pipeline parallelism beyond 4,192 GPUs, or where bandwidth is short; and context parallelism for long sequences. Stacking their optimizations sped Llama 3.1 training up by 65% at 8B on 128 GPUs (1D), 13% at 70B on 256 GPUs (2D) and 30% at 405B on 512 GPUs (3D).[^4d-rules] Measure each choice with the tools of [Chapter 8](/ai-model-engineering/kernels-and-profiling); the theory of each dimension is in the LLM notes on [parallelism](/large-language-models/distributed-training#section-parallelism).
+
+[^4d-rules]: Liang et al., 2025 [@liang2025]: 65.08%, 12.59% and 30% over optimized baselines on H100 GPUs; Sections 3.3.1–3.3.4.
