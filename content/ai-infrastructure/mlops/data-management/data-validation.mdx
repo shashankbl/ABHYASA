@@ -1,0 +1,542 @@
+---
+title: Data Validation
+description: Testing data like code, with schemas and declarative expectations; detecting training–serving skew and drift with distances between distributions; and what data quality work looks like in production
+date: 2026-12-31
+tags: [MLOps, Data]
+order: 2
+---
+
+```notes
+Section 2.2: data validation, Sculley's "data testing debt" paid down.
+- First the tests (schemas, expectations), then the comparisons (skew, drift), then practice: alerts, false alarms and the cost of bad data.
+- Running example: a taxi-trip table with a payment_type column, as in TFDV's own documentation.
+```
+
+## Schemas and Expectations
+
+```notes
+A schema is a contract about data, the way a function signature is a contract about code.
+- TFDV: compute statistics, infer a first schema, review it and check it in, then validate every new batch against it.
+- Environments: a label must exist in training and must be missing in serving.
+- Deequ, from Amazon: the same idea as declarative "unit tests for data", run as aggregation queries on Spark.
+- Step through the figure: each step applies one constraint to a made-up serving batch and flags rows in amber.
+```
+
+> **Definition** (Schema, expectation). A **schema** declares the properties data is expected to have: each feature's type, its allowed values (its **domain**), how often it must be present, how many values it holds. An **expectation** (or constraint) is one such property stated as a check; a batch that breaks one has an **anomaly**.
+
+TensorFlow Data Validation (TFDV) computes statistics over a dataset and compares them with a schema. It can infer a first schema from the training statistics; the inferred schema is best-effort, and the intended workflow is to review it, edit it, check it into version control and push it into the pipeline.[^tfdv-schema] **Environments** let one schema hold two cases: a label is required in training data and expected to be missing when serving.[^tfdv-env] TFDV runs in production inside Google's TFX platform, used by hundreds of product teams.[^tfdv-paper]
+
+```python
+import tensorflow_data_validation as tfdv
+schema = tfdv.infer_schema(statistics=train_stats)              # review, edit, commit
+tfdv.get_feature(schema, "payment_type").presence.min_fraction = 0.5
+anomalies = tfdv.validate_statistics(statistics=new_stats, schema=schema)
+# payment_type  Unexpected string values  Examples contain values missing from the schema: Prcard (<1%).
+```
+
+Amazon's **Deequ** offers the same idea as "unit tests for data": a declarative API of constraints (`isComplete`, `isUnique`, `isNonNegative`, `isInRange`, …) mixed with user code, executed as aggregation queries on Apache Spark. Its constraints cover the classic quality dimensions of **completeness** (missing values) and **consistency** (values that break semantic rules), and it validates growing datasets incrementally.[^deequ-api]
+
+[^tfdv-schema]: TensorFlow, *TFDV guide* [@tfdv-guide]: schema generation.
+
+[^tfdv-env]: TensorFlow, *Get started with TFDV* [@tfdv-start], "Schema Environments"; the code and the anomaly message are from this guide.
+
+[^tfdv-paper]: Caveness et al., 2020 [@caveness2020], abstract.
+
+[^deequ-api]: Schelter et al., 2018 [@schelter2018], §2–3 and Table 1.
+
+```p5
+// A made-up serving batch of six taxi trips checked against a schema, one
+// constraint per step: types, domain, presence, range, environments. Rows that
+// break a constraint checked so far turn amber; the column being checked is
+// outlined. Click a step, or anywhere in the drawing, to go on.
+// The drawing takes W; the explanation is a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 216;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const COLS = ["payment_type", "fare", "trip_miles", "tips"];
+const ROWS = [
+  ["Cash", "12.50", "2.1", ""], ["Credit Card", "30.00", "8.4", ""], ["Prcard", "9.00", "1.2", ""],
+  ["", "15.00", "3.0", ""], ["Credit Card", "-4.00", "0.0", ""], ["Cash", "\"7,50\"", "1.6", ""],
+];
+// Each step: [name, column checked, row that fails (-1 none), what it says]
+const STEPS = [
+  ["Types", 1, 5, "fare must be a FLOAT. Row 6 holds the string \"7,50\", written with a decimal comma: a type anomaly."],
+  ["Domain", 0, 2, "payment_type must take a value from its domain. Row 3 says \"Prcard\": TFDV reports 'Unexpected string values'."],
+  ["Presence", 0, 3, "payment_type must be present in every example (min_fraction 1.0). Row 4 has no value."],
+  ["Range", 1, 4, "fare must not be negative, a Deequ-style isNonNegative check. Row 5 has a fare of -4.00."],
+  ["Environments", 3, -1, "tips is the label: in the TRAINING environment only. Its absence from this SERVING batch is expected, so no anomaly."],
+];
+const TOP = 30, RH = 26, CW = W / 4;
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, 2);
+  if (listed >= 0) step = listed;
+  else if (mx <= W) step = (step + 1) % STEPS.length;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(mx <= W || stepHit(mx, my, STEPS.length, W, 2) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const failed = new Set(STEPS.slice(0, step + 1).map((s) => s[2]).filter((r) => r >= 0));
+  const col = STEPS[step][1];
+
+  // The header row.
+  COLS.forEach((c, j) => {
+    p.noStroke();
+    p.fill(...(j === col ? theme.accent : theme.ink));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(c, j * CW + 8, TOP / 2);
+  });
+  p.stroke(...theme.ink, 160);
+  p.strokeWeight(1);
+  p.line(0, TOP, W, TOP);
+
+  // The rows.
+  ROWS.forEach((row, r) => {
+    const y = TOP + r * RH, bad = failed.has(r), now = STEPS[step][2] === r;
+    if (bad) {
+      p.noStroke();
+      p.fill(...AMBER, now ? 70 : 30);
+      p.rect(0, y + 1, W, RH - 2);
+    }
+    row.forEach((v, j) => {
+      p.noStroke();
+      const empty = v === "";
+      p.fill(...(empty ? theme.soft : theme.ink));
+      setFont(12 * Math.max(k, 0.85), now && j === col);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(empty ? (j === 3 ? "(none)" : "(missing)") : v, j * CW + 8, y + RH / 2);
+    });
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10 * Math.max(k, 0.85), false);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(r + 1, W - 4, y + RH / 2);
+  });
+  p.stroke(...theme.ink, 160);
+  p.line(0, TOP + ROWS.length * RH, W, TOP + ROWS.length * RH);
+
+  // The column under test.
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.rect(col * CW + 2, 2, CW - (col === 3 ? 22 : 4), TOP + ROWS.length * RH, 4);
+
+  // The verdict under the table.
+  const n = failed.size;
+  p.noStroke();
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...(n ? AMBER : GREEN));
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`${n} of ${ROWS.length} rows anomalous so far${step === STEPS.length - 1 ? "; tips absent as expected" : ""}`, 8, TOP + ROWS.length * RH + 8);
+
+  // The explanation column: the steps, then what this one checks.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach(([name], i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 2 + (i % perCol) * 15);
+  });
+  const ly = 2 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(STEPS[step][3], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A made-up serving batch of taxi trips checked against a schema, one constraint per step; failing rows turn amber. Click a step, or the table, to go on.
+
+**In practice.** A schema in version control turns a silent data change into a reviewed diff: a new payment type is either an error to fix or a one-line schema change that someone approves. Pipelines run the check as a step that can stop a run ([Pipelines](/mlops/pipelines)).
+
+## Detecting Skew and Anomalies
+
+```notes
+A batch can pass every schema check and still be different. Skew and drift compare distributions, not rows.
+- Skew: training against serving. Drift: span N against span N+1, for example day against day.
+- L-infinity: the largest gap in any one category's share. Walk the TFDV example: threshold 0.01, observed 0.0436, Cash.
+- On the figure, pick Day 3 (it matches TFDV's example), then Day 4; then raise the threshold to 0.05 and see Day 3 pass.
+- Jensen-Shannon: symmetric, bounded by 1 in base 2; TFDV uses an approximation of it for numeric features.
+```
+
+> **Definition** (Skew, drift). **Training–serving skew** is a difference between the data a model was trained on and the data it receives when serving. **Drift** is a change between consecutive spans of data, such as one day's training data and the next.
+
+TFDV detects **distribution skew**, when the distribution of a feature's values in serving differs significantly from training. It names two common causes: training on a different corpus to make up for too little data in the target one, and a faulty sampling step that trains on a biased subsample of serving data.[^tfdv-skew] It measures the difference with two distances between the training distribution $p$ and the serving (or next span's) distribution $q$:[^tfdv-dist]
+
+$$
+L_\infty(p, q) = \max_i \lvert p_i - q_i \rvert, \qquad \mathrm{JS}(p, q) = \tfrac12 \mathrm{KL}(p \,\Vert\, m) + \tfrac12 \mathrm{KL}(q \,\Vert\, m), \quad m = \tfrac12 (p + q).
+$$
+
+$L_\infty$ is used for categorical features, an approximate Jensen–Shannon divergence for numeric ones. In TFDV's example, a threshold of 0.01 on `payment_type` raises an anomaly when the $L_\infty$ distance between serving and training is 0.0436, with `Cash` the value that moved most.[^tfdv-ex] The threshold is a judgement: the guide calls setting it an iterative process that needs domain knowledge. Kullback–Leibler divergence is covered in [Information Theory](/information-theory/divergences#section-cross-entropy-and-kl).
+
+[^tfdv-skew]: TensorFlow, *TFDV guide* [@tfdv-guide], "Training-Serving Skew Detection".
+
+[^tfdv-dist]: TensorFlow, *TFDV guide* [@tfdv-guide], "Drift Detection". Here JS uses base-2 logarithms, so it lies between 0 and 1.
+
+[^tfdv-ex]: TensorFlow, *Get started with TFDV* [@tfdv-start], "Checking data skew and drift": 0.0435984 against 0.01.
+
+```p5
+// The share of each payment type in training (grey) and in four made-up serving
+// days (blue). Pick a day and a threshold with the pills: the figure computes the
+// L-infinity distance (the largest gap, bracketed) and the Jensen-Shannon
+// divergence (base 2), and flags skew when L-infinity passes the threshold.
+// Day 3 is built to match TFDV's documented example (0.044, Cash).
+// The drawing takes W; the explanation is a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const CATS = ["Credit Card", "Cash", "Mobile", "Other"];
+const TRAIN = [0.55, 0.35, 0.07, 0.03];
+const DAYS = [[0.548, 0.352, 0.07, 0.03], [0.53, 0.37, 0.07, 0.03], [0.508, 0.394, 0.068, 0.03], [0.42, 0.36, 0.19, 0.03]];
+const THRESH = [0.01, 0.05];
+const L = 34 * k + 6, B = H - 26, T = 34, YMAX = 0.6;
+let canvas, day = 2, th = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const linf = (a, b) => Math.max(...a.map((x, i) => Math.abs(x - b[i])));
+const kl = (a, m) => a.reduce((s, x, i) => s + (x > 0 ? x * Math.log2(x / m[i]) : 0), 0);
+const js = (a, b) => {
+  const m = a.map((x, i) => (x + b[i]) / 2);
+  return kl(a, m) / 2 + kl(b, m) / 2;
+};
+const dw = (SIDE - 18 - 3 * 5) / 4, tw = (SIDE - 18 - 6) / 2;
+const dayPills = DAYS.map((_, i) => ({ x: W + 16 + i * (dw + 5), y: 1, w: dw }));
+const thPills = THRESH.map((_, i) => ({ x: W + 16 + i * (tw + 6), y: 27, w: tw }));
+const at = (list, mx, my) => list.findIndex((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const yOf = (v) => B - (v / YMAX) * (B - T);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const d = at(dayPills, mx, my), t = at(thPills, mx, my);
+  if (d >= 0) day = d;
+  if (t >= 0) th = t;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const dh = at(dayPills, mx, my), thh = at(thPills, mx, my);
+  p.cursor(dh >= 0 || thh >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const q = DAYS[day], dist = linf(TRAIN, q), jsd = js(TRAIN, q), skew = dist > THRESH[th];
+  const worst = TRAIN.findIndex((x, i) => Math.abs(x - q[i]) === dist);
+
+  // Axis and grid.
+  setFont(10.5 * k + 1, false);
+  [0, 0.2, 0.4, 0.6].forEach((v) => {
+    p.stroke(...theme.soft, 50);
+    p.strokeWeight(1);
+    p.line(L, yOf(v), W, yOf(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(v.toFixed(1), L - 5, yOf(v));
+  });
+
+  // The bars: training then serving, per category.
+  const gw = (W - L) / CATS.length, bw = Math.min(34, gw * 0.3);
+  CATS.forEach((c, i) => {
+    const cx = L + gw * i + gw / 2;
+    p.noStroke();
+    p.fill(...theme.soft, 170);
+    p.rect(cx - bw - 2, yOf(TRAIN[i]), bw, B - yOf(TRAIN[i]));
+    p.fill(...theme.accent);
+    p.rect(cx + 2, yOf(q[i]), bw, B - yOf(q[i]));
+    p.fill(...(i === worst ? theme.accent : theme.ink));
+    setFont(11.5 * Math.max(k, 0.85), i === worst);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(c, cx, B + 6);
+    if (i === worst) {
+      // A bracket over the largest gap.
+      const y1 = yOf(TRAIN[i]), y2 = yOf(q[i]), bx = cx + bw + 8;
+      p.stroke(...(skew ? AMBER : GREEN));
+      p.strokeWeight(1.5);
+      p.line(bx, y1, bx, y2);
+      p.line(bx - 4, y1, bx, y1);
+      p.line(bx - 4, y2, bx, y2);
+      p.noStroke();
+      p.fill(...(skew ? AMBER : GREEN));
+      setFont(11.5 * Math.max(k, 0.85), true);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(dist.toFixed(3), bx + 4, (y1 + y2) / 2);
+    }
+  });
+  p.stroke(...theme.ink, 160);
+  p.line(L, B, W, B);
+
+  // The legend.
+  p.noStroke();
+  setFont(11 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.fill(...theme.soft, 170);
+  p.rect(L, 6, 12, 12, 2);
+  p.fill(...theme.ink);
+  p.text("training", L + 17, 12);
+  p.fill(...theme.accent);
+  p.rect(L + 90 * Math.max(k, 0.85), 6, 12, 12, 2);
+  p.fill(...theme.ink);
+  p.text(`serving, day ${day + 1}`, L + 90 * Math.max(k, 0.85) + 17, 12);
+
+  // The pills and the explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const pill = (c, label, on, hov) => {
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : hov ? 120 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(label, c.x + c.w / 2, c.y + 11);
+  };
+  dayPills.forEach((c, i) => pill(c, `Day ${i + 1}`, i === day, i === dh));
+  thPills.forEach((c, i) => pill(c, `threshold ${THRESH[i]}`, i === th, i === thh));
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(13 * Math.max(k, 0.85), true);
+  p.fill(...(skew ? AMBER : GREEN));
+  p.text(skew ? "Skew anomaly" : "No anomaly", W + 16, 58, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`L∞ = ${dist.toFixed(3)} at ${CATS[worst]}, against a threshold of ${THRESH[th]}. JS = ${jsd < 0.001 ? jsd.toExponential(1) : jsd.toFixed(4)}.`, W + 16, 80, SIDE - 18);
+  p.fill(...theme.soft);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.text(day === 3 ? "A new payment method takes off: a real change in the world, not a bug. Skew says something moved, not what is wrong." : "Small shifts give tiny JS values; L∞ reads directly as a share of traffic.", W + 16, 134, SIDE - 18);
+};
+```
+
+Figure: Payment-type shares in training and on four made-up serving days, with the $L_\infty$ distance and JS divergence; day 3 mirrors TFDV's example. Pick a day and a threshold.
+
+**In practice.** Skew checks guard the boundary between offline and online data, and drift checks the boundary between yesterday and today; both raise questions rather than answers. Sculley et al. add a check on outputs: the distribution of predicted labels should match that of observed labels ([Chapter 1](/mlops/foundations#section-why-mlops)).[^sc-bias] Live drift monitoring is in [Monitoring](/mlops/monitoring).
+
+[^sc-bias]: Sculley et al., 2015 [@sculley2015], §7.
+
+## Data Quality in Practice
+
+```notes
+What happens when validation meets production.
+- Polyzotis et al. at Google: three areas of data work, and the constraints change with who meets the problem and when.
+- Data cascades: 53 practitioners, 92% had them. Invisible, delayed, avoidable.
+- Deequ: track a metric (here, batch size) over time; flag a batch far from the history. Its own example: 3 standard deviations warns, 4 errors.
+- On the figure: 2σ catches the small duplicate problem on day 12 but also cries wolf on day 10; 4σ is quiet but misses day 12.
+- Shankar et al. 2023: false alarms are why teams switch validation off; precision is the metric that matters.
+```
+
+Polyzotis et al., drawing on Google's production ML platform, group data work into three areas: understanding the data, validating and cleaning it, and preparing it; the constraints on each depend on where in a model's life the problem appears and who meets it.[^po-survey] The cost of skipping this work is large and late. Sambasivan et al. interviewed 53 AI practitioners in India, East and West Africa and the USA and named **data cascades**: compounding events with negative downstream effects that start from data issues. They found them in 92% of cases, invisible, delayed, but often avoidable.[^sa-cascades]
+
+In practice teams validate every new batch automatically, and compare its quality metrics with history. Deequ computes metrics such as a batch's size or a column's completeness on every run and detects anomalies in their time series; its example check warns when a new batch's size is more than three standard deviations from the history, and fails at four.[^deequ-anom] The hard part is the threshold. Shankar et al. note that ML data validation methods are hard to operationalize because they raise too many false alarms or need manual tuning; their partition-summarization method compares summaries of time-based partitions and improved precision 2.1 times on average over a baseline, in a case study at a large tech company.[^sh-gate]
+
+[^po-survey]: Polyzotis et al., 2018 [@polyzotis2018], abstract.
+
+[^sa-cascades]: Sambasivan et al., 2021 [@sambasivan2021], abstract.
+
+[^deequ-anom]: Schelter et al., 2018 [@schelter2018], §3.4 and Listing 1: `OnlineNormal(stdDevs=3)` at level Warning, 4 at Error.
+
+[^sh-gate]: Shankar et al., 2023 [@shankar2023], abstract.
+
+```p5
+// Thirty days of made-up batch sizes (thousands of rows). Each day is compared
+// with the mean and standard deviation of the earlier, unflagged days (from day 6),
+// as in an online normal check; the band is mean ± k·σ. Pick k with the pills:
+// flagged days turn amber. Day 12 holds a small real problem (duplicated rows),
+// day 19 a partial load, day 26 a double load; day 10 is a normal busy day.
+// The drawing takes W; the explanation is a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const V = [992, 1030, 1025, 1022, 977, 989, 979, 987, 1004, 1048, 1024, 1085, 977, 984, 1003, 1026, 1030, 1007, 640, 989, 979, 999, 1005, 1029, 1020, 1150, 969, 997, 989, 1016];
+const REAL = new Set([11, 18, 25]); // days 12, 19 and 26 really are bad
+const KS = [[2, "2σ"], [3, "3σ: warning"], [4, "4σ: error"]];
+const L = 40 * k + 8, R = W - 6, T = 10, B = H - 28, YMIN = 600, YMAX = 1200;
+let canvas, choice = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The online check: each day against the earlier days that were not flagged.
+const check = (kk) => {
+  const hist = [], out = [];
+  V.forEach((x, d) => {
+    if (hist.length < 5) {
+      hist.push(x);
+      out.push({ band: null, flag: false });
+      return;
+    }
+    const m = hist.reduce((s, h) => s + h, 0) / hist.length;
+    const sd = Math.sqrt(hist.reduce((s, h) => s + (h - m) ** 2, 0) / (hist.length - 1));
+    const flag = Math.abs(x - m) > kk * sd;
+    out.push({ band: [m - kk * sd, m + kk * sd], flag });
+    if (!flag) hist.push(x);
+  });
+  return out;
+};
+const xOf = (d) => L + (d / (V.length - 1)) * (R - L);
+const yOf = (v) => B - ((v - YMIN) / (YMAX - YMIN)) * (B - T);
+const pw = (SIDE - 18 - 2 * 5) / 3;
+const pills = KS.map((_, i) => ({ x: W + 16 + i * (pw + 5), w: pw }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : pills.findIndex((c) => mx >= c.x && mx <= c.x + c.w));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const hit = pillAt(mx, my);
+  if (hit >= 0) choice = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my);
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const res = check(KS[choice][0]);
+
+  // Grid and axes.
+  setFont(10.5 * Math.max(k, 0.85), false);
+  [600, 800, 1000, 1200].forEach((v) => {
+    p.stroke(...theme.soft, 50);
+    p.strokeWeight(1);
+    p.line(L, yOf(v), R, yOf(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${v}k`, L - 5, yOf(v));
+  });
+  [1, 5, 10, 15, 20, 25, 30].forEach((d) => {
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(d, xOf(d - 1), B + 4);
+  });
+  p.fill(...theme.ink);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.text("day", (L + R) / 2, B + 15);
+
+  // The band, mean ± k·σ of the history so far.
+  p.noStroke();
+  p.fill(...theme.accent, 35);
+  p.beginShape();
+  res.forEach((r, d) => r.band && p.vertex(xOf(d), yOf(Math.min(YMAX, r.band[1]))));
+  for (let d = V.length - 1; d >= 0; d--) if (res[d].band) p.vertex(xOf(d), yOf(Math.max(YMIN, res[d].band[0])));
+  p.endShape(p.CLOSE);
+
+  // The series.
+  p.noFill();
+  p.stroke(...theme.ink, 140);
+  p.strokeWeight(1.2);
+  p.beginShape();
+  V.forEach((v, d) => p.vertex(xOf(d), yOf(v)));
+  p.endShape();
+  V.forEach((v, d) => {
+    const f = res[d].flag;
+    p.noStroke();
+    p.fill(...(f ? AMBER : theme.ink));
+    p.circle(xOf(d), yOf(v), f ? 9 : 5);
+    if (f) {
+      setFont(10.5 * Math.max(k, 0.85), true);
+      p.textAlign(p.CENTER, v > 1000 ? p.BOTTOM : p.TOP);
+      p.text(d + 1, xOf(d), yOf(v) + (v > 1000 ? -6 : 6));
+    }
+  });
+
+  // The pills and the explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  pills.forEach((c, i) => {
+    const on = i === choice;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === hit ? 120 : 40);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(KS[i][1], c.x + c.w / 2, 12);
+  });
+  const flagged = res.map((r, d) => (r.flag ? d : -1)).filter((d) => d >= 0);
+  const caught = flagged.filter((d) => REAL.has(d)).length, false_ = flagged.length - caught, missed = REAL.size - caught;
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(13 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Flagged: days ${flagged.map((d) => d + 1).join(", ")}`, W + 16, 32, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`${caught} of 3 real problems caught, ${false_} false alarm${false_ === 1 ? "" : "s"}, ${missed} missed.`, W + 16, 54, SIDE - 18);
+  const say = [
+    "A tight band catches the small duplicate problem on day 12, but also cries wolf on day 10, a normal busy day. Too many false alarms and people stop reading them.",
+    "Three standard deviations: the warning level in Deequ's example. Here it catches all three real problems without a false alarm; on other data it may not.",
+    "Four standard deviations: the error level. Only the gross failures stop the pipeline; day 12 slips through.",
+  ];
+  p.text(say[choice], W + 16, 92, SIDE - 18);
+};
+```
+
+Figure: Thirty days of made-up batch sizes checked against the mean ± kσ of earlier days; flagged days turn amber. Pick k to trade false alarms against misses.
+
+**In practice.** Teams pair two levels, as Deequ's example does: a warning that a person reads, and an error that stops the pipeline and quarantines the batch. Monitoring the same metrics on live traffic is the subject of [Monitoring](/mlops/monitoring); who owns a dataset's quality, and its documentation, is in [Governance](/mlops/governance).

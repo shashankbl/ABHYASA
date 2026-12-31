@@ -1,0 +1,463 @@
+---
+title: Versioning and Lineage
+description: Why training data needs immutable versions, how DVC, lakeFS and Delta Lake provide them, and how lineage records which data and which steps produced each model
+date: 2026-12-31
+tags: [MLOps, Data]
+order: 1
+---
+
+```notes
+Section 2.1: version control for data.
+- Code has had version control for decades; data in most organizations is still overwritten in place.
+- Three questions: why versions matter for ML, which tools give them, and how lineage links versions into a graph.
+```
+
+## Why Data Needs Versions
+
+```notes
+The question to ask: can you retrain last month's model and get the same thing?
+- Sculley: unstable data dependencies; the fix is a frozen, versioned copy of the signal, at a cost.
+- Delta Lake's authors list two needs from their users: undo a bad write, and reproduce an old version for ML training.
+- Step through the figure in both modes. Overwrite: Monday's table is gone by Tuesday. Versions: v1 is still there on Friday.
+- The numbers are made up.
+```
+
+Code is versioned by default; data often is not. A table is updated in place, a bucket of files is overwritten, and yesterday's state is lost. For ML this breaks three things.
+
+- **Reproducibility.** Some workloads, such as ML training, need to reproduce an old version of the data faithfully, for example to compare a new and an old training algorithm on the same data.[^dl-repro]
+- **Stable inputs.** A signal produced by another team can change at any time. Sculley et al. suggest a frozen, versioned copy of it, used until an update has been vetted, at the price of staleness and of keeping several versions.[^sc-unstable]
+- **Recovery.** Pipelines go wrong, especially when they ingest dirty data from outside, and without versions it is hard to undo a write.[^dl-undo] Engineers interviewed by Shankar et al. answered bad production models by switching back to a simpler, older or retrained version, which needs the old models and datasets kept.[^sh-version]
+
+> **Definition** (Data version). A **data version** is an immutable, addressable snapshot of a dataset: once written it never changes, and it can be named (by an ID, a commit or a time) and read back later. A training run is **reproducible** when it records the versions of its code, data and configuration.
+
+[^dl-repro]: Armbrust et al., 2020 [@armbrust2020], §4.1.
+
+[^sc-unstable]: Sculley et al., 2015 [@sculley2015], §3.
+
+[^dl-undo]: Armbrust et al., 2020 [@armbrust2020], §4.1.
+
+[^sh-version]: Shankar et al., 2022 [@shankar2022], §4.2.
+
+```p5
+// One week of a training table, in two modes chosen with the pills: overwritten in
+// place, or written as immutable versions. Step through four events (Monday's
+// training, Tuesday's change, Wednesday's comparison, Friday's audit); click a step,
+// or anywhere in the drawing, to move on. Row counts are made up.
+// The drawing takes W; the explanation is a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const MODES = ["Overwrite", "Versions"];
+const STEPS = ["Monday: train model A", "Tuesday: data changes", "Wednesday: compare A and B", "Friday: audit model A"];
+const TEXT = [
+  [
+    "Model A is trained on the events table, 10,000 rows on Monday. Nothing records which rows those were.",
+    "450 late rows arrive and a mislabelled column is fixed, in place. The table now holds 10,450 rows; Monday's state is gone.",
+    "A new algorithm B is to be compared with A. B can only be trained on today's table, so A and B now differ in data and algorithm at once.",
+    "An auditor asks what A was trained on. The answer is 'the table as it was on Monday', and nobody can show it.",
+  ],
+  [
+    "Model A is trained on snapshot v1 of the table, 10,000 rows, and its run records 'v1'.",
+    "The late rows and the fix are written as a new snapshot, v2, with 10,450 rows. v1 is unchanged and still readable.",
+    "B is trained on v1, the same data as A, so the comparison isolates the algorithm. B can move to v2 afterwards.",
+    "A's run says v1, and v1 reads back exactly as it was: A can be explained, and even retrained.",
+  ],
+];
+const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri"];
+let canvas, mode = 0, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const pillW = (SIDE - 24) / 2;
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : [0, 1].findIndex((i) => mx >= W + 16 + i * (pillW + 6) && mx <= W + 16 + i * (pillW + 6) + pillW));
+const dayX = (d) => W * (0.1 + d * 0.2);
+const TY = 112, TW = 96 * k, TH = 46, MY = 22, MW = 92 * k, MH = 30;
+const arrow = (x1, y1, x2, y2) => {
+  p.line(x1, y1, x2, y2);
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x2, y2, x2 - 7 * Math.cos(a - 0.4), y2 - 7 * Math.sin(a - 0.4));
+  p.line(x2, y2, x2 - 7 * Math.cos(a + 0.4), y2 - 7 * Math.sin(a + 0.4));
+};
+const table = (d, title, sub, style) => {
+  const x = dayX(d) - TW / 2;
+  p.stroke(...(style === "ghost" ? AMBER : style === "old" ? theme.soft : theme.ink));
+  p.strokeWeight(1.5);
+  if (style === "ghost") p.drawingContext.setLineDash([4, 3]);
+  p.fill(...(style === "ghost" ? theme.paper : style === "new" ? [...theme.accent, 40] : [...theme.ink, 14]));
+  p.rect(x, TY, TW, TH, 4);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...(style === "ghost" ? AMBER : theme.ink));
+  setFont(12 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(title, dayX(d), TY + 6);
+  setFont(11 * Math.max(k, 0.85), false);
+  p.text(sub, dayX(d), TY + 24);
+};
+const model = (d, name, col) => {
+  p.stroke(...col);
+  p.strokeWeight(1.5);
+  p.fill(...col, 40);
+  p.rect(dayX(d) - MW / 2, MY, MW, MH, 4);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(name, dayX(d), MY + MH / 2);
+};
+const link = (x1, x2, ok) => {
+  p.stroke(...(ok ? GREEN : AMBER));
+  p.strokeWeight(1.5);
+  if (!ok) p.drawingContext.setLineDash([4, 3]);
+  arrow(x1, MY + MH + 2, x2, TY - 3);
+  p.drawingContext.setLineDash([]);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const pill = pillAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (pill >= 0) mode = pill;
+  else if (listed >= 0) step = listed;
+  else if (mx <= W) step = (step + 1) % STEPS.length;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const pill = pillAt(mx, my);
+  p.cursor(mx <= W || pill >= 0 || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The week.
+  const ly = H - 18;
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(0, ly, W, ly);
+  DAYS.forEach((d, i) => {
+    p.stroke(...theme.soft);
+    p.line(dayX(i), ly - 4, dayX(i), ly + 4);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(11 * Math.max(k, 0.85), false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(d, dayX(i), ly + 5);
+  });
+  const today = [0, 1, 2, 4][step];
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(dayX(today), ly, 8);
+
+  if (mode === 0) {
+    // One table, changed in place; Monday's state becomes a ghost.
+    if (step >= 1) table(0, "Monday's table", "overwritten", "ghost");
+    table(step === 0 ? 0 : Math.min(today, 2), "events", step === 0 ? "10,000 rows" : "10,450 rows", "new");
+    model(0, "Model A", theme.accent);
+    link(dayX(0), dayX(0), step === 0);
+    if (step >= 2) {
+      model(2, "Model B", theme.accent);
+      link(dayX(2), dayX(2), true);
+    }
+    if (step >= 3) {
+      model(4, "Audit: A?", AMBER);
+      link(dayX(4), dayX(0) + TW / 2, false);
+    }
+  } else {
+    // Immutable snapshots: v1 stays, v2 is new.
+    table(0, "v1", "10,000 rows", step >= 1 ? "old" : "new");
+    if (step >= 1) {
+      table(1, "v2", "10,450 rows", "new");
+      p.stroke(...theme.soft);
+      p.strokeWeight(1);
+      arrow(dayX(0) + TW / 2 + 2, TY + TH / 2, dayX(1) - TW / 2 - 3, TY + TH / 2);
+    }
+    model(0, "Model A: v1", theme.accent);
+    link(dayX(0), dayX(0), true);
+    if (step >= 2) {
+      model(2, "Model B: v1", theme.accent);
+      link(dayX(2), dayX(0) + TW / 2, true);
+    }
+    if (step >= 3) {
+      model(4, "Audit: A = v1", GREEN);
+      link(dayX(4), dayX(0) + TW / 4, true);
+    }
+  }
+
+  // The explanation column: mode pills, the steps, then what this step shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  MODES.forEach((m, i) => {
+    const x = W + 16 + i * (pillW + 6), on = i === mode;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === pill ? 120 : 40);
+    p.rect(x, 1, pillW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(m, x + pillW / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const top = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, top - 5, W + SIDE - 4, top - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(TEXT[mode][step], W + 16, top, SIDE - 18);
+};
+```
+
+Figure: A week of a training table, overwritten in place or written as immutable versions (row counts made up). Pick a mode, then step through the four events.
+
+**In practice.** Versioning data is the precondition for most of what follows: [experiment tracking](/mlops/experiments-and-registry) records which version a run read, and [governance](/mlops/governance) asks to see it.
+
+## Data Version Control Tools
+
+```notes
+Three tools, three places to put the history.
+- DVC: Git keeps small meta-files; the data sits in a cache and remote storage. Also pipelines ("Makefiles for ML") and experiments.
+- lakeFS: Git-like branches and commits over an object store; refs like main~2.
+- Delta Lake: a table format whose transaction log makes every write a new version; time travel with VERSION AS OF.
+- The DVC site itself now pitches lakeFS for petabyte scale and DVC for small projects: choose by scale and by where the data lives.
+```
+
+The tools differ in where they keep the history. **DVC** extends a Git repository: Git versions code and small DVC meta-files that stand in for the data, while the data and models go to a cache outside Git, shared through remote storage such as S3, Azure, Google Cloud or SSH. Its pipelines record how each artifact is built from data and code, like Makefiles for ML.[^dvc-how] **lakeFS** puts Git's model on the object store itself: repositories, branches, commits and diffs, with ref expressions such as `main~2` as in Git.[^lakefs-sdk] DVC's own site offers lakeFS for petabyte-scale object stores and data lakes, and DVC for small data science projects.[^dvc-site] **Delta Lake** versions a table: its data objects and its transaction log, kept in a `_delta_log` directory beside the data, are immutable, so every commit is a version that can be read back.[^dl-log]
+
+Table: Three ways to version data, from each project's own description.
+
+| Tool | Versions | History kept in | Reading an old version | Scale |
+|---|---|---|---|---|
+| DVC | files and directories | meta-files in Git; data in a cache and remote storage | an older Git commit's meta-files | small projects |
+| lakeFS | objects in an object store | commits on branches of a repository | a ref, e.g. `main~2` | data lakes, petabytes |
+| Delta Lake | a table | the table's transaction log | `VERSION AS OF`, `TIMESTAMP AS OF` | cloud object stores |
+
+[^dvc-how]: DVC project description [@dvc-pypi], "How DVC works".
+
+[^lakefs-sdk]: lakeFS Python SDK [@lakefs-pypi].
+
+[^dvc-site]: DVC home page [@dvc-home].
+
+[^dl-log]: Armbrust et al., 2020 [@armbrust2020], §3 and §4.1.
+
+The same idea in each tool's own words: track a directory with DVC, read an older commit with lakeFS, and query a past snapshot of a Delta table.[^cmd-src]
+
+```bash
+# DVC: track data, connect it to code, commit, and push the data to a remote.
+dvc add images/
+dvc stage add -n train -d features/ -d train.py -o model.p -M metrics.json python train.py
+git add . && git commit -m "The baseline model"
+dvc remote add myremote -d s3://mybucket/image_cnn && dvc push
+```
+
+```python
+# lakeFS: objects as they were two commits ago on main.
+import lakefs
+for obj in lakefs.Repository("repo").ref("main~2").objects():
+    print(obj.path, obj.size_bytes)
+```
+
+```sql
+-- Delta Lake: read a past snapshot by commit or by time.
+SELECT * FROM events VERSION AS OF 12;
+SELECT * FROM events TIMESTAMP AS OF '2026-12-01';
+```
+
+[^cmd-src]: Commands after the DVC README [@dvc-pypi], the lakeFS SDK README [@lakefs-pypi] and the Delta Lake paper's `AS OF` syntax [@armbrust2020]; the names are made up.
+
+**In practice.** Delta Lake's time travel is configured with a per-table retention interval, and its API reports the version a job read; the MLflow integration uses this to record which table versions a training run read.[^dl-mlflow] Versioning is cheap to start and expensive to add later, once a model has been trained on data nobody kept.
+
+[^dl-mlflow]: Armbrust et al., 2020 [@armbrust2020], §4.1 and §5.3.
+
+## Lineage and Provenance
+
+```notes
+Versions say what the data was; lineage says how it got there and where it went.
+- MLMD's data model: artifacts, executions, events between them, contexts that group them.
+- Two directions: upstream is provenance (what made this model?), downstream is impact (what did this bad batch touch?).
+- On the figure, pick model 41 with Upstream, then the clicks log with Downstream: two models must be marked.
+- OpenLineage: an open specification, so lineage from Airflow, Spark and others lands in one graph.
+```
+
+> **Definition** (Lineage, provenance). The **lineage** of data is the graph of which inputs and which processing steps produced each artifact. Read upstream from one artifact it is that artifact's **provenance**, its origin; read downstream it is the artifact's **impact**, everything derived from it.
+
+ML Metadata (MLMD), the metadata library of TensorFlow Extended, records this graph for every pipeline run. **Artifacts** are datasets, schemas and models; **executions** are runs of a step; **events** link each execution to the artifacts it used and produced; **contexts** group them, by pipeline run, experiment or owner. From the events MLMD can recurse from any artifact back to all its inputs, or forward to everything built from it: for example, to find all the models trained from a dataset and mark them when the dataset proves bad.[^mlmd]
+
+[^mlmd]: TensorFlow, *ML Metadata* [@mlmd]: data model and functionality.
+
+```p5
+// A made-up lineage graph in MLMD's terms: artifacts (boxes) and executions
+// (circles), joined by events (arrows). Pick a direction with the pills, then
+// point at or click a node: Upstream lights its provenance, Downstream its impact.
+// The drawing takes W; the explanation is a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+// [label, kind ("a" artifact, "e" execution), column (0-6), y]
+const NODES = [
+  ["clicks log, day 12", "a", 0, 46], ["schema v2", "a", 0, 118], ["validate", "e", 1, 82],
+  ["clean events v3", "a", 2, 82], ["users table v7", "a", 2, 166], ["featurize", "e", 3, 124],
+  ["features v3", "a", 4, 124], ["train run 41", "e", 5, 72], ["train run 42", "e", 5, 172],
+  ["model 41", "a", 6, 72], ["model 42", "a", 6, 172],
+];
+const EDGES = [[0, 2], [1, 2], [2, 3], [3, 5], [4, 5], [5, 6], [6, 7], [6, 8], [7, 9], [8, 10]];
+const COLS = [0.075, 0.215, 0.36, 0.5, 0.64, 0.775, 0.915];
+const AW = W * 0.13, AH = 34;
+let canvas, dir = 0, chosen = 9;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pos = (n) => [COLS[NODES[n][2]] * W, NODES[n][3]];
+const nodeAt = (mx, my) =>
+  NODES.findIndex((nd, i) => {
+    const [x, y] = pos(i);
+    return nd[1] === "a" ? Math.abs(mx - x) <= AW / 2 && Math.abs(my - y) <= AH / 2 : p.dist(mx, my, x, y) <= 16;
+  });
+// Every node reachable from n, against the arrows (up) or along them (down).
+const reach = (n, up) => {
+  const seen = new Set([n]), todo = [n];
+  while (todo.length) {
+    const m = todo.pop();
+    EDGES.forEach(([a, b]) => {
+      const next = up ? (b === m ? a : -1) : a === m ? b : -1;
+      if (next >= 0 && !seen.has(next)) {
+        seen.add(next);
+        todo.push(next);
+      }
+    });
+  }
+  return seen;
+};
+const pillW = (SIDE - 24) / 2;
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : [0, 1].findIndex((i) => mx >= W + 16 + i * (pillW + 6) && mx <= W + 16 + i * (pillW + 6) + pillW));
+const arrow = (x1, y1, x2, y2) => {
+  p.line(x1, y1, x2, y2);
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x2, y2, x2 - 6 * Math.cos(a - 0.4), y2 - 6 * Math.sin(a - 0.4));
+  p.line(x2, y2, x2 - 6 * Math.cos(a + 0.4), y2 - 6 * Math.sin(a + 0.4));
+};
+const edgeEnd = (n, toward) => {
+  const [x, y] = pos(n), [tx, ty] = pos(toward);
+  if (NODES[n][1] === "e") {
+    const a = Math.atan2(ty - y, tx - x);
+    return [x + 13 * Math.cos(a), y + 13 * Math.sin(a)];
+  }
+  return [x + (tx > x ? AW / 2 : -AW / 2), y];
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const pill = pillAt(mx, my), hit = nodeAt(mx, my);
+  if (pill >= 0) dir = pill;
+  else if (hit >= 0) chosen = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const pill = pillAt(mx, my), hit = nodeAt(mx, my), sel = hit >= 0 ? hit : chosen;
+  p.cursor(pill >= 0 || hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const lit = reach(sel, dir === 0), col = dir === 0 ? theme.accent : AMBER;
+
+  EDGES.forEach(([a, b]) => {
+    const on = lit.has(a) && lit.has(b);
+    const [x1, y1] = edgeEnd(a, b), [x2, y2] = edgeEnd(b, a);
+    p.stroke(...(on ? col : theme.soft), on ? 255 : 110);
+    p.strokeWeight(on ? 2 : 1);
+    arrow(x1, y1, x2, y2);
+  });
+  NODES.forEach(([label, kind], i) => {
+    const [x, y] = pos(i), on = lit.has(i), me = i === sel;
+    p.stroke(...(on ? col : theme.soft));
+    p.strokeWeight(me ? 2.5 : 1.2);
+    p.fill(...(me ? col : on ? [...col, 50] : theme.paper));
+    if (kind === "a") p.rect(x - AW / 2, y - AH / 2, AW, AH, 4);
+    else p.circle(x, y, 24);
+    p.noStroke();
+    p.fill(...(me && kind === "a" ? theme.paper : theme.ink));
+    setFont(10.5 * Math.max(k, 0.8), on);
+    p.textAlign(p.CENTER, p.CENTER);
+    if (kind === "a") p.text(label, x - AW / 2 + 2, y - AH / 2 + 1, AW - 4, AH - 2);
+    else p.text(label, x, y + (NODES[i][2] === 5 && y < 150 ? -22 : 22));
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  ["Upstream", "Downstream"].forEach((m, i) => {
+    const x = W + 16 + i * (pillW + 6), on = i === dir;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === pill ? 120 : 40);
+    p.rect(x, 1, pillW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(m, x + pillW / 2, 12);
+  });
+  const others = [...lit].filter((i) => i !== sel && NODES[i][1] === "a").map((i) => NODES[i][0]);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(13 * Math.max(k, 0.85), true);
+  p.fill(...col);
+  p.text(`${NODES[sel][0]}: ${dir === 0 ? "provenance" : "impact"}`, W + 16, 32, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const say = others.length === 0
+    ? dir === 0 ? "Nothing upstream: this is a source." : "Nothing downstream yet."
+    : dir === 0 ? `Made from: ${others.join(", ")}.` : `If this is bad, mark: ${others.join(", ")}.`;
+  p.text(say, W + 16, 70, SIDE - 18);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("Boxes are artifacts, circles executions. Point at or click a node.", W + 16, H - 32, SIDE - 18);
+};
+```
+
+Figure: A made-up lineage graph in MLMD's terms, artifacts as boxes and executions as circles. Choose Upstream or Downstream, then point at a node to light its provenance or its impact.
+
+Lineage is most useful when every system reports it in one format. **OpenLineage** is an open framework for collecting lineage, built around an extensible specification that systems use to exchange lineage metadata. Its Airflow integration needs no change to pipeline code: when a task runs, it sends events with the task's inputs and outputs, its run (time, state, parameters) and its job (owner, type) to a lineage backend such as Marquez, which can then answer which sources feed a dataset, which processes depend on it, and whether it is fresh.[^ol-airflow]
+
+[^ol-airflow]: Apache Airflow, *OpenLineage Airflow integration* [@openlineage-airflow].
+
+**In practice.** Lineage turns incidents into queries: "which models saw Tuesday's broken batch?" has an answer in seconds. The same graph serves audits ([Governance](/mlops/governance)) and the model registry's record of each model's training data ([Experiments and the Model Registry](/mlops/experiments-and-registry)).
