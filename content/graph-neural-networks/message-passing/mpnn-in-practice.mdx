@@ -1,0 +1,637 @@
+---
+title: Building GNNs in Practice
+description: How libraries run message passing with gather and scatter or sparse products, why deep GNNs over-smooth and what residuals and normalization do about it, and how to benchmark without fooling yourself
+date: 2026-12-31
+tags: [Graph Neural Networks, Message Passing, Benchmarks]
+order: 2
+---
+
+```notes
+Section 4.2: from the template to working models.
+- Three practical questions: how is message passing computed on a GPU; how deep should a GNN be; how do we know a new model is better.
+- Each has a well-documented answer, and the third has a well-documented history of getting it wrong.
+```
+
+## Implementing Message Passing
+
+```notes
+How a library turns the template into tensor operations.
+- The graph is an edge list, edge_index, two rows: sources and targets. An undirected edge is listed both ways.
+- Gather: index the node features by the source row, one row per edge. Message: compute on those rows. Scatter: add each message into the row of its target.
+- Cost: the gathered tensor has one row per edge; on dense graphs that's the memory problem.
+- When the message ignores the target and edge features, the whole layer is a sparse matrix times a dense one: fused, no per-edge tensor. DGL names the two patterns: g-SpMM (aggregate to nodes) and g-SDDMM (compute on edges).
+- Figure: step through gather and scatter on four nodes.
+```
+
+Libraries store a graph as an **edge list**: a tensor `edge_index` of shape $[2, |E|]$ whose columns are (source, target) pairs, with each undirected edge listed in both directions. A message passing layer then becomes three tensor operations: **gather** the source features of every edge, compute one **message** per edge, and **scatter** the messages into their targets with the aggregation.[^cite-impl-gs]
+
+```python
+from torch_geometric.utils import scatter
+src, dst = edge_index                     # [2, E]: one column per directed edge
+x_j = x[src]                              # gather: source features, [E, F]
+msg = mlp(x_j - x[dst])                   # one message per edge
+out = scatter(msg, dst, dim=0, dim_size=x.size(0), reduce="sum")  # into targets
+```
+
+This is what PyTorch Geometric's `MessagePassing` runs under the hood, a scheme that maps well onto GPUs.[^cite-impl-pyg] Its cost is the per-edge tensor: `x_j` has one row per edge, a heavy memory footprint on large, dense graphs. When a message uses neither the target's state nor edge features, the layer is a **sparse-dense matrix product** instead, with no per-edge tensor at all; GIN, for one, is $\text{MLP}((1+\epsilon)\mathbf{X} + \mathbf{A}\mathbf{X})$.[^cite-impl-spmm] DGL names the two patterns: a generalized **SpMM** aggregates edge messages into nodes, and a generalized **SDDMM** computes values on edges from their two endpoints, as attention does.[^cite-impl-dgl]
+
+[^cite-impl-gs]: PyG documentation, "Memory-efficient aggregations" [@pygsparse].
+
+[^cite-impl-pyg]: Fey and Lenssen, 2019 [@fey2019], §2 and Fig. 1.
+
+[^cite-impl-spmm]: PyG documentation, "Memory-efficient aggregations" [@pygsparse], on `GINConv`.
+
+[^cite-impl-dgl]: Wang et al., 2019 [@wang2019], §3.
+
+The figure runs the code above on four nodes, with the message simply $\mathbf{x}_j$.[^fig3-gs-try]
+
+[^fig3-gs-try]: **Try it:** step through, or click a step; point at a row of `x_j` to follow one edge from its source to its target. The features are made up.
+
+```p5
+// Gather and scatter on four nodes and eight directed edges. Left to right:
+// the node features x (4 × 2), the edge list (src, dst; one row per directed
+// edge), the gathered x_j = x[src] (8 × 2), and the output out, where each
+// row of x_j is added into the row of its dst. Every number is a square.
+// Steps: Edge list, Gather, Scatter-add (Back, Next, Reset, or click a step).
+// Point at a row of x_j to follow one edge. The features are made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const X = [[1.0, 0.0], [0.5, 0.5], [0.0, 1.0], [0.2, 0.8]];
+const SRC = [0, 1, 0, 2, 1, 2, 2, 3], DST = [1, 0, 2, 0, 2, 1, 3, 2];
+const E = SRC.length, NN = X.length;
+const XJ = SRC.map((s) => X[s]);
+const OUT = X.map((_, v) => [0, 1].map((c) => DST.reduce((s, d, e) => s + (d === v ? XJ[e][c] : 0), 0)));
+const STEPS = ["Edge list", "Gather x[src]", "Scatter-add by dst"];
+const CW = 30 * Math.max(k, 0.8), CH = 15, G = 2, TOP = 34;
+const rowY = (i) => TOP + i * (CH + G);
+const nodeY = (v) => TOP + (E * (CH + G) - NN * (CH + G)) / 2 + v * (CH + G);
+// Columns: x, edge list, x_j, out, spread over W.
+const BLOCK = 2 * CW + G;
+const gap = (W - 8 - 3 * BLOCK - BLOCK - 30 * k) / 3;
+const XX = 30 * k, EX = XX + BLOCK + gap, JX = EX + BLOCK + gap, OX = JX + BLOCK + gap;
+let canvas, step = 0, hover = -1, since = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const STEPY = 32;
+const stepAt = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE || my < STEPY - 2 || my > STEPY + STEPS.length * 15 - 2) return -1;
+  return Math.floor((my - STEPY + 2) / 15);
+};
+const rowAt = (mx, my) => (mx < JX - 4 || mx > JX + BLOCK + 4 || my < TOP || my >= rowY(E) ? -1 : Math.floor((my - TOP) / (CH + G)));
+const go = (s) => {
+  step = s;
+  since = p.millis();
+};
+
+// One square per number, from the paper toward the accent; an empty outline before its step.
+const cell = (x, y, value, on, text) => {
+  p.stroke(...(on ? theme.ink : theme.soft), on ? 255 : 110);
+  p.strokeWeight(on ? 1.6 : 0.8);
+  if (value === undefined) {
+    p.noFill();
+    p.rect(x, y, CW, CH, 2);
+    return;
+  }
+  const t = text === undefined ? Math.min(1, value / 1.8) : 0;
+  p.fill(...theme.accent.map((c, i) => theme.paper[i] + (c - theme.paper[i]) * (0.08 + 0.92 * t)));
+  p.rect(x, y, CW, CH, 2);
+  p.noStroke();
+  p.fill(...(t > 0.55 ? theme.paper : theme.ink));
+  setFont(9 * Math.max(k, 0.85), on);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(text === undefined ? value.toFixed(1) : text, x + CW / 2, y + CH / 2 + 0.5);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse(), c = controlAt(mx, my), s = stepAt(mx, my);
+  if (s >= 0) go(s);
+  else if (usable(c)) go(c.go === 0 ? 0 : step + c.go);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  hover = rowAt(mx, my);
+  p.cursor(usable(hit) || stepAt(mx, my) >= 0 || hover >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const reveal = Math.min(E, Math.floor(((p.millis() - since) / 1400) * E) + 1);
+
+  // Titles over the four blocks.
+  [["x  (nodes)", XX, 0], ["edge_index", EX, 0], ["x_j = x[src]", JX, 1], ["out", OX, 2]].forEach(([t, x, from]) => {
+    p.noStroke();
+    p.fill(...(step === from && from > 0 ? theme.accent : step >= from ? theme.ink : theme.soft));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(t, x + BLOCK / 2, TOP - 14);
+  });
+  setFont(9 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("src", EX + CW / 2, TOP - 2);
+  p.text("dst", EX + CW + G + CW / 2, TOP - 2);
+
+  // Links: gather (x → x_j) and scatter (x_j → out).
+  const link = (x1, y1, x2, y2, strong) => {
+    p.noFill();
+    p.stroke(...theme.accent, strong ? 230 : 45);
+    p.strokeWeight(strong ? 1.6 : 1);
+    p.bezier(x1, y1, (x1 + x2) / 2, y1, (x1 + x2) / 2, y2, x2, y2);
+  };
+  for (let e = 0; e < E; e++) {
+    const shown = step > 1 || e < reveal;
+    if (step >= 1 && shown) link(XX + BLOCK + 2, nodeY(SRC[e]) + CH / 2, JX - 2, rowY(e) + CH / 2, hover === e || (step === 1 && hover < 0 && e === reveal - 1));
+    if (step >= 2 && (step > 2 || e < reveal)) link(JX + BLOCK + 2, rowY(e) + CH / 2, OX - 2, nodeY(DST[e]) + CH / 2, hover === e || (hover < 0 && e === reveal - 1 && p.millis() - since < 1500));
+  }
+
+  // The blocks.
+  X.forEach((row, v) => {
+    const on = hover >= 0 && SRC[hover] === v;
+    row.forEach((val, c) => cell(XX + c * (CW + G), nodeY(v), val, on));
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(10 * Math.max(k, 0.85), on);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(v, XX - 6, nodeY(v) + CH / 2);
+  });
+  for (let e = 0; e < E; e++) {
+    const on = hover === e;
+    cell(EX, rowY(e), SRC[e], on, String(SRC[e]));
+    cell(EX + CW + G, rowY(e), DST[e], on, String(DST[e]));
+    const have = step > 1 || (step === 1 && e < reveal);
+    XJ[e].forEach((val, c) => cell(JX + c * (CW + G), rowY(e), have ? val : undefined, on));
+  }
+  OUT.forEach((row, v) => {
+    const on = hover >= 0 && DST[hover] === v;
+    const partial = [0, 1].map((c) => DST.reduce((s, d, e) => s + (d === v && (step > 2 || e < reveal) ? XJ[e][c] : 0), 0));
+    const any = DST.some((d, e) => d === v && (step > 2 || e < reveal));
+    row.forEach((_, c) => cell(OX + c * (CW + G), nodeY(v), step >= 2 && any ? partial[c] : undefined, on));
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(10 * Math.max(k, 0.85), on);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(v, OX + BLOCK + 6, nodeY(v) + CH / 2);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, STEPY + i * 15);
+  });
+  const ly = STEPY + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const e = hover;
+  const lessons = [
+    "Four nodes, four undirected edges, so eight directed ones: each column of edge_index (a row here) is a (src, dst) pair.",
+    e >= 0 ? `Row ${e} copies x[${SRC[e]}] = (${X[SRC[e]].map((v) => v.toFixed(1)).join(", ")}): the message from ${SRC[e]} to ${DST[e]}.` : "x[src] copies the features of each edge's source: one row per edge. Node 2 has three edges out, so its row appears three times.",
+    e >= 0 ? `Row ${e} is added into out[${DST[e]}]. Node ${DST[e]} receives ${DST.filter((d) => d === DST[e]).length} messages in all.` : "Each row of x_j is added into the row of its dst: out[2] = x[0] + x[1] + x[3] = (1.7, 1.3). The order never matters.",
+  ];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Message passing as gather and scatter on four nodes (made-up features): copy each edge's source row, then add each copy into its target's row; step through, and point at a row of `x_j` to follow it.
+
+**In practice.** Most layers are written against `MessagePassing` and run as gather-scatter; layers like GCN and GIN can also take a sparse adjacency matrix, which PyTorch Geometric then multiplies through a fused `message_and_aggregate`, saving the per-edge tensor.[^cite-impl-fused] The same split, per-edge work versus sparse products, decides how GNNs are scaled to large graphs ([Chapter 8](/graph-neural-networks/scaling); [ML Systems](/ml-systems)).
+
+[^cite-impl-fused]: PyG documentation, "Memory-efficient aggregations" [@pygsparse].
+
+## Depth, Residuals and Normalization in GNNs
+
+```notes
+Deep CNNs train well; GNNs were mostly three or four layers at most (DeepGCN, 2019). Why?
+- Kipf and Welling: 2 or 3 layers were best; past 7, training without residuals was hard.
+- Over-smoothing: each layer averages neighbours, so repeated layers pull all features in a connected component together (Li et al.). Measured by the Dirichlet energy, it decays exponentially (Rusch et al.).
+- Remedies in the table: residuals, initial residuals, jumping knowledge, normalization.
+- Caveat from the survey: keeping the energy up is necessary, not sufficient. And over-squashing is a different problem.
+- Figure: plain propagation collapses; initial residual and PairNorm keep the clusters apart.
+```
+
+Image networks gained much from being trained very deep; graph networks, as of 2019, were mostly no deeper than three or four layers.[^cite-depth-shallow] Kipf and Welling found their GCN best at two or three layers, and that past seven, training without residual connections became difficult.[^cite-depth-kipf] The main reason is that each layer averages a node with its neighbours, a step of Laplacian smoothing, and repeated smoothing makes the features of all nodes in a connected component converge.[^cite-depth-li] With weights and nonlinearities in between, a GCN's output still approaches, exponentially fast and under conditions on its weights, signals that carry only each node's component and degree.[^cite-depth-oono]
+
+> **Definition** (Over-smoothing). For layer-$n$ features $\mathbf{X}^n$ on a graph with $v$ nodes, take the **Dirichlet energy** $E(\mathbf{X}^n) = \frac{1}{v} \sum_{i} \sum_{j \in \mathcal{N}_i} \|\mathbf{X}^n_i - \mathbf{X}^n_j\|^2$, zero exactly when all nodes agree; or its variant with each $\mathbf{X}^n_i$ divided by $\sqrt{1 + d_i}$, which suits GCN's normalization. A deep GNN **over-smooths** if the energy decays exponentially with depth: $E(\mathbf{X}^n) \le C_1 e^{-C_2 n}$ for some $C_1, C_2 > 0$.[^cite-depth-def]
+
+In experiments on three graphs, the energy of GCN, GAT and GraphSAGE features fell to machine-precision zero within 64 layers.[^cite-depth-exp]
+
+[^cite-depth-shallow]: Li et al., 2019 [@li2019], abstract.
+
+[^cite-depth-kipf]: Kipf and Welling, 2017 [@kipf2017], Appendix B.
+
+[^cite-depth-li]: Li et al., 2018 [@li2018], §4 and Theorem 1.
+
+[^cite-depth-oono]: Oono and Suzuki, 2020 [@oono2020], abstract.
+
+[^cite-depth-def]: Rusch et al., 2023 [@rusch2023], Definition 1 and Eq. (2); there the energy is used through its square root.
+
+[^cite-depth-exp]: Rusch et al., 2023 [@rusch2023], §3 and Fig. 1.
+
+Table: Common ways to train deeper GNNs.
+
+| Remedy | What a layer does | Reported |
+| --- | --- | --- |
+| Residual connection | $\mathbf{X}^{n} = \mathbf{X}^{n-1} + F(\mathbf{X}^{n-1}, G)$ | A 56-layer GCN, +3.7 points mIoU on point-cloud segmentation[^rem-deepgcn] |
+| Initial residual and identity mapping (GCNII) | $\sigma\big(((1-\alpha)\hat{\mathbf{A}}\mathbf{X}^{n-1} + \alpha \mathbf{X}^0)((1-\beta)\mathbf{I} + \beta \mathbf{W})\big)$ | Deep GCNII outperformed the state of the art on semi- and fully supervised tasks[^rem-gcnii] |
+| Jumping knowledge | Combine all layers' representations at the output | Each node can use a different neighbourhood range[^rem-jk] |
+| PairNorm | Centre the features, then rescale to a constant total spread | Keeps pairwise distances from collapsing[^rem-pairnorm] |
+| Batch norm and residuals | Added to every layer by default | The standard layer of the benchmark of Dwivedi et al.[^rem-bn] |
+
+[^rem-deepgcn]: Li et al., 2019 [@li2019], abstract; the update as in Rusch et al., 2023 [@rusch2023], Eq. (8).
+
+[^rem-gcnii]: Chen et al., 2020 [@chen2020], abstract; the formula as in Rusch et al., 2023 [@rusch2023], Eq. (9).
+
+[^rem-jk]: Xu et al., 2018 [@xu2018], abstract.
+
+[^rem-pairnorm]: Zhao and Akoglu, 2020 [@zhao2020], Eqs. (10)–(11).
+
+[^rem-bn]: Dwivedi et al., 2022 [@dwivedi2022], Appendix B.1.
+
+The figure runs plain propagation and two of the remedies on the graph of [Chapter 3](/graph-neural-networks/spectral-gnns)'s figures, with no weights, as a linear GCN would.[^fig4-os-read][^fig4-os-try]
+
+[^fig4-os-read]: **Reading it.** Left: each node's two features as a point, amber for one cluster, green for the other, ink for the bridge. Right: the degree-normalized Dirichlet energy against depth, on log scales, for all three rules; the dot is the current layer.
+
+[^fig4-os-try]: **Try it:** choose a rule and step through the layers. The features are made up; "Residual" is $\mathbf{X} \leftarrow 0.9\, \hat{\mathbf{A}}\mathbf{X} + 0.1\, \mathbf{X}^0$, and PairNorm rescales to unit average norm.
+
+```p5
+// Over-smoothing on the ten-node graph of Chapter 3. Each node has two
+// made-up features, drawn as a point (amber: left cluster, green: right
+// cluster, ink: the bridge). Three rules, applied layer after layer with no
+// weights: plain propagation X ← ÂX with Â = D̃^-1/2 Ã D̃^-1/2; an initial
+// residual X ← 0.9 ÂX + 0.1 X⁰; and PairNorm (propagate, centre, rescale to
+// unit average norm). Right: the Dirichlet energy against depth for all three.
+// Pills choose the rule; Back and Next step through layers 0, 1, 2, 4, …, 128.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680);
+const N = 10;
+const EDGES = [[0, 1], [0, 2], [1, 2], [1, 3], [2, 3], [3, 4], [4, 5], [5, 6], [5, 7], [6, 7], [6, 8], [7, 8], [8, 9]];
+const X0 = [[-1.0, 0.6], [-0.6, 1.0], [-1.2, -0.2], [-0.4, 0.2], [0.1, -0.5], [0.5, 0.4], [1.1, -0.1], [0.7, -0.9], [1.3, 0.5], [0.9, -0.4]];
+const GROUP = [0, 0, 0, 0, 2, 1, 1, 1, 1, 1];
+const A = Array.from({ length: N }, (_, i) => Array.from({ length: N }, (_, j) => (i === j ? 1 : 0)));
+EDGES.forEach(([i, j]) => (A[i][j] = A[j][i] = 1));
+const dt = A.map((r) => r.reduce((a, b) => a + b, 0));
+const P = A.map((r, i) => r.map((a, j) => a / Math.sqrt(dt[i] * dt[j])));
+const prop = (X) => P.map((r) => [0, 1].map((c) => r.reduce((s, a, j) => s + a * X[j][c], 0)));
+const pairNorm = (X) => {
+  const mu = [0, 1].map((c) => X.reduce((s, x) => s + x[c], 0) / N);
+  const C = X.map((x) => [x[0] - mu[0], x[1] - mu[1]]);
+  const rms = Math.sqrt(C.reduce((s, x) => s + x[0] ** 2 + x[1] ** 2, 0) / N) || 1;
+  return C.map((x) => [x[0] / rms, x[1] / rms]);
+};
+const RULES = [
+  { name: "Plain", f: (X) => prop(X) },
+  { name: "Residual", f: (X) => prop(X).map((x, i) => [0.9 * x[0] + 0.1 * X0[i][0], 0.9 * x[1] + 0.1 * X0[i][1]]) },
+  { name: "PairNorm", f: (X) => pairNorm(prop(X)) },
+];
+const LAYERS = [0, 1, 2, 4, 8, 16, 32, 64, 128];
+// The Dirichlet energy in its degree-normalized form, each X_i divided by √(1 + d_i).
+const sq = dt.map(Math.sqrt);
+const energy = (X) => EDGES.reduce((s, [i, j]) => s + 2 * ((X[i][0] / sq[i] - X[j][0] / sq[j]) ** 2 + (X[i][1] / sq[i] - X[j][1] / sq[j]) ** 2), 0);
+// Every rule run once to 128 layers; keep the states and energies.
+const RUNS = RULES.map((r) => {
+  const states = [X0], energies = [energy(X0)];
+  let X = X0;
+  for (let l = 1; l <= 128; l++) {
+    X = r.f(X);
+    states.push(X);
+    energies.push(energy(X));
+  }
+  return { states, energies };
+});
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const SW = W * 0.44, SC = (SW - 20) / 2 / 1.45, SX = SW / 2, SY = H / 2 + 4;
+const EL = SW + 40 * k + 14, ER = W - 8, ET = 16, EB = H - 30;
+const EMIN = -6, EMAX = 1; // log10 range of the energy
+const ex = (l) => EL + (Math.log2(1 + l) / Math.log2(129)) * (ER - EL);
+const ey = (e) => EB - ((Math.max(EMIN, Math.log10(Math.max(e, 1e-12))) - EMIN) / (EMAX - EMIN)) * (EB - ET);
+let canvas, rule = 0, li = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const RW = (SIDE - 30) / 3;
+const pills = [
+  ...RULES.map((r, i) => ({ kind: "r", i, x: W + 16 + i * (RW + 6), y: 1, w: RW, label: r.name })),
+  { kind: "s", go: -1, x: W + 16, y: 29, w: 56, label: "Back" },
+  { kind: "s", go: 1, x: W + 78, y: 29, w: 56, label: "Next" },
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const usable = (c) => c && (c.kind === "r" || (li + c.go >= 0 && li + c.go < LAYERS.length));
+const isOn = (c) => c.kind === "r" && c.i === rule;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const c = pillAt(...mouse());
+  if (!usable(c)) return;
+  if (c.kind === "r") rule = c.i;
+  else li += c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const L = LAYERS[li], X = RUNS[rule].states[L];
+
+  // The feature plane.
+  p.stroke(...theme.soft, 90);
+  p.strokeWeight(1);
+  p.line(SX - 1.45 * SC, SY, SX + 1.45 * SC, SY);
+  p.line(SX, SY - 1.45 * SC, SX, SY + 1.45 * SC);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`Node features at layer ${L}`, SX + 6, 0);
+  EDGES.forEach(([i, j]) => {
+    p.stroke(...theme.soft, 70);
+    p.line(SX + X[i][0] * SC, SY - X[i][1] * SC, SX + X[j][0] * SC, SY - X[j][1] * SC);
+  });
+  X.forEach((x, i) => {
+    const hue = GROUP[i] === 0 ? amber() : GROUP[i] === 1 ? green() : theme.ink;
+    p.stroke(...theme.paper);
+    p.strokeWeight(1);
+    p.fill(...hue);
+    p.circle(SX + x[0] * SC, SY - x[1] * SC, 11 * Math.max(k, 0.85));
+  });
+
+  // The energy against depth, log scales.
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.line(EL, EB, ER, EB);
+  p.line(EL, ET, EL, EB);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [1, -1, -3, -5].forEach((e) => p.text(`1e${e}`.replace("-", "−"), EL - 4, ey(10 ** e)));
+  p.textAlign(p.CENTER, p.TOP);
+  [0, 1, 4, 16, 64, 128].forEach((l) => p.text(l, ex(l), EB + 4));
+  p.text("layer", (EL + ER) / 2, EB + 15);
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.ink);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.text("Dirichlet energy", EL + 4, 0);
+  RUNS.forEach((run, r) => {
+    p.noFill();
+    p.stroke(...theme.accent, r === rule ? 255 : 70);
+    p.strokeWeight(r === rule ? 2.2 : 1.2);
+    p.beginShape();
+    for (let l = 0; l <= 128; l++) p.vertex(ex(l), ey(run.energies[l]));
+    p.endShape();
+  });
+  // Curve labels at the right end, pushed apart where the curves meet.
+  const ends = RUNS.map((run, r) => ({ r, y: ey(run.energies[128]) - 3 })).sort((u, v) => u.y - v.y);
+  ends.forEach((e, i) => { if (i > 0 && e.y - ends[i - 1].y < 11) e.y = ends[i - 1].y + 11; });
+  ends.forEach(({ r, y }) => {
+    p.noStroke();
+    p.fill(...theme.accent, r === rule ? 255 : 110);
+    setFont(9.5 * Math.max(k, 0.85), r === rule);
+    p.textAlign(p.RIGHT, p.BOTTOM);
+    p.text(RULES[r].name, ER, y);
+  });
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.circle(ex(L), ey(RUNS[rule].energies[L]), 8);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    p.fill(...theme.accent, isOn(c) ? 255 : !usable(c) ? 28 : c === hit ? 255 : c.kind === "s" ? 200 : 28);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(isOn(c) || (c.kind === "s" && usable(c)) ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Layer ${L}: energy ${RUNS[rule].energies[L].toExponential(1)}`, W + 16, 60, SIDE - 18);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const say = [
+    L === 0 ? "The input: two clusters, well apart. Step through the layers." : L < 16 ? "Each layer averages neighbours. Inside a cluster the points close up at once; the clusters drift together more slowly." : "The points collapse toward one spot and the energy falls exponentially: the nodes can no longer be told apart.",
+    L === 0 ? "The input: two clusters, well apart. Step through the layers." : "A tenth of the input is added back at every layer, so the features settle at a fixed point that still separates the clusters.",
+    L === 0 ? "The input: two clusters, well apart. Step through the layers." : "Centring and rescaling after every layer keeps the total spread fixed: the clusters stay apart, though each tightens to a line.",
+  ][rule];
+  p.text(say, W + 16, 80, SIDE - 18);
+};
+```
+
+Figure: Over-smoothing on the ten-node graph with made-up features: plain propagation collapses the nodes and its energy falls exponentially, while an initial residual and PairNorm keep the clusters apart; choose a rule and step through the layers.
+
+**In practice.** Deeper GNNs add residual connections and normalization, as the benchmark layers of Dwivedi et al. do by default. Keeping the energy up is not enough, though: in a survey's experiments, DropEdge and plain residual GCNs still over-smoothed while PairNorm and GCNII did not, and the authors call mitigating over-smoothing necessary but not sufficient for deep, expressive GNNs.[^cite-depth-survey] Depth has a second problem, **over-squashing**: the receptive field grows exponentially with depth, but must fit in a fixed-size vector, which hurts tasks that need distant information.[^cite-depth-squash]
+
+[^cite-depth-survey]: Rusch et al., 2023 [@rusch2023], abstract and §4.2.
+
+[^cite-depth-squash]: Alon and Yahav, 2021 [@alon2021], abstract.
+
+## Benchmarking Properly
+
+```notes
+A cautionary tale, then the fixes.
+- Shchur et al.: the classic citation benchmarks were evaluated on one fixed split. Change the split, keep its sizes, and the ranking of four models flips. Show it in the figure.
+- With 100 splits and 20 seeds each and equal tuning, plain GCN came out on top.
+- Errica et al.: separate model selection from assessment; structure-blind baselines sometimes win.
+- Dwivedi et al.: medium datasets that separate models statistically, fixed parameter budgets.
+- OGB: realistic splits (by time, popularity, molecular scaffold) are harder than random ones; numbers on the slide.
+```
+
+Early graph network papers were compared on the same three citation graphs (Cora, CiteSeer and PubMed) with the same single train/validation/test split, a setting that favours the model that overfits that split most.[^cite-bench-planetoid] Shchur et al. re-ran four models with identical training and tuning on 100 random splits and 20 initializations each: a simple GCN then came out on top, and on a single different split of the same sizes the ranking of models changed completely.[^cite-bench-shchur]
+
+Later studies turned these lessons into protocols. For graph classification, Errica et al. ran more than 47,000 experiments with model selection on validation data kept apart from assessment on test data, and found structure-agnostic baselines that beat GNNs on some datasets.[^cite-bench-errica] Dwivedi et al. built medium-sized datasets that separate models statistically, and compared every model at fixed budgets of 100k and 500k parameters over four seeds.[^cite-bench-dwivedi] The Open Graph Benchmark (OGB) replaced random splits with realistic ones: papers by year (train to 2017, test from 2019), products by sales rank (the top 8% for training), molecules by scaffold. Realistic splits are harder: on random splits of the same sizes GCN gains about 1.8 points on arXiv papers, and GraphSAGE about 10 on products.[^cite-bench-ogb]
+
+[^cite-bench-planetoid]: Shchur et al., 2018 [@shchur2018], §1.
+
+[^cite-bench-shchur]: Shchur et al., 2018 [@shchur2018], §3 and Table 2.
+
+[^cite-bench-errica]: Errica et al., 2020 [@errica2020], abstract and §1.
+
+[^cite-bench-dwivedi]: Dwivedi et al., 2022 [@dwivedi2022], §2 and Appendix C.
+
+[^cite-bench-ogb]: Hu et al., 2020 [@hu2020], §4.1 and §4.3: GCN 71.74% (time split) vs 73.54% (random) on ogbn-arxiv; GraphSAGE 78.50% vs 88.20% on ogbn-products.
+
+The figure shows Shchur et al.'s single-split experiment.[^fig5-bench-try]
+
+[^fig5-bench-try]: **Try it:** switch the split. Bars are mean test accuracy with its spread, from Shchur et al., Table 2b; the winner on each dataset is in the accent colour, and the rank is under each bar.
+
+```p5
+// The effect of one data split, from Shchur et al. (2018), Table 2b: test
+// accuracy of four GNNs on the standard Planetoid split of three citation
+// datasets, and on another random split of the same sizes. Bars show the
+// mean with ± its reported spread; the best model per dataset is filled in
+// the accent colour, and each bar's rank is printed under it.
+// Pills switch the split.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const MODELS = ["GCN", "GAT", "MoNet", "GS-maxpool"];
+const SETS = ["Cora", "CiteSeer", "PubMed"];
+const DATA = [
+  { name: "Planetoid split", acc: [[81.9, 69.5, 79.0], [82.8, 71.0, 77.0], [82.2, 70.0, 77.7], [77.4, 67.0, 76.6]], sd: [[0.8, 0.9, 0.5], [0.5, 0.6, 1.3], [0.7, 0.6, 0.6], [1.0, 1.0, 0.8]],
+    say: "On the split everyone used, GAT wins Cora and CiteSeer and GCN wins PubMed." },
+  { name: "Another split", acc: [[79.0, 68.6, 69.5], [77.9, 67.7, 69.5], [77.9, 66.8, 70.7], [74.5, 63.1, 70.3]], sd: [[0.7, 1.1, 1.0], [0.7, 1.2, 0.6], [0.7, 1.3, 0.5], [0.6, 1.2, 0.8]],
+    say: "Same sizes, different nodes: now GCN wins Cora and CiteSeer and MoNet wins PubMed, and every score drops. A single split can't rank models." },
+];
+const YMIN = 60, YMAX = 85;
+const PL = 30 * k + 6, PR = W - 4, PT = 18, PB = H - 40;
+const py = (v) => PB - ((v - YMIN) / (YMAX - YMIN)) * (PB - PT);
+const GW = (PR - PL) / SETS.length, BW = (GW - 24 * k) / MODELS.length;
+const bx = (s, m) => PL + s * GW + 12 * k + m * BW;
+let canvas, chosen = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 24) / 2;
+const pills = DATA.map((d, i) => ({ i, x: W + 16 + i * (PW + 6), w: PW, label: d.name }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const c = pillAt(...mouse());
+  if (c) chosen = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const d = DATA[chosen];
+
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.line(PL, PB, PR, PB);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [60, 65, 70, 75, 80, 85].forEach((v) => {
+    p.text(v, PL - 4, py(v));
+    p.stroke(...theme.soft, 40);
+    p.line(PL, py(v), PR, py(v));
+    p.noStroke();
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("test accuracy (%)", PL, 0);
+
+  SETS.forEach((name, s) => {
+    const col = d.acc.map((r) => r[s]);
+    const top = Math.max(...col);
+    MODELS.forEach((model, m) => {
+      // Ties share a rank.
+      const v = col[m], sd = d.sd[m][s], best = v === top, rank = 1 + col.filter((u) => u > v).length;
+      p.noStroke();
+      p.fill(...theme.accent, best ? 255 : 70);
+      p.rect(bx(s, m) + 2, py(v), BW - 4, PB - py(v), 1);
+      p.stroke(...theme.ink, 160);
+      p.strokeWeight(1);
+      p.line(bx(s, m) + BW / 2, py(v + sd), bx(s, m) + BW / 2, py(v - sd));
+      p.noStroke();
+      p.fill(...(best ? theme.accent : theme.ink));
+      setFont(9 * Math.max(k, 0.85), best);
+      p.textAlign(p.CENTER, p.BOTTOM);
+      p.text(v.toFixed(1), bx(s, m) + BW / 2, py(v + sd) - 2);
+      p.textAlign(p.CENTER, p.TOP);
+      setFont(9 * Math.max(k, 0.85), best);
+      p.text(`#${rank}`, bx(s, m) + BW / 2, PB + 3);
+      setFont(8.5 * Math.max(k, 0.85), false);
+      p.fill(...theme.soft);
+      p.text(model === "GS-maxpool" ? "SAGE" : model, bx(s, m) + BW / 2, PB + 14);
+    });
+    p.fill(...theme.ink);
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(name, PL + s * GW + GW / 2, PB + 26);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    p.fill(...theme.accent, c.i === chosen ? 255 : c === hit ? 70 : 28);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(c.i === chosen ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(d.say, W + 16, 34, SIDE - 18);
+  setFont(11 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("SAGE: GraphSAGE with max-pooling.", W + 16, H - 30, SIDE - 18);
+};
+```
+
+Figure: Test accuracy of four GNNs on the standard split of three citation graphs and on another split of the same sizes, from Shchur et al. (2018): the winners change with the split; switch between the two.
+
+**In practice.** A careful comparison today uses several splits or seeds and reports means with their spread, gives every model the same tuning budget, includes a baseline that ignores the graph (an MLP on the features), and prefers realistic splits and the larger OGB datasets to the three small citation graphs, whose results studies found nearly indistinguishable between models.[^cite-bench-practice]
+
+[^cite-bench-practice]: Hu et al., 2020 [@hu2020], §2; Shchur et al., 2018 [@shchur2018], §4; Errica et al., 2020 [@errica2020], §1.
