@@ -1,0 +1,835 @@
+---
+title: Score Matching
+description: Learning the gradient of the log-density instead of the density, which removes the partition function; Hyvärinen's integration by parts, the denoising shortcut, and noise-conditional score networks sampled by annealed Langevin dynamics
+date: 2026-12-31
+tags: [Generative Models, Score-Based Models]
+order: 2
+---
+
+```notes
+Section 6.2: match gradients, not densities.
+- Three parts: the score and Hyvärinen's score matching; denoising score matching, which needs no second derivatives; noise-conditional score networks and annealed Langevin dynamics, a complete generator.
+- The thread: Langevin dynamics from 6.1 needs only the score. Learn the score directly and you can sample without ever touching Z.
+```
+
+## The Score Function and Score Matching
+
+```notes
+The score is the arrow field pointing uphill on the log-density. It doesn't see Z.
+- If two normalized densities have the same score everywhere, they are the same density. So match scores.
+- Fisher divergence needs the data's score, which we don't have. Hyvärinen: integrate by parts. One line in 1-D.
+- What's left: the model's own derivatives at the data points. Consistent.
+- Worked: Gaussian model; score matching gives the sample mean and the inverse sample variance, the same as maximum likelihood.
+- On the figure: drag μ and s. The two curves in the bottom panel stay a constant apart: the theorem made visible.
+```
+
+The **score** of a density is $\mathbf s(\mathbf x) = \nabla_{\mathbf x} \log p(\mathbf x)$: a vector field pointing toward higher density, longer where the density changes fast.[^cite-hyv-score] For an EBM it is $-\nabla_{\mathbf x} E_\theta(\mathbf x)$, free of $Z_\theta$. Two normalized densities with the same score everywhere are equal, since their logs differ by a constant that normalization fixes; so a model can be fitted by matching scores.[^cite-sk-sm] The natural loss is the **Fisher divergence** $J(\theta) = \tfrac12 \mathbb E_{p}\,\|\mathbf s_\theta(\mathbf x) - \nabla_{\mathbf x} \log p(\mathbf x)\|^2$, which needs the data's own score, unknown. Hyvärinen showed it is not needed.
+
+> **Theorem** (Score matching). Under weak regularity conditions ($p\,\mathbf s_\theta \to 0$ at infinity, finite second moments of the scores),
+> $$J(\theta) = \mathbb E_{p}\Big[\sum_{i=1}^d \Big(\partial_i s_{\theta,i}(\mathbf x) + \tfrac12 s_{\theta,i}(\mathbf x)^2\Big)\Big] + \text{const},$$
+> which needs only samples of $p$ and the model's derivatives. Its minimizer is consistent when the model is well specified.[^cite-hyv-thm]
+>
+> **Proof** (one dimension). Expand the square: $\tfrac12 \mathbb E[s_\theta^2] - \mathbb E[s_\theta\, p'/p] + \text{const}$. The cross term is $\int s_\theta\, p'\, dx = [s_\theta p]_{-\infty}^{\infty} - \int s_\theta' p\, dx = -\mathbb E[s_\theta']$, by parts.
+
+> **Example** (made-up data). Model $q(x) = e^{-m(x - \mu)^2/2}$, so $s = -m(x - \mu)$ and $s' = -m$. For the data $1, 2, 4, 5$ the sample objective is $\tfrac14 \sum_t [-m + \tfrac12 m^2 (x_t - \mu)^2]$, minimized at $\mu = 3$ and $m = 1/2.5 = 0.4$: the sample mean and inverse sample variance, exactly the maximum-likelihood answer, as Hyvärinen shows for any Gaussian.[^cite-hyv-gauss][^fig10-try]
+
+[^cite-hyv-score]: Hyvärinen, 2005 [@hyvarinen2005], who notes the name is borrowed: it is the statistician's score with respect to a location parameter.
+
+[^cite-sk-sm]: Song and Kingma, 2021 [@song2021ebm]: Section 4.
+
+[^cite-hyv-thm]: Hyvärinen, 2005 [@hyvarinen2005]: Theorems 1 and 2 and Corollary 3.
+
+[^cite-hyv-gauss]: Section 3.1 of the same paper.
+
+[^fig10-try]: **Try it:** step through, then drag $\mu$ and $s$. The data are 400 made-up samples from a mixture the model cannot match exactly.
+
+```p5
+// Hyvärinen's theorem made visible (made-up data: 400 samples from
+// 0.6 N(−0.5, 0.6²) + 0.4 N(1.2, 0.8²)). Model: N(μ, s²), score −(x − μ)/s².
+// Top: densities (step 1), then the two scores (steps 2–4). Bottom: as μ
+// varies at the current s, the Fisher divergence J (needs the true score;
+// green) and the sample objective J̃ = mean[−1/s² + (x − μ)²/(2s⁴)] (blue).
+// They differ by a constant, ½ E[score²] ≈ 0.66, up to sampling noise.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226, k = Math.min(1, W / 680);
+const STEPS = ["Data and model", "The two scores", "Fisher divergence", "Hyvärinen's form"];
+const X0 = -3.5, X1 = 4.5, NG = 260, M0 = -2, M1 = 2.5, S0 = 0.4, S1 = 2;
+const normal = (x, m, s) => Math.exp(-0.5 * ((x - m) / s) ** 2) / (s * Math.sqrt(2 * Math.PI));
+const pd = (x) => 0.6 * normal(x, -0.5, 0.6) + 0.4 * normal(x, 1.2, 0.8);
+const sd = (x) => (0.6 * normal(x, -0.5, 0.6) * (-(x + 0.5) / 0.36) + 0.4 * normal(x, 1.2, 0.8) * (-(x - 1.2) / 0.64)) / pd(x);
+let seed = 21;
+const rand = () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gauss = () => Math.sqrt(-2 * Math.log(rand() + 1e-12)) * Math.cos(2 * Math.PI * rand());
+const DATA = Array.from({ length: 400 }, () => (rand() < 0.6 ? -0.5 + 0.6 * gauss() : 1.2 + 0.8 * gauss()));
+const gx = Array.from({ length: NG + 1 }, (_, i) => -6 + (13 * i) / NG), gdx = 13 / NG;
+const Jtrue = (mu, s) => gx.reduce((a, x) => a + 0.5 * pd(x) * (-(x - mu) / (s * s) - sd(x)) ** 2 * gdx, 0);
+const Jsamp = (mu, s) => DATA.reduce((a, x) => a + (-1 / (s * s) + (0.5 * (x - mu) ** 2) / s ** 4), 0) / DATA.length;
+const HIST = (() => {
+  const h = Array(32).fill(0);
+  DATA.forEach((x) => {
+    const b = Math.floor((x - X0) / 0.25);
+    if (b >= 0 && b < 32) h[b] += 1 / (DATA.length * 0.25);
+  });
+  return h;
+})();
+let canvas, step = 0, since = 0, playing = false, mu = 1.5, sg = 0.6, drag = null;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => (step = Math.max(0, Math.min(STEPS.length - 1, s)));
+const TX0 = W + 22, TX1 = W + SIDE - 12, TA = 116, TB = 146;
+const track = (mx, my) => (mx > TX0 - 10 && mx < TX1 + 10 ? (Math.abs(my - TA) < 10 ? "mu" : Math.abs(my - TB) < 10 ? "s" : null) : null);
+const setVal = (which, mx) => {
+  const f = Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0)));
+  if (which === "mu") mu = M0 + f * (M1 - M0);
+  else sg = S0 + f * (S1 - S0);
+};
+const AL = 34 * k + 6, AR = W - 8, T0 = 8, T1 = 104, B0 = 124, B1 = H - 20;
+const px = (x) => AL + ((x - X0) / (X1 - X0)) * (AR - AL);
+const MUS = Array.from({ length: 61 }, (_, i) => M0 + ((M1 - M0) * i) / 60);
+const pmu = (m) => AL + ((m - M0) / (M1 - M0)) * (AR - AL);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32), tr = track(mx, my);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  } else if (tr) {
+    drag = tr;
+    playing = false;
+    setVal(tr, mx);
+  }
+};
+p.mouseDragged = () => {
+  if (drag) setVal(drag, mouse()[0]);
+};
+p.mouseReleased = () => (drag = null);
+
+p.draw = () => {
+  if (playing && p.millis() - since > 2400) {
+    since = p.millis();
+    if (step < STEPS.length - 1) goTo(step + 1);
+    else playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my), tr = track(mx, my);
+  p.cursor(drag ? "grabbing" : tr ? "grab" : usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82], AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const xs = Array.from({ length: 201 }, (_, i) => X0 + ((X1 - X0) * i) / 200);
+  const J = Jtrue(mu, sg), Jt = Jsamp(mu, sg);
+
+  // Top panel.
+  p.stroke(...theme.soft, 110);
+  p.strokeWeight(1);
+  if (step === 0) {
+    const ymax = Math.max(0.55, normal(mu, mu, sg) * 1.05);
+    const py = (v) => T1 - (Math.min(v, ymax) / ymax) * (T1 - T0);
+    p.line(AL, T1, AR, T1);
+    p.noStroke();
+    p.fill(...GREEN, 60);
+    HIST.forEach((h, b) => p.rect(px(X0 + b * 0.25) + 0.5, py(h), px(0.25) - px(0) - 1, T1 - py(h)));
+    const line = (f, col) => {
+      p.noFill();
+      p.stroke(...col);
+      p.strokeWeight(1.8);
+      p.beginShape();
+      xs.forEach((x) => p.vertex(px(x), py(f(x))));
+      p.endShape();
+    };
+    line(pd, GREEN);
+    line((x) => normal(x, mu, sg), AMBER);
+    p.noStroke();
+    setFont(10.5 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.fill(...GREEN);
+    p.text("data density p", AL + 2, T0);
+    p.fill(...AMBER);
+    p.text("model N(μ, s²)", AL + 2, T0 + 14);
+  } else {
+    const Y = 7, py = (v) => (T0 + T1) / 2 - (Math.max(-Y, Math.min(Y, v)) / Y) * ((T1 - T0) / 2);
+    p.line(AL, py(0), AR, py(0));
+    // The gap the Fisher divergence averages, weighted by p.
+    if (step >= 2) {
+      p.strokeWeight(2);
+      xs.forEach((x, i) => {
+        if (i % 4) return;
+        p.stroke(...theme.accent, Math.min(220, 600 * pd(x)));
+        p.line(px(x), py(sd(x)), px(x), py(-(x - mu) / (sg * sg)));
+      });
+    }
+    const line = (f, col) => {
+      p.noFill();
+      p.stroke(...col);
+      p.strokeWeight(1.8);
+      p.beginShape();
+      xs.forEach((x) => p.vertex(px(x), py(f(x))));
+      p.endShape();
+    };
+    line(sd, GREEN);
+    line((x) => -(x - mu) / (sg * sg), AMBER);
+    p.noStroke();
+    setFont(10 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text("0", AL - 4, py(0));
+    setFont(10.5 * k, true);
+    p.textAlign(p.RIGHT, p.TOP);
+    p.fill(...GREEN);
+    p.text("data score (unknown in practice)", AR - 2, T0);
+    p.fill(...AMBER);
+    p.text("model score −(x − μ)/s²", AR - 2, T0 + 14);
+  }
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let x = -3; x <= 4; x++) p.text(`${x}`, px(x), T1 + 2);
+
+  // Bottom panel: J and J̃ as functions of μ, at the current s.
+  if (step >= 2) {
+    const jt = MUS.map((m) => Jtrue(m, sg)), js = MUS.map((m) => Jsamp(m, sg));
+    const lo = Math.min(...jt, ...(step === 3 ? js : [])), hi = Math.min(Math.max(...jt, ...(step === 3 ? js : [])), lo + 25);
+    const py = (v) => B1 - ((Math.min(v, hi) - lo) / (hi - lo || 1)) * (B1 - B0);
+    p.stroke(...theme.soft, 110);
+    p.strokeWeight(1);
+    p.line(AL, B1, AR, B1);
+    const curve = (vals, col) => {
+      p.noFill();
+      p.stroke(...col);
+      p.strokeWeight(1.8);
+      p.beginShape();
+      vals.forEach((v, i) => p.vertex(pmu(MUS[i]), py(v)));
+      p.endShape();
+    };
+    curve(jt, GREEN);
+    if (step === 3) curve(js, theme.accent);
+    p.noStroke();
+    p.fill(...GREEN);
+    p.circle(pmu(mu), py(J), 8);
+    if (step === 3) {
+      p.fill(...theme.accent);
+      p.circle(pmu(mu), py(Jt), 8);
+      p.stroke(...theme.ink, 160);
+      p.strokeWeight(1);
+      p.drawingContext.setLineDash([3, 3]);
+      p.line(pmu(mu), py(J), pmu(mu), py(Jt));
+      p.drawingContext.setLineDash([]);
+    }
+    p.noStroke();
+    setFont(10 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text("μ →", (AL + AR) / 2, B1 + 3);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.fill(...GREEN);
+    p.text("J(μ), Fisher divergence", (AL + AR) / 2, B0 - 6);
+    if (step === 3) {
+      p.fill(...theme.accent);
+      p.text("J̃(μ), from the samples alone", (AL + AR) / 2, B0 + 8);
+    }
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const on = usable(c), active = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, active ? 255 : on ? (c === hit ? 70 : 28) : 12);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(active ? theme.paper : theme.accent), on ? 255 : 90);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 95, W + SIDE - 4, 95);
+  [["mu", "Model mean μ", mu, M0, M1, TA], ["s", "Model width s", sg, S0, S1, TB]].forEach(([id, name, v, a, b, y]) => {
+    p.noStroke();
+    setFont(11 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(name, W + 16, y - 5);
+    setFont(11 * Math.max(k, 0.85), true);
+    p.fill(...theme.accent);
+    p.textAlign(p.RIGHT, p.BOTTOM);
+    p.text(v.toFixed(2), TX1, y - 5);
+    p.stroke(...theme.soft);
+    p.strokeWeight(2);
+    p.line(TX0, y, TX1, y);
+    const kx = TX0 + ((v - a) / (b - a)) * (TX1 - TX0);
+    p.stroke(...theme.accent);
+    p.line(TX0, y, kx, y);
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.circle(kx, y, drag === id || tr === id ? 13 : 11);
+  });
+  const say = [
+    "Green: the data's density and histogram. Amber: a Gaussian model. Score matching will fit μ and s without ever normalizing anything.",
+    "The scores: the data's (green) is unknown in practice; the model's (amber) is a straight line, −(x − μ)/s².",
+    `J = ½ E_p (gap)² = ${J.toFixed(2)}: the blue gaps, weighted by where the data are. It needs the green curve, which we lack.`,
+    `J̃ = ${Jt.toFixed(2)} uses only the samples. J − J̃ = ${(J - Jt).toFixed(2)}, the same for every μ and s (up to sampling noise): same minimum.`,
+  ][step];
+  setFont(12 * Math.max(k, 0.85), false);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(say, W + 16, TB + 12, SIDE - 18);
+};
+```
+
+Figure: Score matching in one dimension with made-up data: the Fisher divergence $J$ needs the data's score, Hyvärinen's $\tilde J$ needs only samples, and the two differ by a constant; step through and drag $\mu$ and $s$.
+
+**In practice.** The derivative terms are the cost: for a network $\mathbf s_\theta$, the trace of its Jacobian takes one backward pass per input dimension, which is why score matching is not scalable to deep networks and high-dimensional data in its original form.[^cite-ncsn-cost] **Sliced score matching** projects the scores onto random directions so that only Hessian-vector products are needed;[^cite-ssm] the next part removes the derivatives altogether.
+
+[^cite-ncsn-cost]: Song and Ermon, 2019 [@song2019]: Section 2.1.
+
+[^cite-ssm]: Song et al., 2019 [@song2019ssm].
+
+## Denoising Score Matching
+
+```notes
+Add noise, and the derivatives disappear.
+- Perturb each data point with a kernel q(x̃|x). The noisy distribution's score can be matched against the kernel's score instead: Vincent's identity. The proof is one line, the same cross-term trick.
+- For Gaussian noise the target is −(x̃ − x)/σ²: point back at the clean point, scaled by 1/σ². The network learns to denoise.
+- The optimum is the score of the noisy density, the average of those targets. Tweedie: x̃ + σ² s* is the posterior mean of the clean point.
+- Price: it estimates the noisy density, not the data's. Small σ, small bias.
+- On the figure: step through; at step 4 the average of the arrows is a smooth field pointing at the data. Change σ.
+```
+
+Score matching needs the data's score to exist, and second derivatives to compute. Both problems go away if the data are perturbed with noise: $\tilde{\mathbf x} = \mathbf x + \boldsymbol\epsilon$, with density $q_\sigma(\tilde{\mathbf x}) = \int q_\sigma(\tilde{\mathbf x} \mid \mathbf x)\, p(\mathbf x)\, d\mathbf x$, smooth and positive everywhere.[^cite-sk-dsm] Vincent showed that matching the score of $q_\sigma$ is the same as matching the score of the *noise kernel*, which is known in closed form.[^cite-vincent]
+
+> **Theorem** (Denoising score matching). For a model score $\mathbf s_\theta$,
+> $$\tfrac12 \mathbb E_{q_\sigma(\tilde{\mathbf x})}\|\mathbf s_\theta(\tilde{\mathbf x}) - \nabla \log q_\sigma(\tilde{\mathbf x})\|^2 = \tfrac12 \mathbb E_{p(\mathbf x)\, q_\sigma(\tilde{\mathbf x} \mid \mathbf x)}\|\mathbf s_\theta(\tilde{\mathbf x}) - \nabla_{\tilde{\mathbf x}} \log q_\sigma(\tilde{\mathbf x} \mid \mathbf x)\|^2 + \text{const}.$$
+>
+> **Proof.** The $\|\mathbf s_\theta\|^2$ terms agree. For the cross terms, $\mathbb E_{q_\sigma}[\mathbf s_\theta^\top \nabla \log q_\sigma] = \int \mathbf s_\theta^\top \nabla q_\sigma\, d\tilde{\mathbf x} = \iint p(\mathbf x)\, \mathbf s_\theta^\top \nabla_{\tilde{\mathbf x}} q_\sigma(\tilde{\mathbf x} \mid \mathbf x)\, d\mathbf x\, d\tilde{\mathbf x}$, which is the right side's cross term.
+
+With Gaussian noise, $q_\sigma(\tilde{\mathbf x} \mid \mathbf x) = \mathcal N(\mathbf x, \sigma^2 \mathbf I)$, the target is $-(\tilde{\mathbf x} - \mathbf x)/\sigma^2$: it points from the noisy sample back to the clean one. The network learns to **denoise**, and its optimum is $\mathbf s^* = \nabla \log q_\sigma$, the average of those targets over all clean points that could have produced $\tilde{\mathbf x}$.[^cite-ncsn-dsm] Rearranged, $\mathbb E[\mathbf x \mid \tilde{\mathbf x}] = \tilde{\mathbf x} + \sigma^2 \nabla \log q_\sigma(\tilde{\mathbf x})$, Tweedie's formula, which Song and Kingma name as a root of the method.[^cite-sk-tweedie]
+
+> **Example** (made-up numbers). Clean $x = 1$, $\sigma = 0.5$, noisy $\tilde x = 1.4$: the target is $-(1.4 - 1)/0.25 = -1.6$. With $\sigma = 0.1$ the same offset would be very unlikely, and a typical one, $\tilde x = 1.1$, gives $-10$: small noise means large, precise scores.[^fig11-try]
+
+[^cite-sk-dsm]: Song and Kingma, 2021 [@song2021ebm]: Section 4.1.
+
+[^cite-vincent]: Vincent, 2011 [@vincent2011]. His abstract: a denoising autoencoder's criterion is equivalent to matching the score of an EBM to that of a Parzen density estimate of the data, with no second derivatives.
+
+[^cite-ncsn-dsm]: Song and Ermon, 2019 [@song2019]: Section 2.1.
+
+[^cite-sk-tweedie]: Song and Kingma, 2021 [@song2021ebm]: Section 4.1, which also traces it to Stein's unbiased risk estimate.
+
+[^fig11-try]: **Try it:** step through, then drag $\sigma$. The highlighted sample's target and the averaged score are printed in the column.
+
+```p5
+// Denoising score matching in the plane (made up: five data points).
+// Step 2 adds Gaussian noise (12 samples per point, fixed draws). Step 3
+// draws each sample's target −(x̃ − x)/σ², scaled by σ² so it points at its
+// clean point. Step 4 draws the average, σ²∇log q_σ = E[x | x̃] − x̃ (Tweedie),
+// on a grid: the optimum of the loss. Slider: σ.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 216, k = Math.min(1, W / 680);
+const STEPS = ["Data", "Add noise", "Targets", "Their average"];
+const PTS = [[-1.6, 0.8], [-0.6, -1.0], [0.4, 1.0], [1.5, -0.3], [0.8, -1.6]], PER = 12, SPAN = 2.8, S0 = 0.15, S1 = 1.0;
+let seed = 8;
+const rand = () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gauss = () => Math.sqrt(-2 * Math.log(rand() + 1e-12)) * Math.cos(2 * Math.PI * rand());
+const ZS = PTS.map(() => Array.from({ length: PER }, () => [gauss(), gauss()]));
+let canvas, step = 0, since = 0, playing = false, sigma = 0.45, dragging = false;
+// σ²·score of the noisy density: E[x | x̃] − x̃.
+const shift = (x, y) => {
+  let sw = 0, mx = 0, my = 0;
+  PTS.forEach(([a, b]) => {
+    const w = Math.exp(-((x - a) ** 2 + (y - b) ** 2) / (2 * sigma * sigma));
+    sw += w;
+    mx += w * a;
+    my += w * b;
+  });
+  return sw < 1e-300 ? [0, 0] : [mx / sw - x, my / sw - y];
+};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => (step = Math.max(0, Math.min(STEPS.length - 1, s)));
+const TX0 = W + 22, TX1 = W + SIDE - 12, TY = 118;
+const onTrack = (mx, my) => Math.abs(my - TY) < 10 && mx > TX0 - 10 && mx < TX1 + 10;
+const setS = (mx) => (sigma = S0 + Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0))) * (S1 - S0));
+const S = H - 8, OX = 8, OY = 4;
+const sx = (x) => OX + ((x + SPAN) / (2 * SPAN)) * S;
+const sy = (y) => OY + ((SPAN - y) / (2 * SPAN)) * S;
+const arrow = (x0, y0, x1, y1, head) => {
+  p.line(x0, y0, x1, y1);
+  const a = Math.atan2(y1 - y0, x1 - x0);
+  p.line(x1, y1, x1 - head * Math.cos(a - 0.5), y1 - head * Math.sin(a - 0.5));
+  p.line(x1, y1, x1 - head * Math.cos(a + 0.5), y1 - head * Math.sin(a + 0.5));
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  } else if (onTrack(mx, my)) {
+    dragging = true;
+    playing = false;
+    setS(mx);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setS(mouse()[0]);
+};
+p.mouseReleased = () => (dragging = false);
+
+p.draw = () => {
+  if (playing && p.millis() - since > 2200) {
+    since = p.millis();
+    if (step < STEPS.length - 1) goTo(step + 1);
+    else playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my), overT = onTrack(mx, my);
+  p.cursor(dragging ? "grabbing" : overT ? "grab" : usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82], AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  p.noFill();
+  p.stroke(...theme.soft, 80);
+  p.strokeWeight(1);
+  p.rect(OX, OY, S, S);
+
+  // Step 4: the averaged field on a grid.
+  if (step === 3) {
+    p.stroke(...theme.accent, 200);
+    p.strokeWeight(1.3);
+    const n = 11;
+    for (let i = 0; i < n; i++)
+      for (let j = 0; j < n; j++) {
+        const x = -SPAN + ((i + 0.5) / n) * 2 * SPAN, y = -SPAN + ((j + 0.5) / n) * 2 * SPAN;
+        const [dx, dy] = shift(x, y), L = Math.hypot(dx, dy);
+        if (L < 0.02) continue;
+        const f = Math.min(1, 0.42 / L);
+        arrow(sx(x), sy(y), sx(x + dx * f), sy(y + dy * f), 3.5);
+      }
+  }
+  // Noisy samples and their targets, clipped to the square. The dark one is
+  // the sample whose two nearest data points are most nearly tied.
+  const noisy = PTS.map(([a, b], i) => ZS[i].map(([u, v]) => [a + sigma * u, b + sigma * v]));
+  let li = 0, lj = 0, best = -1;
+  noisy.forEach((list, i) =>
+    list.forEach(([x, y], j) => {
+      if (Math.abs(x) > SPAN - 0.3 || Math.abs(y) > SPAN - 0.3) return;
+      const d = PTS.map(([a, b]) => Math.hypot(x - a, y - b)).sort((u, v) => u - v), r = d[0] / d[1];
+      if (r > best) [best, li, lj] = [r, i, j];
+    }),
+  );
+  p.push();
+  p.drawingContext.save();
+  p.drawingContext.beginPath();
+  p.drawingContext.rect(OX, OY, S, S);
+  p.drawingContext.clip();
+  if (step >= 1) {
+    noisy.forEach((list, i) =>
+      list.forEach(([x, y], j) => {
+        const lead = i === li && j === lj;
+        if (step === 2 || (step === 3 && lead)) {
+          p.stroke(...(lead ? theme.ink : AMBER), step === 3 ? 230 : 150);
+          p.strokeWeight(lead ? 2 : 1);
+          const [a, b] = PTS[i];
+          arrow(sx(x), sy(y), sx(x + (a - x) * 0.85), sy(y + (b - y) * 0.85), 3.5);
+        }
+        p.noStroke();
+        p.fill(...AMBER, step === 3 && !lead ? 110 : 230);
+        p.circle(sx(x), sy(y), lead ? 7 : 4.5);
+      }),
+    );
+  }
+  p.noStroke();
+  p.fill(...GREEN);
+  PTS.forEach(([a, b]) => p.circle(sx(a), sy(b), 9));
+  p.drawingContext.restore();
+  p.pop();
+  // Legend.
+  const LX = OX + S + 18;
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...GREEN);
+  p.text("● clean data", LX, 8);
+  if (step >= 1) {
+    p.fill(...AMBER);
+    p.text("● noisy samples", LX, 24);
+  }
+  if (step >= 2) {
+    p.fill(...(step === 2 ? AMBER : theme.ink));
+    p.text(step === 2 ? "→ targets × σ²" : "→ one sample's target", LX, 40);
+  }
+  if (step === 3) {
+    p.fill(...theme.accent);
+    p.text("→ their average, σ² ∇log q_σ", LX, 56);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const on = usable(c), active = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, active ? 255 : on ? (c === hit ? 70 : 28) : 12);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(active ? theme.paper : theme.accent), on ? 255 : 90);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 95, W + SIDE - 4, 95);
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("Noise level σ", W + 16, TY - 6);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(sigma.toFixed(2), TX1, TY - 6);
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(TX0, TY, TX1, TY);
+  const kx = TX0 + ((sigma - S0) / (S1 - S0)) * (TX1 - TX0);
+  p.stroke(...theme.accent);
+  p.line(TX0, TY, kx, TY);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(kx, TY, dragging || overT ? 14 : 12);
+  const [lx, ly] = noisy[li][lj], [a0, b0] = PTS[li], s2 = sigma * sigma;
+  const tgt = [-(lx - a0) / s2, -(ly - b0) / s2], [ax, ay] = shift(lx, ly);
+  const say = [
+    "Five clean data points (made up). Their density is five spikes: it has no useful score at all.",
+    `Add Gaussian noise of σ = ${sigma.toFixed(2)}: twelve noisy copies of each point. The noisy density is smooth everywhere.`,
+    "Each noisy sample's target, −(x̃ − x)/σ², points straight back at the point it came from (drawn scaled by σ²).",
+    `For the dark sample the target is (${tgt[0].toFixed(1)}, ${tgt[1].toFixed(1)}); the optimum, the average over all points that could have made it, is (${(ax / s2).toFixed(1)}, ${(ay / s2).toFixed(1)}).`,
+  ][step];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(say, W + 16, TY + 12, SIDE - 18);
+};
+```
+
+Figure: Denoising score matching on five made-up points: each noisy sample's target points back at its clean point, and their average, the score of the noisy density, is a smooth field toward the data; step through and drag $\sigma$.
+
+**In practice.** Denoising score matching is the loss of score-based and [diffusion models](/deep-generative-models/diffusion), and Vincent's paper links it to the denoising autoencoder of the [Deep Learning notes](/deep-learning/representation-learning#section-autoencoders). Its price is bias: the optimum matches $q_\sigma$, not $p$, so the method is not consistent for the data distribution, and the error matters when $q_\sigma$ differs much from $p$.[^cite-sk-incons] Small $\sigma$ means little bias but scores learned only near the data, which the next part resolves with many noise levels.
+
+[^cite-sk-incons]: Song and Kingma, 2021 [@song2021ebm]: Sections 4.1 and 4.2.
+
+## Noise-Conditional Score Networks
+
+```notes
+From a loss to a generator.
+- Two obstacles to plain score-based sampling: data on a low-dimensional manifold (score undefined), and regions of low density (score never trained there; Langevin can't cross between modes).
+- The weights argument: on disjoint supports the score ignores the mixing weight π. Langevin can't know the 20/80 split.
+- The fix: many noise levels, one network s(x, σ), the DSM loss weighted by σ². Sample by annealed Langevin, large σ first.
+- Numbers: CIFAR-10, 10 levels from 1 to 0.01, 100 steps each; IS 8.87, FID 25.32.
+- On the figure: plain Langevin puts about half the particles in each mode; annealed recovers 20/80.
+- Close: in the SDE view these noise levels become a continuous process; that's Chapter 7.
+```
+
+Song and Ermon turned score matching into a generator: learn the score with a network, then sample with Langevin dynamics.[^cite-ncsn] Two obstacles stand in the way. Under the **manifold hypothesis** data concentrate near a low-dimensional manifold, where the score taken in the ambient space is undefined. And in regions of low data density the score is learned from almost no samples, and Langevin dynamics crosses between modes very slowly. Worse, for a mixture $\pi p_1 + (1-\pi)p_2$ with disjoint supports, $\nabla \log p = \nabla \log p_1$ on the first support and $\nabla \log p_2$ on the second: the score does not depend on $\pi$, so no score-driven sampler can recover the mode weights from it alone.[^cite-ncsn-problems]
+
+The fix is noise at many scales. Large noise fills the empty regions and blurs the manifold; small noise keeps the distribution close to the data. A **noise-conditional score network** $\mathbf s_\theta(\mathbf x, \sigma)$ is trained by denoising score matching at noise levels $\sigma_1 > \dots > \sigma_L$ in geometric progression, with the loss at level $\sigma$ weighted by $\lambda(\sigma) = \sigma^2$ so that all levels contribute on a similar scale. **Annealed Langevin dynamics** samples by running $T$ Langevin steps at $\sigma_1$, then at $\sigma_2$ from where it stopped, and so on, with step size $\alpha_i = \epsilon\, \sigma_i^2 / \sigma_L^2$.[^cite-ncsn-method] On CIFAR-10, ten levels from $\sigma_1 = 1$ to $\sigma_{10} = 0.01$ and $T = 100$ steps per level gave an Inception Score of 8.87 and an FID of 25.32.[^cite-ncsn-res][^fig12-try]
+
+[^cite-ncsn]: Song and Ermon, 2019 [@song2019].
+
+[^cite-ncsn-problems]: Sections 3.1 and 3.2 of the same paper.
+
+[^cite-ncsn-method]: Sections 4.1–4.3 of the same paper.
+
+[^cite-ncsn-res]: Section 5 of the same paper, with $\epsilon = 2 \times 10^{-5}$.
+
+[^fig12-try]: **Try it:** press Play for each sampler. The settings are those of their appendix: ε = 0.1; plain Langevin runs 1,000 steps on the exact score; annealed Langevin runs 100 steps at each of ten levels from σ = 20 to σ = 1, using exact scores of the noisy densities.
+
+```p5
+// Song and Ermon's (2019) toy: p = 0.2 N((−5, −5), I) + 0.8 N((5, 5), I).
+// 600 particles start uniform on [−8, 8]². Plain Langevin: 1,000 steps,
+// ε = 0.1, exact score. Annealed: ten noise levels, σ geometric from 20 to 1,
+// 100 steps each with α = ε·σ²/σ_L², using the exact score of the noisy
+// density (each mode's variance becomes 1 + σ²). Readout: the share of
+// particles in the lower-left mode (true: 20%).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 216, k = Math.min(1, W / 680);
+const KINDS = ["Langevin", "Annealed Langevin"];
+const MU = [[-5, -5], [5, 5]], WT = [0.2, 0.8], NP = 600, SPAN = 10, EPS = 0.1, L = 10, T = 100;
+const SIG = Array.from({ length: L }, (_, i) => 20 * Math.pow(1 / 20, i / (L - 1)));
+let seed = 4;
+const rand = () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gauss = () => Math.sqrt(-2 * Math.log(rand() + 1e-12)) * Math.cos(2 * Math.PI * rand());
+// The score of the data convolved with N(0, σ²I): modes of variance 1 + σ².
+const score = (x, y, s2) => {
+  const v = 1 + s2;
+  const l = MU.map(([a, b], i) => Math.log(WT[i]) - ((x - a) ** 2 + (y - b) ** 2) / (2 * v));
+  const m = Math.max(...l), w = l.map((z) => Math.exp(z - m)), sw = w[0] + w[1];
+  return [(w[0] * (MU[0][0] - x) + w[1] * (MU[1][0] - x)) / (sw * v), (w[0] * (MU[0][1] - y) + w[1] * (MU[1][1] - y)) / (sw * v)];
+};
+let canvas, kind = 0, playing = false, t = 0, parts = [];
+const reset = () => {
+  seed = 4;
+  parts = Array.from({ length: NP }, () => [-8 + 16 * rand(), -8 + 16 * rand()]);
+  t = 0;
+};
+reset();
+const TOTAL = 1000;
+const stepAll = () => {
+  let s2 = 0, a = EPS;
+  if (kind === 1) {
+    const i = Math.min(L - 1, Math.floor(t / T));
+    s2 = SIG[i] ** 2;
+    a = (EPS * s2) / SIG[L - 1] ** 2;
+  }
+  const r = Math.sqrt(a);
+  parts = parts.map(([x, y]) => {
+    const [gx, gy] = score(x, y, s2);
+    return [x + (a / 2) * gx + r * gauss(), y + (a / 2) * gy + r * gauss()];
+  });
+  t++;
+};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "play", x: W + 16, w: 70, label: "Play" },
+  { kind: "reset", x: W + 92, w: 62, label: "Reset" },
+];
+const pw = (SIDE - 26) / 2;
+const pills = KINDS.map((name, i) => ({ i, x: W + 16 + i * (pw + 6), y: 32, w: pw, label: name }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 20);
+const S = H - 8, OX = 8, OY = 4;
+const sx = (x) => OX + ((x + SPAN) / (2 * SPAN)) * S;
+const sy = (y) => OY + ((SPAN - y) / (2 * SPAN)) * S;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), q = pillAt(mx, my);
+  if (q) {
+    kind = q.i;
+    reset();
+    playing = true;
+  } else if (c && c.kind === "play") {
+    if (t >= TOTAL) reset();
+    playing = !playing;
+  } else if (c && c.kind === "reset") {
+    reset();
+    playing = false;
+  }
+};
+
+p.draw = () => {
+  if (playing) {
+    for (let i = 0; i < 10 && t < TOTAL; i++) stepAll();
+    if (t >= TOTAL) playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my), hp = pillAt(mx, my);
+  p.cursor(hit || hp ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82], AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  p.noFill();
+  p.stroke(...theme.soft, 80);
+  p.strokeWeight(1);
+  p.rect(OX, OY, S, S);
+  // The two modes: circles at one and two standard deviations, labelled by weight.
+  MU.forEach(([a, b]) => {
+    p.noFill();
+    p.stroke(...GREEN, 200);
+    p.strokeWeight(1.4);
+    p.circle(sx(a), sy(b), (sx(1) - sx(0)) * 2);
+    p.circle(sx(a), sy(b), (sx(2) - sx(0)) * 2);
+  });
+  p.noStroke();
+  p.fill(...theme.accent, 170);
+  parts.forEach(([x, y]) => {
+    if (Math.abs(x) < SPAN && Math.abs(y) < SPAN) p.circle(sx(x), sy(y), 3);
+  });
+  // The weights, outside the clouds: below the lower mode, above the upper one.
+  setFont(10.5 * k, true);
+  p.fill(...GREEN);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("20%", sx(-5), sy(-5) + (sx(2.6) - sx(0)));
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("80%", sx(5), sy(5) - (sx(2.6) - sx(0)));
+  // Readout beside the square.
+  const lower = parts.filter(([x, y]) => x + y < 0).length / NP;
+  const level = kind === 1 ? Math.min(L - 1, Math.floor(Math.max(0, t - 1) / T)) : -1;
+  const LX = OX + S + 18;
+  setFont(11.5 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`step ${t} of ${TOTAL}`, LX, 8);
+  if (kind === 1) {
+    setFont(11 * k, false);
+    p.text(`noise level ${level + 1} of ${L}: σ = ${SIG[level].toFixed(2)}`, LX, 26);
+  }
+  setFont(11.5 * k, true);
+  p.fill(...theme.accent);
+  p.text(`lower-left mode: ${Math.round(lower * 100)}%`, LX, 50);
+  setFont(11 * k, false);
+  p.fill(...GREEN);
+  p.text("true weight: 20%", LX, 66);
+  p.fill(...theme.soft);
+  p.text("view: [−10, 10]²", LX, H - 20);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const active = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, active ? 255 : c === hit ? 70 : 28);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(active ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  pills.forEach((q) => {
+    const on = q.i === kind;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : q === hp ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 20, 10);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + q.w / 2, q.y + 10);
+  });
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 61, W + SIDE - 4, 61);
+  const say = kind === 0
+    ? "Each particle follows the exact score into the mode on its side of the diagonal and never crosses the empty gap. About half end up lower left: the 20/80 weights are invisible to the score near each mode."
+    : "At σ = 20 the two modes blur into one broad bump, and the particles spread across it in proportion to the weights. As σ shrinks they are sorted into the modes, and about 20% end up lower left. The last level is σ = 1, so each cloud is a little wider than the data.";
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(say, W + 16, 68, SIDE - 18);
+};
+```
+
+Figure: Plain and annealed Langevin dynamics on the two-mode toy of Song and Ermon (2019), with exact scores: plain Langevin splits the particles about evenly, annealed Langevin recovers the 20/80 weights; choose a sampler and press Play.
+
+**In practice.** Song and Ermon later scaled the method to $256 \times 256$ images, choosing $\sigma_1$ as large as the largest distance between two training points and sampling with an exponential moving average of the weights.[^cite-ncsn2] Song et al. then let the number of noise levels go to infinity: the perturbations become a stochastic differential equation that slowly turns data into noise, sampling becomes solving its reverse-time SDE, which depends only on the score, and the noise schedules of score matching with Langevin dynamics and of denoising diffusion turn out to be discretizations of two such SDEs. That is the subject of [Chapter 7](/deep-generative-models/diffusion).[^cite-sde]
+
+[^cite-ncsn2]: Song and Ermon, 2020 [@song2020]: Techniques 1 and 5.
+
+[^cite-sde]: Song et al., 2021 [@song2021sde]: abstract and Section 3.4.
