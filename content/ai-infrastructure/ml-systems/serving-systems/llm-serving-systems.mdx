@@ -1,0 +1,364 @@
+---
+title: LLM Serving Systems
+description: "What changes when a request runs the model once per generated token: iteration-level scheduling (Orca), paged KV-cache memory (vLLM), prefix reuse and structured programs (SGLang), and splitting prefill from decoding (DistServe, Splitwise)."
+date: 2026-12-31
+tags: [ML Systems]
+order: 2
+---
+
+```notes
+Section 7.2: serving a model that generates.
+- A request is not one forward pass but hundreds, one per token, and it keeps a growing KV cache.
+- Four papers, four ideas: schedule per iteration (Orca), page the KV cache (vLLM), keep and share it across requests (SGLang), split the two phases (DistServe, Splitwise).
+- The mechanics of each are taught in the LLM notes; here: the problem, the idea, the trade-off, the measured result.
+```
+
+## Iteration-Level Scheduling: Orca
+
+```notes
+Orca, OSDI 2022: the scheduling unit becomes one iteration.
+- A generative request runs the model once per token, and requests in a batch need different numbers of iterations.
+- Request-level batching: early finishers wait for the batch, new arrivals wait for it to finish.
+- Iteration-level: the engine runs one iteration, then the scheduler re-forms the batch.
+- Selective batching: batch everything but attention, whose shapes differ per request.
+- Measured: 36.9 times the throughput of FasterTransformer at the same latency, GPT-3 175B.
+- Figure: switch the two policies; point at R3.
+```
+
+A generative model produces a response one token at a time: each **iteration** runs every layer of the model once and yields one token per request in the batch.[^cite-orca-1] Earlier serving systems scheduled whole requests: they handed a batch to the execution engine and got it back when every request in it had finished. For generation this wastes time twice: a request that finishes early cannot return, and a request that arrives just after the batch starts waits for all of it.[^cite-orca-2]
+
+[^cite-orca-1]: Yu et al., 2022 [@yu2022orca], Section 2.
+[^cite-orca-2]: Yu et al., 2022 [@yu2022orca], abstract and Section 1.
+
+> **Definition** (Iteration-level scheduling). Under **iteration-level scheduling** the scheduler invokes the engine for a single iteration of the batch, then returns finished requests and admits waiting ones before the next iteration. Later systems call it **continuous batching**.[^cite-cb]
+
+[^cite-cb]: The name as used by SGLang, citing Orca: Zheng et al., 2024 [@zheng2024sglang], Section 3.
+
+**Orca** (OSDI 2022) introduced it, with a second idea that makes it possible. Requests in an iteration-level batch have processed different numbers of tokens, so their attention inputs have different shapes and cannot be stacked into one tensor. **Selective batching** batches every operation except attention (the linear layers, which read the weights and gain from reuse) and runs attention per request; since attention reads no weights, giving up its batching costs little. To keep a request from running out of memory mid-generation, Orca's scheduler reserves room for each admitted request's maximum number of tokens. On GPT-3 175B it reached 36.9× the throughput of NVIDIA FasterTransformer at the same latency.[^cite-orca-3]
+
+[^cite-orca-3]: Yu et al., 2022 [@yu2022orca], abstract, Sections 3–4 (the reservation is Algorithm 1) and Section 6.
+
+```p5
+// Five made-up requests (arrival iteration, iterations needed), a maximum
+// batch of 3, under request-level and iteration-level scheduling. Each row is
+// a request, each column one iteration of the model. Pick the policy; point
+// at a request.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const REQS = [
+  { id: "R1", at: 0, n: 4 },
+  { id: "R2", at: 0, n: 7 },
+  { id: "R3", at: 1, n: 2 },
+  { id: "R4", at: 2, n: 5 },
+  { id: "R5", at: 5, n: 3 },
+];
+const MAXB = 3, T = 12;
+const fresh = () => REQS.map(() => ({ run: [], held: [], wait: [], done: -1 }));
+const byRequest = () => {
+  const st = fresh(), pending = REQS.map((_, i) => i);
+  let t = 0;
+  while (pending.length && t < 40) {
+    const ready = pending.filter((i) => REQS[i].at <= t).slice(0, MAXB);
+    if (!ready.length) { t++; continue; }
+    const len = Math.max(...ready.map((i) => REQS[i].n));
+    ready.forEach((i) => {
+      for (let j = 0; j < len; j++) (j < REQS[i].n ? st[i].run : st[i].held).push(t + j);
+      st[i].done = t + len;
+      pending.splice(pending.indexOf(i), 1);
+    });
+    t += len;
+  }
+  st.forEach((s, i) => { for (let u = REQS[i].at; u < s.run[0]; u++) s.wait.push(u); });
+  return st;
+};
+const byIteration = () => {
+  const st = fresh(), left = REQS.map((r) => r.n);
+  let batch = [];
+  for (let t = 0; t < 40 && st.some((s) => s.done < 0); t++) {
+    REQS.forEach((r, i) => {
+      if (r.at <= t && st[i].done < 0 && !batch.includes(i) && left[i] === r.n && batch.length < MAXB) batch.push(i);
+    });
+    REQS.forEach((r, i) => { if (r.at <= t && st[i].done < 0 && !batch.includes(i)) st[i].wait.push(t); });
+    batch.forEach((i) => { st[i].run.push(t); left[i]--; });
+    batch = batch.filter((i) => (left[i] === 0 ? ((st[i].done = t + 1), false) : true));
+  }
+  return st;
+};
+const SIMS = [byRequest(), byIteration()], NAMES = ["Request-level", "Iteration-level"];
+const L0 = 34 * k, LATW = 54 * k, TOP = 16, RH = 22, CG = 2;
+const CW = (W - L0 - LATW - 8) / T - CG;
+const cx = (t) => L0 + t * (CW + CG), ry = (i) => TOP + i * (RH + 4);
+const LEG = ry(REQS.length) + 18;
+let canvas, mode = 0, hover = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 4) / 2;
+const pills = NAMES.map((n, i) => ({ i, x: W + 16 + i * (PW + 4), y: 1 }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + PW && my >= q.y && my <= q.y + 22);
+const rowAt = (mx, my) => (mx < 0 || mx > W || my < TOP || my >= ry(REQS.length) ? -1 : Math.floor((my - TOP) / (RH + 4)));
+const mean = (st) => st.reduce((s, x, i) => s + x.done - REQS[i].at, 0) / st.length;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) mode = q.i;
+};
+
+const cellKind = (s, t) => (s.run.includes(t) ? "run" : s.held.includes(t) ? "held" : s.wait.includes(t) ? "wait" : "");
+const drawCell = (x, y, kind, on) => {
+  if (kind === "run") {
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : 200);
+    p.rect(x, y, CW, RH, 2);
+  } else if (kind === "held") {
+    p.stroke(...theme.accent, 170);
+    p.strokeWeight(1);
+    p.fill(...theme.accent, 30);
+    p.rect(x, y, CW, RH, 2);
+  } else if (kind === "wait") {
+    p.stroke(...AMBER);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 2]);
+    p.noFill();
+    p.rect(x, y, CW, RH, 2);
+    p.drawingContext.setLineDash([]);
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), st = SIMS[mode];
+  hover = rowAt(mx, my);
+  p.cursor(hit || hover >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Iteration numbers.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  for (let t = 0; t < T; t++) p.text(`${t}`, cx(t) + CW / 2, TOP - 3);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("latency", cx(T) + 4, TOP - 3);
+  // One row per request.
+  REQS.forEach((r, i) => {
+    const s = st[i], y = ry(i), on = i === hover;
+    for (let t = 0; t < T; t++) {
+      p.noStroke();
+      p.fill(...theme.soft, 18);
+      p.rect(cx(t), y, CW, RH, 2);
+      drawCell(cx(t), y, cellKind(s, t), on);
+    }
+    // Arrival and return.
+    p.stroke(...theme.ink);
+    p.strokeWeight(on ? 2.2 : 1.4);
+    p.line(cx(r.at) - 1, y - 2, cx(r.at) - 1, y + RH + 2);
+    p.stroke(...theme.accent);
+    p.line(cx(s.done) - 1, y - 2, cx(s.done) - 1, y + RH + 2);
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(10.5 * k, true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(r.id, L0 - 6, y + RH / 2);
+    p.textAlign(p.LEFT, p.CENTER);
+    setFont(10.5 * k, on);
+    p.text(`${s.done - r.at}`, cx(T) + 4, y + RH / 2);
+  });
+  // Legend.
+  const legend = [["run", "computed"], ["held", "finished, held by the batch"], ["wait", "queued"]];
+  let lx = L0;
+  setFont(10 * k, false);
+  legend.forEach(([kind, label]) => {
+    drawCell(lx, LEG - 7, kind, false);
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(label, lx + CW + 5, LEG + 4);
+    lx += CW + 14 + p.textWidth(label);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  pills.forEach((q) => {
+    const on = q.i === mode;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(NAMES[q.i], q.x + PW / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 30, W + SIDE - 4, 30);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Mean latency ${mean(st).toFixed(1)} iterations`, W + 16, 36);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  let say;
+  if (hover >= 0) {
+    const r = REQS[hover], s = st[hover];
+    say = `${r.id} arrives at ${r.at} and needs ${r.n} iterations. It waits ${s.wait.length}, is computed ${s.run.length}` +
+      (s.held.length ? `, then is held ${s.held.length} until the longest in its batch ends` : "") +
+      `: back at ${s.done}, latency ${s.done - r.at}.`;
+  } else
+    say = mode === 0
+      ? `The batch is fixed until its longest request ends: R1 and R3 finish early but are held, and R3, R4 and R5 queue behind R2. Point at a request.`
+      : `After every iteration finished requests leave and queued ones join, up to 3 at a time. Nobody is held; R3 joins at once. Point at a request.`;
+  p.text(say, W + 16, 56, SIDE - 18);
+};
+```
+
+Figure: Request-level against iteration-level scheduling for five made-up requests (maximum batch 3): the same work, with the waiting and holding removed; switch the policy and point at a request.
+
+**In practice.** Later engines, vLLM among them, build on iteration-level scheduling; Sarathi-Serve later split long prompts into chunks so that admitting a request no longer stalls the decoding of the others, raising serving capacity 2.6× over vLLM for Mistral-7B on one A100.[^cite-sarathi] The mechanics are taught in [Production Serving](/large-language-models/production-serving#section-memory-and-scheduling).
+
+[^cite-sarathi]: Agrawal et al., 2024 [@agrawal2024sarathi], abstract.
+
+## PagedAttention and vLLM
+
+```notes
+vLLM, SOSP 2023: the KV cache is the bottleneck, and it was managed like 1970s memory.
+- KV cache of OPT-13B: 800 KB per token, up to 1.6 GB per request.
+- Reserving the maximum length wastes memory three ways; only 20–38% held real tokens.
+- PagedAttention: fixed-size blocks, a block table per sequence, allocate on demand; share with copy-on-write.
+- Measured: 96% of KV memory used; 2–4 times the throughput of Orca and FasterTransformer.
+- The cost: the attention kernel gathers blocks, 20–26% slower than a contiguous one.
+```
+
+Iteration-level batching lets a server run as many requests at once as memory allows, and memory is dominated by the **KV cache**, the keys and values every earlier token keeps for attention. For OPT-13B one token's KV cache is $2 \times 5120 \times 40 \times 2$ bytes = 800 KB (key and value, hidden size, layers, FP16 bytes), so a request of 2048 tokens can hold 1.6 GB.[^cite-vllm-1] Systems such as Orca stored each request's cache in one contiguous chunk sized for its maximum length, which wastes memory three ways: slots **reserved** for tokens not yet generated, **internal fragmentation** for tokens never generated, and **external fragmentation** between chunks of different sizes.
+
+[^cite-vllm-1]: Kwon et al., 2023 [@kwon2023], Section 3.
+
+> **Definition** (PagedAttention). **PagedAttention** stores each sequence's KV cache in fixed-size **blocks** (16 tokens by default in vLLM) placed anywhere in GPU memory. A per-sequence **block table** maps the sequence's logical blocks to physical ones, as a page table maps virtual pages to frames; blocks are allocated only when a sequence fills its last one, and the attention kernel reads the keys and values block by block.[^cite-vllm-2]
+
+[^cite-vllm-2]: Kwon et al., 2023 [@kwon2023], Sections 4.1–4.3 and 7.2.
+
+Table: How the KV-cache memory is used, averaged over the paper's experiments, in percent. Orca's three variants reserve for the maximum length, for a power of two above the actual length, and for the exact length (an oracle); vLLM's remaining 3.7% is not broken down.[^cite-vllm-3]
+
+| System | Token states | Reserved | Internal fragmentation | External fragmentation and other |
+| --- | --- | --- | --- | --- |
+| Orca (Max) | 20.4 | 13.3 | 57.3 | 8.9 |
+| Orca (Pow2) | 26.8 | 17.9 | 13.6 | 41.6 |
+| Orca (Oracle) | 38.2 | 25.2 | | 36.6 |
+| vLLM | 96.3 | | | |
+
+[^cite-vllm-3]: Kwon et al., 2023 [@kwon2023], Figure 2.
+
+With waste confined to each sequence's last block, more requests fit in a batch, and blocks can be shared: sequences sampled from the same prompt point to the same physical blocks, with reference counts and **copy-on-write** when one of them writes, saving 6.1–9.8% of the memory in parallel sampling and 37.6–55.2% in beam search on the Alpaca traces. When memory runs out vLLM preempts whole sequences, either swapping their blocks to CPU memory or recomputing them later. It served 2–4× the throughput of FasterTransformer and Orca at the same latency. The price is the kernel: reading through a block table made attention 20–26% slower than FasterTransformer's contiguous kernel, though attention is only part of each iteration.[^cite-vllm-4]
+
+[^cite-vllm-4]: Kwon et al., 2023 [@kwon2023], abstract, Sections 4.4–4.5, 6.3 and 7.1.
+[^cite-vatt-pop]: Prabhu et al., 2025 [@prabhu2025vattention], abstract and Table 1.
+
+**In practice.** PagedAttention became the common way to allocate KV-cache memory in serving systems;[^cite-vatt-pop] the memory system behind them, and the alternatives that keep the cache contiguous in virtual memory, are in [Chapter 8](/ml-systems/memory-management), and the mechanism itself in [Production Serving](/large-language-models/production-serving#section-memory-and-scheduling).
+
+## Prefix Caching and Structured Programs: SGLang
+
+```notes
+SGLang, NeurIPS 2024: the request is part of a program.
+- Agents, few-shot prompts, chat: many calls share prefixes, and engines threw the KV cache away after each.
+- RadixAttention: keep every KV cache in a radix tree, LRU-evict the leaves, match the longest prefix.
+- Cache-aware scheduling: longest-shared-prefix first, a depth-first order, optimal offline.
+- Compressed state machines decode the fixed parts of a JSON schema several tokens at a time.
+- Measured: up to 6.4 times the throughput; hit rates of 50–99% on benchmarks, 52–74% in Chatbot Arena.
+```
+
+Applications now call a model many times per task: an agent loops over tool calls, a few-shot prompt repeats the same examples, a chat resends its history, and a JSON answer must follow a schema. SGLang calls these **language model programs** and observed that engines executing them discarded each call's KV cache when it ended, so the shared prefix was recomputed on every call.[^cite-sgl-1]
+
+[^cite-sgl-1]: Zheng et al., 2024 [@zheng2024sglang], Section 1.
+
+> **Definition** (RadixAttention). **RadixAttention** keeps the KV cache of finished requests in GPU memory, indexed by a **radix tree** (a trie whose edges are labelled by sequences of tokens). A new request reuses the cache of its longest matching prefix and computes only the rest; when memory is needed, the least recently used leaves are evicted.[^cite-sgl-2]
+
+[^cite-sgl-2]: Zheng et al., 2024 [@zheng2024sglang], Section 3. The tree is kept on the CPU, with negligible overhead.
+
+```mermaid
+%%{init: {"themeVariables": {"fontSize": "12px"}, "flowchart": {"useMaxWidth": false, "nodeSpacing": 6, "rankSpacing": 30, "padding": 4, "wrappingWidth": 200}}}%%
+flowchart LR
+  R(("root")) --> S["System prompt"]
+  S --> C1["Chat 1, turn 1"]
+  C1 --> C1b["Chat 1, turn 2"]
+  S --> C2["Chat 2, turn 1"]
+  R --> F["Few-shot examples"]
+  F --> Q1["Question A"]
+  F --> Q2["Question B"]
+```
+
+Figure: A radix tree of KV caches (prompts made up): the system prompt is computed once for both chats, a second turn reuses its whole history, and two questions share the few-shot examples; leaves are evicted first.
+
+The order of requests decides the hit rate, so SGLang schedules **cache-aware**: longest shared prefix first, which is a depth-first walk of the tree; for a batch of requests with a cache at least as large as the longest request this order is optimal. For structured output, a regular expression or JSON schema becomes a **compressed finite-state machine** whose single-path stretches (such as `{"summary": "`) are decoded in one step instead of token by token.[^cite-sgl-3] Across agent, reasoning, few-shot, JSON, RAG and chat workloads SGLang reached up to 6.4× the throughput of other systems, with hit rates of 50–99% and 96% of the optimal hit rate on average; serving Chatbot Arena for a month, it saw hit rates of 52.4% (LLaVA-Next-34B) and 74.1% (Vicuna-33B).[^cite-sgl-4] Reordering trades fairness for hits: a greedy longest-prefix order can starve requests that share little.[^cite-sgl-6]
+
+[^cite-sgl-3]: Zheng et al., 2024 [@zheng2024sglang], Sections 3–4 and Theorem 3.1.
+[^cite-sgl-4]: Zheng et al., 2024 [@zheng2024sglang], abstract and Section 6. In Chatbot Arena, first-token latency fell 1.7× on average for Vicuna-33B.
+[^cite-sgl-5]: Zheng et al., 2024 [@zheng2024sglang], Section 6, production deployment.
+[^cite-sgl-6]: Zheng et al., 2024 [@zheng2024sglang], Section 3.
+
+**In practice.** SGLang's own deployment shows where hits come from: common system messages, reused example images and multi-turn histories.[^cite-sgl-5] Keeping caches across turns in cheaper, larger memory is in [Chapter 8](/ml-systems/memory-management).
+
+## Disaggregated Serving: DistServe and Splitwise
+
+```notes
+DistServe (OSDI 2024) and Splitwise (ISCA 2024): put prefill and decoding on different GPUs.
+- Prefill is compute-bound and sets the time to first token; decoding is memory-bound and sets the time per output token.
+- Together on one GPU they interfere, and one parallel plan must serve both.
+- DistServe's example: 1.6 rps per GPU colocated; 2 prefill GPUs + 1 decode GPU: 3.3 per GPU.
+- Splitwise: decoding does not need the newest GPU; mixed clusters, 1.4 times the throughput at 20% lower cost.
+- The cost: moving the KV cache, kept under 0.1% of latency by placing the phases on NVLink.
+```
+
+A request has two phases with different needs: **prefill** processes the whole prompt at once, is compute-bound, and sets the **time to first token** (TTFT); **decoding** produces one token per iteration, is limited by memory bandwidth, and sets the **time per output token** (TPOT). Run together on the same GPUs, a long prefill stalls the decoding of every request batched with it, and both phases are forced to share one parallel configuration.[^cite-ds-1] The phases themselves are taught in [Inference Optimization](/large-language-models/inference-optimization#section-inference-phases).
+
+[^cite-ds-1]: Zhong et al., 2024 [@zhong2024distserve], Sections 1–2.
+
+> **Definition** (Disaggregated serving). **Disaggregated serving** runs prefill and decoding on separate groups of GPUs (**instances**), each sized and parallelized for its own phase; after prefill, the request's KV cache is sent to a decoding instance.
+
+```mermaid
+%%{init: {"themeVariables": {"fontSize": "13px"}, "flowchart": {"useMaxWidth": false, "nodeSpacing": 14, "rankSpacing": 28, "padding": 6, "wrappingWidth": 140}}}%%
+flowchart LR
+  Q["Requests"] --> P["Prefill instances: compute-bound, sized for TTFT"]
+  P -- "KV cache, over NVLink" --> D["Decoding instances: bandwidth-bound, large batches, sized for TPOT"]
+  D --> O["Tokens to the user"]
+```
+
+Figure: Disaggregated serving: each phase gets its own GPUs, and the KV cache moves once between them.
+
+**DistServe** (OSDI 2024) optimizes **goodput per GPU**: the highest request rate at which a target share of requests (90%) meets both the TTFT and the TPOT objectives. It chooses the number of instances and their parallelism for each phase with a simulator, and places paired prefill and decoding stages on the same machine so the KV cache moves over NVLink. Its motivating example:[^cite-ds-2]
+
+[^cite-ds-2]: Zhong et al., 2024 [@zhong2024distserve], Section 1 and Figure 1: a 13B model on A100-80GB GPUs, 512 input and 64 output tokens.
+
+Table: Per-GPU goodput in DistServe's example (requests per second meeting both objectives for 90% of requests).
+
+| Configuration | GPUs | Goodput | Per GPU |
+| --- | --- | --- | --- |
+| Both phases on one GPU | 1 | 1.6 rps | 1.6 rps |
+| Prefill only | 1 | 5.6 rps | 5.6 rps |
+| Decoding only | 1 | 10 rps | 10 rps |
+| Two prefill GPUs feeding one decoding GPU | 3 | 10 rps | 3.3 rps (2.1×) |
+
+Across chatbot, code and summarization workloads DistServe served up to 7.4× more requests, or met 12.6× tighter SLOs, than colocated systems; even for OPT-175B, KV-cache transfer was under 0.1% of total latency.[^cite-ds-3] **Splitwise** (ISCA 2024) reached the same split from the hardware side: since decoding cannot use a new GPU's compute, it can run on older, cheaper, lower-power machines. Its clusters reached 1.4× the throughput at 20% lower cost, or 2.35× the throughput for the same cost and power.[^cite-split] The trade-off is the transfer, and a fixed split of GPUs between the phases that must follow the mix of prompt and output lengths.
+
+[^cite-ds-3]: Zhong et al., 2024 [@zhong2024distserve], abstract and Section 6.3.
+[^cite-split]: Patel et al., 2024 [@patel2024splitwise], abstract and Table I (the H100 has 3.43× the A100's compute but 1.64× its memory bandwidth, at 2.16× the cost per machine).
+
+**In practice.** Production platforms run the phases apart: Mooncake, which serves Moonshot AI's Kimi, separates prefill and decoding clusters and treats the KV cache as data to move and store ([Chapter 8](/ml-systems/memory-management));[^cite-mc-7] the deployment patterns are in [Production Serving](/large-language-models/production-serving#section-deployment-patterns), and how to size each pool is in [Modeling LLM Inference](/ai-systems-modeling/inference-modeling).
+
+[^cite-mc-7]: Qin et al., 2024 [@qin2024mooncake], abstract.
