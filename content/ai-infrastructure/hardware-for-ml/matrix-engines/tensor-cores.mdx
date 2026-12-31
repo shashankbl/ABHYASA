@@ -1,0 +1,622 @@
+---
+title: Tensor Cores
+description: The matrix-multiply-accumulate unit at the heart of every NVIDIA GPU since 2017, how its throughput grew, and the 2:4 sparsity that doubles the headline figure
+date: 2026-12-31
+tags: [Hardware for ML]
+order: 1
+---
+
+```notes
+Section 3.1: the tensor core, NVIDIA's matrix engine.
+- Why a unit that multiplies tiles beats one that multiplies numbers.
+- How its peak grew from 125 TFLOPS to petaflops, and what the headline numbers hide.
+- Structured 2:4 sparsity, the reason vendor tables show two numbers.
+```
+
+## From FMA to Matrix-Multiply-Accumulate
+
+```notes
+Start from the scalar FMA: d = a × b + c, one multiply-add per instruction, three operands read.
+- A tensor core does D = A × B + C on a whole tile: Volta's did a 4 × 4 × 4 tile, 64 FMAs per clock.
+- The reason it pays is reuse: n³ multiply-adds on 3n² operands. Show it on the figure: pick 1, then 4, then 16.
+- Point at an entry of D: it needs a whole row of A and a column of B.
+- Then the worked example: peak = SMs × FMAs per clock × 2 × clock, for V100 and A100.
+- The instruction itself kept growing: warp, warpgroup, then Blackwell's tensor memory.
+```
+
+An ordinary GPU core executes a **fused multiply-add** (FMA), $d = a \times b + c$ on single numbers: one multiply and one add per instruction, three operands read from registers. A **tensor core** executes a **matrix-multiply-accumulate** (MMA), $D = A \times B + C$, on a small tile of matrices at once. In NVIDIA's Volta V100 (2017), each tensor core multiplied two $4 \times 4$ FP16 matrices and added a third in FP16 or FP32, 64 FMAs per clock; eight tensor cores per streaming multiprocessor (SM) gave 512 FMAs per clock per SM.[^cite-volta-tc] The A100 (2020) made each tensor core four times wider, 256 FMAs per clock as an $8 \times 4 \times 8$ product, with four per SM: 1,024 per clock per SM.[^cite-ampere-tc]
+
+[^cite-volta-tc]: NVIDIA, 2017 [@nvidia2017volta].
+[^cite-ampere-tc]: NVIDIA, 2020 [@nvidia2020ampere].
+
+> **Definition** (Operand reuse). A tile of $n \times n \times n$ does $n^3$ multiply-adds on $3n^2$ operands ($A$, $B$ and $C$), so each operand read serves $n/3$ multiply-adds, against $1/3$ for a scalar FMA: every value of $A$ is used once for each of the $n$ columns of $B$.
+
+> **Example** (Peak from the parts). Peak throughput is SMs × FMAs per clock per SM × 2 operations × clock. For the V100: $80 \times 512 \times 2 \times 1.53$ GHz $= 125$ TFLOPS, NVIDIA's figure.[^cite-v100-peak] For the A100: $108 \times 1{,}024 \times 2 \times 1.41$ GHz $= 312$ TFLOPS of dense FP16.[^cite-a100-peak]
+
+[^cite-v100-peak]: NVIDIA, 2017 [@nvidia2017volta].
+[^cite-a100-peak]: NVIDIA, 2020 [@nvidia2020ampere].
+
+The instruction grew with the tile. Volta exposed tensor cores as warp-level operations on $16 \times 16$ tiles shared by 32 threads.[^cite-volta-wmma] Hopper's `wgmma` is issued by a **warpgroup** of four warps on tiles of $64 \times N \times 16$, $N$ up to 256, and runs asynchronously; Blackwell's fifth-generation tensor core keeps its accumulators in a dedicated **tensor memory** of 128 lanes by 512 columns of 32-bit cells (256 KiB) per thread block.[^cite-ptx]
+
+[^cite-volta-wmma]: NVIDIA, 2017 [@nvidia2017volta].
+[^cite-ptx]: NVIDIA, 2026 [@nvidia2026ptx].
+
+
+Reuse is why the tile wins: reading a register file costs energy and wiring, and a bigger tile reads it less per multiply.[^fig1-try]
+
+[^fig1-try]: **Try it:** pick a tile size; point at an entry of $D$ to see the row of $A$ and the column of $B$ it needs.
+
+```p5
+// Operand reuse in a matrix-multiply-accumulate tile: an n × n × n MMA does
+// n³ multiply-adds on 3n² operands (A, B and C), so each operand read serves
+// n/3 multiply-adds; a scalar FMA (n = 1) gets 1/3. Pick n on the right;
+// point at an entry of D to light up the row of A and column of B it uses.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 210, k = Math.min(1, W / 680);
+const SIZES = [1, 4, 16, 32, 128];
+const WHAT = {
+  1: "a scalar FMA on an ordinary core",
+  4: "one Volta tensor core, every clock",
+  16: "the 16 × 16 tile Volta's warp-level API exposes",
+  32: "a larger tile, for comparison",
+  128: "a 128 × 128 TPU matrix unit (Chapter 4)",
+};
+const S = Math.min(118, (H - 30) / 2), GAP = 10, AX = 4, BY = 4; // square size and corners
+const DX = AX + S + GAP, DY = BY + S + GAP;
+let canvas, pick = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 4 * 4) / 5;
+const pills = SIZES.map((n, i) => ({ i, x: W + 16 + i * (PW + 4), y: 1, w: PW, label: `n = ${n}` }));
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+// The entry of D under the mouse, when the grid is drawn cell by cell.
+const cellAt = (mx, my, n) => {
+  if (n > 16 || mx < DX || mx >= DX + S || my < DY || my >= DY + S) return null;
+  return [Math.floor(((my - DY) * n) / S), Math.floor(((mx - DX) * n) / S)];
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (b) pick = b.i;
+};
+
+// An n × n square: faint cells, optional highlighted row or column.
+const square = (x, y, n, colour, row, col, label) => {
+  p.stroke(...colour);
+  p.strokeWeight(1.4);
+  p.fill(...colour, 30);
+  p.rect(x, y, S, S);
+  const lines = Math.min(n, 16);
+  p.stroke(...colour, 70);
+  p.strokeWeight(1);
+  for (let q = 1; q < lines; q++) {
+    p.line(x + (q * S) / lines, y, x + (q * S) / lines, y + S);
+    p.line(x, y + (q * S) / lines, x + S, y + (q * S) / lines);
+  }
+  p.noStroke();
+  p.fill(...colour, 150);
+  if (row !== null) p.rect(x, y + (row * S) / n, S, S / n);
+  if (col !== null) p.rect(x + (col * S) / n, y, S / n, S);
+  p.fill(...colour);
+  setFont(12 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(label, x + S / 2, y + S / 2);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), n = SIZES[pick], cell = cellAt(mx, my, n);
+  p.cursor(hit || cell ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // A on the left, B on top, D where they meet.
+  square(AX, DY, n, amber(), cell ? cell[0] : null, null, "A");
+  square(DX, BY, n, green(), null, cell ? cell[1] : null, "B");
+  square(DX, DY, n, theme.accent, null, null, cell ? "" : "D = AB + C");
+  if (cell) {
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.rect(DX + (cell[1] * S) / n, DY + (cell[0] * S) / n, S / n, S / n);
+  }
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`${n} × ${n} tiles${n > 16 ? " (grid lines thinned)" : ""}`, AX, BY, S);
+
+  // Multiply-adds per operand read, for every tile size, on a log scale.
+  const L = DX + S + 40 * k + 20, R = W - 8, top = 28, rowH = (H - top - 6) / SIZES.length;
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.text("Multiply-adds per operand read", L - 30 * k, 2);
+  const bar = (v) => ((R - L - 64 * k) * (Math.log10(v) + 0.6)) / 2.3;
+  SIZES.forEach((s, i) => {
+    const y = top + i * rowH + rowH / 2, on = i === pick, v = s / 3;
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.soft));
+    setFont(11 * k, on);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`n = ${s}`, L - 6, y);
+    p.fill(...theme.accent, on ? 255 : 90);
+    p.rect(L, y - 7, Math.max(2, bar(v)), 14, 0, 3, 3, 0);
+    p.fill(...(on ? theme.accent : theme.ink));
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(v < 1 ? v.toFixed(2) : parseFloat(v.toFixed(1)).toLocaleString("en-US"), L + Math.max(2, bar(v)) + 5, y);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    const on = b.i === pick;
+    p.fill(...theme.accent, on ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 31, W + SIDE - 4, 31);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.accent);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.text(`n = ${n}: ${WHAT[n]}`, W + 16, 38, SIDE - 18);
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const fma = n ** 3, ops = 3 * n * n;
+  p.text(
+    cell
+      ? `D[${cell[0] + 1}, ${cell[1] + 1}] needs row ${cell[0] + 1} of A and column ${cell[1] + 1} of B: ${n} multiply-adds. Every row of A is reused by all ${n} columns of B.`
+      : `${fma.toLocaleString("en-US")} multiply-adds on ${ops.toLocaleString("en-US")} operands: ${parseFloat((n / 3).toFixed(2))} per operand, ${n} times a scalar FMA.`,
+    W + 16, 76, SIDE - 18,
+  );
+  if (!cell && n <= 16) {
+    p.fill(...theme.soft);
+    p.text("Point at an entry of D.", W + 16, H - 20, SIDE - 18);
+  }
+};
+```
+
+Figure: Operand reuse in a matrix-multiply-accumulate tile: an $n \times n \times n$ tile does $n^3$ multiply-adds on $3n^2$ operands; pick a tile size, and point at an entry of $D$ for the row and column it uses.
+
+**In practice.** Only kernel authors write `wgmma`; frameworks call libraries such as cuBLAS, which pick tensor-core kernels for each shape and type ([Chapter 11](/hardware-for-ml/software-stack)). The GPU around the tensor cores is in [Chapter 2](/hardware-for-ml/gpu-architecture) and [Computer Architecture](/computer-architecture/accelerators#section-gpus).
+
+## How Tensor Core Throughput Grew
+
+```notes
+The generation table: read it by columns, and keep dense and sparse apart.
+- Dense BF16 grew 32× in nine years, 125 to 4,000 TFLOPS: wider tensor cores, more SMs, higher clocks.
+- Much more of the growth came from narrower formats: each halving of the bits doubles throughput, FP8 from Hopper, FP4 from Blackwell.
+- Then sparsity doubles the number again; that is the "headline" in the figure.
+- On the figure: switch BF16, FP8, FP4, Headline; point at Rubin.
+- AMD's MI300X is in the table as a check: same shape of datasheet.
+```
+
+Peak tensor-core throughput has grown along three axes at once: more and wider tensor cores per chip, narrower number formats (each halving of the bits roughly doubles the rate), and, from the A100 on, a second "sparse" figure that doubles it again (Section 3.1, next). A datasheet therefore carries one number per format, often in two versions.
+
+Table: Peak tensor-core throughput per GPU, in TFLOPS, dense unless marked; release years as compiled by Epoch AI.[^t-years] Each vendor's figures from its own documents.
+
+| GPU (year) | FP16/BF16 | FP8 | FP4 | Largest figure quoted |
+| --- | --- | --- | --- | --- |
+| NVIDIA V100 (2017) | 125[^t-v100] | — | — | 125 (FP16) |
+| NVIDIA A100 (2020) | 312[^t-a100] | — | — | 624 (BF16, sparse) |
+| NVIDIA H100 SXM (2022) | 989[^t-h100] | 1,979 | — | 3,958 (FP8, sparse) |
+| AMD MI300X (2023) | 1,307[^t-mi300] | 2,615 | — | 5,230 (FP8, sparse) |
+| NVIDIA B200 (2024) | 2,250[^t-b200] | 4,500 | 9,000 | 18,000 (FP4, sparse) |
+| NVIDIA B300 (2025) | 2,250[^t-b300] | 4,500 | 13,500 | 18,000 (FP4, sparse) |
+| NVIDIA Rubin (2026) | 4,000[^t-rubin] | 17,500 | 35,000 | 50,000 (NVFP4 inference) |
+
+[^t-years]: Epoch AI, 2026 [@epoch2026hw].
+[^t-v100]: NVIDIA, 2017 [@nvidia2017volta].
+[^t-a100]: NVIDIA, 2020 [@nvidia2020ampere].
+[^t-h100]: NVIDIA, 2026 [@nvidia2026h100]; dense is half the sparse figure NVIDIA lists.
+[^t-mi300]: AMD, 2025 [@amd2025cdna3].
+[^t-b200]: HGX B200, eight GPUs, divided by eight: NVIDIA, 2026 [@nvidia2026hgx].
+[^t-b300]: HGX B300, divided by eight: NVIDIA, 2026 [@nvidia2026hgx].
+[^t-rubin]: Rubin GPU: NVIDIA, 2026 [@nvidia2026hgx]; the 35,000 is NVFP4 for training, dense; the 50,000 for inference is marked a sparse figure.
+
+```p5
+// Peak tensor-core throughput per GPU by release year, on a log scale, for one
+// format at a time (dense), or the largest figure each datasheet quotes (the
+// lowest precision, with sparsity). Numbers from NVIDIA's and AMD's documents;
+// release dates as compiled by Epoch AI. Point at a dot for its numbers.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, k = Math.min(1, W / 680);
+const GPUS = [
+  { name: "V100", t: 2017.47, v: [125, 0, 0, 125], head: "FP16, dense: V100 has no sparsity" },
+  { name: "A100", t: 2020.37, v: [312, 0, 0, 624], head: "BF16 with 2:4 sparsity" },
+  { name: "H100", t: 2022.72, v: [989, 1979, 0, 3958], head: "FP8 with sparsity" },
+  { name: "MI300X", t: 2023.93, v: [1307, 2615, 0, 5230], head: "FP8 with sparsity (AMD)" },
+  { name: "B200", t: 2024.87, v: [2250, 4500, 9000, 18000], head: "FP4 with sparsity" },
+  { name: "B300", t: 2025.64, v: [2250, 4500, 13500, 18000], head: "FP4 with sparsity" },
+  { name: "Rubin", t: 2026.75, v: [4000, 17500, 35000, 50000], head: "NVFP4 for inference, marked sparse" },
+];
+const VIEWS = ["BF16", "FP8", "FP4", "Headline"];
+const L = 52 * k + 10, R = W - 50 * k, TOP = 24, BOT = H - 22;
+let canvas, view = 0, hover = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 3 * 4) / 4;
+const pills = VIEWS.map((label, i) => ({ i, x: W + 16 + i * (PW + 4), y: 1, w: PW, label }));
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+const X = (t) => L + ((R - L) * (t - 2017)) / 10;
+const Y = (v) => BOT - ((BOT - TOP) * (Math.log10(v) - 2)) / 3; // 100 to 100,000 TFLOPS
+const dotAt = (mx, my) => GPUS.findIndex((g) => g.v[view] > 0 && Math.hypot(mx - X(g.t), my - Y(g.v[view])) < 9);
+const fmt = (v) => v.toLocaleString("en-US");
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (b) view = b.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  hover = mx <= W ? dotAt(mx, my) : -1;
+  p.cursor(hit || hover >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes: TFLOPS on a log scale, years along the bottom.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(view === 3 ? "Largest figure quoted, TFLOPS (log scale)" : `Peak dense ${VIEWS[view]}, TFLOPS (log scale)`, L, 0);
+  setFont(10.5 * k, false);
+  [100, 1000, 10000, 100000].forEach((v) => {
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(fmt(v), L - 6, Y(v));
+    p.stroke(...theme.soft, 45);
+    p.line(L, Y(v), R, Y(v));
+  });
+  p.noStroke();
+  p.textAlign(p.CENTER, p.TOP);
+  [2017, 2019, 2021, 2023, 2025, 2027].forEach((t) => p.text(t, X(t), BOT + 5));
+
+  // The dots, joined in time order.
+  const shown = GPUS.filter((g) => g.v[view] > 0 && g.name !== "MI300X");
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1.2);
+  for (let i = 1; i < shown.length; i++) p.line(X(shown[i - 1].t), Y(shown[i - 1].v[view]), X(shown[i].t), Y(shown[i].v[view]));
+  GPUS.forEach((g, i) => {
+    if (!(g.v[view] > 0)) return;
+    const x = X(g.t), y = Y(g.v[view]), on = i === hover, amd = g.name === "MI300X";
+    p.stroke(...theme.paper);
+    p.strokeWeight(1.5);
+    p.fill(...(amd ? theme.soft : theme.accent));
+    p.circle(x, y, on ? 11 : 8);
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(10.5 * k, on);
+    const below = g.name === "MI300X" || g.name === "B300";
+    p.textAlign(p.CENTER, below ? p.TOP : p.BOTTOM);
+    p.text(g.name, x, y + (below ? 7 : -7));
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    const on = b.i === view;
+    p.fill(...theme.accent, on ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 31, W + SIDE - 4, 31);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  if (hover >= 0) {
+    const g = GPUS[hover];
+    p.fill(...theme.accent);
+    setFont(13 * Math.max(k, 0.85), true);
+    p.text(g.name, W + 16, 38, SIDE - 18);
+    p.fill(...theme.ink);
+    setFont(12.5 * Math.max(k, 0.85), false);
+    const line = (f, v) => (v > 0 ? `${f}: ${fmt(v)} TFLOPS\n` : `${f}: not supported\n`);
+    p.text(line("BF16", g.v[0]) + line("FP8", g.v[1]) + line("FP4", g.v[2]) + `Headline: ${fmt(g.v[3])}, ${g.head}`, W + 16, 58, SIDE - 18);
+  } else {
+    p.fill(...theme.ink);
+    setFont(12.5 * Math.max(k, 0.85), false);
+    const say = [
+      "Dense BF16 grew 32-fold from V100 to Rubin, 125 to 4,000 TFLOPS: wider tensor cores, more of them, faster clocks.",
+      "FP8 arrived with Hopper at twice the BF16 rate; Rubin's FP8 is over four times its BF16.",
+      "FP4 arrived with Blackwell: 9,000 TFLOPS on a B200, 35,000 dense on Rubin.",
+      "The largest number on each datasheet grew 400-fold, 125 to 50,000: narrower formats and sparsity, not just more silicon.",
+    ][view];
+    p.text(say, W + 16, 38, SIDE - 18);
+    p.fill(...theme.soft);
+    p.text("Point at a dot for its numbers.", W + 16, H - 20, SIDE - 18);
+  }
+};
+```
+
+Figure: Peak tensor-core throughput per GPU by year on a log scale, dense per format or the largest figure each datasheet quotes (vendor documents; years per Epoch AI); switch the format, and point at a dot.
+
+> **Remark** (Reading a datasheet). Compare chips in one format, dense. An H100's "3,958 TFLOPS" is FP8 with sparsity; its dense BF16 rate is a quarter of that. The 2:1 ratios are choices, not laws: the B300 has $1.5\times$ a B200's FP4 but the same FP8.[^cite-b300]
+
+[^cite-b300]: NVIDIA, 2026 [@nvidia2026hgx].
+
+**In practice.** Plan training with the dense BF16 or FP8 column; only 4-bit, 2:4-sparse inference approaches the headline. How much of a peak real jobs reach is in [Chapter 1](/hardware-for-ml/foundations) and [performance models](/ai-systems-modeling/accelerator-modeling).
+
+## Structured 2:4 Sparsity
+
+```notes
+Why vendor tables show two numbers.
+- 2:4: in every group of four consecutive weights, at least two are zero. Half the multiplies can be skipped.
+- Storage: keep the two values plus a 2-bit index each, so 36 bits instead of 64 for FP16.
+- The hardware uses the indices to pick the matching activations. Step through the figure.
+- Real GEMMs approach 2× only when large; recipe: train dense, prune two of four by magnitude, retrain the same way. BERT-Large keeps its F1 of 91.9.
+```
+
+Most trained networks have many weights near zero, but skipping zeros scattered at random does not speed up a matrix unit: it would need an index per value and irregular memory reads. NVIDIA's A100 introduced a pattern regular enough for hardware.[^cite-ampere-sparse]
+
+[^cite-ampere-sparse]: NVIDIA, 2020 [@nvidia2020ampere].
+
+> **Definition** (2:4 structured sparsity). A matrix is **2:4 sparse** if every group of four consecutive values in a row holds at least two zeros. It is stored compressed: the two kept values per group, and a 2-bit index for each giving its position in the group.[^cite-mishra-def]
+
+[^cite-mishra-def]: Mishra et al., 2021 [@mishra2021].
+
+> **Example** (Storage). In FP16, a dense group of four takes $4 \times 16 = 64$ bits; compressed, $2 \times 16 + 2 \times 2 = 36$ bits, about 44% less. The index overhead is 12.5% of the kept data for 16-bit values and 25% for 8-bit ones.[^cite-mishra-store]
+
+[^cite-mishra-store]: Mishra et al., 2021 [@mishra2021].
+
+The **sparse tensor core** multiplies such a compressed matrix $A$ by a dense $B$: it uses the indices to select, for each kept value, the matching element of $B$, and skips the multiplications by zero, so an $M \times N \times K$ product needs only $MNK/2$ multiply-adds: up to twice the dense rate. FP16, BF16 and 8-bit integer inputs are supported, and TF32 as 1:2.[^cite-mishra-hw] AMD's CDNA 3 matrix cores use the same pattern, two zeros in every four values, to double their rate.[^cite-amd-sparse] The figure walks through it on one small matrix.[^fig3-try]
+
+[^cite-mishra-hw]: Mishra et al., 2021 [@mishra2021].
+[^cite-amd-sparse]: AMD, 2025 [@amd2025cdna3].
+[^fig3-try]: **Try it:** step through: prune, compress, then multiply one row; the weights are made up.
+
+```p5
+// 2:4 structured sparsity on a made-up 4 × 8 weight matrix. Step 1 shows the
+// dense weights; step 2 keeps the two largest magnitudes in each group of four;
+// step 3 stores them compressed, two values plus a 2-bit index per group;
+// step 4 multiplies row 1 by an input x: the indices select the matching
+// inputs, so 4 multiplies replace 8. Click a step or use Back and Next.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 212, k = Math.min(1, W / 680);
+const Wt = [
+  [0.4, -1.2, 0.1, 0.9, -0.3, 0.2, 1.5, -0.6],
+  [-0.8, 0.1, 0.7, -0.2, 0.5, -1.1, 0.3, 0.2],
+  [0.2, 0.6, -0.4, 1.3, -0.9, 0.1, 0.0, 0.8],
+  [1.1, -0.3, 0.2, -0.7, 0.4, 0.6, -1.4, 0.1],
+];
+const x = [1.0, 0.5, -1.0, 2.0, 0.5, 1.5, -0.5, 1.0];
+const STEPS = ["Dense weights", "Prune 2 of every 4", "Compress", "Multiply a row"];
+// For each row and group, the positions kept: the two largest magnitudes, in order.
+const keep = Wt.map((row) => [0, 1].map((g) => [0, 1, 2, 3].sort((a, b) => Math.abs(row[4 * g + b]) - Math.abs(row[4 * g + a])).slice(0, 2).sort((a, b) => a - b)));
+const CW = Math.min(36, (W * 0.5) / 8) * Math.max(k, 0.8), CH = 19;
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+// The step under the mouse in the numbered list.
+const stepHit = (mx, my, count, left, top) => {
+  if (mx < left + 16 || mx > left + SIDE) return -1;
+  const i = Math.floor((my - top) / 15);
+  return i >= 0 && i < count ? i : -1;
+};
+// One weight in a small square: tinted by sign and size, or a dashed empty slot.
+const cell = (cx, cy, v, pruned) => {
+  if (pruned) {
+    p.stroke(...theme.soft, 120);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([2, 2]);
+    p.noFill();
+    p.rect(cx, cy, CW - 3, CH - 3, 2);
+    p.drawingContext.setLineDash([]);
+    return;
+  }
+  const c = v >= 0 ? theme.accent : amber(), a = Math.min(1, Math.abs(v) / 1.5);
+  p.noStroke();
+  p.fill(...c, 40 + 170 * a);
+  p.rect(cx, cy, CW - 3, CH - 3, 2);
+  p.fill(...(a > 0.55 ? theme.paper : theme.ink));
+  setFont(9.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(v.toFixed(1), cx + (CW - 3) / 2, cy + (CH - 3) / 2);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my);
+  if (usable(c)) step += c.go;
+  const s = stepHit(mx, my, STEPS.length, W, 32);
+  if (s >= 0) step = s;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), sh = stepHit(mx, my, STEPS.length, W, 32);
+  p.cursor(usable(hit) || sh >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const X0 = 4, Y0 = 22;
+
+  // The weight matrix: dense, or pruned to 2:4 (dashed slots are zeros).
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(step === 0 ? "Weights W, 4 × 8 (dense)" : "Weights W, 2:4 sparse", X0, 2);
+  for (let r = 0; r < 4; r++)
+    for (let c = 0; c < 8; c++) {
+      const g = Math.floor(c / 4), kept = keep[r][g].includes(c % 4);
+      cell(X0 + c * CW + (g ? 8 : 0), Y0 + r * CH, Wt[r][c], step >= 1 && !kept);
+    }
+  if (step === 3) {
+    p.noFill();
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.6);
+    p.rect(X0 - 2, Y0 - 2, 8 * CW + 9, CH + 1, 3);
+  }
+
+  // Step 3 on: the compressed form, values and 2-bit indices.
+  const CX = X0 + 8 * CW + 36;
+  if (step >= 2) {
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("Values", CX, 2);
+    p.text("Indices", CX + 4 * CW + 14, 2);
+    for (let r = 0; r < 4; r++)
+      for (let g = 0; g < 2; g++)
+        keep[r][g].forEach((pos, q) => {
+          const col = 2 * g + q;
+          cell(CX + col * CW, Y0 + r * CH, Wt[r][4 * g + pos], false);
+          p.noStroke();
+          p.fill(...green(), 50);
+          p.rect(CX + 4 * CW + 14 + col * (CW * 0.62), Y0 + r * CH, CW * 0.62 - 3, CH - 3, 2);
+          p.fill(...green());
+          setFont(9.5 * Math.max(k, 0.85), true);
+          p.textAlign(p.CENTER, p.CENTER);
+          p.text(pos.toString(2).padStart(2, "0"), CX + 4 * CW + 14 + col * (CW * 0.62) + (CW * 0.62 - 3) / 2, Y0 + r * CH + (CH - 3) / 2);
+        });
+  }
+
+  // Step 4: row 1 times x, using only the inputs the indices select.
+  const BY = Y0 + 4 * CH + 18;
+  if (step === 3) {
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("Input x (dense); the indices select 4 of its 8 values", X0, BY - 14);
+    let sum = 0;
+    for (let c = 0; c < 8; c++) {
+      const g = Math.floor(c / 4), used = keep[0][g].includes(c % 4), cx = X0 + c * CW + (g ? 8 : 0);
+      p.stroke(...(used ? green() : theme.soft));
+      p.strokeWeight(used ? 1.6 : 1);
+      p.fill(...(used ? [...green(), 40] : theme.paper));
+      p.rect(cx, BY + 4, CW - 3, CH - 3, 2);
+      p.noStroke();
+      p.fill(...(used ? theme.ink : theme.soft));
+      setFont(9.5 * Math.max(k, 0.85), used);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(x[c].toFixed(1), cx + (CW - 3) / 2, BY + 4 + (CH - 3) / 2);
+      if (used) sum += Wt[0][c] * x[c];
+    }
+    const terms = [0, 1].flatMap((g) => keep[0][g].map((pos) => `${Wt[0][4 * g + pos].toFixed(1)}×${x[4 * g + pos].toFixed(1)}`));
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, false);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`y₁ = ${terms.join(" + ")} = ${sum.toFixed(2)}`, X0, BY + CH + 12);
+    p.fill(...theme.accent);
+    setFont(11.5 * k, true);
+    p.text("4 multiplies instead of 8 for this row; 16 instead of 32 for the matrix.", X0, BY + CH + 30, W - 8);
+  }
+
+  // The explanation column: buttons, the numbered steps, what this one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const say = [
+    "A trained layer's weights: 32 values, made up. Blue is positive, amber negative; deeper means larger.",
+    "In each group of four, keep the two largest magnitudes and zero the rest (dashed). Then retrain to recover accuracy.",
+    "Store only the kept values, half the matrix, plus a 2-bit position for each: 36 bits per group in FP16, not 64.",
+    "The hardware reads each index and fetches the matching input, skipping the zeros: half the multiplies, up to twice the speed.",
+  ][step];
+  p.text(say, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: 2:4 structured sparsity on a made-up $4 \times 8$ weight matrix: prune two of every four values, store the rest with 2-bit indices, and multiply with only the matching inputs; step through, or click a step.
+
+The 2× is a ceiling: on an A100, sparse matrix products neared it only for large matrices.[^cite-mishra-speed] The recipe for accuracy is to train dense, prune two of every four by magnitude, and train again with the pattern fixed; BERT-Large kept its SQuAD F1 of 91.9.[^cite-mishra-acc]
+
+[^cite-mishra-speed]: Mishra et al., 2021 [@mishra2021].
+[^cite-mishra-acc]: Mishra et al., 2021 [@mishra2021].
+
+**In practice.** 2:4 sparsity is for inference, where the extra training run pays off over deployment; NVIDIA's TensorRT applies it to 2:4-pruned weights automatically.[^cite-mishra-trt] For any other model, halve the sparse column. Pruning from the model's side is in [efficient deep learning](/deep-learning/efficient-deep-learning).
+
+[^cite-mishra-trt]: Mishra et al., 2021 [@mishra2021].

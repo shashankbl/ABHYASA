@@ -1,0 +1,605 @@
+---
+title: TPU System Design
+description: The ideas that run through every TPU generation, large systolic matrix units and a torus of directly linked chips, and the lessons Google drew from a decade of building them
+date: 2026-12-31
+tags: [Hardware for ML]
+order: 2
+---
+
+```notes
+Section 4.2: three threads through all the generations.
+- The systolic array, and the price of making it big: padding.
+- The torus network built into the chips, and why it went from 2D to 3D and, for serving, to something else.
+- Google's own list of lessons, and what the workload did while the chips were being built.
+```
+
+## Systolic Arrays at Scale
+
+```notes
+The systolic array in one breath: operands pass from cell to cell, so one read feeds a whole row.
+- TPU v1 chose it to save energy: SRAM reads cost more than arithmetic. Weight-stationary, double-buffered weight tiles.
+- The design choice is size: bigger arrays reuse more but waste more on matrices that don't fill them.
+- Figure: drag d. 300 × 300 fills 61% of 128-wide tiles, 34% of 256-wide ones. At 1,000, both 95%.
+```
+
+A **systolic array** passes operands from each multiply-accumulate cell to its neighbour every clock, so a value read from memory once is used by a whole row or column of cells: "multiple computations for each memory access", in H. T. Kung's 1982 phrase.[^cite-kung] The idea and a cycle-by-cycle example are in [Computer Architecture](/computer-architecture/accelerators#section-ml-accelerators). TPU v1 adopted it to save energy, because reading a large SRAM costs more than the arithmetic. Its array is **weight-stationary**: a 64 KiB tile of weights is loaded into the cells, with a second tile double-buffered to hide the 256 cycles a load takes; activations flow in from the left, and each sum moves through the array as a diagonal wavefront.[^cite-v1-systolic]
+
+[^cite-kung]: Kung, 1982 [@kung1982].
+[^cite-v1-systolic]: Jouppi et al., 2017 [@jouppi2017].
+
+Size is the main design choice. A bigger array reuses each operand more: in TPU v4's $128 \times 128$ units each 128-value input is reused 128 times, against 4 times in what Google describes as the A100's $4 \times 4$ multipliers, one reason it gives for TPU v4's lower power.[^cite-v4-reuse] But a bigger array also wastes more of itself on matrices that do not fill it. After v1's single $256 \times 256$ array, TPU v2 to v4 used $128 \times 128$ arrays, eight per chip by v4,[^cite-mxu-size] and Trillium enlarged its matrix units again.[^cite-trillium-mxu]
+
+[^cite-v4-reuse]: Jouppi et al., 2023 [@jouppi2023].
+[^cite-mxu-size]: Wang and Kanwar, 2019 [@wang2019bf16]; Jouppi et al., 2023 [@jouppi2023].
+[^cite-trillium-mxu]: Vahdat, 2024 [@vahdat2024trillium].
+
+> **Definition** (Array utilization). A $d_1 \times d_2$ weight matrix on an $n \times n$ array is cut into $\lceil d_1/n \rceil \lceil d_2/n \rceil$ tiles, padded with zeros at the edges. The fraction of multiply-accumulate cells doing useful work is $\dfrac{d_1 d_2}{n^2 \lceil d_1/n \rceil \lceil d_2/n \rceil}$.
+
+[^fig11-try]: **Try it:** pick the array size, then drag across the chart to change the matrix size. The matrices are square and made up.
+
+The padding is what makes array size a trade-off.[^fig11-try]
+
+```p5
+// Utilization of an n × n systolic array by a d × d weight matrix: the matrix
+// is cut into ⌈d/n⌉² tiles, the last row and column padded with zeros. Left:
+// the tiles for the chosen d (matrix tinted, padding hatched). Right:
+// utilization against d for 128 × 128 and 256 × 256 arrays. Pick the array
+// size on the right; click or drag on the chart to choose d.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200, k = Math.min(1, W / 680);
+const SIZES = [128, 256], DMAX = 1024;
+const G = H - 30, GX = 4, GY = 22; // the tile drawing
+const CL = GX + G + 54 * k + 12, CR = W - 10, CT = 22, CB = H - 22; // the chart
+let canvas, pick = 0, d = 300, dragging = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 6) / 2;
+const pills = SIZES.map((n, i) => ({ i, x: W + 16 + i * (PW + 6), y: 1, w: PW, label: `${n} × ${n}` }));
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+const inChart = (mx, my) => mx >= CL && mx <= CR && my >= CT - 6 && my <= CB + 6;
+const util = (dd, n) => (dd / (n * Math.ceil(dd / n))) ** 2;
+const X = (dd) => CL + ((CR - CL) * dd) / DMAX;
+const Y = (u) => CB - (CB - CT) * u;
+const setD = (mx) => {
+  d = Math.max(8, Math.min(DMAX, Math.round(((mx - CL) / (CR - CL)) * DMAX)));
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (b) pick = b.i;
+  if (inChart(mx, my)) {
+    dragging = true;
+    setD(mx);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setD(mouse()[0]);
+};
+p.mouseReleased = () => {
+  dragging = false;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit || inChart(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const n = SIZES[pick], tiles = Math.ceil(d / n), padded = tiles * n, s = G / padded;
+
+  // The padded matrix, tile by tile.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`${d} × ${d} on ${tiles * tiles} tile${tiles > 1 ? "s" : ""} of ${n} × ${n}`, GX, 2);
+  p.stroke(...theme.soft, 90);
+  p.strokeWeight(1);
+  p.fill(...theme.soft, 30);
+  p.rect(GX, GY, G, G);
+  // Hatching for the padding.
+  p.stroke(...theme.soft, 70);
+  for (let q = -G; q < G; q += 7) p.line(GX + Math.max(0, q), GY + Math.max(0, -q), GX + Math.min(G, G + q), GY + Math.min(G, G - q));
+  p.noStroke();
+  p.fill(...theme.paper);
+  p.rect(GX, GY, d * s, d * s);
+  p.fill(...theme.accent, 120);
+  p.rect(GX, GY, d * s, d * s);
+  p.stroke(...theme.ink, 160);
+  p.strokeWeight(1.2);
+  p.noFill();
+  for (let t = 0; t <= tiles; t++) {
+    p.line(GX + t * n * s, GY, GX + t * n * s, GY + G);
+    p.line(GX, GY + t * n * s, GX + G, GY + t * n * s);
+  }
+
+  // Utilization against d, for both array sizes.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Utilization against matrix size d", CL, 2);
+  setFont(10.5 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 0.5, 1].forEach((u) => {
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(`${u * 100}%`, CL - 5, Y(u));
+    p.stroke(...theme.soft, 45);
+    p.line(CL, Y(u), CR, Y(u));
+  });
+  p.noStroke();
+  p.textAlign(p.CENTER, p.TOP);
+  [0, 256, 512, 768, 1024].forEach((v) => p.text(v, X(v), CB + 4));
+  SIZES.forEach((sz, i) => {
+    p.noFill();
+    p.stroke(...(i === pick ? theme.accent : amber()), i === pick ? 255 : 150);
+    p.strokeWeight(i === pick ? 2 : 1.2);
+    p.beginShape();
+    for (let v = 8; v <= DMAX; v += 2) p.vertex(X(v), Y(util(v, sz)));
+    p.endShape();
+  });
+  p.stroke(...theme.ink, 120);
+  p.strokeWeight(1);
+  p.line(X(d), CT - 4, X(d), CB);
+  SIZES.forEach((sz, i) => {
+    p.noStroke();
+    p.fill(...(i === pick ? theme.accent : amber()));
+    p.circle(X(d), Y(util(d, sz)), 7);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    const on = b.i === pick;
+    p.fill(...theme.accent, on ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 31, W + SIDE - 4, 31);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.accent);
+  setFont(13 * Math.max(k, 0.85), true);
+  p.text(`d = ${d}: ${(100 * util(d, n)).toFixed(0)}% busy`, W + 16, 38, SIDE - 18);
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const other = SIZES[1 - pick];
+  p.text(
+    `On ${n} × ${n} cells, ${(100 * (1 - util(d, n))).toFixed(0)}% of the work is on padding. A ${other} × ${other} array would be ${(100 * util(d, other)).toFixed(0)}% busy. Multiples of the array size waste nothing.`,
+    W + 16, 58, SIDE - 18,
+  );
+  p.fill(...theme.soft);
+  p.text("Drag across the chart.", W + 16, H - 20, SIDE - 18);
+};
+```
+
+Figure: Utilization of a $128 \times 128$ or $256 \times 256$ systolic array by a square weight matrix of size $d$, from the tiling formula; pick the array, and drag across the chart.
+
+> **Example** (Padding). A made-up $300 \times 300$ weight matrix needs $3 \times 3$ tiles of 128, padded to 384: $(300/384)^2 = 61\%$ of the cells work. On a $256 \times 256$ array it needs $2 \times 2$ tiles padded to 512: 34%. A $1{,}000 \times 1{,}000$ matrix pads to 1,024 on either and keeps 95%.
+
+**In practice.** Padding is one reason model dimensions are usually chosen as multiples of 128, and why small or oddly shaped layers run far below a TPU's peak; GPU tensor cores show the same effect at a smaller grain ([Chapter 3](/hardware-for-ml/matrix-engines)). The tiling and padding are done by the compiler, which is where much of a TPU's real performance is won or lost ([Chapter 11](/hardware-for-ml/software-stack)).
+
+## ICI and Torus Topologies
+
+```notes
+Every TPU since 2017 has its own router and links: the ICI. The chips form a torus.
+- Torus: a grid that wraps around in every dimension. Diameter and bisection are the two numbers to know.
+- All-reduce maps well onto rings; all-to-all needs bisection. 2D bisection grows like N^1/2, 3D like N^2/3.
+- Figure: pick 2D mesh, 2D torus, 3D torus at 4,096 chips: 126, 64 or 24 hops; 64, 128 or 512 links across the middle.
+- TPU 8i abandoned the torus for serving: a dragonfly-like network, 7 hops instead of 16 for 1,024 chips.
+```
+
+Every TPU since 2017 has its own router and direct links to its neighbours, the **inter-chip interconnect** (ICI). Like NVLink, it joins chips "gluelessly", but across a whole pod rather than a server.[^cite-ici] The chips form a **torus**, a grid whose rows and columns wrap around, so that the chips on opposite edges are neighbours too.
+
+[^cite-ici]: Jouppi et al., 2023 [@jouppi2023].
+
+> **Definition** (Diameter and bisection). In a network, the **diameter** is the largest number of hops between two chips, and the **bisection** is the number of links cut when the chips are split into two equal halves. For a $k_1 \times \dots \times k_m$ torus the diameter is $\sum_i \lfloor k_i/2 \rfloor$, and cutting across the longest dimension severs two links for every chip in a cross-section, twice as many as in the same grid without wraparound (a **mesh**).
+
+Which number matters depends on the traffic. Data parallelism's all-reduce maps well onto the rings of a torus and is limited by how fast each chip can inject data; the all-to-all exchanges of embeddings are limited by bisection. A 2D torus's bisection grows as $N^{1/2}$ with the number of chips and a 3D torus's as $N^{2/3}$, one reason TPU v4 moved from 2D to 3D.[^cite-torus] The figure computes both numbers for three topologies.[^fig12-try]
+
+[^cite-torus]: Jouppi et al., 2023 [@jouppi2023].
+[^fig12-try]: **Try it:** pick a topology and a size. Hops and links are computed from the definition; the drawing on the left is a small example of each.
+
+```p5
+// Mesh, 2D torus and 3D torus at three sizes: the diameter (most hops between
+// two chips) and the bisection (links cut when splitting the chips into two
+// equal halves across the longest dimension), computed from the shapes. The
+// drawing on the left is a small example of each topology, with a longest path
+// marked. Pick the topology and the number of chips on the right.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 210, k = Math.min(1, W / 680);
+const KINDS = ["2D mesh", "2D torus", "3D torus"];
+const SIZES = [64, 1024, 4096];
+const SHAPES = { 64: [[8, 8], [4, 4, 4]], 1024: [[32, 32], [8, 8, 16]], 4096: [[64, 64], [16, 16, 16]] };
+let canvas, kind = 2, size = 2;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW3 = (SIDE - 18 - 8) / 3;
+const pills = [
+  ...KINDS.map((label, i) => ({ row: 0, i, x: W + 16 + i * (PW3 + 4), y: 1, w: PW3, label })),
+  ...SIZES.map((n, i) => ({ row: 1, i, x: W + 16 + i * (PW3 + 4), y: 28, w: PW3, label: `${n.toLocaleString("en-US")} chips` })),
+];
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+const on = (b) => (b.row === 0 ? kind : size) === b.i;
+const shape = (kd, n) => SHAPES[n][kd === 2 ? 1 : 0];
+const metrics = (kd, n) => {
+  const s = shape(kd, n), torus = kd > 0, longest = Math.max(...s);
+  const diam = s.reduce((a, x) => a + (torus ? Math.floor(x / 2) : x - 1), 0);
+  const cut = (n / longest) * (torus ? 2 : 1);
+  return { s, diam, cut, links: torus ? 2 * s.length : 4 };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (!b) return;
+  if (b.row === 0) kind = b.i;
+  else size = b.i;
+};
+
+// A small example of the topology: 6 × 6 for 2D, 3 layers of 4 × 4 for 3D.
+const example = (x0, y0, w, h) => {
+  const node = (x, y, hot) => {
+    p.stroke(...theme.paper);
+    p.strokeWeight(1);
+    p.fill(...(hot ? theme.accent : theme.ink));
+    p.circle(x, y, hot ? 8 : 6);
+  };
+  if (kind < 2) {
+    const m = 6, g = Math.min(w, h) / (m + 0.6), ox = x0 + g * 0.8, oy = y0 + g * 0.5;
+    const path = kind === 0 ? [[0, 0], [5, 0], [5, 5]] : [[0, 0], [3, 0], [3, 3]];
+    p.stroke(...theme.soft, 150);
+    p.strokeWeight(1.2);
+    for (let i = 0; i < m; i++) {
+      p.line(ox, oy + i * g, ox + (m - 1) * g, oy + i * g);
+      p.line(ox + i * g, oy, ox + i * g, oy + (m - 1) * g);
+    }
+    if (kind === 1) {
+      // Wraparound links, drawn as arcs outside the grid.
+      p.noFill();
+      p.stroke(...amber(), 170);
+      for (let i = 0; i < m; i++) {
+        p.arc(ox + ((m - 1) * g) / 2, oy + i * g, (m - 1) * g + g * 0.9, g * 0.7, p.PI, p.TWO_PI);
+        p.arc(ox + i * g, oy + ((m - 1) * g) / 2, g * 0.7, (m - 1) * g + g * 0.9, p.HALF_PI, p.PI + p.HALF_PI);
+      }
+    }
+    p.stroke(...theme.accent);
+    p.strokeWeight(3);
+    for (let q = 1; q < path.length; q++) p.line(ox + path[q - 1][0] * g, oy + path[q - 1][1] * g, ox + path[q][0] * g, oy + path[q][1] * g);
+    for (let i = 0; i < m; i++) for (let j = 0; j < m; j++) node(ox + i * g, oy + j * g, (i === 0 && j === 0) || (i === path[2][0] && j === path[2][1]));
+  } else {
+    // Three layers of a 4 × 4 × 4 torus, offset like a stack of cards.
+    const m = 4, g = Math.min(w * 0.6, h * 0.7) / (m + 1.5), dx = g * 1.1, dy = -g * 0.75;
+    const ox = x0 + g * 0.6, oy = y0 + h - g * (m - 0.2);
+    for (let z = 2; z >= 0; z--) {
+      const lx = ox + z * dx, ly = oy + z * dy;
+      p.stroke(...theme.soft, 150);
+      p.strokeWeight(1.2);
+      for (let i = 0; i < m; i++) {
+        p.line(lx, ly + i * g, lx + (m - 1) * g, ly + i * g);
+        p.line(lx + i * g, ly, lx + i * g, ly + (m - 1) * g);
+      }
+      if (z < 2) {
+        p.stroke(...amber(), 140);
+        for (let i = 0; i < m; i++) for (let j = 0; j < m; j++) p.line(lx + i * g, ly + j * g, lx + dx + i * g, ly + dy + j * g);
+      }
+      for (let i = 0; i < m; i++) for (let j = 0; j < m; j++) node(lx + i * g, ly + j * g, z === 0 && i === 0 && j === m - 1);
+    }
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10.5 * k, false);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("3 of 4 layers shown; z-links amber", x0, y0 + h - 12);
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), n = SIZES[size];
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const EW = Math.min(W * 0.36, H + 10);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(kind < 2 ? `A small ${KINDS[kind]}: a longest path` : "A small 3D torus", 4, 2);
+  example(4, 18, EW, H - 22);
+
+  // Diameter and bisection of all three, at the chosen size.
+  const BL = EW + 70 * k + 16, BR = W - 50 * k, M = KINDS.map((_, i) => metrics(i, n));
+  const groups = [
+    ["Diameter, hops (fewer is better)", M.map((m) => m.diam)],
+    ["Bisection, links (more is better)", M.map((m) => m.cut)],
+  ];
+  groups.forEach(([title, vals], gi) => {
+    const top = 4 + gi * (H / 2), rh = (H / 2 - 26) / 3, mxv = Math.max(...vals);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(title, BL - 60 * k, top);
+    vals.forEach((v, i) => {
+      const y = top + 18 + i * rh + rh / 2, sel = i === kind, len = ((BR - BL) * v) / mxv;
+      p.fill(...(sel ? theme.accent : theme.ink));
+      setFont(10.5 * k, sel);
+      p.textAlign(p.RIGHT, p.CENTER);
+      p.text(KINDS[i], BL - 6, y);
+      p.fill(...theme.accent, sel ? 255 : 80);
+      p.rect(BL, y - 6, Math.max(2, len), 12, 0, 3, 3, 0);
+      p.fill(...(sel ? theme.accent : theme.ink));
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(v.toLocaleString("en-US"), BL + Math.max(2, len) + 5, y);
+    });
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    p.fill(...theme.accent, on(b) ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on(b) ? theme.paper : theme.accent));
+    setFont(10 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 58, W + SIDE - 4, 58);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const m = M[kind];
+  p.fill(...theme.accent);
+  setFont(13 * Math.max(k, 0.85), true);
+  p.text(`${m.s.join(" × ")} ${KINDS[kind]}`, W + 16, 64, SIDE - 18);
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(
+    `${m.links} links per chip. Any chip reaches any other in at most ${m.diam} hops; splitting the machine in half cuts ${m.cut.toLocaleString("en-US")} links.` +
+      (kind === 2 && n === 1024 ? " TPU 8t's blog gives the same 16 hops for 8 × 8 × 16." : ""),
+    W + 16, 84, SIDE - 18,
+  );
+};
+```
+
+Figure: Diameter and bisection of a mesh, a 2D torus and a 3D torus of 64, 1,024 or 4,096 chips, computed from their shapes, with a small example of each; pick a topology and a size.
+
+> **Example** (4,096 chips). As a $64 \times 64$ 2D torus, the farthest chips are 64 hops apart and a cut through the middle severs 128 links; as a $16 \times 16 \times 16$ 3D torus, TPU v4's shape, 24 hops and 512 links, at the cost of six links per chip instead of four, matching v4's six ICI links against v3's four.[^cite-links]
+
+[^cite-links]: Jouppi et al., 2023 [@jouppi2023].
+
+The torus has stayed for training: TPU v5p joins 8,960 chips in a 3D torus,[^cite-pods-v5p] Ironwood links 9,216 chips with ICI at 9.6 Tbit/s,[^cite-pods-iw] and TPU 8t joins 9,600 in a 3D torus again.[^cite-pods-8t] For serving, Google moved away from it. All-to-all traffic, the heart of mixture-of-experts and long reasoning, pays for every hop, and an $8 \times 8 \times 16$ torus of 1,024 chips has a 16-hop diameter. TPU 8i's **Boardfly** network, modelled on the dragonfly topology, fully connects four chips on a board, eight boards into a group and groups through optical switches: at most 7 hops for the same 1,024 chips, and up to 50% lower latency on communication-heavy work.[^cite-boardfly]
+
+[^cite-pods-v5p]: Vahdat and Lohmeyer, 2023 [@vahdat2023v5p].
+[^cite-pods-iw]: Vahdat and Lohmeyer, 2025 [@vahdat2025ironwood].
+[^cite-pods-8t]: Gupta and Mugazambi, 2026 [@gupta2026tpu8].
+[^cite-boardfly]: Gupta and Mugazambi, 2026 [@gupta2026tpu8].
+
+**In practice.** On a torus the shape of a job's slice is a tuning knob: users map data parallelism along one dimension and model parallelism along the others, and in Google's examples changing a 512-chip slice's shape and partitioning sped training up $1.2\times$ to $2.3\times$.[^cite-slice-shape] How parallelism strategies map onto networks is in [distributed training](/large-language-models/distributed-training); scale-up networks in general, NVLink included, are in [Chapter 7](/hardware-for-ml/interconnects).
+
+[^cite-slice-shape]: Jouppi et al., 2023 [@jouppi2023].
+
+## Lessons from Ten Years of TPUs
+
+```notes
+Google's own list, from the TPUv4i paper of 2021: ten lessons from three generations.
+- Go down the table: each lesson, and where it shows up in this chapter.
+- The figure is lesson 6, workloads evolve: RNNs went from 29% of TPU use in 2016 to 2% in 2022; Transformers from nothing to 57%.
+- Two more from the TPU v4 paper: peak FLOPS don't predict performance, and don't overspecialize.
+- And the 2026 split into 8t and 8i is lesson 8 and 9 taken to their end: training and serving want different chips.
+```
+
+In 2021, Google set out ten lessons that three TPU generations had taught it, and that shaped TPUv4i, an inference chip deployed from 2020.[^cite-lessons]
+
+[^cite-lessons]: Jouppi et al., 2021 [@jouppi2021].
+
+Table: Google's ten lessons from three TPU generations, and where this chapter shows them.[^t-lessons]
+
+| Lesson | Seen in this chapter |
+| --- | --- |
+| 1. Semiconductor technology advances unequally | — |
+| 2. Compiler compatibility trumps binary compatibility | JAX, PyTorch or Keras code that runs on Ironwood runs on TPU 8[^t-compat] |
+| 3. Target total cost of ownership, not initial cost | — |
+| 4. Support multi-tenancy | v4's optical switches isolate customers' slices[^t-tenancy] |
+| 5. DNNs grow 1.5× annually | by 2023 Google cited LLMs growing tenfold a year[^t-growth] |
+| 6. DNN advances evolve workloads | the figure below |
+| 7. Some inference tasks require floating point | BF16 and FP8 in later TPUs (Section 4.1) |
+| 8. Inference DSAs need air cooling | training pods are liquid-cooled from v3 on |
+| 9. Apps limit latency, not batch size | v1's 7 ms limit (Section 4.1) |
+| 10. Backwards ML compatibility helps deploy DNNs quickly | — |
+
+[^t-lessons]: Jouppi et al., 2021 [@jouppi2021].
+[^t-compat]: Gupta and Mugazambi, 2026 [@gupta2026tpu8].
+[^t-tenancy]: Jouppi et al., 2023 [@jouppi2023].
+[^t-growth]: Vahdat and Lohmeyer, 2023 [@vahdat2023v5e].
+
+Lesson 6 is the one every chip designer fears: a chip takes years to design, build and deploy, and the workload can change underneath it. Google's TPU v4 paper reports what its TPUs actually ran.[^cite-mix] The figure shows four snapshots.[^fig13-try]
+
+[^cite-mix]: Jouppi et al., 2023 [@jouppi2023].
+[^fig13-try]: **Try it:** point at a bar. Shares are of TPUs used; each year's bars sum to less than 100% where the paper leaves out minor model types.
+
+```p5
+// The mix of model types on Google's TPUs at four dates, as a share of TPUs
+// used (Table 1 of Jouppi et al., 2023): TPU v1 inference in July 2016, TPU v3
+// training and inference in April 2019, TPU v4i inference in February 2020 and
+// TPU v4 training in October 2022. Bars stack MLP/DLRM, RNN, CNN and
+// Transformer; the rest is not reported. Point at a segment.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196, k = Math.min(1, W / 680);
+const TYPES = ["MLP / DLRM", "RNN", "CNN", "Transformer"];
+const COLS = [
+  { when: "Jul 2016", what: "TPU v1, inference", v: [61, 29, 5, 0], note: "" },
+  { when: "Apr 2019", what: "TPU v3, training and inference", v: [27, 21, 24, 21], note: "" },
+  { when: "Feb 2020", what: "TPU v4i, inference", v: [25, 29, 18, 28], note: "all of it BERT" },
+  { when: "Oct 2022", what: "TPU v4, training", v: [24, 2, 12, 57], note: "BERT 26%, LLMs 31%" },
+];
+const L = 40 * k + 8, R = W - 6, TOP = 8, BOT = H - 34, BW = Math.min(90, (R - L) / COLS.length - 30);
+let canvas, hover = null;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const colour = (t) => [theme.soft, amber(), green(), theme.accent][t];
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const cx = (c) => L + ((R - L) * (c + 0.5)) / COLS.length;
+const Y = (pct) => BOT - ((BOT - TOP) * pct) / 100;
+const segAt = (mx, my) => {
+  for (let c = 0; c < COLS.length; c++) {
+    if (Math.abs(mx - cx(c)) > BW / 2) continue;
+    let base = 0;
+    for (let t = 0; t < TYPES.length; t++) {
+      const v = COLS[c].v[t];
+      if (v && my <= Y(base) && my >= Y(base + v)) return [c, t];
+      base += v;
+    }
+  }
+  return null;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  hover = mx <= W ? segAt(mx, my) : null;
+  p.cursor(hover ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Gridlines.
+  setFont(10.5 * k, false);
+  [0, 25, 50, 75, 100].forEach((v) => {
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${v}%`, L - 6, Y(v));
+    p.stroke(...theme.soft, 40);
+    p.line(L, Y(v), R, Y(v));
+  });
+
+  // The stacked bars.
+  COLS.forEach((col, c) => {
+    let base = 0;
+    col.v.forEach((v, t) => {
+      if (!v) return;
+      const sel = hover && hover[0] === c && hover[1] === t;
+      p.stroke(...theme.paper);
+      p.strokeWeight(1);
+      p.fill(...colour(t), sel ? 255 : 190);
+      p.rect(cx(c) - BW / 2, Y(base + v), BW, Y(base) - Y(base + v));
+      if (Y(base) - Y(base + v) > 13) {
+        p.noStroke();
+        p.fill(...theme.paper);
+        setFont(10.5 * k, true);
+        p.textAlign(p.CENTER, p.CENTER);
+        p.text(`${v}%`, cx(c), (Y(base) + Y(base + v)) / 2);
+      }
+      base += v;
+    });
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(col.when, cx(c), BOT + 4);
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.text(col.what.split(",")[0], cx(c), BOT + 18);
+  });
+
+  // The explanation column: a key, then the segment pointed at.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  TYPES.forEach((t, i) => {
+    const x = W + 16 + (i % 2) * ((SIDE - 18) / 2), y = 4 + Math.floor(i / 2) * 18;
+    p.fill(...colour(i));
+    p.rect(x, y + 2, 10, 10, 2);
+    p.fill(...theme.ink);
+    setFont(11 * Math.max(k, 0.85), false);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(t, x + 15, y);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 44, W + SIDE - 4, 44);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  if (hover) {
+    const col = COLS[hover[0]], t = hover[1];
+    p.fill(...colour(t));
+    setFont(13 * Math.max(k, 0.85), true);
+    p.text(`${TYPES[t]}: ${col.v[t]}%`, W + 16, 50, SIDE - 18);
+    p.fill(...theme.ink);
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.text(`${col.when}, ${col.what}.${t === 3 && col.note ? ` Of which ${col.note}.` : ""}`, W + 16, 70, SIDE - 18);
+  } else {
+    p.fill(...theme.ink);
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.text("In six years RNNs fell from 29% of TPU use to 2%, and Transformers rose from none to 57%. A chip built for 2016's mix would have been tuned for the wrong model.", W + 16, 50, SIDE - 18);
+    p.fill(...theme.soft);
+    p.text("Point at a bar.", W + 16, H - 20, SIDE - 18);
+  }
+};
+```
+
+Figure: The mix of model types on Google's TPUs at four dates, as a share of TPUs used (Jouppi et al., 2023, Table 1); point at a segment.
+
+Google's TPU v4 paper adds two lessons of its own. Peak FLOPS do not predict performance: TPU v4 was 4.3 to 4.5 times faster than Graphcore's IPU Bow on equal-sized systems with only a $1.10\times$ edge in peak, and 1.15 to 1.67 times faster than the A100, whose peak was $1.13\times$ higher. And a chip must not overspecialize: had Google built special support for RNNs, it would have been wasted when they collapsed, while a general, balanced TPU v4 turned out to suit the LLMs that arrived after it.[^cite-v4-lessons]
+
+[^cite-v4-lessons]: Jouppi et al., 2023 [@jouppi2023].
+
+**In practice.** Lessons 8 and 9, that serving and training want different things, have now been taken to their end: in 2026 Google split its eighth generation into TPU 8t for pre-training and TPU 8i for serving, with different memories and different networks.[^cite-split] Anyone choosing hardware faces the same bet on future workloads; ways to compare chips honestly are in [Chapter 5](/hardware-for-ml/other-accelerators) and [Chapter 12](/hardware-for-ml/benchmarks-and-trends).
+
+[^cite-split]: Gupta and Mugazambi, 2026 [@gupta2026tpu8].
