@@ -26,13 +26,19 @@ At Uber in 2017, data-parallel TensorFlow with parameter servers lost about half
 
 > **Definition** (Ring all-reduce). $N$ workers form a ring and split their gradient into $N$ chunks. In $N-1$ **reduce-scatter** steps each worker sends one chunk to its successor, which adds it to its own; afterwards each worker holds one chunk fully summed. In $N-1$ **all-gather** steps the summed chunks travel round the ring, replacing old values. Each worker communicates with its two neighbours $2(N-1)$ times.[^cite-sergeev-ring]
 
-In the usual cost model, with latency $\alpha$, time per byte $\beta$ and a gradient of $n$ bytes, the ring costs $2(p-1)\alpha + 2\beta\,\frac{p-1}{p}\,n$ on $p$ machines: each machine sends and receives about $2n$ however many join, while a single parameter server must take in $(p-1)n$.[^cite-agarwal-cost] For large buffers the ring is bandwidth-optimal.[^fig8-try]
+In the usual cost model, with latency $\alpha$, time per byte $\beta$ and a gradient of $n$ bytes, the ring costs $2(p-1)\alpha + 2\beta\,\frac{p-1}{p}\,n$ on $p$ machines: each machine sends and receives about $2n$ however many join, while a single parameter server must take in $(p-1)n$.[^cite-agarwal-cost] For large buffers the ring is bandwidth-optimal.
+
+Two refinements made it fast in practice. Horovod's **Tensor Fusion** packs many small tensors into one buffer (64 MB by default) before reducing it, since a ring is efficient only on large buffers; it gave up to 65% on models with many layers over TCP. With it, Inception V3 and ResNet-101 scaled at 88% efficiency, about twice as fast as standard distributed TensorFlow.[^cite-sergeev-eval] PyTorch's DDP added **gradient bucketing** with **overlap**: gradients are grouped into buckets in the reverse order of the model's parameters, roughly the order in which the backward pass produces them, and each bucket's all-reduce starts during the backward pass as soon as its gradients are ready; the bucket size alone could change speed by more than two times, and DDP reached near-linear scaling on 256 GPUs.[^cite-li-ddp] The figure runs the algorithm on four GPUs.[^fig8-try]
 
 [^cite-sergeev]: Sergeev and Del Balso, 2018 [@sergeev2018].
 
 [^cite-sergeev-ring]: Sergeev and Del Balso, 2018 [@sergeev2018], Section 3, after Patarasuk and Yuan.
 
 [^cite-agarwal-cost]: Agarwal et al., 2021 [@agarwal2021], Table 1.
+
+[^cite-sergeev-eval]: Sergeev and Del Balso, 2018 [@sergeev2018], Sections 4 and 5.
+
+[^cite-li-ddp]: Li et al., 2020 [@li2020].
 
 [^fig8-try]: **Try it:** step through, or click a step. Each GPU's gradient has four chunks; the numbers are made up.
 
@@ -215,12 +221,6 @@ p.draw = () => {
 
 Figure: Ring all-reduce on four GPUs, each gradient in four chunks (made-up values): three reduce-scatter steps leave one summed chunk per GPU, three all-gather steps share them; step through.
 
-Two refinements made it fast in practice. Horovod's **Tensor Fusion** packs many small tensors into one buffer (64 MB by default) before reducing it, since a ring is efficient only on large buffers; it gave up to 65% on models with many layers over TCP. With it, Inception V3 and ResNet-101 scaled at 88% efficiency, about twice as fast as standard distributed TensorFlow.[^cite-sergeev-eval] PyTorch's DDP added **gradient bucketing** with **overlap**: gradients are grouped into buckets in the reverse order of the model's parameters, roughly the order in which the backward pass produces them, and each bucket's all-reduce starts during the backward pass as soon as its gradients are ready; the bucket size alone could change speed by more than two times, and DDP reached near-linear scaling on 256 GPUs.[^cite-li-ddp]
-
-[^cite-sergeev-eval]: Sergeev and Del Balso, 2018 [@sergeev2018], Sections 4 and 5.
-
-[^cite-li-ddp]: Li et al., 2020 [@li2020].
-
 **In practice.** Data-parallel systems have shifted from parameter servers to all-reduce; a tree all-reduce trades the ring's latency term, $2(p-1)\alpha$, for $2\alpha \log p$ at the price of more bandwidth.[^cite-agarwal-shift] [Networks for ML](/networking/networks-for-ml) and [AI Systems Modeling](/ai-systems-modeling/communication-modeling) treat the collectives in detail.
 
 [^cite-agarwal-shift]: Agarwal et al., 2021 [@agarwal2021], Section 2.
@@ -245,9 +245,17 @@ If communication limits scaling, a worker can send less. Three families compress
 
 [^cite-vogels-ef]: Vogels et al., 2019 [@vogels2019], Section 2, on Karimireddy et al. (2019).
 
-Deep Gradient Compression found 99.9% of the gradient exchange redundant: sending only entries above a threshold, accumulating the rest locally, and adding momentum correction, local gradient clipping, momentum factor masking and warm-up, it compressed gradients 270 to 600 times without losing accuracy (ResNet-50's from 97 MB to 0.35 MB).[^cite-lin][^fig9-try]
+Deep Gradient Compression found 99.9% of the gradient exchange redundant: sending only entries above a threshold, accumulating the rest locally, and adding momentum correction, local gradient clipping, momentum factor masking and warm-up, it compressed gradients 270 to 600 times without losing accuracy (ResNet-50's from 97 MB to 0.35 MB).[^cite-lin]
+
+The ratios are striking, but the end-to-end gains on a data-centre network are not. Comparing signSGD, a top-$k$ method and PowerSGD with well-optimized synchronous SGD in more than 200 settings, Agarwal et al. found a speed-up in only 6. Encoding and decoding cost upwards of 50 ms, while the gap between ideal and actual scaling for BERT on 96 GPUs was only about 200 ms; compression competes with the backward pass for the GPU and spoils overlap; and methods that cannot use all-reduce scale badly (ResNet-101 on 96 GPUs: 1042 ms per iteration for signSGD, 470 ms for PowerSGD, 262 ms for plain synchronous SGD). At more than 10 Gbit/s a ratio of 4 or less already suffices for linear scaling.[^cite-agarwal-eval]
+
+PowerSGD, designed to be all-reduce compatible, was the only method in its own study to beat SGD on a fast 16-GPU network, cutting training time by 24% for ResNet-18 and 55% for an LSTM.[^cite-vogels-eval] The figure shows why top-$k$ needs error feedback.[^fig9-try]
 
 [^cite-lin]: Lin et al., 2018 [@lin2018].
+
+[^cite-agarwal-eval]: Agarwal et al., 2021 [@agarwal2021], Section 1.
+
+[^cite-vogels-eval]: Vogels et al., 2019 [@vogels2019], Section 1.
 
 [^fig9-try]: **Try it:** step through iterations with error feedback on, then off. Twelve coordinates, top 2 sent; the gradients are made up.
 
@@ -258,7 +266,7 @@ Deep Gradient Compression found 99.9% of the gradient exchange redundant: sendin
 // is kept as residual; without it, it is dropped. Lower panel: the running
 // sum of the true gradient (outline) against the running sum actually sent.
 const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
-const H = 230, k = Math.min(1, W / 680), D = 12, TOP = 2, T = 10;
+const H = 210, k = Math.min(1, W / 680), D = 12, TOP = 2, T = 10;
 const MU = [0.9, -0.6, 0.32, 0.26, -0.22, 0.16, 0.12, -0.1, 0.08, 0.06, -0.05, 0.03];
 const MODES = [{ label: "Error feedback" }, { label: "Drop the rest" }];
 let canvas, mode = 0, it = 1, since = 0, playing = false;
@@ -283,6 +291,8 @@ const run = (ef) => {
   return hist;
 };
 const RUNS = [run(true), run(false)];
+const SCALE_A = Math.max(...RUNS.flat().flatMap((h) => h.acc.map(Math.abs))) * 1.05;
+const SCALE_B = Math.max(...RUNS.flat().flatMap((h) => h.cumG.map(Math.abs))) * 1.05;
 
 const setFont = (size, bold) => {
   p.textFont("Lato");
@@ -347,7 +357,7 @@ p.draw = () => {
     return (x) => zero - (x / scale) * ((bottom - top) / 2);
   };
   // Upper panel: residual + gradient, the two sent in accent.
-  const ya = panel(18, 102, `Iteration ${it}: ${mode === 0 ? "residual + gradient" : "gradient"}; the 2 largest are sent`, 1.2);
+  const ya = panel(18, 94, `Iteration ${it}: ${mode === 0 ? "residual + gradient" : "gradient"}; the 2 largest are sent`, SCALE_A);
   h.acc.forEach((x, j) => {
     const sent = h.pick.includes(j), x0 = AL + j * bw + bw * 0.18, w = bw * 0.64;
     p.noStroke();
@@ -360,7 +370,7 @@ p.draw = () => {
     }
   });
   // Lower panel: running sums.
-  const yb = panel(134, H - 18, "Running sum: true gradient (outline) and what was sent (filled)", 9.5);
+  const yb = panel(124, H - 18, "Running sum: true gradient (outline) and what was sent (filled)", SCALE_B);
   let err = 0;
   h.cumG.forEach((x, j) => {
     const x0 = AL + j * bw + bw * 0.18, w = bw * 0.64, s = h.cumS[j];
@@ -422,12 +432,6 @@ p.draw = () => {
 
 Figure: Top-2 sparsification of a 12-entry gradient over ten iterations (made-up values), with and without error feedback; the lower panel compares what has been sent with the true running sum.
 
-The ratios are striking, but the end-to-end gains on a data-centre network are not. Comparing signSGD, a top-$k$ method and PowerSGD with well-optimized synchronous SGD in more than 200 settings, Agarwal et al. found a speed-up in only 6. Encoding and decoding cost upwards of 50 ms, while the gap between ideal and actual scaling for BERT on 96 GPUs was only about 200 ms; compression competes with the backward pass for the GPU and spoils overlap; and methods that cannot use all-reduce scale badly (ResNet-101 on 96 GPUs: 1042 ms per iteration for signSGD, 470 ms for PowerSGD, 262 ms for plain synchronous SGD). At more than 10 Gbit/s a ratio of 4 or less already suffices for linear scaling.[^cite-agarwal-eval] PowerSGD, designed to be all-reduce compatible, was the only method in its own study to beat SGD on a fast 16-GPU network, cutting training time by 24% for ResNet-18 and 55% for an LSTM.[^cite-vogels-eval]
-
-[^cite-agarwal-eval]: Agarwal et al., 2021 [@agarwal2021], Section 1.
-
-[^cite-vogels-eval]: Vogels et al., 2019 [@vogels2019], Section 1.
-
 **In practice.** Compression pays where bandwidth is scarce: over slow Ethernet, DGC trained AlexNet on 64 nodes more than 40 times faster than on one over 1 Gbit/s, where uncompressed training reached about 30 times over 10 Gbit/s;[^cite-lin-eth] and in training across phones, the setting of federated learning in [Chapter 11](/ml-systems/federated-and-private).
 
 [^cite-lin-eth]: Lin et al., 2018 [@lin2018], Section 5.
@@ -443,7 +447,7 @@ Observation (BytePS, OSDI 2020): GPU clusters also have spare CPU machines and s
 
 Clusters that train on GPUs also hold CPUs and network bandwidth that training leaves idle, and neither all-reduce nor the parameter server uses them fully. BytePS (OSDI 2020) does: it defines a communication scheme, proved optimal, in which all-reduce and the parameter server are two special cases, and it splits the optimizer so that the part every optimizer shares, summing gradients, runs as a **Summation Service** on CPUs with AVX instructions, while the model-specific update runs on the GPUs. On jobs of up to 256 GPUs it outperformed the best open-source all-reduce by up to 84% and parameter server by up to 245%.[^cite-jiang]
 
-A simple traffic count shows why spare CPU machines help.[^fig10-try] Take $n$ GPU machines, $k$ CPU machines, a gradient of $M$ bytes and links of bandwidth $B$ each way. A ring all-reduce needs $2\frac{n-1}{n}\frac{M}{B}$. If CPU machines hold the parameters instead, each GPU machine sends $M$ and receives $M$, taking $\frac{M}{B}$, provided the $k$ servers, each handling $\frac{n}{k}M$, keep up: with $k \ge n$ communication is nearly twice as fast as the ring. With fewer servers, the best plan sends part of the gradient each way.
+A simple traffic count shows why spare CPU machines help.[^fig10-try] Take $n$ GPU machines, $k$ CPU machines, a gradient of $M$ bytes and links of bandwidth $B$ each way. A ring all-reduce needs $2\frac{n-1}{n}\frac{M}{B}$. If CPU machines hold the parameters instead, each GPU machine sends $M$ and receives $M$, taking $\frac{M}{B}$, provided the $k$ servers, each handling $\frac{n}{k}M$, keep up: with $k \ge n$ communication takes $\frac{n}{2(n-1)}$ of the ring's time, close to half. With fewer servers, the best plan sends part of the gradient each way.
 
 [^cite-jiang]: Jiang et al., 2020 [@jiang2020].
 
@@ -562,11 +566,11 @@ p.draw = () => {
     p.textAlign(p.RIGHT, p.CENTER);
     p.text(name, BL - 6, y + 9);
     p.fill(...col, r === 2 ? 230 : 170);
-    p.rect(BL, y, bx(t) - BL, 18, 3);
+    if (Number.isFinite(t)) p.rect(BL, y, bx(t) - BL, 18, 3);
     p.fill(...theme.ink);
     setFont(10.5 * Math.max(k, 0.85), true);
     p.textAlign(p.LEFT, p.CENTER);
-    p.text(Number.isFinite(t) ? `${t.toFixed(0)} ms` : "no servers", bx(t) + 5, y + 9);
+    p.text(Number.isFinite(t) ? `${t.toFixed(0)} ms` : "no servers", Number.isFinite(t) ? bx(t) + 5 : BL, y + 9);
   });
 
   // The explanation column: the slider, then the reading.
