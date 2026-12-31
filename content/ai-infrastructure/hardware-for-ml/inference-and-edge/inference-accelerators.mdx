@@ -1,0 +1,570 @@
+---
+title: Inference Accelerators
+description: What serving a trained model asks of hardware (tight latency, small batches, memory bandwidth), three datacenter chips built for it, and how MLPerf Inference measures them
+date: 2026-12-31
+tags: [Hardware for ML]
+order: 1
+---
+
+```notes
+Section 9.1: the datacenter side of inference.
+- First what changes when a model serves users instead of learning: latency targets, small batches, and memory bandwidth.
+- Then three chips designed around that: Google's TPU v1, AWS Inferentia, Groq's tensor streaming processor.
+- Last, how MLPerf Inference turns "fast" into four measurable scenarios.
+```
+
+## What Inference Needs Differently
+
+```notes
+Training is a batch job; inference is a service with a deadline.
+- Define tail latency: the 99th-percentile response time, the slowest 1% of requests.
+- The table is from Google's first TPU paper: one real service, a 7 ms limit.
+- Read it by pairs: CPU and GPU could do 2.5 to 3 times more work with batch 64, but break the deadline; so they run at 37–42% of what they can do.
+- The TPU meets the deadline at batch 200 and runs at 80%.
+- Lesson: an inference chip is judged by throughput at a latency, not by peak throughput.
+```
+
+Training and inference run the same matrix multiplications but are judged differently. Training is a batch job: what counts is throughput over weeks, and the batch can be as large as the optimizer tolerates. **Inference** is a service. Each request has a **latency** budget, usually stated as a **tail latency** such as the 99th-percentile response time, and requests arrive one by one, so the hardware sees **small batches**. Google's first TPU paper found that its datacenter inference services cared more about response time than its designers had expected: one service, a multilayer perceptron called MLP0, had a 99th-percentile limit of 7 ms.[^cite-tpu1-limit]
+
+[^cite-tpu1-limit]: Jouppi et al., 2017 [@jouppi2017], Section 4 and the fallacies of Section 8.
+
+Table: Batch size against 99th-percentile latency and throughput for MLP0 on three chips of 2015, with a 7 ms limit; the last column is the share of each chip's highest MLP0 throughput.[^t-tpu1-batch]
+
+| Chip | Batch | 99th-percentile latency | Inferences per second | Share of maximum |
+| --- | --- | --- | --- | --- |
+| Intel Haswell CPU | 16 | 7.2 ms | 5,482 | 42% |
+| | 64 | 21.3 ms | 13,194 | 100% |
+| NVIDIA K80 GPU | 16 | 6.7 ms | 13,461 | 37% |
+| | 64 | 8.3 ms | 36,465 | 100% |
+| Google TPU v1 | 200 | 7.0 ms | 225,000 | 80% |
+| | 250 | 10.0 ms | 280,000 | 100% |
+
+[^t-tpu1-batch]: Jouppi et al., 2017 [@jouppi2017], Table 4; throughput is per die.
+
+Larger batches raise throughput but stretch response time, so the CPU and GPU had to run at small batches, well below what they could do.
+
+Language models add a second constraint. Text is generated one token at a time, and each decoding step loads the weights (and the KV cache) from high-bandwidth memory; at small batches, loading the weights dominates.[^cite-pope-memory] A step does two FLOPs per parameter per sequence, so with 16-bit weights and a batch of $B$ it does about $B$ FLOPs per byte read. An H100 needs $989 / 3.35 \approx 295$ FLOPs per byte to stay busy,[^cite-h100-inf] so below a batch of about 295 the step waits on memory. The two phases of serving, prefill and decode, are in [Inference Optimization](/large-language-models/inference-optimization#section-inference-phases).
+
+[^cite-pope-memory]: Pope et al., 2022 [@pope2022], Section 2.
+[^cite-h100-inf]: Dense BF16 peak and HBM bandwidth of the H100 SXM, according to NVIDIA [@nvidia2026h100] (1,979 TFLOPS is the sparse figure).
+
+```p5
+// One decode step of a language model on one accelerator, by batch size. The
+// step reads every weight from HBM once (the memory time) and does two FLOPs
+// per parameter for each sequence in the batch (the compute time); it takes
+// the longer of the two. Peak and bandwidth are NVIDIA's for the H100 SXM
+// (989 dense BF16 TFLOPS, 3.35 TB/s). The KV cache and every overhead are
+// left out, so real steps are slower.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200, k = Math.min(1, W / 680);
+const PEAK = 989e12, BW = 3.35e12;
+const MODELS = [["1B", 1e9], ["8B", 8e9], ["30B", 30e9]];
+const BITS = [["16-bit", 2], ["8-bit", 1]];
+const L = 46 * k + 12, R = W - 14, TOP = 26, BOT = H - 24;
+let canvas, model = 1, bits = 0, lb = 0; // lb: log2 of the batch size, 0 to 10
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The model sizes in one row of pills, the weight precision in a second row.
+const PW1 = (SIDE - 18 - 8) / 3, PW2 = (SIDE - 18 - 6) / 2;
+const pills = [
+  ...MODELS.map(([label], i) => ({ row: 0, i, x: W + 16 + i * (PW1 + 4), y: 1, w: PW1, label: `${label} model` })),
+  ...BITS.map(([label], i) => ({ row: 1, i, x: W + 16 + i * (PW2 + 6), y: 28, w: PW2, label: `${label} weights` })),
+];
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+const on = (b) => (b.row === 0 ? model : bits) === b.i;
+// Batch 1 to 1,024 across (log 2); 0.001 to 100 ms up (log 10).
+const X = (l) => L + ((R - L) * l) / 10;
+const Y = (ms) => BOT - ((BOT - TOP) * (Math.log10(ms) + 3)) / 5;
+const memMs = () => ((MODELS[model][1] * BITS[bits][1]) / BW) * 1e3;
+const cmpMs = (B) => ((2 * MODELS[model][1] * B) / PEAK) * 1e3;
+const inPlot = (mx, my) => mx >= L - 8 && mx <= R + 8 && my >= TOP - 6 && my <= H;
+const ms = (t) => (t < 1 ? `${t.toFixed(2)} ms` : t < 10 ? `${t.toFixed(1)} ms` : `${Math.round(t)} ms`);
+const num = (n) => Math.round(n).toLocaleString("en-US");
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+const pick = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (b) {
+    if (b.row === 0) model = b.i;
+    else bits = b.i;
+  } else if (inPlot(mx, my)) lb = Math.max(0, Math.min(10, Math.round(((mx - L) / (R - L)) * 10)));
+};
+p.mousePressed = pick;
+p.mouseDragged = pick;
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit || inPlot(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const mem = memMs(), ridge = (PEAK * BITS[bits][1]) / (2 * BW), lr = Math.log2(ridge);
+
+  // The axes: time per step up, batch size across, both on log scales.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Time per decode step (ms) against batch size", L, 0);
+  setFont(10.5 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0.001, 0.01, 0.1, 1, 10, 100].forEach((v) => {
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(v >= 1 ? String(v) : String(v), L - 6, Y(v));
+    p.stroke(...theme.soft, 40);
+    p.line(L, Y(v), R, Y(v));
+  });
+  p.noStroke();
+  p.textAlign(p.CENTER, p.TOP);
+  [0, 2, 4, 6, 8, 10].forEach((l) => p.text(String(2 ** l), X(l), BOT + 6));
+
+  // The two times: reading the weights (flat) and computing (grows with the batch).
+  p.strokeWeight(1.5);
+  p.stroke(...theme.soft);
+  p.drawingContext.setLineDash([4, 4]);
+  p.line(X(0), Y(mem), X(10), Y(mem));
+  p.line(X(0), Y(cmpMs(1)), X(10), Y(cmpMs(1024)));
+  p.drawingContext.setLineDash([]);
+  // The step takes the longer of the two.
+  p.stroke(...theme.accent);
+  p.strokeWeight(3);
+  p.noFill();
+  p.beginShape();
+  for (let l = 0; l <= 10.001; l += 0.05) p.vertex(X(l), Y(Math.max(mem, cmpMs(2 ** l))));
+  p.endShape();
+  // The ridge, where the two are equal.
+  p.stroke(...theme.ink, 90);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([2, 3]);
+  p.line(X(lr), TOP, X(lr), BOT);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text(`ridge ≈ ${Math.round(ridge)}`, X(lr), TOP - 1);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("read all weights", X(0.2), Y(mem) - 4);
+  const cl = "compute: 2 FLOPs × parameters × batch", cy = Y(cmpMs(1.4)) - 8;
+  p.fill(...theme.paper, 230);
+  p.rect(X(0.25) - 2, cy - 12, p.textWidth(cl) + 4, 13);
+  p.fill(...theme.soft);
+  p.text(cl, X(0.25), cy);
+
+  // The chosen batch.
+  const B = 2 ** lb, cmp = cmpMs(B), step = Math.max(mem, cmp);
+  p.stroke(...theme.accent, 120);
+  p.line(X(lb), Y(step), X(lb), BOT);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(X(lb), Y(step), 10);
+
+  // The explanation column: the choices, then what this batch gets.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    p.fill(...theme.accent, on(b) ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on(b) ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 58, W + SIDE - 4, 58);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.accent);
+  setFont(13 * Math.max(k, 0.85), true);
+  p.text(`Batch ${B}: ${ms(step)} per step`, W + 16, 64, SIDE - 18);
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const bound = mem >= cmp;
+  p.text(
+    `${bound ? "Memory-bound" : "Compute-bound"}: ${num(B / (step / 1e3))} tokens/s in all, ${num(1 / (step / 1e3))} per sequence, ` +
+      `${cmp / step < 0.1 ? ((cmp / step) * 100).toFixed(1) : Math.round((cmp / step) * 100)}% of peak FLOPs used. ` +
+      (bound
+        ? "More sequences are nearly free up to the ridge: they share one read of the weights."
+        : "Past the ridge, each extra sequence makes every user wait longer."),
+    W + 16, 84, SIDE - 18,
+  );
+  p.fill(...theme.soft);
+  p.text("Click or drag on the plot to choose a batch.", W + 16, H - 18, SIDE - 18);
+};
+```
+
+Figure: One decode step's time against batch size on an accelerator with an H100's peak and bandwidth (KV cache left out); pick a model and precision, click the plot.
+
+**In practice.** Inference hardware is judged by throughput at a latency target, and for language models by how fast it can read memory: serving systems batch many users' decode steps together, and quantize weights to 8 bits or fewer, to move along this curve ([Inference Optimization](/large-language-models/inference-optimization)).
+
+## Inference-Optimized Datacenter Chips
+
+```notes
+Three chips, three bets about inference.
+- TPU v1: a 256 by 256 array of 8-bit MACs, a big on-chip buffer, and nothing that helps the average case but hurts the tail. 15 to 30 times faster than its contemporaries on Google's workload.
+- Inferentia: AWS's own inference chip; the second generation moved from DRAM to HBM, 50 to 820 GiB/s.
+- Groq's TSP: no caches, no arbiters, fully deterministic; all memory is on-chip SRAM, 220 MiB per chip.
+- On the figure: pick 8B, then 70B. SRAM is fast but small, so one model spans hundreds of TSPs.
+```
+
+Google's **TPU v1**, deployed in its datacenters from 2015, was built for inference alone. Its heart is a $256 \times 256$ systolic array of 8-bit multiply-accumulate units (65,536 MACs, 92 TOPS peak), fed by a 28 MiB software-managed on-chip memory and an 8 GiB off-chip weight memory. It runs at 700 MHz in 28 nm and draws 40 W busy (75 W TDP). It leaves out everything that improves the average case but not the 99th percentile: caches, branch prediction, out-of-order execution, multithreading. On Google's production workload it was 15 to 30 times faster than a contemporary K80 GPU and Haswell CPU, with 30 to 80 times the performance per watt.[^cite-tpu1-design] Its successors are in the chapter on [TPUs](/hardware-for-ml/tpus).
+
+[^cite-tpu1-design]: Jouppi et al., 2017 [@jouppi2017], abstract, Sections 2 and 4, and Table 2.
+
+Table: Four inference chips from three makers, with peak figures as the makers state them.
+
+| | Google TPU v1 | AWS Inferentia | AWS Inferentia2 | Groq TSP |
+| --- | --- | --- | --- | --- |
+| Peak | 92 TOPS (INT8) | 128 TOPS (INT8) | 380 TOPS (INT8) | over 1 TOPS per mm²[^t-tsp] |
+| Weight memory | 8 GiB DDR3, 34 GB/s | 8 GiB DRAM, 50 GiB/s | 32 GiB HBM, 820 GiB/s | 220 MiB SRAM on chip[^t-tsp-mem] |
+| Design bet | determinism for the tail | NeuronCores pipelined over chip links | HBM, dynamic shapes | no caches or arbiters at all |
+
+AWS's **Inferentia** chips follow the TPU's path inside one cloud. According to AWS, the first generation had four NeuronCores and DRAM; the second has two larger NeuronCores, HBM with sixteen times the bandwidth, a second-generation chip-to-chip link (NeuronLink-v2), and support for dynamic shapes and control flow.[^cite-inf2]
+
+[^t-tsp]: Abts et al., 2020 [@abts2020]: a 25 × 29 mm chip in 14 nm at 900 MHz.
+[^t-tsp-mem]: Abts et al., 2022 [@abts2022]. TPU v1: Jouppi et al., 2017 [@jouppi2017]; Inferentia and Inferentia2 according to AWS [@aws2026inf1] [@aws2026inf2].
+
+Groq's **tensor streaming processor** (TSP) takes determinism further than the TPU. It interleaves memory units with vector and matrix units, removes every reactive element (arbiters, caches), and leaves the scheduling of every data movement to software; on ResNet-50 it processed 20,400 images per second at a batch of one.[^cite-tsp] Its memory is on-chip SRAM, 220 MiB per chip, so a large model is spread over many chips: Groq's multiprocessor links up to 10,440 TSPs into more than 2 TB of global memory.[^cite-tsp-scale]
+
+[^cite-inf2]: AWS Neuron documentation, Inferentia [@aws2026inf1] and Inferentia2 [@aws2026inf2] architecture pages.
+[^cite-tsp]: Abts et al., 2020 [@abts2020].
+[^cite-tsp-scale]: Abts et al., 2022 [@abts2022]. The figure divides weights by each chip's memory; activations and the KV cache would need more.
+
+```p5
+// How many chips it takes to hold a model's 8-bit weights, for three inference
+// chips: Groq's TSP holds 220 MiB of SRAM on chip; TPU v1 streams weights from
+// 8 GiB of DDR3; Inferentia2 has 32 GiB of HBM. Bars are on a log scale; only
+// weights are counted.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 150, k = Math.min(1, W / 680);
+const CHIPS = [
+  { name: "Groq TSP", mem: "220 MiB SRAM", bytes: 220 * 2 ** 20 },
+  { name: "TPU v1", mem: "8 GiB DDR3", bytes: 8 * 2 ** 30 },
+  { name: "Inferentia2", mem: "32 GiB HBM", bytes: 32 * 2 ** 30 },
+];
+const MODELS = [["100M", 1e8], ["1B", 1e9], ["8B", 8e9], ["70B", 70e9], ["405B", 405e9]];
+const X0 = 150 * k, X1 = W - 70 * k, ROW0 = 34, ROWH = (H - ROW0 - 6) / CHIPS.length;
+let canvas, model = 2;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 16) / 5;
+const pills = MODELS.map(([label], i) => ({ i, x: W + 16 + i * (PW + 4), y: 1, w: PW, label }));
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+// A log-scale bar for a count from 1 to 10,000.
+const bar = (n) => ((X1 - X0) * (Math.log10(n) + 0.15)) / 4.15;
+const size = (b) => (b >= 1e12 ? `${b / 1e12} TB` : b >= 1e9 ? `${b / 1e9} GB` : `${b / 1e6} MB`);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (b) model = b.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const bytes = MODELS[model][1];
+  const counts = CHIPS.map((c) => Math.ceil(bytes / c.bytes));
+
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`Chips needed to hold ${size(bytes)} of 8-bit weights`, 0, 0);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  [1, 10, 100, 1000, 10000].forEach((n) => {
+    const x = X0 + bar(n);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(n.toLocaleString("en-US"), x, 16);
+    p.stroke(...theme.soft, 60);
+    p.line(x, 30, x, H - 4);
+  });
+
+  CHIPS.forEach((c, i) => {
+    const y = ROW0 + i * ROWH + ROWH / 2, n = counts[i];
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(12 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(c.name, 0, y - 7);
+    setFont(10.5 * k, false);
+    p.fill(...theme.soft);
+    p.text(c.mem, 0, y + 8);
+    p.fill(...theme.accent, i === 0 ? 255 : 170);
+    p.rect(X0, y - 9, Math.max(3, bar(n)), 18, 0, 3, 3, 0);
+    p.fill(...theme.ink);
+    setFont(12 * k, i === 0);
+    p.text(n.toLocaleString("en-US"), X0 + Math.max(3, bar(n)) + 6, y);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    p.fill(...theme.accent, b.i === model ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(b.i === model ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 31, W + SIDE - 4, 31);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(
+    `A ${MODELS[model][0]}-parameter model fills ${counts[0].toLocaleString("en-US")} TSP${counts[0] > 1 ? "s" : ""}, ` +
+      `${counts[1]} TPU v1${counts[1] > 1 ? "s" : ""} or ${counts[2]} Inferentia2${counts[2] > 1 ? "s" : ""}. ` +
+      (counts[0] > 8
+        ? "On-chip SRAM is fast and predictable but small, so an all-SRAM design spreads one model over many chips."
+        : "Small models fit in on-chip SRAM, where no read waits on DRAM."),
+    W + 16, 38, SIDE - 18,
+  );
+};
+```
+
+Figure: Chips needed to hold a model's 8-bit weights in a Groq TSP's SRAM, a TPU v1's DDR3 or an Inferentia2's HBM; pick a model size.
+
+**In practice.** The table's last row is the question to ask of any inference chip: where do the weights live, and who schedules their movement? Large on-chip SRAM buys predictable latency, HBM buys room for large models. The compilers that plan the movement are in [Software Stack](/hardware-for-ml/software-stack).
+
+## MLPerf Inference Scenarios
+
+```notes
+How do you compare a phone chip, a car computer and a datacenter server? MLPerf Inference's answer: four scenarios.
+- Single-stream: one query at a time; metric is 90th-percentile latency.
+- Multistream: a query of N samples every fixed interval; metric is how many streams N.
+- Server: Poisson arrivals with a latency bound; metric is queries per second.
+- Offline: everything at once; metric is samples per second.
+- On the figure: click through the four and watch what the metric counts; in Server, the amber bars miss the bound.
+- Closed division compares hardware with the same model; open lets the model change.
+```
+
+Peak TOPS do not say how a chip serves users. **MLPerf Inference**, designed by more than 30 organizations, measures complete systems running fixed models to a fixed quality target, under four **scenarios** that mimic how inference is used, from phones to datacenters.[^cite-mlperf-why] A load generator (LoadGen) issues the queries and times the answers:[^cite-mlperf-scen]
+
+- **Single-stream**: one query of one sample at a time, the next sent when the last returns, as in transcribing speech on a phone. Metric: the 90th-percentile latency.
+- **Multistream**: a query of $N$ samples at a fixed interval of 50 to 100 ms, as from a car's several cameras; a query still running skips the next interval, and at most 1% may. Metric: the number of streams $N$.
+- **Server**: single-sample queries arriving at random (a Poisson process), each with a latency bound of 15 to 250 ms that at most 1% may exceed (3% for translation). Metric: queries per second.
+- **Offline**: all the data at once, in any order. Metric: samples per second.
+
+[^cite-mlperf-why]: Reddi et al., 2020 [@reddi2020], abstract: inference systems span three orders of magnitude in power and five in performance.
+[^cite-mlperf-scen]: Reddi et al., 2020 [@reddi2020], Section III and Table III.
+
+```p5
+// The four scenarios of MLPerf Inference as timelines (made-up service times).
+// Ticks on the top lane are queries sent by the load generator; bars are the
+// time from a query's arrival to its answer. In Server, a pale bar is waiting
+// in the queue, and an amber bar missed the (made-up) 50 ms bound.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 172, k = Math.min(1, W / 680);
+const SPAN = 400, L = 8, R = W - 8, ARR = 36, LANE0 = 60, BOT = H - 22, BOUND = 50;
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const NAMES = ["Single-stream", "Multistream", "Server", "Offline"];
+let canvas, scen = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 6) / 2;
+const pills = NAMES.map((label, i) => ({ i, x: W + 16 + (i % 2) * (PW + 6), y: 1 + Math.floor(i / 2) * 27, w: PW, label }));
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+const X = (t) => L + ((R - L) * t) / SPAN;
+
+// A seeded generator, so the made-up timelines are the same every time.
+let seed = 7;
+const rand = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+
+// Single-stream: each query is sent when the last one returns.
+const single = [];
+for (let t = 0, i = 0; t < SPAN; i++) {
+  const s = 12 + Math.round(rand() * 10);
+  single.push({ arrive: t, start: t, end: t + s });
+  t += s;
+}
+// Multistream: a query of four samples every 50 ms; one runs long and skips an interval.
+const multi = [], skipped = [];
+for (let t = 0, i = 0; t < SPAN; i++) {
+  const s = i === 2 ? 72 : 28 + Math.round(rand() * 8);
+  multi.push({ arrive: t, start: t, end: t + s });
+  let next = t + 50;
+  while (next < t + s) {
+    skipped.push(next);
+    next += 50;
+  }
+  t = next;
+}
+// Server: Poisson arrivals, one query served at a time, first come first served.
+const server = [];
+for (let t = 6, free = 0; t < SPAN; ) {
+  const s = 11 + Math.round(rand() * 9), start = Math.max(t, free);
+  server.push({ arrive: t, start, end: start + s });
+  free = start + s;
+  t += Math.max(2, Math.round(-Math.log(1 - rand()) * 24));
+}
+// Offline: one query with every sample; the system runs them in large batches.
+const offline = [0, 1, 2].map((i) => ({ arrive: 0, start: i * 118, end: (i + 1) * 118, batch: 32 }));
+const SETS = [single, multi, server, offline].map((qs) => qs.filter((q) => q.arrive < SPAN));
+const p90 = (qs) => {
+  const lat = qs.map((q) => q.end - q.arrive).sort((a, b) => a - b);
+  return lat[Math.min(lat.length - 1, Math.ceil(0.9 * lat.length) - 1)];
+};
+
+const TEXT = [
+  () => `One query, one sample, at a time, as in transcribing speech on a phone. Metric: the 90th-percentile latency, here ${p90(SETS[0])} ms.`,
+  () => `A query of N samples every 50 ms, as from a car's cameras. The long query skipped an interval (×). Metric: the largest N with at most 1% skipped.`,
+  () => {
+    const late = SETS[2].filter((q) => q.end - q.arrive > BOUND).length;
+    return `Random arrivals, as at a translation service; queries queue when the chip is busy. ${late} of ${SETS[2].length} missed the bound (amber): too many, so this rate fails. Metric: the highest arrival rate with at most 1% late.`;
+  },
+  () => "All 96 samples at once, as in tagging a photo album; the system batches freely. Metric: samples per second, here 96 in 354 ms, or 271 per second.",
+];
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (b) scen = b.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const qs = SETS[scen];
+
+  // The lanes: queries sent, then the work, then the time axis.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Queries sent by the load generator", L, 2);
+  p.text(scen === 0 ? "Answered one by one" : scen === 3 ? "Processed in batches" : "Arrival to answer", L, LANE0 - 14);
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(L, BOT, R, BOT);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= SPAN; t += 50) {
+    p.fill(...theme.soft);
+    p.text(t === SPAN ? `${t} ms` : String(t), X(t), BOT + 5);
+  }
+
+  // Arrival ticks.
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.5);
+  for (const q of qs) p.line(X(q.arrive), ARR - 10, X(q.arrive), ARR + 6);
+  if (scen === 1) {
+    p.stroke(...AMBER);
+    for (const t of skipped) {
+      p.line(X(t) - 4, ARR - 6, X(t) + 4, ARR + 2);
+      p.line(X(t) + 4, ARR - 6, X(t) - 4, ARR + 2);
+    }
+  }
+
+  // The work, one bar per query.
+  const lanes = scen === 2 ? 3 : 1, lh = scen === 1 ? 44 : scen === 3 ? 56 : 20;
+  qs.forEach((q, i) => {
+    const y = LANE0 + (scen === 2 ? (i % lanes) * 23 : 0), end = Math.min(q.end, SPAN), start = Math.min(q.start, SPAN);
+    const late = scen === 2 && q.end - q.arrive > BOUND, col = late ? AMBER : theme.accent;
+    p.noStroke();
+    if (q.start > q.arrive && scen !== 3) {
+      p.fill(...col, 55);
+      p.rect(X(q.arrive), y, X(start) - X(q.arrive), lh, 2);
+    }
+    p.fill(...col, 210);
+    if (scen === 1) {
+      for (let s = 0; s < 4; s++) p.rect(X(start) + 1, y + s * 11, X(end) - X(start) - 2, 9, 2);
+    } else if (end > start) p.rect(X(start) + 1, y, X(end) - X(start) - 2, lh, 2);
+    if (scen === 3) {
+      p.fill(...theme.paper);
+      setFont(11 * k, true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(`batch of ${q.batch}`, (X(q.start) + X(q.end)) / 2, y + lh / 2);
+    }
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    p.fill(...theme.accent, b.i === scen ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(b.i === scen ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 58, W + SIDE - 4, 58);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(TEXT[scen](), W + 16, 64, SIDE - 18);
+};
+```
+
+Figure: The four MLPerf Inference scenarios as timelines of queries (made-up service times and a made-up 50 ms bound); choose a scenario to see what its metric counts.
+
+Results are reported in a **closed division**, where every submitter runs the same reference model (so the comparison is of hardware and software systems), and an **open division**, where the model may change. For statistical confidence a 99th-percentile bound needs about 270,000 queries, and every run lasts at least 60 seconds, long enough for power management to settle.[^cite-mlperf-rules] The first round drew more than 600 results from 14 organizations, on over 30 systems.[^cite-mlperf-first]
+
+[^cite-mlperf-rules]: Reddi et al., 2020 [@reddi2020], Sections III and V.
+[^cite-mlperf-first]: Reddi et al., 2020 [@reddi2020], abstract.
+
+**In practice.** Read MLPerf Inference results per scenario: server results for an online service, offline results for batch jobs, single-stream for a device answering one user. How benchmarks have tracked hardware progress is in [Benchmarks and Trends](/hardware-for-ml/benchmarks-and-trends).
