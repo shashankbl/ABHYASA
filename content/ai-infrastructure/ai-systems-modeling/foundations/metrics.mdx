@@ -1,0 +1,415 @@
+---
+title: Metrics That Matter
+description: What a model of an AI system predicts, from throughput and latency to utilization, cost, energy and goodput, with the published definitions.
+date: 2026-12-31
+tags: [AI Systems, Modeling]
+order: 2
+---
+
+```notes
+Section 1.2: the numbers a model predicts.
+- Speed: throughput, latency, time-to-train.
+- Efficiency: how much of the peak arithmetic is used, MFU and HFU.
+- And what the owner pays: cost, energy, and goodput, the useful part of throughput.
+```
+
+## Throughput, Latency and Time-to-Train
+
+```notes
+Three speed metrics, and the trade between the first two.
+- Throughput: work per second. Latency: time per request, read at a tail percentile.
+- Training: MLPerf's time to train to a target quality, end to end.
+- Serving LLMs: TTFT for the prompt, TPOT for each generated token.
+- Figure: batching raises throughput for free until the step stops being memory-bound; then latency grows.
+```
+
+> **Definition** (Throughput, latency, time-to-train). **Throughput** is work done per unit of time: tokens or samples per second. **Latency** is the time one request takes; benchmarks report a high percentile of its distribution, such as the 90th, rather than the mean. **Time-to-train** is the wall-clock time from the moment a system touches the training data until the model reaches a defined quality target on validation data, MLPerf's training metric.[^mlperf-train]
+
+[^mlperf-train]: Mattson et al., 2020 [@mattson2020].
+
+Inference benchmarks fix the latency and measure throughput. MLPerf Inference's *server* scenario sends queries at Poisson-distributed times and reports the largest rate that keeps the tail latency under a bound (15 to 250 ms for its first models); its *offline* scenario has no latency bound and reports samples per second.[^mlperf-inf] LLM serving splits latency in two: the **time to first token** (TTFT), spent on the prompt, and the **time per output token** (TPOT) for each token after it.[^distserve]
+
+[^mlperf-inf]: Reddi et al., 2020 [@reddi2020].
+[^distserve]: Zhong et al., 2024 [@zhong2024].
+
+A time-to-train estimate divides the work by the rate. Llama 3 405B was trained with $3.8 \times 10^{25}$ FLOPs, and on 16,384 H100 GPUs it sustained 400 TFLOP/s per GPU.[^llama3-t] At that rate the arithmetic alone takes $3.8 \times 10^{25} / (16{,}384 \times 4 \times 10^{14}) = 5.8 \times 10^6$ s, or 67 days: a lower bound, since it leaves out everything but computing.
+
+[^llama3-t]: Grattafiori et al., 2024 [@grattafiori2024].
+
+Throughput and latency trade against each other. In LLM decoding, each step reads every weight from memory once, whatever the batch, so a bigger batch adds tokens almost for free until the arithmetic, not the memory, sets the step time.[^decode-model]
+
+[^decode-model]: The model of the figure: step time = max(weight bytes ÷ memory bandwidth, $2N \times$ batch ÷ peak FLOP/s), with the H100's 3.35 TB/s and 989 dense BF16 TFLOP/s (half the 1,979 listed with sparsity) [@nvidia-h100]; an 8B-parameter model in BF16; the KV cache is left out.
+
+```p5
+// The latency-throughput trade of LLM decoding, from a roofline model of one
+// decode step: the step reads all weights once (memory time) and does 2N FLOPs
+// per sequence in the batch (compute time); it takes the larger of the two.
+// Back/Next/Play grow the batch from 1 to 1,024.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222;
+const k = Math.min(1, W / 680);
+const N = 8e9, BYTES = 2 * N, BW = 3.35e12, PEAK = 989e12; // 8B params in BF16; H100 SXM
+const BATCH = Array.from({ length: 11 }, (_, i) => 2 ** i);
+const stepT = (b) => Math.max(BYTES / BW, (2 * N * b) / PEAK); // seconds
+const tput = (b) => b / stepT(b); // tokens per second
+const L0 = 52 * k, R0 = W - 10, T0 = 8, B0 = H - 34;
+const XMAX = 18, Y0 = 2, Y1 = 5; // ms; log10 tokens/s, 100 to 100,000
+const xOf = (ms) => L0 + (ms / XMAX) * (R0 - L0);
+const yOf = (tps) => B0 - ((Math.log10(tps) - Y0) / (Y1 - Y0)) * (B0 - T0);
+let canvas, step = 3, playing = false, last = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 60, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (step + c.go >= 0 && step + c.go < BATCH.length));
+const pointAt = (mx, my) => BATCH.findIndex((b) => Math.hypot(mx - xOf(stepT(b) * 1e3), my - yOf(tput(b))) < 9);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), pt = pointAt(mx, my);
+  if (pt >= 0) { step = pt; playing = false; }
+  else if (usable(c)) {
+    if (c.go === 0) { playing = !playing; if (step === BATCH.length - 1) step = 0; last = p.millis(); }
+    else { step += c.go; playing = false; }
+  }
+};
+
+p.draw = () => {
+  if (playing && p.millis() - last > 700) {
+    last = p.millis();
+    if (step < BATCH.length - 1) step++;
+    else playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || pointAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let ms = 0; ms <= XMAX; ms += 3) p.text(`${ms}`, xOf(ms), B0 + 4);
+  p.text("time per output token (ms)", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  ["100", "1k", "10k", "100k"].forEach((lab, i) => p.text(lab, L0 - 5, yOf(10 ** (Y0 + i))));
+  p.push();
+  p.translate(10, (T0 + B0) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("tokens / s (log)", 0, 0);
+  p.pop();
+
+  // The ceiling: compute-bound throughput, PEAK / 2N.
+  const roof = PEAK / (2 * N);
+  p.stroke(...theme.soft);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(L0, yOf(roof), R0, yOf(roof));
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(`compute roof: ${Math.round(roof).toLocaleString("en-US")} tokens/s`, R0, yOf(roof) - 3);
+
+  // The curve through every batch size, and the batches as points.
+  p.noFill();
+  p.stroke(...theme.accent, 120);
+  p.strokeWeight(1.5);
+  p.beginShape();
+  for (let b = 1; b <= 1024; b *= 1.05) p.vertex(xOf(stepT(b) * 1e3), yOf(tput(b)));
+  p.vertex(xOf(stepT(1024) * 1e3), yOf(tput(1024)));
+  p.endShape();
+  BATCH.forEach((b, i) => {
+    const x = xOf(stepT(b) * 1e3), y = yOf(tput(b)), on = i === step;
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.paper));
+    p.stroke(...theme.accent);
+    p.strokeWeight(on ? 2 : 1);
+    p.circle(x, y, on ? 10 : 6);
+    if (on || b === 1 || b === 16 || b >= 256) {
+      p.noStroke();
+      p.fill(...(on ? theme.accent : theme.soft));
+      setFont((on ? 11 : 9.5) * k, on);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(`b = ${b}`, x + 8, y + (b >= 512 ? 10 : 0));
+    }
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.go === 0 && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  const b = BATCH[step], mem = (BYTES / BW) * 1e3, comp = ((2 * N * b) / PEAK) * 1e3;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Batch ${b}`, W + 16, 34);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const bound = mem >= comp ? "memory-bound" : "compute-bound";
+  p.text(
+    `Read 16 GB of weights: ${mem.toFixed(1)} ms. Compute ${b} tokens: ${comp.toFixed(1)} ms. ` +
+      `The step is ${bound}: ${(stepT(b) * 1e3).toFixed(1)} ms per token, ` +
+      `${Math.round(tput(b)).toLocaleString("en-US")} tokens/s.`,
+    W + 16, 54, SIDE - 18,
+  );
+  setFont(11 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text(mem >= comp ? "More batch is free throughput." : "More batch now costs latency.", W + 16, 150, SIDE - 18);
+};
+```
+
+Figure: Latency against throughput for decoding an 8B-parameter model on one H100, from a roofline model of one step (peak numbers, KV cache left out): press Next or Play to double the batch, or click a point.
+
+**In practice.** Serving systems choose the batch that meets a latency target (a TTFT and TPOT bound) at the highest throughput, and training systems choose the batch and parallelism that minimize time-to-train. [Inference Modeling](/ai-systems-modeling/inference-modeling) and [Training Modeling](/ai-systems-modeling/training-modeling) build those models in full; the decode step itself is taken apart in [Inference Optimization](/large-language-models/inference-optimization#section-inference-phases).
+
+## FLOP/s Utilization: MFU and HFU
+
+```notes
+How much of the peak arithmetic a run uses: the two ratios PaLM defined.
+- MFU: observed tokens/s over the peak-FLOPs tokens/s of the model's own FLOPs (6N plus attention). Recomputation doesn't count.
+- HFU: the FLOPs the hardware actually did, recomputation included.
+- Worked: MT-NLG 29.7%, PaLM 45.7% → 46.2% with attention, HFU 57.8%.
+- Table: 21% for GPT-3 up to 38–46% for PaLM and Llama 3.
+```
+
+A run's speed relative to its hardware is a utilization. The PaLM paper defined the two in use today.[^palm-def]
+
+[^palm-def]: Chowdhery et al., 2022 [@chowdhery2022].
+
+> **Definition** (MFU and HFU). For a dense decoder-only model with $N$ parameters, $L$ layers, $H$ heads of size $Q$ and sequence length $T$, the model needs $6N + 12LHQT$ FLOPs per token (forward and backward, attention included). On hardware with total peak throughput $P$ FLOP/s, the most tokens per second it could process is $R = P / (6N + 12LHQT)$, and the **model FLOPs utilization** is $\text{MFU} = (\text{observed tokens/s}) / R$. The **hardware FLOPs utilization** (HFU) counts all FLOPs the hardware executes, including those spent recomputing activations.
+
+MFU counts only the work the model requires, so it does not reward wasted arithmetic: recomputing activations saves memory but adds FLOPs, which raise HFU and not MFU. Worked from the published numbers: Megatron-Turing NLG (530B) processed 65,430 tokens/s on 2,240 A100s at 312 peak TFLOP/s each.[^mfu-worked]
+
+[^mfu-worked]: The numbers and the result, 29.7%: Chowdhery et al., 2022 [@chowdhery2022].
+
+```python
+def mfu(tokens_per_s, n_params, n_chips, peak_per_chip, attn_flops_per_token=0.0):
+    """PaLM's model FLOPs utilization: model FLOPs per second over peak."""
+    return tokens_per_s * (6 * n_params + attn_flops_per_token) / (n_chips * peak_per_chip)
+
+print(f"{mfu(65.43e3, 530e9, 2240, 312e12):.1%}")      # 29.7%: MT-NLG, attention left out
+print(f"{mfu(238.3e3, 540e9, 6144, 275e12):.1%}")      # 45.7%: PaLM 540B on TPU v4
+```
+
+Attention adds little at PaLM's 2,048-token sequences: with $L = 118$, $H = 48$, $Q = 256$, $12LHQT = 3.6 \times 10^{10}$ FLOPs per token against $6N = 3.2 \times 10^{12}$, which takes PaLM's MFU from 45.7% to the reported 46.2%; its HFU, with rematerialization, is 57.8%.[^palm-numbers]
+
+[^palm-numbers]: Chowdhery et al., 2022 [@chowdhery2022].
+
+| Model | Chips | MFU[^mfu-palm] |
+|---|---|---|
+| GPT-3 (175B) | V100 | 21.3% |
+| Gopher (280B) | 4,096 TPU v3 | 32.5% |
+| Megatron-Turing NLG (530B) | 2,240 A100 | 30.2% |
+| PaLM (540B) | 6,144 TPU v4 | 46.2% |
+| Llama 3 (405B)[^mfu-llama] | 8,192 to 16,384 H100 | 38% to 43% |
+
+Table: Reported model FLOPs utilization of large training runs.
+
+[^mfu-palm]: GPT-3 to PaLM as computed in the PaLM paper: Chowdhery et al., 2022 [@chowdhery2022].
+[^mfu-llama]: BF16 MFU across the three stages of pre-training: Grattafiori et al., 2024 [@grattafiori2024].
+
+**In practice.** MFU is the efficiency figure large training reports now give, and the one to predict: a model of a training run is, in large part, a model of where the other half or more of the peak goes (memory stalls, communication, pipeline bubbles), the subject of [Performance Models](/ai-systems-modeling/performance-models) and [Training Modeling](/ai-systems-modeling/training-modeling). Older figures were often hardware FLOPs: Megatron-LM's 52% of peak counts the recomputation pass,[^megatron-hfu] about $52\% \times 6/8 = 39\%$ in model FLOPs.
+
+[^megatron-hfu]: Its FLOP count assumes activation recomputation: Narayanan et al., 2021 [@narayanan2021].
+
+## Cost, Energy and Goodput
+
+```notes
+What the owner pays for, and how much of it is useful.
+- Cost: GPU-hours times price; vTrain's MT-NLG example, 9.01 million dollars.
+- Energy: Patterson's formula; GPT-3 at 1,287 MWh and 552 tCO2e.
+- Goodput: the useful part. Pollux for training (throughput × statistical efficiency), Llama 3's effective training time over 90%, DistServe's requests within the SLO for serving.
+- Figure: from peak to GPU-hours, dollars and megawatt-hours.
+```
+
+Cost and energy follow from time. **Cost** is accelerator-hours times a price: vTrain priced the MT-NLG plan, 2,240 A100s for 33.52 days, at the 11,200 dollars per hour of the equivalent AWS instances: 9.01 million dollars.[^vtrain-cost] **Energy** is hours × processors × average power per processor × the datacenter's PUE, and carbon is energy × the grid's emissions per kWh.[^patterson-f] For GPT-3: 14.8 days on 10,000 V100s at a measured 330 W each and a PUE of 1.10 give 1,287 MWh, and at 0.429 kg CO₂e per kWh, 552 t CO₂e.[^patterson-gpt3]
+
+[^vtrain-cost]: Bang et al., 2024 [@bang2024].
+[^patterson-f]: Patterson et al., 2021 [@patterson2021]. More in [Power, Energy and Carbon](/ai-systems-modeling/power-energy-carbon).
+[^patterson-gpt3]: Patterson et al., 2021 [@patterson2021].
+
+```python
+def energy_mwh(days, chips, watts, pue):
+    """Patterson et al.: hours × processors × average power × PUE."""
+    return days * 24 * chips * watts * pue / 1e6
+
+e = energy_mwh(14.8, 10_000, 330, 1.10)
+print(round(e), round(e * 0.429))  # 1289 MWh, 553 t CO2e: GPT-3 (reported 1,287 and 552)
+```
+
+> **Definition** (Goodput). **Goodput** is the part of throughput that makes progress. For training, Pollux defines it as throughput times statistical efficiency, the progress per sample at the chosen batch size;[^pollux] at cluster scale, the **effective training time** is the share of elapsed time spent on useful training.[^ett] For serving, DistServe defines it as the highest request rate at which a target share of requests (say 90%) meets both its TTFT and TPOT bounds.[^dist-good]
+
+[^pollux]: Qiao et al., 2021 [@qiao2021].
+[^ett]: Grattafiori et al., 2024 [@grattafiori2024].
+[^dist-good]: Zhong et al., 2024 [@zhong2024].
+
+Interruptions are what separate the two kinds of time. Llama 3 405B's pre-training saw 466 job interruptions in a 54-day period, 419 of them unexpected and about 78% of those due to hardware, and still kept more than 90% effective training time.[^llama-int] Below, the GPU-hours, dollars and energy of a $3.8 \times 10^{25}$-FLOP run on H100s follow from the two utilizations.[^funnel]
+
+[^llama-int]: Grattafiori et al., 2024 [@grattafiori2024]. More in [Reliability and Goodput](/ai-systems-modeling/reliability-and-goodput).
+[^funnel]: The budget is Llama 3 405B's; the peak is the H100's 989 dense BF16 TFLOP/s at 700 W TDP [@nvidia-h100]. The price (2 dollars per GPU-hour) and PUE (1.1) are illustrative.
+
+```p5
+// From peak to cost: GPU-hours for a fixed FLOP budget at 100% of peak, then
+// divided by the MFU, then by the share of time that is useful (effective
+// training time); dollars and megawatt-hours follow. Pick the two utilizations.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680);
+const C = 3.8e25, PEAK = 989e12, WATT = 700, PUE = 1.1, PRICE = 2; // price, PUE: illustrative
+const MFUS = [0.3, 0.4, 0.5], ETTS = [0.7, 0.9, 1.0];
+const LOSS = theme.dark ? [240, 175, 85] : [196, 112, 12];
+let canvas, mi = 1, ti = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 8) / 3;
+const pills = [
+  ...MFUS.map((_, i) => ({ row: 0, i, x: W + 16 + i * (PW + 4), y: 17 })),
+  ...ETTS.map((_, i) => ({ row: 1, i, x: W + 16 + i * (PW + 4), y: 61 })),
+];
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + PW && my >= q.y && my <= q.y + 22);
+const fmt = (x) => (x >= 1e6 ? `${(x / 1e6).toFixed(1)} M` : `${Math.round(x / 1e3)} k`);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q && q.row === 0) mi = q.i;
+  if (q && q.row === 1) ti = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const m = MFUS[mi], t = ETTS[ti];
+  const ideal = C / PEAK / 3600, atMfu = ideal / m, total = atMfu / t; // GPU-hours
+  const LBL = 150 * k, X0 = LBL + 6, X1 = W - 70 * k, MAXH = C / PEAK / 3600 / (0.3 * 0.7);
+  const xOf = (h) => X0 + (h / MAXH) * (X1 - X0);
+  const rows = [
+    { label: "at 100% of peak", h: ideal, parts: [[ideal, theme.accent]] },
+    { label: `at ${Math.round(m * 100)}% MFU`, h: atMfu, parts: [[ideal, theme.accent], [atMfu, LOSS]] },
+    { label: `and ${Math.round(t * 100)}% useful time`, h: total, parts: [[ideal, theme.accent], [atMfu, LOSS], [total, theme.soft]] },
+  ];
+  rows.forEach((r, i) => {
+    const y = 10 + i * 40;
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, i === 2);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(r.label, LBL, y + 12);
+    let from = 0;
+    r.parts.forEach(([to, col]) => {
+      p.fill(...col, col === theme.soft ? 120 : 200);
+      p.rect(xOf(from), y, xOf(to) - xOf(from), 24, 2);
+      from = to;
+    });
+    p.fill(...theme.ink);
+    setFont(11 * k, i === 2);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${fmt(r.h)} GPU-h`, xOf(r.h) + 6, y + 12);
+  });
+  // What the last row costs.
+  const dollars = total * PRICE, mwh = (total * WATT * PUE) / 1e6;
+  p.stroke(...theme.soft, 110);
+  p.line(X0, 134, W - 10, 134);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * k, true);
+  p.fill(...theme.ink);
+  p.text(`$${(dollars / 1e6).toFixed(0)} M`, X0, 144);
+  p.text(`${Math.round(mwh).toLocaleString("en-US")} MWh`, X0 + 170 * k, 144);
+  p.text(`${Math.round(total / 24 / 16384)} days`, X0 + 340 * k, 144);
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.text("at $2 per GPU-hour", X0, 162);
+  p.text("at 700 W per GPU, PUE 1.1", X0 + 170 * k, 162);
+  p.text("on 16,384 GPUs", X0 + 340 * k, 162);
+  p.textAlign(p.LEFT, p.TOP);
+  [[theme.accent, "useful arithmetic"], [LOSS, "lost to MFU"], [theme.soft, "lost to downtime"]].forEach(([col, name], i) => {
+    p.fill(...col, col === theme.soft ? 120 : 200);
+    p.rect(X0 + i * 150 * k, 186, 10, 10, 2);
+    p.fill(...theme.soft);
+    p.text(name, X0 + i * 150 * k + 15, 185);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.soft);
+  p.text("Model FLOPs utilization", W + 16, 2);
+  p.text("Effective training time", W + 16, 46);
+  pills.forEach((q) => {
+    const on = q.row === 0 ? q.i === mi : q.i === ti, v = q.row === 0 ? MFUS[q.i] : ETTS[q.i];
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${Math.round(v * 100)}%`, q.x + PW / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 92, W + SIDE - 4, 92);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `Only ${Math.round(m * t * 100)}% of the GPU-hours bought do the model's arithmetic. ` +
+      `Raising MFU from 30% to 50% saves as much as removing all downtime from a run at 60% useful time.`,
+    W + 16, 98, SIDE - 18,
+  );
+};
+```
+
+Figure: GPU-hours, dollars and energy for a $3.8 \times 10^{25}$-FLOP training run on H100s, as model FLOPs utilization and effective training time vary (price and PUE illustrative); pick the two utilizations.
+
+**In practice.** Cost, energy and goodput are where the models of this subject meet the budget: a prediction of time becomes dollars, megawatt-hours and carbon once multiplied out. [Power, Energy and Carbon](/ai-systems-modeling/power-energy-carbon) models the power side, and [Reliability and Goodput](/ai-systems-modeling/reliability-and-goodput) the failures and restarts that separate effective from elapsed time.

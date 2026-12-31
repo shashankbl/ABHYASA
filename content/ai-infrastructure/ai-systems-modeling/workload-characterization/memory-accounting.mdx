@@ -1,0 +1,442 @@
+---
+title: Counting Bytes
+description: The memory of a transformer, from the 16 bytes per parameter of mixed-precision Adam to activations, recomputation and the KV cache, and the ratio of FLOPs to bytes that decides what limits an operation.
+date: 2026-12-31
+tags: [AI Systems, Modeling]
+order: 2
+---
+
+```notes
+Section 2.2: count the bytes, twice.
+- Capacity: does it fit? Model states, activations, the KV cache.
+- Traffic: how many bytes move per FLOP? That's arithmetic intensity, and it decides whether compute or memory sets the time.
+```
+
+## Parameters, Gradients and Optimizer State
+
+```notes
+Training memory starts with the model states: 16 bytes per parameter for mixed-precision Adam.
+- Walk the table: 2 + 2 for the BF16 weights and gradients, 12 for the FP32 master copy, momentum and variance.
+- 7.5B: 120 GB, ZeRO's example. 405B: 6.5 TB, 81 H100s' worth before a single activation.
+- ZeRO shards the 16 bytes across data-parallel ranks: the three stages in the Python.
+```
+
+Mixed-precision training keeps the weights and gradients in 16-bit floats for speed, and an FP32 master copy of the weights for the update.[^mp] With Adam, each parameter then carries five numbers:[^zero-16]
+
+[^mp]: Micikevicius et al., 2018 [@micikevicius2018].
+[^zero-16]: Rajbhandari et al., 2020 [@rajbhandari2020].
+
+| State | Format | Bytes per parameter |
+|---|---|---|
+| Weights | FP16 or BF16 | 2 |
+| Gradients | FP16 or BF16 | 2 |
+| Master weights | FP32 | 4 |
+| Adam momentum | FP32 | 4 |
+| Adam variance | FP32 | 4 |
+| **Total (model states)** | | **16** |
+
+Table: Model states of mixed-precision training with Adam, per parameter.
+
+A 7.5B-parameter model therefore needs 120 GB for its model states alone, more than one 80 GB GPU. ZeRO removes the redundancy of data parallelism by partitioning these states across the $N_d$ data-parallel ranks instead of copying them: the optimizer states first ($4\Psi + 12\Psi/N_d$ bytes for $\Psi$ parameters), then the gradients ($2\Psi + 14\Psi/N_d$), then the weights ($16\Psi/N_d$). With 64 ranks the first stage brings the 7.5B model to 31.4 GB per GPU.[^zero-ex]
+
+[^zero-ex]: Rajbhandari et al., 2020 [@rajbhandari2020].
+
+```python
+def model_state_gb(params, dp=1, stage=0):
+    """Bytes per GPU of mixed-precision Adam (16/param), ZeRO stages 0 to 3."""
+    p16, g16, opt = 2 * params, 2 * params, 12 * params
+    if stage >= 1: opt /= dp
+    if stage >= 2: g16 /= dp
+    if stage >= 3: p16 /= dp
+    return (p16 + g16 + opt) / 1e9
+
+print(model_state_gb(7.5e9), round(model_state_gb(7.5e9, 64, 1), 1))  # 120.0 31.4
+print(model_state_gb(405e9) / 80)  # 81.0: H100s of 80 GB for Llama 3 405B's states alone
+```
+
+**In practice.** Large runs shard these states: Llama 3 405B used fully sharded data parallelism, splitting the optimizer states and gradients across ranks,[^llama-fsdp] on top of tensor and pipeline parallelism. Which split to use is a trade of memory against communication, modeled in [Communication Modeling](/ai-systems-modeling/communication-modeling) and [Training Modeling](/ai-systems-modeling/training-modeling), and explained in [Distributed Training](/large-language-models/distributed-training#section-parallelism).
+
+[^llama-fsdp]: Grattafiori et al., 2024 [@grattafiori2024].
+
+## Activations and Recomputation
+
+```notes
+The second big consumer: activations kept for the backward pass.
+- Korthikanti's count per layer: sbh(34 + 5as/h) bytes. The 5as/h term is attention's s-by-s matrices.
+- For GPT-3, 5as/h = 80 > 34: most of it is attention.
+- Recompute: full recomputation keeps 2sbh per layer but costs 30–40% more time; selective recomputation drops only the attention part, saves 70%, costs 2.7% FLOPs.
+- Figure: pick the sequence length; the bars are GPT-3's activations under each technique, against one 80 GB GPU.
+```
+
+**Activations** are the tensors made in the forward pass and needed again to compute gradients. Korthikanti et al. counted them for one transformer layer in 16-bit precision (dropout masks at one byte), with $s$ the sequence length, $b$ the micro-batch, $h$ the hidden size and $a$ the number of heads:[^korth]
+
+[^korth]: Korthikanti et al., 2022 [@korthikanti2022].
+
+$$
+\text{activations per layer} = sbh\left(34 + \frac{5as}{h}\right) \text{ bytes}.
+$$
+
+The $34\,sbh$ comes from the inputs of the linear layers, the MLP, the layer norms and the dropout masks; the $5as^2b$ from attention's $s \times s$ scores, their softmax and its dropout. For GPT-3 ($a = 96$, $s = 2{,}048$, $h = 12{,}288$), $5as/h = 80$: attention's part is the larger one.
+
+> **Definition** (Activation recomputation). **Recomputation** (or checkpointing) stores only some activations and recomputes the rest during the backward pass. Storing only each layer's input cuts a layer to $2sbh$ bytes at the cost of a second forward pass;[^chen] **selective recomputation** recomputes only attention's $5as^2b$ part, which needs much memory but few FLOPs to rebuild.
+
+[^chen]: Chen et al., 2016 [@chen2016]; Korthikanti et al., 2022 [@korthikanti2022].
+
+Korthikanti et al. measured the trade on a layer of a 22B model: full recomputation made the forward and backward passes 39% slower, selective recomputation 7%, and selective recomputation with sequence parallelism 4%; for GPT-3, selective recomputation saves 70% of activation memory for 2.7% more FLOPs.[^korth-time] Below, the whole 96-layer model under each technique.[^try-act]
+
+[^korth-time]: Korthikanti et al., 2022 [@korthikanti2022].
+[^try-act]: Try it: activations of all 96 layers of GPT-3 for one sequence, from the formulas of Korthikanti et al. [@korthikanti2022] with tensor-parallel size $t = 8$. Pipeline parallelism does not divide them: its first stage keeps activations for the micro-batches in flight, the equivalent of all layers.
+
+```p5
+// Activation memory of GPT-3 175B (96 layers, h = 12,288, a = 96) for one
+// sequence, under each technique of Korthikanti et al. (bytes, 16-bit
+// activations), against one 80 GB GPU. Log scale. Pick the sequence length;
+// point at a bar for its formula.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 224;
+const k = Math.min(1, W / 680);
+const L = 96, h = 12288, a = 96, b = 1, t = 8;
+const SEQ = [2048, 4096, 8192, 16384];
+const ROWS = [
+  { name: "No parallelism", f: (s) => 34 + (5 * a * s) / h, tex: "sbh(34 + 5as/h)" },
+  { name: "Tensor parallel", f: (s) => 10 + 24 / t + (5 * a * s) / (h * t), tex: "sbh(10 + 24/t + 5as/ht)" },
+  { name: "+ sequence parallel", f: (s) => 34 / t + (5 * a * s) / (h * t), tex: "sbh(34/t + 5as/ht)" },
+  { name: "Tensor + selective", f: () => 10 + 24 / t, tex: "sbh(10 + 24/t)" },
+  { name: "Tensor + seq. + selective", f: () => 34 / t, tex: "sbh(34/t)" },
+  { name: "Full recomputation", f: () => 2, tex: "2sbh" },
+];
+const GB = (s, r) => (s * b * h * L * r.f(s)) / 1e9;
+const LBL = 150 * k, X0 = LBL + 8, X1 = W - 58 * k, TOP = 18, RH = 25;
+const G0 = 0, G1 = 5; // log10 GB: 1 GB to 100 TB
+const xOf = (gb) => X0 + ((Math.log10(Math.max(gb, 1)) - G0) / (G1 - G0)) * (X1 - X0);
+let canvas, si = 0, hover = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 12) / 4;
+const pills = SEQ.map((s, i) => ({ i, x: W + 16 + i * (PW + 4), y: 17 }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + PW && my >= q.y && my <= q.y + 22);
+const rowAt = (mx, my) => (mx < 0 || mx > W || my < TOP || my >= TOP + ROWS.length * RH ? -1 : Math.floor((my - TOP) / RH));
+const fmt = (gb) => (gb >= 1000 ? `${(gb / 1000).toFixed(1)} TB` : `${gb.toFixed(gb < 10 ? 1 : 0)} GB`);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) si = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  hover = rowAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const s = SEQ[si], AX = TOP + ROWS.length * RH + 4;
+
+  // The log axis, and one GPU's 80 GB.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(X0, AX, X1, AX);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  ["1 GB", "10 GB", "100 GB", "1 TB", "10 TB", "100 TB"].forEach((lab, e) => p.text(lab, xOf(10 ** e), AX + 4));
+  p.text("activation memory, whole model, one sequence (log scale)", (X0 + X1) / 2, AX + 18);
+  p.stroke(...theme.ink, 160);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(xOf(80), TOP - 2, xOf(80), AX);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("80 GB: one GPU", xOf(80), TOP - 3);
+
+  ROWS.forEach((r, i) => {
+    const y = TOP + i * RH, gb = GB(s, r), on = i === hover;
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(11 * k, on);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(r.name, LBL, y + RH / 2 - 1);
+    p.fill(...theme.accent, on ? 230 : gb > 80 ? 110 : 190);
+    p.rect(X0, y + 3, Math.max(2, xOf(gb) - X0), RH - 8, 2);
+    setFont(10.5 * k, on);
+    const lab = fmt(gb), lw = p.textWidth(lab);
+    p.fill(...theme.paper); // keep the value readable over the 80 GB line
+    p.rect(xOf(gb) + 3, y + 5, lw + 4, RH - 12);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(lab, xOf(gb) + 5, y + RH / 2 - 1);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.soft);
+  p.text("Sequence length s", W + 16, 2);
+  pills.forEach((q) => {
+    const on = q.i === si;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${SEQ[q.i] / 1024}K`, q.x + PW / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 48, W + SIDE - 4, 48);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  if (hover >= 0) {
+    const r = ROWS[hover];
+    setFont(12 * Math.max(k, 0.85), true);
+    p.fill(...theme.accent);
+    p.text(r.name, W + 16, 54);
+    setFont(11.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.text(`Per layer: ${r.tex}, with t = 8. Times 96 layers at s = ${s.toLocaleString("en-US")}: ${fmt(GB(s, r))}.`, W + 16, 74, SIDE - 18);
+  } else {
+    const r0 = GB(s, ROWS[0]), att = (5 * a * s) / h;
+    p.text(
+      `At s = ${s.toLocaleString("en-US")}, attention's 5as/h = ${Math.round(att)} against 34 for the rest of the layer. ` +
+        `Storing everything takes ${fmt(r0)}; doubling s more than doubles it. Point at a bar for its formula.`,
+      W + 16, 54, SIDE - 18,
+    );
+  }
+};
+```
+
+Figure: Activation memory of GPT-3 175B for one sequence under each technique of Korthikanti et al., against one 80 GB GPU (log scale); pick the sequence length, and point at a bar for its formula.
+
+**In practice.** With sequence parallelism and selective recomputation, Korthikanti et al. found the remaining recomputation overhead small.[^korth-prac] At long sequences even that exceeds a GPU (16K in the figure), and the options are full recomputation or splitting the sequence itself across GPUs, as Llama 3's context parallelism does for very long inputs.[^llama-cp] The choice is part of the search in [Training Modeling](/ai-systems-modeling/training-modeling). Recomputation is also why HFU exceeds MFU (Chapter 1, [Why Model AI Systems](/ai-systems-modeling/foundations)).
+
+[^korth-prac]: Korthikanti et al., 2022 [@korthikanti2022].
+[^llama-cp]: Grattafiori et al., 2024 [@grattafiori2024].
+
+## The KV Cache
+
+```notes
+Inference's own memory: the keys and values of every token so far.
+- Formula: 2 (K and V) × layers × KV heads × head size × bytes, per token.
+- OPT-13B: 800 KB per token, 1.6 GB for a 2,048-token request (vLLM's numbers).
+- Grouped-query attention divides it: Llama 3 70B keeps 8 KV heads for 64 query heads, 320 KiB per token.
+- Figure: per-sequence cache vs context for three models; pick the batch, compare with 80 GB.
+```
+
+An autoregressive model reuses the keys and values of all earlier tokens at every step, so it keeps them: the **KV cache**. Its size per token follows from the shapes, with $L$ layers, $n_{kv}$ key-value heads of size $d_{\text{head}}$, and $p$ bytes per number:
+
+$$
+\text{KV bytes per token} = 2 \cdot L \cdot n_{kv} \cdot d_{\text{head}} \cdot p.
+$$
+
+For OPT-13B ($L = 40$, $n_{kv} d_{\text{head}} = 5{,}120$, FP16) this is $2 \times 5{,}120 \times 40 \times 2 = 800$ KB per token, and up to 1.6 GB for one request of 2,048 tokens.[^vllm] Unlike the weights, the cache is separate for every sequence in the batch: for a 500B+ model with multi-head attention, a batch of 512 sequences of 2,048 tokens needs 3 TB of KV cache, three times the model's weights.[^pope-kv] Multi-query attention keeps one key-value head for all query heads,[^mqa] and grouped-query attention a few;[^gqa] Llama 3 70B keeps 8 for its 64 query heads,[^llama-kv] which gives $2 \times 80 \times 8 \times 128 \times 2 = 320$ KiB per token.[^try-kv]
+
+[^vllm]: Kwon et al., 2023 [@kwon2023].
+[^pope-kv]: Pope et al., 2022 [@pope2022].
+[^mqa]: Shazeer, 2019 [@shazeer2019].
+[^gqa]: Ainslie et al., 2023 [@ainslie2023].
+[^llama-kv]: Grattafiori et al., 2024 [@grattafiori2024].
+[^try-kv]: Try it: the shapes are published (OPT-13B [@kwon2023], Llama 3 [@grattafiori2024]); contexts beyond a model's own limit are hypothetical.
+
+```p5
+// KV cache per batch as the context grows, for three models: OPT-13B (multi-
+// head attention, 40 layers × 5,120), Llama 3 70B and 405B (grouped-query, 8
+// KV heads of 128). Bytes per token: 2 · L · n_kv · d_head · 2 (16-bit). Log-
+// log; one GPU's 80 GB marked. Pick a model and the batch; point to read.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const MODELS = [
+  { name: "OPT-13B", per: 2 * 40 * 5120 * 2 },
+  { name: "Llama 3 70B", per: 2 * 80 * 8 * 128 * 2 },
+  { name: "Llama 3 405B", per: 2 * 126 * 8 * 128 * 2 },
+];
+const BATCH = [1, 8, 64];
+const C0 = 9, C1 = 17; // log2 context: 512 to 128K
+const G0 = -1, G1 = 4; // log10 GB: 100 MB to 10 TB
+const L0 = 52 * k, R0 = W - 12, T0 = 8, B0 = H - 34;
+const xOf = (lc) => L0 + ((lc - C0) / (C1 - C0)) * (R0 - L0);
+const yOf = (gb) => B0 - ((Math.log10(gb) - G0) / (G1 - G0)) * (B0 - T0);
+const fmt = (gb) => (gb >= 1000 ? `${(gb / 1000).toFixed(1)} TB` : gb >= 1 ? `${gb.toFixed(1)} GB` : `${Math.round(gb * 1000)} MB`);
+const fmtC = (c) => (c >= 1024 ? `${Math.round(c / 1024)}K` : `${Math.round(c)}`);
+let canvas, mi = 1, bi = 0, lc = 13;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const MW = SIDE - 18;
+const pills = [
+  ...MODELS.map((m, i) => ({ row: 0, i, x: W + 16, y: 17 + i * 25, w: MW, label: m.name })),
+  ...BATCH.map((bb, i) => ({ row: 1, i, x: W + 16 + i * ((MW - 8) / 3 + 4), y: 109, w: (MW - 8) / 3, label: `${bb}` })),
+];
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+const inPlot = (mx, my) => mx >= L0 && mx <= R0 && my >= T0 && my <= B0;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q && q.row === 0) mi = q.i;
+  if (q && q.row === 1) bi = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : inPlot(mx, my) ? p.CROSS : p.ARROW);
+  if (inPlot(mx, my)) lc = C0 + ((mx - L0) / (R0 - L0)) * (C1 - C0);
+  p.background(...theme.paper);
+  const bb = BATCH[bi], gbOf = (m, c) => (m.per * c * bb) / 1e9;
+
+  // Axes and the 80 GB line.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let e = C0; e <= C1; e += 2) p.text(fmtC(2 ** e), xOf(e), B0 + 4);
+  p.text("context length (tokens)", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  ["100 MB", "1 GB", "10 GB", "100 GB", "1 TB", "10 TB"].forEach((lab, i) => p.text(lab, L0 - 5, yOf(10 ** (G0 + i))));
+  p.stroke(...theme.ink, 160);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(L0, yOf(80), R0, yOf(80));
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("80 GB: one GPU", L0 + 4, yOf(80) - 2);
+
+  MODELS.forEach((m, i) => {
+    const on = i === mi;
+    p.stroke(...(on ? theme.accent : theme.soft), on ? 255 : 150);
+    p.strokeWeight(on ? 2.2 : 1.2);
+    p.line(xOf(C0), yOf(gbOf(m, 2 ** C0)), xOf(C1), yOf(gbOf(m, 2 ** C1)));
+  });
+  const m = MODELS[mi], c = 2 ** lc, gb = gbOf(m, c);
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(10.5 * k, true);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text(m.name, R0, yOf(gbOf(m, 2 ** C1)) + 6);
+  p.stroke(...theme.accent, 120);
+  p.strokeWeight(1);
+  p.line(xOf(lc), T0, xOf(lc), B0);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(xOf(lc), yOf(gb), 8);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.soft);
+  p.text("Model", W + 16, 2);
+  p.text("Batch (sequences)", W + 16, 94);
+  pills.forEach((q) => {
+    const on = q.row === 0 ? q.i === mi : q.i === bi;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 138, W + SIDE - 4, 138);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `${Math.round(m.per / 1024)} KiB per token. ${bb} × ${fmtC(c)} tokens: ${fmt(gb)}` +
+      (gb > 80 ? ", more than a GPU holds." : `, ${Math.round((gb / 80) * 100)}% of an 80 GB GPU.`),
+    W + 16, 144, SIDE - 18,
+  );
+};
+```
+
+Figure: KV cache of a batch as the context grows, for a multi-head model (OPT-13B) and two grouped-query models (Llama 3), against one 80 GB GPU (log-log); pick a model and the batch, and point along the context axis.
+
+**In practice.** The KV cache, more than the weights, limits how many requests a server can batch: with all of a GPU's free memory given to OPT-13B's cache, only a few tens of requests fit, which is why vLLM manages the cache in pages like virtual memory,[^vllm-prac] and why Llama 3 uses grouped-query attention. The techniques are covered in [Inference Optimization](/large-language-models/inference-optimization) and [Production Serving](/large-language-models/production-serving#section-memory-and-scheduling), and modeled in [Inference Modeling](/ai-systems-modeling/inference-modeling).
+
+[^vllm-prac]: Kwon et al., 2023 [@kwon2023].
+
+## Arithmetic Intensity of Common Operations
+
+```notes
+Now the traffic: how many FLOPs per byte moved?
+- Definition: arithmetic intensity = FLOPs / bytes to and from memory.
+- Ridge point: peak FLOP/s over bandwidth. H100: about 295 FLOP/byte; A100: about 153.
+- Walk the table: a big matmul is far above the ridge; decoding at batch 1, elementwise ops and decode attention far below.
+- GQA's group size is decode attention's intensity: 8 query heads per KV head, 8 FLOPs per byte.
+```
+
+> **Definition** (Arithmetic intensity). The **arithmetic intensity** $I$ of an operation is the number of FLOPs it performs per byte it moves to or from main memory. On a chip with peak $P$ FLOP/s and memory bandwidth $B$ bytes/s, the roofline model bounds its speed by $\min(P, B \cdot I)$; the **ridge point** $P/B$ is the least intensity that can reach the peak.[^roofline]
+
+[^roofline]: Williams et al., 2009 [@williams2009].
+
+An H100 SXM has 989 dense BF16 TFLOP/s and 3.35 TB/s,[^h100] a ridge at about 295 FLOP/byte; an A100 SXM has 312 TFLOP/s and 2.04 TB/s,[^a100] about 153. Counting a 16-bit number as 2 bytes, read once and written once:
+
+[^h100]: The H100 page lists 1,979 TFLOP/s with sparsity, twice the dense rate [@nvidia-h100].
+[^a100]: NVIDIA [@nvidia-a100].
+
+| Operation | FLOPs | Bytes | Intensity (FLOP/byte) | On an H100 |
+|---|---|---|---|---|
+| Matmul, $4096 \times 4096 \times 4096$ | $2n^3$ | $2 \cdot 3n^2$ | $n/3 \approx 1{,}365$ | compute-bound |
+| Weights $\times$ batch of $b$ tokens, $b \ll d$ | $2bd^2$ | $\approx 2d^2$ | $\approx b$ | memory-bound below $b \approx 295$ |
+| Elementwise add | $n$ | $2 \cdot 3n$ | $1/6$ | memory-bound |
+| Decode attention, $g$ query heads per KV head | $4sd_h g$ | $\approx 2 \cdot 2sd_h$ | $\approx g$ | memory-bound |
+
+Table: Arithmetic intensity of common transformer operations in 16-bit precision, worked from their shapes (illustrative sizes).
+
+The decoding rows explain why inference is bound by memory bandwidth: each step reloads the weights and the keys and values for a handful of FLOPs per byte, as Shazeer observed in proposing multi-query attention,[^mqa-bw] and at small batches loading the weights dominates.[^pope-mem]
+
+[^mqa-bw]: Shazeer, 2019 [@shazeer2019].
+[^pope-mem]: Pope et al., 2022 [@pope2022].
+
+```python
+def attainable(intensity, peak=989e12, bw=3.35e12):
+    """Roofline bound, FLOP/s, for an H100 SXM in dense BF16."""
+    return min(peak, bw * intensity)
+
+for name, I in [("matmul 4096^3", 4096 / 3), ("decode, batch 8", 8), ("add", 1 / 6)]:
+    print(f"{name:16s} {attainable(I) / 1e12:7.1f} TFLOP/s")  # 989.0, 26.8, 0.6
+```
+
+**In practice.** Intensity is the first thing to compute about a kernel: below the ridge, the fix is fewer bytes (fusion, as in FlashAttention, quantization, larger batches); above it, faster arithmetic. The roofline model and its refinements are the subject of Chapter 3, [Performance Models](/ai-systems-modeling/performance-models), and the chips' side of it of [Accelerator Modeling](/ai-systems-modeling/accelerator-modeling) and [Computer Architecture](/computer-architecture).
