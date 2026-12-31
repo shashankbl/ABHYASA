@@ -1,0 +1,367 @@
+---
+title: Data at Scale
+description: "The data before the input pipeline: how training sets are laid out on storage, how Ray and Ray Data run heterogeneous CPU and GPU processing across a cluster, and how web-scale corpora are deduplicated and curated with suffix arrays, MinHash and embeddings."
+date: 2026-12-31
+tags: [ML Systems]
+order: 2
+---
+
+```notes
+Section 6.2: from one job's pipeline to the datasets and clusters behind it.
+- Formats: random order for learning, sequential reads for speed; shards reconcile the two.
+- Ray: a general distributed runtime; Ray Data: streaming across CPUs and GPUs.
+- Curation: deduplication at web scale, and what it bought the models trained on it.
+```
+
+## Dataset Formats and Storage
+
+```notes
+The tension: SGD wants random order; storage wants long sequential reads.
+- Aizman et al.: shuffle, then traverse sequentially; so store records in shards (TFRecord, WebDataset tars).
+- TensorFlow's rule of thumb: at least 10 files per reading host, 10 MB+, ideally 100 MB+ each.
+- On the figure: per-request latency times bandwidth sets the knee; drag the request size.
+- Meta's DSI: columnar files, then coalesced reads and feature reordering to win back HDD throughput.
+```
+
+Training reads the whole dataset every epoch, in a new random order each time, but storage delivers its bandwidth only to large sequential reads. Aizman et al. put the reconciliation plainly: training is a random shuffle followed by a sequential traversal, so datasets are stored as **shards**, large files that each hold many samples, read sequentially and shuffled by shard and within a buffer.[^fm-aizman] Two common formats: TensorFlow's **TFRecord**, a file holding a sequence of binary records (usually serialized `tf.train.Example` protocol buffers), and **WebDataset**, a plain POSIX `tar` archive in which the files of each sample sit next to each other.[^fm-formats] PyTorch draws the same line in its API: a **map-style** dataset serves any index on demand, while an **iterable-style** dataset streams samples, which suits sources where random reads are expensive.[^fm-pt]
+
+[^fm-aizman]: Aizman et al., 2019 [@aizman2019], Sections 1–2.
+[^fm-formats]: TensorFlow, *TFRecord and tf.train.Example* [@tf-tfrecord]; Aizman et al., 2019 [@aizman2019], Section V.
+[^fm-pt]: PyTorch, *torch.utils.data* [@pytorch-data].
+
+How large should a shard be? Each request pays a fixed **latency** $L$ (a disk seek, a network round trip) before data flows at **bandwidth** $B$, so a request of $S$ bytes gets an effective throughput of
+
+$$
+\frac{S}{L + S/B} = \frac{B}{1 + LB/S},
+$$
+
+half the device's bandwidth when $S = LB$ and close to all of it when $S \gg LB$. TensorFlow's guide gives a rule of thumb that fits: at least ten times as many files as reading hosts, each 10 MB or more and ideally 100 MB or more.[^fm-rule]
+
+[^fm-rule]: TensorFlow, *TFRecord and tf.train.Example* [@tf-tfrecord]. **Try it:** drag to change the request size; the three devices' latencies and bandwidths are illustrative round numbers.
+
+```p5
+// Effective throughput of one reader against request size, S / (L + S/B),
+// for three storage devices with illustrative latency L and bandwidth B. The
+// knee is at S = L B. Below: time to read a made-up 100 GB dataset once.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 184;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// [name, latency s, bandwidth B/s]
+const DEV = [["hard disk", 10e-3, 200e6], ["NVMe SSD", 0.1e-3, 2e9], ["object store", 50e-3, 100e6]];
+const DATA = 100e9;
+let canvas, e = 5, dragging = false; // request size 10^e bytes
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PL = 44 * k + 8, PR = W - 8, PT = 16, PB = H - 34;
+const lx = (ee) => PL + ((ee - 3) / 6) * (PR - PL);
+const ly = (f) => PB - f * (PB - PT);
+const onPlot = (mx, my) => mx >= PL - 6 && mx <= PR + 6 && my >= PT - 6 && my <= PB + 6;
+const setE = (mx) => { e = Math.max(3, Math.min(9, Math.round((3 + (6 * (mx - PL)) / (PR - PL)) * 4) / 4)); };
+const eff = (S, L, B) => 1 / (1 + (L * B) / S);
+const size = (b) => (b >= 1e9 ? +(b / 1e9).toFixed(1) + " GB" : b >= 1e6 ? +(b / 1e6).toFixed(1) + " MB" : Math.round(b / 1e3) + " KB");
+const dur = (s) => (s >= 7200 ? (s / 3600).toFixed(1) + " h" : s >= 120 ? Math.round(s / 60) + " min" : Math.round(s) + " s");
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  if (onPlot(mx, my)) { dragging = true; setE(mx); }
+};
+p.mouseDragged = () => { if (dragging) setE(mouse()[0]); };
+p.mouseReleased = () => { dragging = false; };
+
+p.draw = () => {
+  const [mx, my] = mouse(), S = 10 ** e;
+  p.cursor(dragging ? "grabbing" : onPlot(mx, my) ? "grab" : p.ARROW);
+  p.background(...theme.paper);
+  p.stroke(...theme.soft, 140); p.strokeWeight(1); p.line(PL, PB, PR, PB); p.line(PL, PT, PL, PB);
+  p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k + 1, false); p.textAlign(p.RIGHT, p.CENTER);
+  [0, 0.5, 1].forEach((f) => p.text(Math.round(f * 100) + "%", PL - 4, ly(f)));
+  p.textAlign(p.CENTER, p.TOP);
+  [3, 4, 5, 6, 7, 8, 9].forEach((ee) => p.text(size(10 ** ee), lx(ee), PB + 4));
+  p.text("request size (log scale)", (PL + PR) / 2, PB + 17);
+  p.textAlign(p.LEFT, p.TOP); p.text("share of the device's bandwidth one reader gets", PL + 4, 0);
+  const HUE = [amber(), theme.accent, green()];
+  DEV.forEach(([, L, B], d) => {
+    p.noFill(); p.stroke(...HUE[d]); p.strokeWeight(2); p.beginShape();
+    for (let x = 0; x <= 120; x++) { const ee = 3 + x / 20; p.vertex(lx(ee), ly(eff(10 ** ee, L, B))); }
+    p.endShape();
+  });
+  p.stroke(...theme.ink, 110); p.strokeWeight(1); p.drawingContext.setLineDash([3, 3]);
+  p.line(lx(e), PT, lx(e), PB); p.drawingContext.setLineDash([]);
+  DEV.forEach(([, L, B], d) => { p.fill(...theme.paper); p.stroke(...HUE[d]); p.strokeWeight(2); p.circle(lx(e), ly(eff(S, L, B)), 8); });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  p.noStroke(); p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...theme.accent);
+  p.text(`Requests of ${size(S)}`, W + 16, 2);
+  DEV.forEach(([name, L, B], d) => {
+    const f = eff(S, L, B), t = DATA / (f * B), y = 22 + d * 31;
+    setFont(11.5 * Math.max(k, 0.85), true); p.fill(...HUE[d]); p.text(name, W + 16, y);
+    setFont(11 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+    p.text(`${Math.round(f * 100)}% of ${size(B)}/s; 100 GB in ${dur(t)}`, W + 16, y + 15, SIDE - 18);
+  });
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text("Each curve bends at S = L·B: 2 MB for the disk, 200 KB for the SSD, 5 MB for the object store.", W + 16, 120, SIDE - 18);
+};
+```
+
+Figure: The share of a storage device's bandwidth that one reader gets, against the size of its requests, for three devices with illustrative latencies and bandwidths, and the time to read a made-up 100 GB dataset; drag to change the request size.
+
+Formats for tabular data follow the same arithmetic in another direction. Meta's recommendation data are stored in **columnar** files (DWRF), so a job can read only the features it uses, typically 9–11% of the stored ones. Reading single feature columns shrank requests from about 8 MB to about 20 KB and cut the throughput of the hard-disk storage nodes by 97%; **coalescing** nearby feature streams into reads of 1.25 MiB won it back, **reordering** features by popularity so that coalesced reads carry fewer unused ones added 84%, and stripes of about 1 GB another 31%.[^fm-dsi]
+
+[^fm-dsi]: Zhao et al., 2022 [@zhao2022], Sections 5.1 and 7; Table 12. Flattening features into separate streams doubled preprocessing throughput at a 12% cost in storage.
+
+**In practice.** Sharded record files for samples, columnar files for features: both turn a random-access workload into large sequential reads. Checkpoints face the same arithmetic; their sizes and bandwidth are in [AI Datacenters](/ai-datacenters/storage-and-data).
+
+## Distributed Data Processing: Ray
+
+```notes
+Ray: a general distributed runtime that ML data processing grew onto.
+- Two abstractions: tasks (stateless remote functions) and actors (stateful remote objects), both returning futures.
+- Architecture: global control store, bottom-up scheduler, shared-memory object store; 1.8M tasks/s.
+- Ray Data: streaming execution across CPU and GPU operators, with memory limits.
+- On the figure: staged vs streaming for decode-then-infer; time to first result, total time, memory held.
+```
+
+The preprocessing services of the previous section are built for one job's input. Preparing a dataset, or running a model over billions of samples, is a cluster computation of its own, with mixed resources: CPUs to decode, GPUs to embed or filter. **Ray** (OSDI 2018) was designed as a general runtime for such dynamic work. It offers two abstractions: **tasks**, stateless remote functions, and **actors**, stateful remote objects whose methods run in order; both return **futures** at once and can be passed to other tasks, so the computation graph grows as the program runs.[^ray-api]
+
+```python
+@ray.remote
+def decode(path): ...              # a task: stateless, retried from lineage on failure
+@ray.remote(num_gpus=1)
+class Embedder: ...                # an actor: keeps a model loaded between calls
+futures = [decode.remote(p) for p in paths]         # returns at once
+e = Embedder.remote(); vecs = [e.embed.remote(f) for f in futures]
+```
+
+[^ray-api]: Moritz et al., 2018 [@moritz2018], Sections 3 and 4.1, Tables 1 and 2.
+
+Its architecture puts all control state in a sharded **global control store**, which makes every other component stateless and lets them scale independently; a **bottom-up scheduler** places each task on its own node unless that node is overloaded or lacks a resource (a GPU, say), and only then forwards it to a global scheduler; and a per-node **object store** in shared memory (in Apache Arrow's format) passes results between tasks without copies. Ray scaled beyond 1.8 million tasks per second.[^ray-arch]
+
+[^ray-arch]: Moritz et al., 2018 [@moritz2018], Sections 4.2 and 5, and the abstract.
+
+**Ray Data** builds a dataflow layer on top for exactly the mixed CPU–GPU pipelines of ML. Classic data systems run **staged** (bulk-synchronous) execution: one operator finishes over the whole dataset before the next starts, so a GPU stage idles until every CPU task is done and every intermediate result is held, or spilled to disk. Ray Data instead **streams**: it creates tasks dynamically, so data flow through all operators at once, and places them on CPUs or GPUs to keep the pipeline balanced while bounding the memory held in between.[^raydata]
+
+[^raydata]: Luan et al., 2025 [@luan2025], Sections 1 and 3. **Try it:** choose staged or streaming execution of a two-operator pipeline; block counts and times are made up.
+
+```p5
+// Staged vs streaming execution of a two-operator pipeline (after Luan et al.
+// 2025): 8 blocks are decoded on 2 CPU workers (2 units each), then run
+// through a model on 1 GPU (1.5 units each). Staged: the GPU starts only when
+// every block is decoded, and all 8 decoded blocks are held. Streaming: each
+// block goes to the GPU as soon as it is ready. Times and sizes made up.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 170;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const NB = 8, TC = 2, TG = 1.5, SPAN = 22;
+let canvas, mode = 0;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const NAMES = ["Staged", "Streaming"];
+const pW = (SIDE - 18 - 4) / 2;
+const pillAt = (mx, my) => {
+  if (my < 1 || my > 23) return -1;
+  const i = Math.floor((mx - W - 16) / (pW + 4));
+  return i >= 0 && i < 2 && mx - W - 16 - i * (pW + 4) <= pW ? i : -1;
+};
+// CPU block b: worker b % 2, from TC * floor(b / 2). GPU block b: after its decode
+// (streaming) or after all decodes (staged), and after the previous GPU block.
+const plan = (m) => {
+  const cpu = [], gpu = [];
+  for (let b = 0; b < NB; b++) cpu.push([b % 2, TC * Math.floor(b / 2), TC * Math.floor(b / 2) + TC]);
+  const allDone = Math.max(...cpu.map((c) => c[2]));
+  let free = 0;
+  for (let b = 0; b < NB; b++) { const s = Math.max(free, m === 0 ? allDone : cpu[b][2]); gpu.push([s, s + TG]); free = s + TG; }
+  return [cpu, gpu];
+};
+const held = (cpu, gpu, t) => cpu.filter((c, b) => c[2] <= t && gpu[b][0] > t).length;
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) mode = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(pillAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const [cpu, gpu] = plan(mode);
+  const X0 = 70 * k + 8, X1 = W - 8, tx = (t) => X0 + (t / SPAN) * (X1 - X0);
+  const lanes = ["CPU worker 1", "CPU worker 2", "GPU"], LY = (i) => 6 + i * 30;
+  p.noStroke(); p.fill(...theme.soft); setFont(10 * k + 1, false); p.textAlign(p.LEFT, p.CENTER);
+  lanes.forEach((n, i) => p.text(n, 4, LY(i) + 12));
+  cpu.forEach(([w, s, e], b) => {
+    p.fill(...amber(), 180); p.rect(tx(s), LY(w), tx(e) - tx(s) - 1.5, 24, 3);
+    p.fill(...theme.paper); setFont(9.5 * k + 1, true); p.textAlign(p.CENTER, p.CENTER); p.text("decode " + (b + 1), (tx(s) + tx(e)) / 2, LY(w) + 12);
+  });
+  gpu.forEach(([s, e], b) => {
+    p.fill(...theme.accent, 210); p.rect(tx(s), LY(2), tx(e) - tx(s) - 1.5, 24, 3);
+    p.fill(...theme.paper); setFont(9.5 * k + 1, true); p.textAlign(p.CENTER, p.CENTER); p.text(String(b + 1), (tx(s) + tx(e)) / 2, LY(2) + 12);
+  });
+  // Memory: decoded blocks waiting for the GPU, as a step plot.
+  const MY = 132, MH = 32;
+  p.noStroke(); p.fill(...theme.soft); setFont(10 * k + 1, false); p.textAlign(p.LEFT, p.CENTER);
+  p.text("blocks held", 4, MY - MH / 2);
+  p.stroke(...theme.soft, 140); p.strokeWeight(1); p.line(X0, MY, X1, MY);
+  p.noFill(); p.stroke(...amber()); p.strokeWeight(2); p.beginShape();
+  for (let x = 0; x <= 440; x++) { const t = (x / 440) * SPAN; p.vertex(tx(t), MY - (held(cpu, gpu, t) / NB) * MH); }
+  p.endShape();
+  p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k + 1, false); p.textAlign(p.CENTER, p.TOP);
+  [0, 5, 10, 15, 20].forEach((t) => p.text(String(t), tx(t), MY + 4));
+  p.text("time (made-up units)", (X0 + X1) / 2, MY + 18);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  NAMES.forEach((name, i) => {
+    const x = W + 16 + i * (pW + 4), on = i === mode, hot = pillAt(mx, my) === i;
+    p.noStroke(); p.fill(...theme.accent, on ? 255 : hot ? 70 : 30); p.rect(x, 1, pW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent)); setFont(11.5 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, x + pW / 2, 12);
+  });
+  let peak = 0; for (let t = 0; t <= SPAN; t += 0.05) peak = Math.max(peak, held(cpu, gpu, t));
+  const first = gpu[0][1], end = gpu[NB - 1][1];
+  p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...theme.accent);
+  p.text(`Done at ${end}; first result at ${first}`, W + 16, 34);
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(mode === 0
+    ? `The GPU waits until all ${NB} blocks are decoded, so up to ${peak} decoded blocks wait in memory at once: at real scale they would be spilled to disk.`
+    : `Each decoded block goes straight to the GPU, which starts at ${gpu[0][0]} and never waits after that; at most ${peak} blocks are held.`, W + 16, 54, SIDE - 18);
+};
+```
+
+Figure: A decode-then-infer pipeline on two CPU workers and one GPU, executed staged (one operator at a time) or streaming (blocks flow through both): the schedule and the decoded blocks held in memory; choose the mode (blocks and times made up).
+
+**In practice.** On heterogeneous batch-inference pipelines Ray Data reported 2.6–12× the throughput of traditional data processing systems; in a video-classification benchmark the staged systems produced no result until 31 to 53 minutes in. For training it matched single-node loaders such as tf.data and PyTorch's DataLoader while drawing on a separate pool of machines, and cut a Stable Diffusion training run's time by 31% with 704 CPUs and 72 GPUs.[^ray-result]
+
+[^ray-result]: Luan et al., 2025 [@luan2025], abstract and Sections 1 and 5.
+
+## Deduplication and Curation Systems
+
+```notes
+For LLMs, most of the data system runs once, offline, before training: curation.
+- CCNet: paragraph-level exact dedup by hash; 70% of a snapshot's text is duplicate paragraphs.
+- Lee et al.: suffix arrays for exact substrings, MinHash for near-duplicates; memorized output drops 10x.
+- On the figure: the LSH S-curve, with Lee's and FineWeb's real parameters.
+- FineWeb's surprise: per-snapshot dedup beat global dedup.
+- SemDeDup: duplicates in embedding space.
+```
+
+A web crawl repeats itself: boilerplate, mirrored pages, near-copies. Deduplicating it is a data-systems problem first, because the obvious algorithm, comparing every pair of documents, is quadratic in billions. Three designs make it tractable. **Exact hashing**: CCNet (2019) normalizes each paragraph and keeps the first 64 bits of its SHA-1 hash; in a Common Crawl snapshot, duplicated paragraphs made up 70% of the text.[^dd-ccnet] **Suffix arrays** find repeated substrings exactly: Lee et al. (ACL 2022) removed from one of two examples any span of 50 or more tokens that both contained, and built the suffix array of the 350 GB C4 corpus in under 12 hours on one 96-core machine, about 1,000 CPU-hours. **MinHash** with locality-sensitive hashing finds near-duplicate documents without comparing every pair.[^dd-lee]
+
+[^dd-ccnet]: Wenzek et al., 2019 [@wenzek2019], Section 3; CCNet then identifies the language with fastText and filters by a language model's perplexity.
+[^dd-lee]: Lee et al., 2022 [@lee2022], Section 4.1 and the appendix; once the suffix array is built, deduplicating C4 takes under an hour.
+
+The mechanics of MinHash are worked through in the LLM notes on [deduplication](/large-language-models/data-engineering#section-data-pipeline). The systems knob is the banding: a signature of $b \cdot r$ hashes is cut into $b$ bands of $r$, and two documents become candidates if any band matches in full, which happens with probability
+
+$$
+P(\text{candidate} \mid s) = 1 - \left(1 - s^{r}\right)^{b}
+$$
+
+for Jaccard similarity $s$: an S-curve whose threshold sits near $(1/b)^{1/r}$. More bands catch more pairs and cost more index space; more rows per band sharpen the threshold. Lee et al. used $b = 450$ bands of $r = 20$ (9,000 hashes) and confirmed candidates by edit similarity above 0.8; FineWeb used 14 bands of 8, aiming at documents at least 75% similar.[^dd-params]
+
+[^dd-params]: Lee et al., 2022 [@lee2022], Section 4.1.2, who write the formula with $b$ and $r$ swapped; Penedo et al., 2024 [@penedo2024], Section 3.4. **Try it:** choose a configuration and point at the curve.
+
+```p5
+// The LSH S-curve P = 1 - (1 - s^r)^b for MinHash signatures cut into b bands
+// of r hashes: Lee et al. (2022) b = 450, r = 20; FineWeb (Penedo et al.
+// 2024) b = 14, r = 8; and a toy b = 4, r = 4. The threshold (1/b)^(1/r) is
+// marked; point at the plot to read the probability at any similarity s.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const CFG = [["Lee et al.", 450, 20], ["FineWeb", 14, 8], ["Toy", 4, 4]];
+let canvas, ci = 1, s = 0.8;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pW = (SIDE - 18 - 8) / 3;
+const pillAt = (mx, my) => {
+  if (my < 1 || my > 23) return -1;
+  const i = Math.floor((mx - W - 16) / (pW + 4));
+  return i >= 0 && i < 3 && mx - W - 16 - i * (pW + 4) <= pW ? i : -1;
+};
+const PL = 40 * k + 8, PR = W - 8, PT = 14, PB = H - 34;
+const lx = (v) => PL + v * (PR - PL), ly = (v) => PB - v * (PB - PT);
+const onPlot = (mx, my) => mx >= PL && mx <= PR && my >= PT - 6 && my <= PB + 6;
+const prob = (sv, b, r) => 1 - Math.pow(1 - Math.pow(sv, r), b);
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) ci = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  if (onPlot(mx, my)) s = Math.round(((mx - PL) / (PR - PL)) * 100) / 100;
+  p.cursor(pillAt(mx, my) >= 0 ? p.HAND : onPlot(mx, my) ? p.CROSS : p.ARROW);
+  p.background(...theme.paper);
+  p.stroke(...theme.soft, 140); p.strokeWeight(1); p.line(PL, PB, PR, PB); p.line(PL, PT, PL, PB);
+  p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k + 1, false); p.textAlign(p.RIGHT, p.CENTER);
+  [0, 0.5, 1].forEach((v) => p.text(v.toFixed(1), PL - 4, ly(v)));
+  p.textAlign(p.CENTER, p.TOP);
+  [0, 0.2, 0.4, 0.6, 0.8, 1].forEach((v) => p.text(v.toFixed(1), lx(v), PB + 4));
+  p.text("Jaccard similarity of two documents, s", (PL + PR) / 2, PB + 17);
+  p.textAlign(p.LEFT, p.TOP); p.text("probability of becoming a candidate pair", PL + 4, 0);
+  const HUE = [theme.accent, amber(), green()];
+  CFG.forEach(([, b, r], c) => {
+    p.noFill(); p.stroke(...HUE[c], c === ci ? 255 : 90); p.strokeWeight(c === ci ? 2.5 : 1.2); p.beginShape();
+    for (let x = 0; x <= 200; x++) p.vertex(lx(x / 200), ly(prob(x / 200, b, r)));
+    p.endShape();
+  });
+  const [name, b, r] = CFG[ci], thr = Math.pow(1 / b, 1 / r), pv = prob(s, b, r);
+  p.stroke(...HUE[ci]); p.strokeWeight(1); p.drawingContext.setLineDash([3, 3]); p.line(lx(thr), PT, lx(thr), PB); p.drawingContext.setLineDash([]);
+  p.stroke(...theme.ink, 110); p.line(lx(s), PT, lx(s), PB);
+  p.fill(...theme.paper); p.stroke(...HUE[ci]); p.strokeWeight(2); p.circle(lx(s), ly(pv), 8);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  CFG.forEach(([n], i) => {
+    const x = W + 16 + i * (pW + 4), on = i === ci, hot = pillAt(mx, my) === i;
+    p.noStroke(); p.fill(...theme.accent, on ? 255 : hot ? 70 : 30); p.rect(x, 1, pW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent)); setFont(11 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(n, x + pW / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...HUE[ci]);
+  p.text(`${name}: ${b} bands × ${r} = ${b * r} hashes`, W + 16, 32);
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  const pct = (v) => (v > 0.999 ? "over 99.9%" : v < 0.001 ? "under 0.1%" : (v * 100).toFixed(1) + "%");
+  p.text(`Threshold near (1/b)^(1/r) = ${thr.toFixed(2)} (dashed). Two documents with s = ${s.toFixed(2)} become candidates with probability ${pct(pv)}.`, W + 16, 52, SIDE - 18);
+  p.fill(...theme.soft); p.text("Point at the plot to choose s.", W + 16, H - 16, SIDE - 18);
+};
+```
+
+Figure: The probability that MinHash LSH makes two documents a candidate pair, against their Jaccard similarity, for the banding of Lee et al., of FineWeb and of a toy; choose a configuration and point to read a value.
+
+Deduplication measurably changed the models. Lee et al. found 3.04% (C4) to 13.63% (RealNews) of web-scrape training examples to be near-duplicates, and models trained on the deduplicated data emitted memorized training text about ten times less often: from over 1% of tokens generated without a prompt to about 0.1%.[^dd-effect]
+
+[^dd-effect]: Lee et al., 2022 [@lee2022], Tables 2 and 4.
+
+FineWeb's builders then found that *more* deduplication is not always better: deduplicating all 96 Common Crawl snapshots against each other removed up to 90% of the oldest ones and gave models no better than without it, because what survived was worse than what was removed; deduplicating each snapshot on its own matched their strongest baseline, and is how the 15-trillion-token FineWeb was built.[^dd-fineweb] **Semantic deduplication** goes beyond surface text: SemDeDup clusters examples by a pre-trained model's embeddings and drops near neighbours, removing 50% of a LAION subset with minimal loss of accuracy, halving training time.[^dd-semdedup]
+
+[^dd-fineweb]: Penedo et al., 2024 [@penedo2024], Section 3.4 and abstract.
+[^dd-semdedup]: Abbas et al., 2023 [@abbas2023], abstract.
+
+**In practice.** Curation pipelines are batch jobs over petabytes, written in data-processing frameworks (FineWeb's in its own library, datatrove), and they run once per dataset version rather than once per training step; they also decide more about model quality than most training-system choices. What goes into the mixture after deduplication, quality classifiers and synthetic data, is in the LLM notes on [data engineering](/large-language-models/data-engineering).

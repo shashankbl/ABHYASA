@@ -1,0 +1,315 @@
+---
+title: Input Pipelines
+description: "The systems that feed accelerators: tf.data's dataflow API and autotuning runtime, the measurement of data stalls and a cache that avoids them, and the disaggregated preprocessing services that move input work off the training hosts."
+date: 2026-12-31
+tags: [ML Systems]
+order: 1
+---
+
+```notes
+Section 6.1: the path from storage to the accelerator, inside one job and then as a shared service.
+- tf.data: an input pipeline is a dataflow graph; let the runtime parallelize and tune it.
+- Data stalls: measure where the time goes, fetch or prep; fix the cache.
+- Disaggregation: when one host's CPUs are not enough, preprocessing becomes a service of its own.
+```
+
+## tf.data
+
+```notes
+The design: a functional dataflow API, a runtime that parallelizes it, and a tuner that sets the knobs.
+- Fleet data first: 20% of jobs spend over a third of their compute in the input pipeline; 30% overall.
+- The paper's worked example: 5 ms read, 2 ms parse, 1 ms batch: 71 ms sequential, 25 ms optimized.
+- On the figure: raise I/O and map parallelism, turn prefetch on; watch the accelerator's idle time vanish.
+- Then autotuning and static rewrites (map+batch fusion), and the measured speedups.
+```
+
+An **input pipeline** reads training examples from storage, transforms them (decode, parse, augment) and batches them for the accelerator. Google's analysis of millions of training jobs found it far from negligible: 20% of jobs spent more than a third of their compute time in the input pipeline, and across all jobs 30% of compute time went to ingesting data.[^tf-fleet] **tf.data** (VLDB 2021) treats the input pipeline as a dataflow system. A user composes **datasets** with functional transformations (`interleave` to read files, `map` to apply a user function, `batch`, `shuffle`, `prefetch`); an **iterator** pulls elements through the resulting graph and can save and restore its position.[^tf-api]
+
+[^tf-fleet]: Murray et al., 2021 [@murray2021], Section 1 and Figure 1; compute time is time on a CPU or accelerator core scaled by its capability.
+[^tf-api]: Murray et al., 2021 [@murray2021], Section 3.1, Tables 1–3.
+
+The runtime turns three arguments into speed: `num_parallel_calls` runs `interleave`'s reads and `map`'s function in parallel, and `prefetch` decouples producer and consumer with a buffer, so the next batch is prepared while the accelerator trains on this one. The paper's own example makes it concrete: reading an element takes 5 ms, parsing it 2 ms, batching ten 1 ms, so a sequential pipeline keeps the accelerator idle for $(5+2) \times 10 + 1 = 71$ ms per step; with two parallel reads, ten parallel parses and a prefetch, a batch takes $\max(10 \cdot 5/2,\ 10 \cdot 2/10,\ 1) = 25$ ms and is hidden behind any training step longer than that.[^tf-example]
+
+```python
+ds = tf.data.Dataset.from_tensors(["a.txt", ...])          # tf.data paper, Figure 4
+ds = ds.interleave(tf.data.TextFileDataset, cycle_length=2, num_parallel_calls=2)
+ds = ds.map(parse, num_parallel_calls=10)
+ds = ds.batch(batch_size=10)
+ds = ds.prefetch(buffer_size=1)                             # overlap with training
+```
+
+[^tf-example]: Murray et al., 2021 [@murray2021], Section 3.2. **Try it:** choose the parallelism of reading and parsing and turn prefetching on; the stage times are the paper's, the 30 ms training step is illustrative.
+
+```p5
+// The tf.data paper's worked example (Murray et al. 2021, Section 3.2): read
+// 5 ms per element, parse 2 ms, batch 10 elements in 1 ms. A stage run with
+// parallelism 1 is synchronous and adds to the consumer's time; a parallel
+// stage runs asynchronously, so a batch takes the max over stages. Prefetch
+// lets the next batch be produced while the accelerator trains (30 ms, made up).
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 160;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const T = 30, SPAN = 300;
+const ROWS = [["I/O", [1, 2, 5, 10]], ["parse", [1, 2, 10]], ["prefetch", ["off", "on"]]];
+const sel = [0, 0, 0];
+let canvas;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const LBL = 52, pillW = (r) => (SIDE - 18 - LBL - 4 * (ROWS[r][1].length - 1)) / ROWS[r][1].length;
+const pillAt = (mx, my) => {
+  for (let r = 0; r < ROWS.length; r++) {
+    const y = 1 + r * 26;
+    if (my < y || my > y + 22) continue;
+    const w = pillW(r), i = Math.floor((mx - W - 16 - LBL) / (w + 4));
+    if (i >= 0 && i < ROWS[r][1].length && mx - W - 16 - LBL - i * (w + 4) <= w) return [r, i];
+  }
+  return null;
+};
+// Time to produce one batch: synchronous stages add up, asynchronous ones overlap.
+const batchTime = () => {
+  const io = ROWS[0][1][sel[0]], mp = ROWS[1][1][sel[1]];
+  const R = 50 / io, M = 20 / mp, Bt = 1;
+  const syncSum = (io === 1 ? R : 0) + (mp === 1 ? M : 0) + Bt;
+  return Math.max(syncSum, io > 1 ? R : 0, mp > 1 ? M : 0);
+};
+const schedule = (P, pre) => {
+  const out = [];
+  let prodEnd = 0, consStart = 0, consEnd = 0;
+  for (let i = 0; i < 20; i++) {
+    const ps = i === 0 ? 0 : Math.max(prodEnd, pre ? consStart : consEnd), pe = ps + P;
+    const cs = Math.max(pe, consEnd), ce = cs + T;
+    out.push([ps, pe, cs, ce]); prodEnd = pe; consStart = cs; consEnd = ce;
+    if (ps > SPAN) break;
+  }
+  return out;
+};
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const hit = pillAt(mx, my);
+  if (hit) sel[hit[0]] = hit[1];
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(pillAt(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const P = batchTime(), pre = sel[2] === 1, sch = schedule(P, pre);
+  const X0 = 86 * k + 8, X1 = W - 8, tx = (t) => X0 + (Math.min(t, SPAN) / SPAN) * (X1 - X0);
+  const lanes = [["input pipeline", 8], ["accelerator", 50]];
+  p.noStroke(); p.fill(...theme.soft); setFont(10 * k + 1, false); p.textAlign(p.LEFT, p.CENTER);
+  lanes.forEach(([n, y]) => p.text(n, 4, y + 15));
+  let busy = 0;
+  sch.forEach(([ps, pe, cs, ce], i) => {
+    if (ps < SPAN) {
+      p.fill(...amber(), 180); p.rect(tx(ps), 10, Math.max(1.5, tx(pe) - tx(ps) - 1), 26, 3);
+      if (tx(pe) - tx(ps) > 18) { p.fill(...theme.paper); setFont(9.5 * k + 1, true); p.textAlign(p.CENTER, p.CENTER); p.text("b" + (i + 1), (tx(ps) + tx(pe)) / 2, 23); }
+    }
+    if (cs < SPAN) {
+      p.fill(...theme.accent, 210); p.rect(tx(cs), 52, Math.max(1.5, tx(ce) - tx(cs) - 1), 26, 3);
+      p.fill(...theme.paper); setFont(9.5 * k + 1, true); p.textAlign(p.CENTER, p.CENTER);
+      if (tx(ce) - tx(cs) > 18) p.text("step " + (i + 1), (tx(cs) + Math.min(tx(ce), X1)) / 2, 65);
+      busy += Math.min(ce, SPAN) - cs;
+    }
+  });
+  // The accelerator's idle gaps, hatched in soft.
+  p.stroke(...theme.soft, 140); p.strokeWeight(1); p.line(X0, 86, X1, 86);
+  p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k + 1, false); p.textAlign(p.CENTER, p.TOP);
+  [0, 100, 200, 300].forEach((t) => p.text(t + " ms", tx(t), 90));
+  const idle = Math.round(100 * (1 - busy / SPAN)), stepT = pre ? Math.max(P, T) : P + T;
+  p.textAlign(p.LEFT, p.TOP); setFont(11 * k + 1, true); p.fill(...(idle > 5 ? amber() : theme.accent));
+  p.text(`accelerator idle ${idle}% of the first ${SPAN} ms`, X0, 114);
+  setFont(10.5 * k + 1, false); p.fill(...theme.ink);
+  p.text(`one batch every ${+P.toFixed(1)} ms; one step every ${+stepT.toFixed(1)} ms in steady state`, X0, 132);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  ROWS.forEach(([label, vals], r) => {
+    const w = pillW(r);
+    p.noStroke(); p.fill(...theme.soft); setFont(11 * Math.max(k, 0.85), false); p.textAlign(p.LEFT, p.CENTER);
+    p.text(label, W + 16, 12 + r * 26);
+    vals.forEach((v, i) => {
+      const x = W + 16 + LBL + i * (w + 4), on = i === sel[r], hit = pillAt(mx, my), hot = hit && hit[0] === r && hit[1] === i;
+      p.noStroke(); p.fill(...theme.accent, on ? 255 : hot ? 70 : 30); p.rect(x, 1 + r * 26, w, 22, 4);
+      p.fill(...(on ? theme.paper : theme.accent)); setFont(11 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+      p.text(String(v), x + w / 2, 12 + r * 26);
+    });
+  });
+  const io = ROWS[0][1][sel[0]], mp = ROWS[1][1][sel[1]];
+  p.textAlign(p.LEFT, p.TOP); setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  const why = io === 1 && mp === 1 ? "Everything runs in sequence: 50 ms of reads, 20 of parsing, 1 of batching." : `Reading takes ${+(50 / io).toFixed(1)} ms a batch, parsing ${+(20 / mp).toFixed(1)}; the slowest stage sets the pace.`;
+  p.text(why + (pre ? " Prefetch overlaps it with training." : " Without prefetch the accelerator waits for every batch."), W + 16, 84, SIDE - 18);
+};
+```
+
+Figure: The tf.data paper's example pipeline: the batches it produces and the training steps they feed over 300 ms; choose the parallelism of reading and parsing and turn prefetching on (stage times from the paper, the 30 ms step made up).
+
+Choosing those numbers by hand is the hard part, so tf.data sets `num_parallel_calls` and `buffer_size` to `AUTOTUNE` and lets the runtime decide: it models each iterator's output latency from measured processing times and searches, by gradient descent, for the parallelism and buffer sizes that minimize the pipeline's latency within a CPU and memory budget. Static rewrites of the graph help too, such as fusing `map` and `batch` into one operator.[^tf-auto]
+
+[^tf-auto]: Murray et al., 2021 [@murray2021], Section 3.3.
+
+**In practice.** On a 56-core machine, tf.data's features sped up input processing per epoch by 2.7× to 63.1× over a sequential pipeline, and end-to-end training of five MLPerf models by 7× on average, with autotuning close to expert tuning. On an ImageNet pipeline it was 1.9× faster than PyTorch's DataLoader.[^tf-result] PyTorch's own answer is a pool of worker processes (`num_workers`) each prefetching `prefetch_factor` batches.[^tf-pt]
+
+[^tf-result]: Murray et al., 2021 [@murray2021], Sections 4.1–4.3 and Table 6.
+[^tf-pt]: PyTorch, *torch.utils.data* [@pytorch-data].
+
+## Data Stalls
+
+```notes
+Mohan et al. measured where the time goes when a GPU waits for data.
+- Two kinds of stall: fetch (storage I/O) and prep (CPU preprocessing). DS-Analyzer separates them.
+- Findings: page cache thrashes; 3-24 CPU cores per GPU needed; HP search reads the data many times over.
+- MinIO: never evict. On the figure, compare LRU and MinIO misses per epoch at different cache sizes.
+- CoorDL: MinIO + partitioned caching across servers + coordinated prep; up to 5x over DALI.
+```
+
+When the accelerator waits, which part of the pipeline is it waiting for? Mohan et al. (VLDB 2021) analysed nine models on servers of a Microsoft production cluster and split the waiting time, a **data stall**, in two: a **fetch stall** waits for data from storage, a **prep stall** for the CPU to decode and augment it. Their tool **DS-Analyzer** measures them differentially, by running the job with synthetic data already on the GPUs, then with a subset of the data cached in memory, then as is; the drops in throughput between runs are the stalls.[^st-method] Their findings were blunt: preprocessing took up to 65% of epoch time; models needed 3 to 24 CPU cores per GPU to keep up, against three per GPU on a DGX-2; and the operating system's page cache served them badly.[^st-find]
+
+[^st-method]: Mohan et al., 2021 [@mohan2021], Sections 3–4.
+[^st-find]: Mohan et al., 2021 [@mohan2021], Table 1 and Section 4.3.
+
+The page-cache problem comes from the access pattern. Every epoch reads every item once, in a new random order, so a least-recently-used (LRU) cache evicts items that will be needed again in the same epoch: with 35% of a 146 GiB dataset cacheable, 85% of it was read from storage every epoch instead of 65%. Their cache, **MinIO**, does the obvious-in-hindsight thing: fill the cache with whatever arrives in the first epoch, then **never evict**, so every later epoch hits exactly the cached items.[^st-minio]
+
+[^st-minio]: Mohan et al., 2021 [@mohan2021], Sections 4.3.2 and 6.1. **Try it:** drag to change the cache size; 200 made-up items, four epochs, each a fresh random permutation (seeded).
+
+```p5
+// LRU vs MinIO (Mohan et al. 2021) on a made-up dataset of 200 items, read in
+// a fresh random permutation every epoch (a seeded generator). Bars: items
+// fetched from storage in each of four epochs. Epoch 1 fills both caches; from
+// epoch 2, MinIO misses exactly N - C; LRU misses more because each random
+// pass evicts items before they come round again (thrashing).
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const N = 200, EPOCHS = 4;
+let canvas, frac = 0.35, dragging = false, memo = {};
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const rng = (seed) => () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+const perm = (r) => { const a = Array.from({ length: N }, (_, i) => i); for (let i = N - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+const simulate = (C) => {
+  if (memo[C]) return memo[C];
+  const r = rng(7), orders = Array.from({ length: EPOCHS }, () => perm(r));
+  const lru = new Map(), minio = new Set(), out = [];
+  orders.forEach((ord) => {
+    let mL = 0, mM = 0;
+    ord.forEach((x) => {
+      if (lru.has(x)) { lru.delete(x); lru.set(x, 1); } else { mL++; lru.set(x, 1); if (lru.size > C) lru.delete(lru.keys().next().value); }
+      if (!minio.has(x)) { mM++; if (minio.size < C) minio.add(x); }
+    });
+    out.push([mL, mM]);
+  });
+  return (memo[C] = out);
+};
+const SX0 = 60 * k + 8, SX1 = W - 10, SY = H - 26;
+const onSlider = (mx, my) => my >= SY - 10 && my <= SY + 12 && mx >= SX0 - 6 && mx <= SX1 + 6;
+const setF = (mx) => { frac = Math.max(0.05, Math.min(0.95, Math.round(((mx - SX0) / (SX1 - SX0)) * 20) / 20)); };
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  if (onSlider(mx, my)) { dragging = true; setF(mx); }
+};
+p.mouseDragged = () => { if (dragging) setF(mouse()[0]); };
+p.mouseReleased = () => { dragging = false; };
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(dragging ? "grabbing" : onSlider(mx, my) ? "grab" : p.ARROW);
+  p.background(...theme.paper);
+  const C = Math.round(frac * N), res = simulate(C);
+  const PL = SX0, PR = SX1, PT = 30, PB = SY - 34, ly = (v) => PB - (v / N) * (PB - PT);
+  p.stroke(...theme.soft, 140); p.strokeWeight(1); p.line(PL, PB, PR, PB);
+  p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k + 1, false); p.textAlign(p.RIGHT, p.CENTER);
+  [0, 50, 100].forEach((v) => p.text(v + "%", PL - 4, ly((v / 100) * N)));
+  p.textAlign(p.LEFT, p.TOP); p.text("share of the dataset read from storage", PL + 4, 0);
+  const gw = (PR - PL) / EPOCHS;
+  res.forEach(([mL, mM], e) => {
+    const x = PL + e * gw + gw * 0.18, bw = gw * 0.3;
+    p.noStroke(); p.fill(...amber(), 190); p.rect(x, ly(mL), bw, PB - ly(mL), 2, 2, 0, 0);
+    p.fill(...theme.accent, 210); p.rect(x + bw + 3, ly(mM), bw, PB - ly(mM), 2, 2, 0, 0);
+    p.fill(...theme.ink); setFont(9.5 * k + 1, false); p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(Math.round((100 * mL) / N) + "%", x + bw / 2, ly(mL) - 1);
+    p.text(Math.round((100 * mM) / N) + "%", x + bw * 1.5 + 3, ly(mM) - 1);
+    p.fill(...theme.soft); p.textAlign(p.CENTER, p.TOP); p.text(`epoch ${e + 1}`, x + bw + 1.5, PB + 3);
+  });
+  // The ideal: only capacity misses.
+  p.stroke(...theme.ink, 120); p.drawingContext.setLineDash([3, 3]); p.line(PL, ly(N - C), PR, ly(N - C)); p.drawingContext.setLineDash([]);
+  // Slider.
+  p.stroke(...theme.soft, 140); p.strokeWeight(2); p.line(SX0, SY, SX1, SY);
+  p.noStroke(); p.fill(...theme.accent); p.circle(SX0 + ((frac - 0.05) / 0.9) * (SX1 - SX0), SY, 12);
+  p.fill(...theme.soft); setFont(10 * k + 1, false); p.textAlign(p.LEFT, p.CENTER);
+  p.text("cache", 4, SY);
+  p.textAlign(p.CENTER, p.TOP); p.text(`${Math.round(frac * 100)}% of the dataset fits in memory`, (SX0 + SX1) / 2, SY + 8);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  const [mL, mM] = res[EPOCHS - 1];
+  p.noStroke(); setFont(12.5 * Math.max(k, 0.85), true); p.textAlign(p.LEFT, p.TOP);
+  p.fill(...amber()); p.text(`LRU: ${Math.round((100 * mL) / N)}% read`, W + 16, 2);
+  p.fill(...theme.accent); p.text(`MinIO: ${Math.round((100 * mM) / N)}% read`, W + 16, 20);
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(`In epoch ${EPOCHS}, with ${Math.round(frac * 100)}% cached, an ideal cache reads only the ${100 - Math.round(frac * 100)}% that doesn't fit (dashed). MinIO does exactly that; LRU reads ${mL - (N - C)} items more, evicting items it will need later in the same epoch.`, W + 16, 44, SIDE - 18);
+  p.fill(...theme.soft); p.text("Drag the dot to change the cache.", W + 16, H - 16, SIDE - 18);
+};
+```
+
+Figure: Items read from storage per epoch under an LRU cache and under MinIO, for 200 made-up items read in a new random order each epoch; drag to change the share of the dataset that fits in the cache.
+
+**In practice.** Mohan et al. built MinIO into **CoorDL**, a data loader on top of NVIDIA's DALI, with two more techniques: **partitioned caching**, which pools the MinIO caches of the servers in a distributed job, so that when their memories together hold the dataset it is read from storage only once, and **coordinated prep**, which lets the jobs of a hyperparameter search share each preprocessed batch instead of each reading and augmenting the data itself, which had amplified reads up to 7×. Against DALI, CoorDL cut training time by up to 5× on a single server.[^st-coordl] The lesson outlived the library: measure stalls before buying hardware, and cache with the access pattern in mind.
+
+[^st-coordl]: Mohan et al., 2021 [@mohan2021], Sections 1 and 6.
+
+## Disaggregated Preprocessing
+
+```notes
+When the training host's CPUs can't keep up, give preprocessing its own servers.
+- Meta's DSI: Hive tables on Tectonic, read by DPP workers on ordinary servers, sent as tensors to trainers.
+- Scale: 9 to 55 preprocessing servers per trainer node; storage plus preprocessing can draw more power than the GPUs.
+- tf.data service and Cachew bring the same idea to tf.data, with sharing, caching and autoscaling.
+- The trade-off: network traffic and another service to run, for right-sized CPU per job.
+```
+
+A training server has a fixed ratio of CPUs to accelerators, but jobs do not need a fixed ratio: from three CPU cores per GPU to twenty-four, as the previous sub-section found. **Disaggregation** separates the two: preprocessing runs on a pool of ordinary servers sized for each job, and the trainers receive ready tensors over the network. Meta's **data storage and ingestion** (DSI) pipeline for recommendation models is the largest published example (ISCA 2022). Training data are Hive tables stored as columnar files in Tectonic, Meta's distributed file system, holding exabytes; for each job a **Data PreProcessing Service** (DPP) master splits the work, restarts failed workers and scales their number by measured demand, while stateless **DPP workers** read, filter and transform the data and hand tensors to **DPP clients** on the trainers.[^ds-design]
+
+[^ds-design]: Zhao et al., 2022 [@zhao2022], Sections 3.1–3.2.
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  L["Logs and features"] --> E["ETL jobs"] --> T["Hive tables, columnar files on Tectonic"]
+  M["DPP master: splits, health, autoscaling"] -.-> Wk
+  T --> Wk["DPP workers: extract, filter, transform"]
+  Wk -->|"tensors over the network"| C["DPP clients on GPU trainers"]
+```
+
+Figure: Meta's data storage and ingestion pipeline (after Zhao et al., 2022, Figure 3): data are stored once in a warehouse and preprocessed by a separate, autoscaled pool of workers for each training job.
+
+The resources involved explain the design. Each trainer node needed between 9 and 55 preprocessing servers to keep its GPUs fed, depending on the model, far more CPU, memory bandwidth and network than a trainer has; and storage plus preprocessing could draw more power than the GPU trainers themselves, so in a power-limited datacenter they compete for training capacity.[^ds-scale] Google's **tf.data service** and ETH Zurich's **Cachew** brought the same separation to tf.data, adding ways to avoid repeated work (Table 1).
+
+[^ds-scale]: Zhao et al., 2022 [@zhao2022], Sections 1 and 6, Figure 1.
+
+Table: Disaggregated preprocessing systems and the results their authors report.[^ds-table]
+
+| System | What it adds | Reported result |
+|:--|:--|:--|
+| Meta DSI and DPP (2022) | warehouse plus an autoscaled worker pool per job | 9–55 preprocessing servers per trainer node |
+| tf.data service (2023) | remote tf.data workers; sharing preprocessed data across jobs; coordinated reads | 32× less training time and 26× lower cost on average; coordinated reads 2.2× faster |
+| Cachew (2022) | autoscaling by training-side metrics; caching decided by cost | up to 4.1× less training time and 1.1–3.8× lower cost than scaling with Kubernetes |
+
+[^ds-table]: Zhao et al., 2022 [@zhao2022]; Audibert et al., 2023 [@audibert2023], abstract; Graur et al., 2022 [@graur2022], abstract.
+
+**In practice.** Disaggregation trades a network hop and another service to operate for CPU sized to each job, and it pays most where preprocessing is heavy: images, video and recommendation features. For language models most preprocessing moves earlier still, into the offline curation of the [next section](#section-data-at-scale); the facilities side, storage tiers and their bandwidth, is in [AI Datacenters](/ai-datacenters/storage-and-data).

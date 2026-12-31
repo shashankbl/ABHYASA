@@ -1,0 +1,464 @@
+---
+title: Model-Parallel Training Systems
+description: "How the systems that split a model across accelerators are designed: Megatron-LM's hand-written tensor and pipeline parallelism and DeepSpeed's ZeRO, GSPMD's sharding annotations completed by a compiler, and Alpa's search over a hierarchy of plans."
+date: 2026-12-31
+tags: [ML Systems]
+order: 1
+---
+
+```notes
+Section 5.1: three generations of answers to one question, where does each tensor live?
+- Megatron-LM and DeepSpeed: experts write the plan into the training code.
+- GSPMD: the user annotates a few tensors; a compiler completes and executes the plan.
+- Alpa: the system searches for the plan itself.
+- Each step trades control for automation; each was measured against the one before.
+```
+
+## Megatron-LM and DeepSpeed
+
+```notes
+Two lineages, two ideas about where memory goes.
+- Megatron: split the layers' matrices (tensor) and the stack of layers (pipeline); PTD-P adds data parallelism on top.
+- Takeaway from the paper: tensor parallelism inside a server, pipelines across servers.
+- ZeRO: keep data parallelism but stop storing 16 bytes per parameter on every GPU.
+- On the figure: pick a model; drag the number of GPUs; watch which stage fits under 32 GB.
+- Then MT-NLG: the two lineages combined, 280 GPUs per replica.
+```
+
+A model of $\Psi$ parameters trained with mixed-precision Adam keeps 16 bytes per parameter of **model states**: 2 for the 16-bit weights, 2 for their gradients and 12 for the optimizer (a 32-bit copy of the weights, momentum and variance), before counting any activations. A 7.5-billion-parameter model therefore needs 120 GB on every GPU of a plain data-parallel job.[^mp-zero-16] Two research systems took different routes out of this.
+
+**Megatron-LM** (NVIDIA) splits the model. Its 2019 version split each transformer layer's matrix multiplications across the GPUs of a server (**tensor parallelism**); the 2021 version, **PTD-P**, composes tensor, pipeline and data parallelism. Its first takeaway is a placement rule: use tensor parallelism up to the number of GPUs in a server, because its all-reduces sit inside every layer and need NVLink, and pipeline parallelism across servers. With an interleaved pipeline schedule it ran a 1-trillion-parameter model at 502 petaFLOP/s on 3,072 A100 GPUs, 52% of their peak.[^mp-ptdp]
+
+**DeepSpeed** (Microsoft) keeps data parallelism but removes its redundancy. Its **ZeRO** optimizer partitions the model states across the $N_d$ data-parallel workers in three stages: the optimizer states ($P_{os}$), then the gradients ($P_{os+g}$), then the parameters themselves ($P_{os+g+p}$), which are gathered just before each layer runs. The last stage divides the 16 bytes per parameter by $N_d$ for about 50% more communication than plain data parallelism. ZeRO trained models of over 100B parameters on 400 GPUs at 15 petaFLOP/s.[^mp-zero]
+
+[^mp-zero-16]: Rajbhandari et al., 2020 [@rajbhandari2020], Section 3.1: $2\Psi + 2\Psi + K\Psi$ with $K = 12$.
+[^mp-ptdp]: Narayanan et al., 2021 [@narayanan2021], abstract and Takeaway 1; the interleaved schedule adds 10% or more throughput.
+[^mp-zero]: Rajbhandari et al., 2020 [@rajbhandari2020], Sections 1 and 5. **Try it:** pick a model size and drag across the plot to change $N_d$; the curves are ZeRO's formulas, the dashed line the 32 GB GPU of its example.
+
+```p5
+// Memory for model states per GPU under ZeRO's three stages, from the formulas
+// of Rajbhandari et al. (2020), Figure 1 and Table 1: plain data parallelism
+// 16Ψ; Pos 4Ψ + 12Ψ/N; Pos+g 2Ψ + 14Ψ/N; Pos+g+p 16Ψ/N bytes, with Ψ in
+// billions so the result is in GB. N runs over powers of two from 1 to 1024.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const MODELS = [7.5, 128, 1000];
+const NAMES = ["7.5B", "128B", "1T"];
+const STAGES = [
+  ["Data parallel", (P, N) => 16 * P],
+  ["Pos", (P, N) => 4 * P + (12 * P) / N],
+  ["Pos+g", (P, N) => 2 * P + (14 * P) / N],
+  ["Pos+g+p", (P, N) => (16 * P) / N],
+];
+let canvas, mi = 0, e = 6, dragging = false; // N = 2^e
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PL = 52 * k + 8, PR = W - 8, PT = 16, PB = H - 34;
+const lx = (ee) => PL + (ee / 10) * (PR - PL);
+const pW = (SIDE - 18 - 8) / 3;
+const pillAt = (mx, my) => {
+  if (my < 1 || my > 23) return -1;
+  const i = Math.floor((mx - W - 16) / (pW + 4));
+  return i >= 0 && i < 3 && mx - W - 16 - i * (pW + 4) <= pW ? i : -1;
+};
+const onPlot = (mx, my) => mx >= PL - 6 && mx <= PR + 6 && my >= PT - 6 && my <= PB + 6;
+const setE = (mx) => { e = Math.max(0, Math.min(10, Math.round((10 * (mx - PL)) / (PR - PL)))); };
+const fmt = (g) => (g >= 100 ? Math.round(g).toLocaleString("en") : g >= 10 ? g.toFixed(1) : g.toFixed(2));
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) mi = i;
+  else if (onPlot(mx, my)) { dragging = true; setE(mx); }
+};
+p.mouseDragged = () => { if (dragging) setE(mouse()[0]); };
+p.mouseReleased = () => { dragging = false; };
+
+p.draw = () => {
+  const [mx, my] = mouse(), P = MODELS[mi], N = 2 ** e;
+  p.cursor(pillAt(mx, my) >= 0 ? p.HAND : dragging ? "grabbing" : onPlot(mx, my) ? "grab" : p.ARROW);
+  p.background(...theme.paper);
+  // Log axis: from the smallest value at N = 1024 to the largest, padded.
+  const lo = Math.log10((16 * P) / 1024 / 1.6), hi = Math.log10(16 * P * 1.6);
+  const ly = (g) => PB - ((Math.log10(g) - lo) / (hi - lo)) * (PB - PT);
+
+  p.stroke(...theme.soft, 140); p.strokeWeight(1); p.line(PL, PB, PR, PB); p.line(PL, PT, PL, PB);
+  p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let d = Math.ceil(lo); d <= Math.floor(hi); d++) {
+    const g = 10 ** d;
+    p.text(g >= 1000 ? g / 1000 + " TB" : g >= 1 ? g + " GB" : g + " GB", PL - 4, ly(g));
+    p.stroke(...theme.soft, 40); p.line(PL, ly(g), PR, ly(g)); p.noStroke();
+  }
+  p.textAlign(p.CENTER, p.TOP);
+  [0, 2, 4, 6, 8, 10].forEach((ee) => p.text(String(2 ** ee), lx(ee), PB + 4));
+  p.text("data-parallel GPUs, N", (PL + PR) / 2, PB + 17);
+  p.textAlign(p.LEFT, p.TOP); p.text("model states per GPU (log scale)", PL + 4, 1);
+
+  // The 32 GB line of ZeRO's example.
+  if (Math.log10(32) > lo && Math.log10(32) < hi) {
+    p.stroke(...theme.ink, 110); p.drawingContext.setLineDash([4, 4]); p.line(PL, ly(32), PR, ly(32)); p.drawingContext.setLineDash([]);
+    p.noStroke(); p.fill(...theme.soft); p.textAlign(p.RIGHT, p.BOTTOM); p.text("32 GB", PR, ly(32) - 2);
+  }
+  const HUE = [theme.soft, amber(), green(), theme.accent];
+  STAGES.forEach(([, f], s) => {
+    p.noFill(); p.stroke(...HUE[s]); p.strokeWeight(2); p.beginShape();
+    for (let x = 0; x <= 100; x++) p.vertex(lx(x / 10), ly(f(P, 2 ** (x / 10))));
+    p.endShape();
+  });
+  p.stroke(...theme.ink, 110); p.strokeWeight(1); p.drawingContext.setLineDash([3, 3]);
+  p.line(lx(e), PT, lx(e), PB); p.drawingContext.setLineDash([]);
+  STAGES.forEach(([, f], s) => {
+    p.fill(...theme.paper); p.stroke(...HUE[s]); p.strokeWeight(2); p.circle(lx(e), ly(f(P, N)), 8);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  NAMES.forEach((name, i) => {
+    const x = W + 16 + i * (pW + 4), on = i === mi, hot = pillAt(mx, my) === i;
+    p.noStroke(); p.fill(...theme.accent, on ? 255 : hot ? 70 : 30); p.rect(x, 1, pW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent)); setFont(11.5 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, x + pW / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...theme.accent);
+  p.text(`Ψ = ${NAMES[mi]} parameters, N = ${N}`, W + 16, 32);
+  STAGES.forEach(([name, f], s) => {
+    const g = f(P, N), y = 52 + s * 17;
+    setFont(12 * Math.max(k, 0.85), s === 3); p.fill(...HUE[s]);
+    p.text(name, W + 16, y);
+    p.fill(...theme.ink); p.textAlign(p.RIGHT, p.TOP);
+    p.text(`${fmt(g)} GB${g <= 32 ? "  fits" : ""}`, W + SIDE - 4, y); p.textAlign(p.LEFT, p.TOP);
+  });
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text("Sharding the optimizer states cuts memory up to 4×, adding gradients 8×; only sharding the weights too keeps falling as N grows.", W + 16, 126, SIDE - 18);
+  p.fill(...theme.soft); p.text("Drag across the plot.", W + 16, H - 16, SIDE - 18);
+};
+```
+
+Figure: Memory for model states per GPU under plain data parallelism and ZeRO's three stages, from ZeRO's formulas (activations not included); pick a model size and drag to change the number of data-parallel GPUs.
+
+The two lineages met in **Megatron-Turing NLG 530B**, trained with "3D parallelism": DeepSpeed's pipeline and data parallelism around Megatron's tensor slicing. Each replica of the model spanned 280 A100 GPUs, 8-way tensor parallel inside a server and 35-way pipeline parallel across servers, and data parallelism scaled it out on a cluster of 560 DGX A100 servers. On 280, 350 and 420 servers it ran at 126, 121 and 113 teraFLOP/s per GPU.[^mp-mtnlg] Table 1 sets the four systems side by side.
+
+[^mp-mtnlg]: Smith et al., 2022 [@smith2022], Sections 2.2 and 3; a global batch of 1,920.
+
+Table: Four model-parallel training systems, each with its key idea and a result from its paper.[^mp-table]
+
+| System | What it splits | Placement rule | Reported result |
+|:--|:--|:--|:--|
+| Megatron-LM (2019) | matrices in each layer | inside one server | 8.3B parameters on 512 GPUs, 76% scaling efficiency |
+| Megatron PTD-P (2021) | layers, matrices, data | TP in a server, PP across | 1T parameters, 502 PFLOP/s on 3,072 GPUs |
+| ZeRO (2020) | model states across DP workers | anywhere DP runs | over 100B parameters, 15 PFLOP/s on 400 GPUs |
+| MT-NLG (2022) | all three, DeepSpeed + Megatron | 8 TP × 35 PP per replica | 530B parameters, 113–126 TFLOP/s per GPU |
+
+[^mp-table]: Shoeybi et al., 2019 [@shoeybi2019]; Narayanan et al., 2021 [@narayanan2021]; Rajbhandari et al., 2020 [@rajbhandari2020]; Smith et al., 2022 [@smith2022].
+
+**In practice.** The two ideas are now standard parts of every large-model framework, and they compete as well as combine: Narayanan et al. found that when the GPU count doubles at a fixed batch, PTD-P outperforms ZeRO-3 used without model parallelism by 70% on 175B- and 530B-parameter models, because it sends less over the network between servers.[^mp-vs] The PyTorch implementations (FSDP, `DeviceMesh`) are the subject of [Implementing Distributed Training](/ai-model-engineering/distributed-implementation).
+
+[^mp-vs]: Narayanan et al., 2021 [@narayanan2021], Section 5.2; with fewer GPUs the gap was 6% and 24%.
+
+## GSPMD and Automatic Sharding
+
+```notes
+GSPMD moves the plan out of the model code and into a compiler.
+- The user writes a single-device program and annotates a few tensors with mesh_split.
+- Two passes: sharding completion (propagation), then per-operator partitioning into ONE program for all devices.
+- On the figure: the same matmul with different shardings of X and W; each choice is a known parallelism, and needs a different collective.
+- Result: 50-62% utilization on up to 2,048 TPUv3 cores, up to a trillion parameters.
+```
+
+Megatron's tensor parallelism is code: the model's layers are rewritten with communication operators in them. **GSPMD** (Google, 2021) makes the same plans a property of the tensors instead. The user writes the program as if for one giant device and **annotates** a few tensors with how they are split over a **device mesh**, a logical array of devices; `mesh_split(tensor, mesh, dims_mapping)` maps each tensor dimension to a mesh dimension, or to $-1$ for none. A compiler pass inside XLA then **completes** the sharding of every other tensor by propagating the annotations through the graph, elementwise operators first, and a second pass **partitions** each operator, inserting the collectives that make the result mathematically equal to the single-device program.[^gs-design]
+
+```python
+# GSPMD's own example: a projection BD, DF -> BF on a 2D mesh (Xu et al., 2021).
+bd = mesh_split(bd, mesh, [0, -1])   # batch over mesh dim 0: data parallelism
+df = mesh_split(df, mesh, [-1, 1])   # features over mesh dim 1: model parallelism
+# the output bf is completed as [0, 1]; annotating df as [0, 1] instead also shards
+# the weight's D dimension, so gradients use ReduceScatter: optimizer-state sharding
+```
+
+[^gs-design]: Xu et al., 2021 [@xu2021], Sections 3 and 4. Expert dimensions of mixture-of-experts layers and pipeline stages are expressed the same way, as sharded tensor dimensions.
+
+The compiler emits a **single program** for all devices (SPMD) rather than one per device, because compiling thousands of programs would be prohibitively slow. The idea underneath is that every parallelism is a choice of which dimensions of which tensors to split, and that choice fixes the communication. Figure 2 shows this on one matrix multiplication, $Y_{bf} = X_{bd} W_{df}$, on four devices.[^gs-fig]
+
+[^gs-fig]: The rules follow GSPMD's description of Einsum partitioning [@xu2021]: a split contracting dimension leaves partial sums; a split non-contracting dimension needs nothing; two operands split on the same mesh axis in conflicting dimensions need one gathered. **Try it:** choose how $X$ and $W$ are split; the compiler could also pick another valid plan.
+
+```p5
+// One matrix multiplication Y[b,f] = X[b,d] W[d,f] on four devices (a 1D
+// mesh), for each sharding of X (replicated, split on b, split on d) and of W
+// (replicated, split on d, split on f): what each device holds and computes,
+// and the collective needed. Filled squares: stored on that device; faint: gathered
+// for use; dashed Y: partial sums before the reduction. Rules as in GSPMD.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 212;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const XS = ["whole", "split b", "split d"], WS = ["whole", "split d", "split f"];
+let canvas, xs = 1, ws = 0;
+
+// For each (X, W) pair: [Y layout ("whole" | "b" | "f"), partial?, gathered X?, gathered W?, collective, story].
+const PLAN = {
+  "0,0": ["whole", false, false, false, "none", "Every device computes the whole product: memory and work repeated four times."],
+  "0,1": ["whole", true, false, false, "AllReduce Y", "Each device takes its columns of X to match its rows of W; the four partial products are summed."],
+  "0,2": ["f", false, false, false, "none", "Megatron's column-parallel layer: each device computes its quarter of the output features."],
+  "1,0": ["b", false, false, false, "none", "Data parallelism: each device its quarter of the batch. The backward pass will all-reduce W's gradient."],
+  "1,1": ["b", false, false, true, "AllGather W", "W is stored split but gathered just before use: the weight-sharding (ZeRO-3, FSDP) pattern."],
+  "1,2": ["b", false, false, true, "AllGather W", "Both want the one mesh axis: one operand is gathered. On a 2D mesh, b and f take different axes."],
+  "2,0": ["whole", true, false, false, "AllReduce Y", "Each device slices W's rows to match its columns of X; partial products are summed."],
+  "2,1": ["whole", true, false, false, "AllReduce Y", "Megatron's row-parallel layer: the contracting dimension is split, so every Y is a partial sum."],
+  "2,2": ["f", false, true, false, "AllGather X", "X is split on d but W on f: X is gathered whole, then each device computes its output features."],
+};
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pW = (SIDE - 18 - 8) / 3;
+const pillAt = (mx, my) => {
+  for (let r = 0; r < 2; r++) {
+    const y = 15 + r * 40;
+    if (my < y || my > y + 22) continue;
+    const i = Math.floor((mx - W - 16) / (pW + 4));
+    if (i >= 0 && i < 3 && mx - W - 16 - i * (pW + 4) <= pW) return [r, i];
+  }
+  return null;
+};
+// A tensor drawn as a 4x4 grid of cells: own(i, j) says whether this device
+// stores the cell; gathered fills the rest faintly; partial draws dashed amber.
+const S = Math.min(14, (W / 4 - 40) / 9);
+const grid = (x, y, own, gathered, partial) => {
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+    const o = own(i, j);
+    p.stroke(...theme.soft, 110); p.strokeWeight(0.8);
+    if (o && partial) { p.stroke(...amber()); p.drawingContext.setLineDash([2, 2]); p.fill(...amber(), 60); }
+    else if (o) p.fill(...theme.accent, 210);
+    else if (gathered) p.fill(...theme.accent, 55);
+    else p.fill(...theme.paper);
+    p.rect(x + j * S, y + i * S, S, S, 1.5);
+    p.drawingContext.setLineDash([]);
+  }
+};
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const hit = pillAt(mx, my);
+  if (hit) { if (hit[0] === 0) xs = hit[1]; else ws = hit[1]; }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(pillAt(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const [ylay, partial, gX, gW, coll, story] = PLAN[`${xs},${ws}`];
+  const colW = W / 4;
+  for (let d = 0; d < 4; d++) {
+    const x0 = d * colW + 6, pw = colW - 12;
+    p.noFill(); p.stroke(...theme.soft, 120); p.strokeWeight(1); p.rect(x0, 4, pw, H - 38, 6);
+    p.noStroke(); p.fill(...theme.ink); setFont(11 * k + 1, true); p.textAlign(p.CENTER, p.TOP);
+    p.text("device " + d, x0 + pw / 2, 9);
+    // X[b, d]: rows b, columns d. W[d, f]: rows d, columns f. Y[b, f].
+    const xOwn = (i, j) => (xs === 0 ? true : xs === 1 ? i === d : j === d);
+    const wOwn = (i, j) => (ws === 0 ? true : ws === 1 ? i === d : j === d);
+    const yOwn = (i, j) => (ylay === "whole" ? true : ylay === "b" ? i === d : j === d);
+    const gx = x0 + (pw - 8 * S - 18) / 2, gy = 40;
+    grid(gx, gy, xOwn, gX, false);
+    grid(gx + 4 * S + 18, gy, wOwn, gW, false);
+    grid(gx + 2 * S + 9, gy + 4 * S + 24, yOwn, false, partial);
+    p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k + 1, false); p.textAlign(p.LEFT, p.BOTTOM);
+    p.text("X", gx, gy - 2); p.text("W", gx + 4 * S + 18, gy - 2);
+    p.text(partial ? "Y, partial" : "Y", gx + 2 * S + 9, gy + 4 * S + 22);
+    p.textAlign(p.CENTER, p.CENTER); setFont(12 * k + 1, true); p.fill(...theme.ink);
+    p.text("×", gx + 4 * S + 9, gy + 2 * S);
+  }
+  // The collective, under the devices.
+  p.noStroke(); setFont(12 * k + 1, true); p.textAlign(p.CENTER, p.CENTER);
+  p.fill(...(coll === "none" ? theme.soft : theme.accent));
+  p.text(coll === "none" ? "no communication in this step" : coll + " across the four devices", W / 2, H - 18);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  [["X[b, d] is", XS, xs], ["W[d, f] is", WS, ws]].forEach(([label, names, cur], r) => {
+    p.noStroke(); p.fill(...theme.soft); setFont(11 * Math.max(k, 0.85), false); p.textAlign(p.LEFT, p.TOP);
+    p.text(label, W + 16, r * 40);
+    names.forEach((name, i) => {
+      const x = W + 16 + i * (pW + 4), on = i === cur, hit = pillAt(mx, my), hot = hit && hit[0] === r && hit[1] === i;
+      p.noStroke(); p.fill(...theme.accent, on ? 255 : hot ? 70 : 30); p.rect(x, 15 + r * 40, pW, 22, 4);
+      p.fill(...(on ? theme.paper : theme.accent)); setFont(11.5 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+      p.text(name, x + pW / 2, 26 + r * 40);
+    });
+  });
+  p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...theme.accent);
+  p.text(coll === "none" ? "No collective" : coll, W + 16, 88);
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(story, W + 16, 106, SIDE - 18);
+};
+```
+
+Figure: One matrix multiplication on four devices under each sharding of $X$ and $W$: the cells each device stores (filled) and gathers (faint), and the collective that keeps the result exact; choose a sharding for each operand.
+
+**In practice.** GSPMD reached 50% to 62% of peak compute on up to 2,048 TPUv3 cores for models of up to a trillion parameters, and it serves JAX as well as TensorFlow through XLA.[^gs-result] Its propagation is deliberately simple and may not choose the best plan; the user adds annotations until it does. Alpa, next, removes that last manual step.
+
+[^gs-result]: Xu et al., 2021 [@xu2021], abstract and Sections 2 and 3.
+
+## Alpa: Searching for the Plan
+
+```notes
+Alpa: let the system find the plan, by splitting the search in two levels.
+- Inter-operator: cut the graph into stages, each on a submesh; dynamic programming on pipeline latency.
+- Intra-operator: shard each stage's operators on its submesh; an integer linear program on communication cost.
+- On the figure: made-up layer costs; choose stages and micro-batches; the best cut balances the slowest stage.
+- Results: matches Megatron on GPT, 3.5x and 9.7x over DeepSpeed on MoE, 80% scaling on Wide-ResNet.
+```
+
+Choosing a plan by hand works for transformers, whose layers are all alike, and fails for models that are not. **Alpa** (OSDI 2022) searches for it. Its key observation is that parallel plans form two levels: **intra-operator** parallelism splits an operator's tensors across devices (data and tensor parallelism, ZeRO), communicating a lot over fast links, and **inter-operator** parallelism assigns different operators to different devices (pipelines), communicating little. Alpa maps the levels onto the cluster: the cluster's device mesh is sliced into **submeshes**, each pipeline stage gets one, and the stage's operators are sharded within it.[^al-design]
+
+[^al-design]: Zheng et al., 2022 [@zheng2022], Sections 2–3. Alpa is built on JAX and XLA and uses GSPMD to generate each stage's parallel program.
+
+Each level has its own optimizer. Inside a stage, an **integer linear program** picks one parallel algorithm per operator to minimize compute, communication and resharding costs on that submesh. Across stages, **dynamic programming** chooses where to cut the graph and which submesh each stage gets, minimizing the pipeline's latency for $B$ micro-batches,
+
+$$
+T^{*} = \min_{\text{stages, submeshes}} \Big\{ \sum_{i=1}^{S} t_i + (B-1) \cdot \max_{1 \le j \le S} t_j \Big\},
+$$
+
+where $t_i$ is stage $i$'s latency for one micro-batch: the first term is one micro-batch passing through the pipeline, the second the remaining ones, paced by the slowest stage.[^al-dp]
+
+[^al-dp]: Zheng et al., 2022 [@zheng2022], Sections 4 and 5, Equation 2. **Try it:** eight layers with made-up latencies; choose the number of stages and micro-batches. Every stage here gets an equal submesh, a simplification of Alpa's search.
+
+```p5
+// Alpa's inter-operator objective (Zheng et al. 2022, Eq. 2) on a toy graph:
+// eight layers with made-up latencies (ms per micro-batch). For S stages the
+// sketch tries every contiguous cut and keeps the one minimizing
+// sum(t_i) + (B - 1) max(t_j), and compares it with equal-layer stages. Below:
+// the pipeline's forward schedule for the best cut, B micro-batches.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const COST = [2, 3, 2, 2, 7, 6, 3, 5];
+const SS = [1, 2, 3, 4], BS = [1, 4, 8];
+let canvas, si = 1, bi = 1;
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const rows = [[SS, (v) => `${v} stage${v > 1 ? "s" : ""}`], [BS, (v) => `B = ${v}`]];
+const pillW = (r) => (SIDE - 18 - 4 * (rows[r][0].length - 1)) / rows[r][0].length;
+const pillAt = (mx, my) => {
+  for (let r = 0; r < 2; r++) {
+    const y = 1 + r * 27;
+    if (my < y || my > y + 22) continue;
+    const w = pillW(r), i = Math.floor((mx - W - 16) / (w + 4));
+    if (i >= 0 && i < rows[r][0].length && mx - W - 16 - i * (w + 4) <= w) return [r, i];
+  }
+  return null;
+};
+// Stage latencies for cut points (sorted list of layer indices where a new stage starts).
+const stagesOf = (cuts) => {
+  const b = [0, ...cuts, COST.length], t = [];
+  for (let i = 0; i + 1 < b.length; i++) t.push(COST.slice(b[i], b[i + 1]).reduce((a, c) => a + c, 0));
+  return t;
+};
+const latency = (t, B) => t.reduce((a, c) => a + c, 0) + (B - 1) * Math.max(...t);
+const combos = (n, r, start = 1) => {
+  if (r === 0) return [[]];
+  const out = [];
+  for (let i = start; i <= n - r; i++) combos(n, r - 1, i + 1).forEach((rest) => out.push([i, ...rest]));
+  return out;
+};
+const best = (S, B) => {
+  let top = null;
+  combos(COST.length, S - 1).forEach((c) => { const T = latency(stagesOf(c), B); if (!top || T < top[1]) top = [c, T]; });
+  return top;
+};
+const equalCuts = (S) => Array.from({ length: S - 1 }, (_, i) => Math.round(((i + 1) * COST.length) / S));
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const hit = pillAt(mx, my);
+  if (hit) { if (hit[0] === 0) si = hit[1]; else bi = hit[1]; }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), S = SS[si], B = BS[bi];
+  p.cursor(pillAt(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const [cuts, T] = best(S, B), t = stagesOf(cuts), eq = equalCuts(S), Teq = latency(stagesOf(eq), B);
+  const HUE = [theme.accent, amber(), green(), theme.ink];
+  const stageOf = (l) => cuts.filter((c) => c <= l).length;
+
+  // The layers, as boxes whose width is their latency.
+  const total = COST.reduce((a, c) => a + c, 0), x0 = 8, bw = W - 16;
+  let x = x0;
+  p.noStroke(); p.fill(...theme.soft); setFont(10 * k + 1, false); p.textAlign(p.LEFT, p.TOP);
+  p.text("layers, as wide as their latency (made up), coloured by stage", x0, 0);
+  COST.forEach((c, l) => {
+    const w = (c / total) * bw, s = stageOf(l);
+    p.stroke(...theme.paper); p.strokeWeight(2); p.fill(...HUE[s], 190); p.rect(x, 16, w, 28, 3);
+    p.noStroke(); p.fill(...theme.paper); setFont(10.5 * k + 1, true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(`L${l + 1}: ${c}`, x + w / 2, 30);
+    x += w;
+  });
+  // Equal-layer cut marks.
+  eq.forEach((c) => {
+    const xc = x0 + (COST.slice(0, c).reduce((a, v) => a + v, 0) / total) * bw;
+    p.stroke(...theme.ink); p.strokeWeight(1.5); p.drawingContext.setLineDash([3, 3]); p.line(xc, 12, xc, 48); p.drawingContext.setLineDash([]);
+  });
+
+  // The forward schedule for the best cut: stage s runs micro-batch m when both are free.
+  const G0 = 66, rowH = Math.min(26, (H - G0 - 24) / S), span = T;
+  const gx = (tm) => x0 + 34 + (tm / span) * (bw - 40);
+  p.noStroke(); p.fill(...theme.soft); setFont(10 * k + 1, false); p.textAlign(p.LEFT, p.TOP);
+  p.text(`forward schedule of the best cut: ${B} micro-batch${B > 1 ? "es" : ""}`, x0, G0 - 14);
+  const end = t.map(() => 0);
+  for (let m = 0; m < B; m++) {
+    let ready = 0;
+    t.forEach((ts, s) => {
+      const start = Math.max(ready, end[s]);
+      end[s] = start + ts; ready = end[s];
+      p.noStroke(); p.fill(...HUE[s], 190); p.rect(gx(start), G0 + s * rowH + 2, gx(end[s]) - gx(start) - 1, rowH - 5, 2);
+      if (gx(end[s]) - gx(start) > 12) { p.fill(...theme.paper); setFont(9 * k + 1, true); p.textAlign(p.CENTER, p.CENTER); p.text(String(m + 1), (gx(start) + gx(end[s])) / 2, G0 + s * rowH + rowH / 2); }
+    });
+  }
+  t.forEach((ts, s) => { p.fill(...theme.soft); setFont(9.5 * k + 1, false); p.textAlign(p.LEFT, p.CENTER); p.text("S" + (s + 1), x0, G0 + s * rowH + rowH / 2); });
+  p.stroke(...theme.soft, 140); p.strokeWeight(1); p.line(gx(0), G0 + S * rowH + 2, gx(span), G0 + S * rowH + 2);
+  p.noStroke(); p.fill(...theme.soft); p.textAlign(p.RIGHT, p.TOP); p.text(`${T} ms`, gx(span), G0 + S * rowH + 5);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  rows.forEach(([vals, label], r) => {
+    const cur = r === 0 ? si : bi, w = pillW(r);
+    vals.forEach((v, i) => {
+      const xx = W + 16 + i * (w + 4), on = i === cur, hit = pillAt(mx, my), hot = hit && hit[0] === r && hit[1] === i;
+      p.noStroke(); p.fill(...theme.accent, on ? 255 : hot ? 70 : 30); p.rect(xx, 1 + r * 27, w, 22, 4);
+      p.fill(...(on ? theme.paper : theme.accent)); setFont(10.5 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+      p.text(label(v), xx + w / 2, 12 + r * 27);
+    });
+  });
+  p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...theme.accent);
+  p.text(`Best cut: ${T} ms`, W + 16, 60);
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(`Stages of ${t.join(", ")} ms: ${t.reduce((a, c) => a + c, 0)} for the first micro-batch, plus ${B - 1} × ${Math.max(...t)} paced by the slowest. Equal layers per stage (dashed) take ${Teq} ms${Teq > T ? `, ${Math.round((100 * (Teq - T)) / T)}% longer` : ", the same"}.`, W + 16, 78, SIDE - 18);
+};
+```
+
+Figure: Alpa's pipeline objective on eight layers with made-up latencies: the cut into stages that minimizes the latency for $B$ micro-batches, its forward schedule, and the equal-layer cut (dashed) for comparison; choose the stages and micro-batches.
+
+**In practice.** On 64 GPUs Alpa matched Megatron-LM's hand-tuned plans on GPT models, beat DeepSpeed on GShard mixture-of-experts models by 3.5× on 2 nodes and 9.7× on 4, and reached 80% linear scaling efficiency on Wide-ResNet, for which no hand-written plan existed. The price is search time: compiling and profiling candidate stages takes up to several hours, which the authors judge acceptable against weeks of training.[^al-result] Searching a model of the step time instead of profiling is the subject of [Configuration Search](/ai-systems-modeling/training-modeling).
+
+[^al-result]: Zheng et al., 2022 [@zheng2022], Sections 1 and 8.4; an Amazon EC2 cluster of 8 servers with 8 V100 GPUs each.
