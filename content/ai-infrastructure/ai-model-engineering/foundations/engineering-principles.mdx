@@ -1,0 +1,478 @@
+---
+title: Engineering Principles
+description: "Three habits every later chapter relies on: making runs reproducible, testing model code that fails silently, and comparing against honest baselines with ablations and enough seeds."
+date: 2026-12-31
+tags: [AI Model Engineering]
+order: 2
+---
+
+```notes
+Section 1.2: the habits that make model work trustworthy.
+- Reproducibility: same inputs, same result, and why floating point makes that hard.
+- Testing code that fails silently: shapes, gradients, overfitting one batch.
+- Baselines and ablations, and how many seeds a claim needs.
+```
+
+## Reproducibility and Determinism
+
+```notes
+Two words that are often confused, and what PyTorch can and cannot promise.
+- Reproducible: same result within tolerance. Deterministic: bit-identical.
+- PyTorch's own docs: no guarantee across releases, commits, platforms, or CPU vs GPU.
+- The four switches in the code: seeds, cuDNN benchmarking off, deterministic algorithms, seeded DataLoader workers.
+- Root cause of what remains: floating-point addition is not associative. The figure shows it.
+```
+
+> **Definition** (Reproducible, deterministic). A training run is **reproducible** if re-running it with the same code, data, configuration and environment gives the same result within a stated tolerance. It is **deterministic** if the result is bit-for-bit identical.
+
+PyTorch promises less than either: "Completely reproducible results are not guaranteed across PyTorch releases, individual commits, or different platforms", nor between CPU and GPU executions with identical seeds. On one platform and release, though, four switches remove most variation: seed every random number generator; turn off cuDNN's benchmarking, which may pick a different convolution algorithm each run; ask for deterministic algorithms, which makes known nondeterministic operations raise an error; and seed the DataLoader's workers. Deterministic operations are often slower.[^rep-docs]
+
+```python
+import random, numpy as np, torch
+random.seed(0); np.random.seed(0); torch.manual_seed(0)  # every RNG
+torch.backends.cudnn.benchmark = False                   # same conv algorithm
+torch.use_deterministic_algorithms(True)                 # error if no deterministic kernel
+g = torch.Generator().manual_seed(0)                     # data order
+loader = DataLoader(ds, shuffle=True, num_workers=4, generator=g, worker_init_fn=seed_worker)
+```
+
+[^rep-docs]: PyTorch, *Reproducibility* [@pytorch-repro], including the `seed_worker` function, which reseeds NumPy and `random` in each worker.
+
+What remains comes from arithmetic. The same documentation explains why attention backends disagree bitwise: each accumulates in a different order, "and because floating-point addition is not associative, the results will differ"; FlashAttention's backward pass, for instance, uses nondeterministic atomic operations by default.[^rep-assoc]
+
+Atomics add in whatever order threads arrive, so the same twelve numbers can sum to different float32 values from run to run. Bouthillier et al. measured this numerical noise by training 200 times with every seed fixed; across their case studies, data sampling was the largest source of variance and weight initialization was usually under half of it.[^rep-bout]
+
+[^rep-assoc]: PyTorch, *Reproducibility* [@pytorch-repro]: the table of scaled-dot-product-attention backends.
+[^rep-bout]: Bouthillier et al., 2021 [@bouthillier2021]. **Try it:** step through the orders, or press Shuffle to add in a new random order, as atomics would. The twelve numbers are made up.
+
+```p5
+// The same twelve float32 numbers added in different orders. Every addition
+// is rounded to float32 (Math.fround), as a GPU accumulator would round it;
+// the exact sum is computed in float64. Results so far are kept on the line.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const VALS = [31415.9, 0.37, -29871.3, 0.0012, 5.55, 7309.4, -0.61, 0.022, -7290.8, 0.0031, 1.13, -2104.7].map(Math.fround);
+const EXACT = VALS.reduce((a, b) => a + b, 0);
+const STEPS = ["Left to right", "Right to left", "Pairwise (tree)", "Smallest first", "Shuffled (atomics)"];
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+let canvas, step = 0, seed = 1, results = [];
+
+const mulberry = (a) => () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+const idx = VALS.map((_, i) => i);
+const orderOf = (s) => {
+  if (s === 0 || s === 2) return idx;
+  if (s === 1) return [...idx].reverse();
+  if (s === 3) return [...idx].sort((a, b) => Math.abs(VALS[a]) - Math.abs(VALS[b]));
+  const r = mulberry(seed * 7919), o = [...idx];
+  for (let i = o.length - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [o[i], o[j]] = [o[j], o[i]]; }
+  return o;
+};
+const tree = (ids) => (ids.length === 1 ? VALS[ids[0]] : Math.fround(tree(ids.slice(0, ids.length >> 1)) + tree(ids.slice(ids.length >> 1))));
+const run = (s) => {
+  const o = orderOf(s);
+  if (s === 2) return { o, partial: null, sum: tree(o) };
+  let acc = 0;
+  const partial = o.map((i) => (acc = Math.fround(acc + VALS[i])));
+  return { o, partial, sum: acc };
+};
+const record = () => {
+  const r = run(step), label = step === 4 ? `Shuffle ${seed}` : STEPS[step];
+  if (!results.some((x) => x.label === label)) results.push({ label, sum: r.sum });
+};
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "shuffle", x: W + 140, w: 66, label: "Shuffle" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); record(); };
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) {
+    if (c.kind === "go") step += c.go;
+    else { if (step === 4) seed++; step = 4; }
+  } else return;
+  record();
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const r = run(step);
+
+  // The numbers in the order they are added, with the running float32 sum.
+  const cw = (W - 8) / 12, cy = 18;
+  setFont(10.5 * k, true); p.textAlign(p.LEFT, p.CENTER); p.fill(...theme.soft); p.noStroke();
+  p.text(step === 2 ? "added in pairs, then pairs of pairs: ((a+b)+(c+d))+…" : "added one at a time, in this order:", 4, 7);
+  r.o.forEach((i, n) => {
+    const x = 4 + n * cw, v = VALS[i], hue = v >= 0 ? theme.accent : amber();
+    p.noFill(); p.stroke(...hue); p.strokeWeight(1.2);
+    p.rect(x + 2, cy, cw - 4, 22, 4);
+    if (step === 2 && n % 2 === 0) { p.stroke(...theme.soft); p.line(x + 6, cy + 27, x + 2 * cw - 6, cy + 27); }
+    if (step === 2 && n % 4 === 0) { p.stroke(...theme.soft); p.line(x + 6, cy + 31, x + 4 * cw - 6, cy + 31); }
+    p.noStroke(); p.fill(...hue); setFont(10 * k, true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(Math.abs(v) >= 1000 ? Math.round(v * 10) / 10 + "" : String(+v.toPrecision(3)), x + cw / 2, cy + 11);
+    if (r.partial) {
+      p.fill(...theme.soft); setFont(9 * k, false);
+      p.text(+r.partial[n].toPrecision(7) + "", x + cw / 2, cy + 32);
+    }
+  });
+  if (r.partial) { p.fill(...theme.soft); setFont(9.5 * k, false); p.textAlign(p.LEFT, p.CENTER); p.text("running sum, rounded to float32 after every addition", 4, cy + 46); }
+
+  // The results so far on a number line around the exact sum.
+  const L = 20, R = W - 20, Y = 132, SPAN = 0.0025;
+  const xOf = (v) => L + ((v - EXACT + SPAN) / (2 * SPAN)) * (R - L);
+  p.stroke(...theme.soft); p.strokeWeight(1); p.line(L, Y, R, Y);
+  for (let d = -0.002; d <= 0.00201; d += 0.001) {
+    p.line(xOf(EXACT + d), Y - 3, xOf(EXACT + d), Y + 3);
+    p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k, false); p.textAlign(p.CENTER, p.TOP);
+    p.text((d > 0 ? "+" : "") + d.toFixed(3), xOf(EXACT + d), Y + 6); p.stroke(...theme.soft);
+  }
+  p.stroke(...theme.ink); p.drawingContext.setLineDash([3, 3]); p.line(xOf(EXACT), Y - 40, xOf(EXACT), Y); p.drawingContext.setLineDash([]);
+  p.noStroke(); p.fill(...theme.ink); setFont(10 * k, false); p.textAlign(p.CENTER, p.BOTTOM);
+  p.text(`exact: ${EXACT.toFixed(5)}`, xOf(EXACT), Y - 41);
+  const stack = {};
+  results.forEach((res) => {
+    const key = res.sum.toFixed(7), lvl = (stack[key] = (stack[key] ?? -1) + 1), cur = res.sum === r.sum;
+    p.fill(...(cur ? theme.accent : theme.soft)); p.noStroke();
+    p.circle(xOf(res.sum), Y - 8 - lvl * 9, cur ? 9 : 7);
+  });
+  const distinct = new Set(results.map((x) => x.sum)).size;
+  p.fill(...theme.ink); setFont(11 * k, false); p.textAlign(p.LEFT, p.TOP);
+  p.text(`float32 result: ${r.sum.toFixed(5)}   ·   orders tried: ${results.length}, distinct answers: ${distinct}`, L, Y + 24);
+  p.fill(...theme.soft); setFont(10 * k, false);
+  p.text("difference from the exact sum (made-up numbers)", L, Y + 40);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  p.noStroke(); p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200); p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent)); setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = 3, colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name.replace(" (atomics)", "").replace(" (tree)", "")}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120); p.line(W + 16, ly - 5, width - 4, ly - 5); p.noStroke();
+  const TEXT = [
+    "The sum grows to 31,416 and then cancels. At that size float32 can only step by about 0.002, so the small numbers lose digits as they go in.",
+    "The same numbers backwards: different roundings, a different answer.",
+    "Pairwise sums, the way a parallel reduction adds: yet another rounding pattern.",
+    "Smallest first is the classic remedy when many small numbers meet one large one. Here the error comes from the big cancellation, so it lands as far off, on the other side.",
+    "Atomic additions on a GPU arrive in whatever order threads finish. Each shuffle is a run: same data, same code, different bits.",
+  ];
+  setFont(12 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(TEXT[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Floating-point addition is not associative: twelve made-up float32 numbers summed in five orders land on different values around the exact sum; step through the orders, or press Shuffle for new random orders.
+
+**In practice.** Determinism is for debugging and regression tests, where a changed bit means changed code; production training accepts the noise and measures it (part c). Precision is in [Numerics and Precision](/ai-model-engineering/numerics).
+
+## Testing Model Code
+
+```notes
+Model code fails silently, so tests have to be designed for it.
+- Karpathy: a misconfigured network usually trains, just a bit worse. His examples: labels not flipped with images, an off-by-one leak, clipping the loss instead of the gradient.
+- Zhang et al.: the oracle problem; nobody knows the right output in advance.
+- Four cheap tests in the code: loss at init, overfit one batch, dependencies via gradients, gradcheck in float64.
+- Then why gradcheck wants float64: the figure of finite-difference error.
+```
+
+Model code rarely crashes when it is wrong. Karpathy's examples: images flipped for augmentation but not their labels, an off-by-one that lets an autoregressive model see the token it predicts, or clipping the loss instead of the gradient; such a network "will train but silently work a bit worse."[^test-karp] Testing also meets the **oracle problem**: ML is used where the right output is not known in advance.[^test-oracle] So tests check properties that hold whatever the weights:
+
+```python
+loss0 = F.cross_entropy(model(x), y)                       # 1. loss at init
+assert abs(loss0.item() - math.log(n_classes)) < 0.1       #    ≈ −log(1/C)
+for _ in range(500): loss = train_step(model, x[:2], y[:2])  # 2. overfit two examples
+assert loss < 1e-3
+e = embed(x).detach().requires_grad_()                     # 3. dependencies
+body(e)[0, t].sum().backward()                             #    output of example 0 at t
+assert e.grad[1:].abs().sum() == 0 and e.grad[0, t + 1:].abs().sum() == 0  # no batch mixing, causal
+assert torch.autograd.gradcheck(my_op, (torch.randn(4, 8, dtype=torch.float64, requires_grad=True),))
+```
+
+[^test-karp]: Karpathy, 2019 [@karpathy2019]: tests 1 to 3 are his "verify loss @ init", "overfit one batch" and "use backprop to chart dependencies".
+[^test-oracle]: Zhang et al., 2022 [@zhang2022].
+
+The last line compares autograd's gradient with a finite difference. `gradcheck` perturbs inputs by `eps = 1e-6` and accepts `atol = 1e-5`, `rtol = 1e-3`; these defaults "are designed for input of double precision", and the check "will likely fail" in float32.[^test-gc] The reason is a trade-off:
+
+[^test-gc]: PyTorch, *torch.autograd.gradcheck* [@pytorch-gradcheck].
+
+> **Proposition** (Central-difference error). Let $D_h f(x) = \big(f(x+h) - f(x-h)\big)/2h$, with each value of $f$ computed to relative precision $\varepsilon$. Then $|D_h f(x) - f'(x)| \lesssim \tfrac{h^2}{6}|f'''(x)| + \tfrac{\varepsilon}{h}|f(x)|$, smallest near $h^\ast = \big(3\varepsilon |f| / |f'''|\big)^{1/3}$.
+
+The first term is Taylor's truncation error; the second is the rounding of each $f$, up to $\varepsilon|f|$, divided by $2h$; zeroing the derivative of the sum gives $h^\ast$. With $|f| \approx |f'''| \approx 1$, $h^\ast \approx 7 \times 10^{-6}$ in float64 ($\varepsilon \approx 1.1 \times 10^{-16}$) but $6 \times 10^{-3}$ in float32 ($\varepsilon \approx 6 \times 10^{-8}$): `eps = 1e-6` is near the best step for float64 and deep in the rounding error of float32.[^test-fig]
+
+[^test-fig]: **Try it:** step through four step sizes, or click the plot to choose $h$. The function is $\sin x$ at $x = 1$; the band is gradcheck's tolerance for this derivative, $10^{-5} + 10^{-3} \cdot \cos 1$.
+
+```p5
+// The error of a central difference for f = sin at x = 1, against the step h,
+// computed for real in float64 and in emulated float32 (every value rounded
+// with Math.fround). The dashed line is gradcheck's default tolerance.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 186;
+const k = Math.min(1, W / 680);
+const X0 = 1, TRUE = Math.cos(X0), TOL = 1e-5 + 1e-3 * Math.abs(TRUE);
+const STEPS = [[-1, "h = 10⁻¹"], [-3, "h = 10⁻³"], [-6, "h = 10⁻⁶: gradcheck"], [-9, "h = 10⁻⁹"]];
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+let canvas, step = 2, logh = -6;
+
+const d64 = (h) => (Math.sin(X0 + h) - Math.sin(X0 - h)) / (2 * h);
+const d32 = (h) => {
+  const f = Math.fround, x = f(X0), hh = f(h);
+  const a = f(Math.sin(f(x + hh))), b = f(Math.sin(f(x - hh)));
+  return f(f(a - b) / f(2 * hh));
+};
+const err = (d, h) => Math.max(Math.abs(d(h) - TRUE), 1e-17);
+const L0 = 46 * k, R0 = W - 10, T0 = 10, B0 = H - 36, HMIN = -12, HMAX = 0, EMIN = -12, EMAX = 0;
+const xOf = (lh) => L0 + ((lh - HMIN) / (HMAX - HMIN)) * (R0 - L0);
+const yOf = (le) => B0 - ((Math.max(EMIN, Math.min(EMAX, le)) - EMIN) / (EMAX - EMIN)) * (B0 - T0);
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my) => (mx < W + 16 || mx > width || my < 30 || my > 30 + STEPS.length * 15 ? -1 : Math.floor((my - 30) / 15));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+const inPlot = (mx, my) => mx >= L0 && mx <= R0 && my >= T0 && my <= B0;
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my);
+  if (listed >= 0 && listed < STEPS.length) { step = listed; logh = STEPS[step][0]; }
+  else if (usable(c)) { step += c.go; logh = STEPS[step][0]; }
+  else if (inPlot(mx, my)) { logh = HMIN + ((mx - L0) / (R0 - L0)) * (HMAX - HMIN); step = -1; }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), ls = stepHit(mx, my);
+  p.cursor(usable(hit) || (ls >= 0 && ls < STEPS.length) || inPlot(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes, both logarithmic.
+  p.stroke(...theme.soft); p.strokeWeight(1); p.line(L0, B0, R0, B0); p.line(L0, T0, L0, B0);
+  p.noStroke(); p.fill(...theme.soft); setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let e = HMIN; e <= HMAX; e += 2) p.text(`1e${e}`, xOf(e), B0 + 4);
+  p.text("step h (log scale)", (L0 + R0) / 2, B0 + 18);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let e = EMIN; e <= EMAX; e += 3) p.text(`1e${e}`, L0 - 4, yOf(e));
+  p.push(); p.translate(9, (T0 + B0) / 2); p.rotate(-Math.PI / 2); p.textAlign(p.CENTER, p.CENTER); p.text("error in f′", 0, 0); p.pop();
+
+  // gradcheck's tolerance: below the line passes.
+  p.stroke(...theme.soft); p.drawingContext.setLineDash([4, 3]); p.line(L0, yOf(Math.log10(TOL)), R0, yOf(Math.log10(TOL))); p.drawingContext.setLineDash([]);
+  p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k, false); p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("gradcheck tolerance: below passes", xOf(-9.6), yOf(Math.log10(TOL)) - 2);
+
+  // The two curves, computed for real.
+  [[d32, amber(), "float32"], [d64, theme.accent, "float64"]].forEach(([d, c, name]) => {
+    p.noFill(); p.stroke(...c); p.strokeWeight(1.6); p.beginShape();
+    for (let e = HMIN; e <= HMAX + 1e-9; e += 0.05) p.vertex(xOf(e), yOf(Math.log10(err(d, 10 ** e))));
+    p.endShape();
+  });
+  p.noStroke(); setFont(11 * k, true); p.textAlign(p.LEFT, p.CENTER);
+  p.fill(...amber()); p.text("float32", xOf(-11.6), yOf(-1.3));
+  p.fill(...theme.accent); p.text("float64", xOf(-3.2), yOf(-9.5));
+
+  // The chosen h, and the two errors there.
+  const h = 10 ** logh, e64 = err(d64, h), e32 = err(d32, h);
+  p.stroke(...theme.ink, 120); p.line(xOf(logh), T0, xOf(logh), B0);
+  [[e32, amber()], [e64, theme.accent]].forEach(([e, c]) => { p.noStroke(); p.fill(...c); p.circle(xOf(logh), yOf(Math.log10(e)), 8); });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  p.noStroke(); p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200); p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent)); setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach(([, name], i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : step >= 0 && i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 120); p.line(W + 16, ly - 5, width - 4, ly - 5); p.noStroke();
+  const fmt = (e) => e.toExponential(1).replace("e", "×10^");
+  const pass = (e) => (e <= TOL ? "passes" : "fails");
+  const why = logh > -2.5 ? "Truncation dominates: h is too coarse for both." : logh > -4 ? "Near float32's best step (about 6×10⁻³): both pass, float32 only just." : logh > -7.5 ? "float64 is near its best; float32 is drowning in rounding." : "Rounding dominates: x ± h barely differs from x, so f(x+h) − f(x−h) is mostly noise.";
+  setFont(12 * Math.max(k, 0.85), true); p.fill(...theme.accent);
+  p.text(`h = 1e${logh.toFixed(1).replace(".0", "")}`, W + 16, ly);
+  setFont(11.5 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(`float64 error ${fmt(e64)}: ${pass(e64)}. float32 error ${fmt(e32)}: ${pass(e32)}. ${why}`, W + 16, ly + 18, SIDE - 18);
+};
+```
+
+Figure: The error of a central-difference derivative against its step $h$, computed in float64 and in emulated float32: a V of truncation error (right) and rounding error (left), with gradcheck's tolerance dashed; step through, or click the plot.
+
+**In practice.** These tests take seconds on a tiny configuration, so they run in continuous integration on every change; [MLOps](/mlops) tests whole systems, and the backpropagation they check is in [Calculus](/calculus/calculus-for-learning#section-backpropagation).
+
+## Baselines and Ablations
+
+```notes
+How to know an improvement is real.
+- Baselines: Karpathy's dumb, input-independent and human baselines; Melis: a tuned LSTM beat newer models; Narang: most Transformer modifications did not transfer.
+- Ablations: Lipton and Steinhardt on tweaks without ablations.
+- Seeds: Bouthillier et al.'s criterion, P(A > B) with a bootstrap interval, significant and meaningful at gamma 0.75.
+- Figure: with 3 runs the verdict flips on rerun; with 30 it settles.
+```
+
+> **Definition** (Baseline, ablation). A **baseline** is the simplest credible method a new one must beat, tuned as carefully as the new one. An **ablation** removes one component of a method at a time and measures what is lost, to show which parts cause the gain.
+
+Weak baselines manufacture progress. Melis et al. re-tuned language models with large-scale automatic hyperparameter search and found "standard LSTM architectures, when properly regularised, outperform more recent models."[^base-melis] Narang et al. re-implemented many Transformer modifications in one codebase and found "most modifications do not meaningfully improve performance"; most that helped had been developed in that same codebase or were minor changes.[^base-narang] Lipton and Steinhardt add that "too frequently, authors propose many tweaks absent proper ablation studies, obscuring the source of empirical gains."[^base-lipton] Karpathy's recipe starts from the cheapest checks: a dumb baseline, an input-independent baseline (zeroed inputs, which must do worse) and a human baseline.[^base-karp]
+
+[^base-melis]: Melis et al., 2017 [@melis2017].
+[^base-narang]: Narang et al., 2021 [@narang2021].
+[^base-lipton]: Lipton and Steinhardt, 2018 [@lipton2018].
+[^base-karp]: Karpathy, 2019 [@karpathy2019].
+
+Then there are seeds. Bouthillier et al. propose deciding whether $A$ beats $B$ by $P(A > B)$, the fraction of paired runs (new data split, initialization and so on for each pair) in which $A$ scores higher, with a percentile-bootstrap confidence interval: the result is **significant** if the interval's lower end is above 0.5 and **meaningful** if its upper end is above $\gamma$; they recommend $\gamma = 0.75$, for which 29 runs keep false negatives at 5%.[^base-bout]
+
+[^base-bout]: Bouthillier et al., 2021 [@bouthillier2021]. **Try it:** choose the number of runs and the true gap, and press Rerun to repeat the whole experiment with new seeds. Accuracies are made up: each run is the true mean plus noise of standard deviation 0.6 points.
+
+```p5
+// Bouthillier et al.'s test on made-up runs: N paired runs of methods A and B
+// (accuracy = true mean + Gaussian noise, sd 0.6), P(A > B) = the fraction of
+// pairs A wins, and its 95% percentile-bootstrap interval (1,000 resamples).
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222;
+const k = Math.min(1, W / 680);
+const NS = [3, 10, 30, 100], GAPS = [["none", 0], ["small", 0.3], ["large", 1.2]], GAMMA = 0.75, SD = 0.6, BASE = 90;
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+let canvas, ni = 0, gi = 1, trial = 1;
+
+const mulberry = (a) => () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+const experiment = () => {
+  const r = mulberry(trial * 1009 + ni * 37 + gi * 7), g = () => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+  const n = NS[ni], A = [], B = [];
+  for (let i = 0; i < n; i++) { A.push(BASE + GAPS[gi][1] + SD * g()); B.push(BASE + SD * g()); }
+  const wins = A.map((a, i) => (a > B[i] ? 1 : 0)), est = wins.reduce((s, w) => s + w, 0) / n;
+  const boots = [];
+  for (let b = 0; b < 1000; b++) { let s = 0; for (let i = 0; i < n; i++) s += wins[Math.floor(r() * n)]; boots.push(s / n); }
+  boots.sort((x, y) => x - y);
+  return { A, B, est, lo: boots[25], hi: boots[974] };
+};
+let ex = experiment();
+const redo = () => { ex = experiment(); };
+
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 12) / 4;
+const pills = [
+  { kind: "rerun", x: W + 16, y: 1, w: 66, label: "Rerun" },
+  ...NS.map((n, i) => ({ kind: "n", i, x: W + 16 + i * (PW + 4), y: 44, w: PW, label: `${n}` })),
+  ...GAPS.map(([g], i) => ({ kind: "gap", i, x: W + 16 + i * ((SIDE - 26) / 3 + 4), y: 88, w: (SIDE - 26) / 3, label: g })),
+];
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+const isOn = (q) => (q.kind === "n" ? q.i === ni : q.kind === "gap" ? q.i === gi : false);
+
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (!q) return;
+  if (q.kind === "rerun") trial++;
+  else if (q.kind === "n") ni = q.i;
+  else gi = q.i;
+  redo();
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hov = pillAt(mx, my);
+  p.cursor(hov ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The runs: one dot per run, A above, B below, on an accuracy axis.
+  const L = 34 * k, R = W - 10, LO = BASE - 2.2, HI = BASE + 3.4;
+  const xOf = (v) => L + ((Math.max(LO, Math.min(HI, v)) - LO) / (HI - LO)) * (R - L);
+  const rowA = 30, rowB = 62;
+  p.stroke(...theme.soft); p.strokeWeight(1); p.line(L, 84, R, 84);
+  p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k, false); p.textAlign(p.CENTER, p.TOP);
+  for (let v = 88; v <= 93; v++) { p.text(`${v}%`, xOf(v), 88); }
+  p.textAlign(p.LEFT, p.TOP); p.text("accuracy of each run", L, 100);
+  [[ex.A, rowA, theme.accent, "A"], [ex.B, rowB, amber(), "B"]].forEach(([vals, y, c, name]) => {
+    p.fill(...c); setFont(12 * k, true); p.textAlign(p.RIGHT, p.CENTER); p.text(name, L - 8, y);
+    vals.forEach((v, i) => { p.fill(...c, 150); p.circle(xOf(v), y + ((i * 7) % 15) - 7, vals.length > 30 ? 5 : 7); });
+    const m = vals.reduce((s, v) => s + v, 0) / vals.length;
+    p.stroke(...c); p.strokeWeight(2); p.line(xOf(m), y - 12, xOf(m), y + 12); p.noStroke();
+  });
+
+  // P(A > B) and its bootstrap interval, against 0.5 and gamma.
+  const PL = L, PR = R, PY = 160, pOf = (v) => PL + v * (PR - PL);
+  p.stroke(...theme.soft); p.strokeWeight(1); p.line(PL, PY, PR, PY);
+  p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k, false); p.textAlign(p.CENTER, p.TOP);
+  for (let v = 0; v <= 1.001; v += 0.25) p.text(v.toFixed(2), pOf(v), PY + 14);
+  [[0.5, "0.5: a coin flip"], [GAMMA, "γ = 0.75"]].forEach(([v, lab]) => {
+    p.stroke(...theme.ink, 140); p.drawingContext.setLineDash([3, 3]); p.line(pOf(v), PY - 22, pOf(v), PY + 10); p.drawingContext.setLineDash([]);
+    p.noStroke(); p.fill(...theme.ink); p.textAlign(p.CENTER, p.BOTTOM); p.text(lab, pOf(v), PY - 23);
+  });
+  p.stroke(...theme.accent); p.strokeWeight(3); p.line(pOf(ex.lo), PY, pOf(ex.hi), PY);
+  p.noStroke(); p.fill(...theme.accent); p.circle(pOf(ex.est), PY, 10);
+  p.fill(...theme.soft); setFont(10 * k, false); p.textAlign(p.LEFT, p.TOP);
+  p.text("P(A > B), fraction of pairs A wins, with its 95% bootstrap interval", PL, PY + 30);
+
+  // The explanation column: Rerun, the number of runs, the true gap, the verdict.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  p.noStroke(); p.fill(...theme.ink); setFont(11 * Math.max(k, 0.85), true); p.textAlign(p.LEFT, p.TOP);
+  p.text("Runs per method", W + 16, 30); p.text("True gap (A − B)", W + 16, 74);
+  pills.forEach((q) => {
+    const on = isOn(q) || (q.kind === "rerun" && q === hov);
+    p.fill(...theme.accent, on ? 255 : q === hov ? 120 : q.kind === "rerun" ? 200 : 40); p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on || q.kind === "rerun" ? theme.paper : theme.accent)); setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER); p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  const sig = ex.lo > 0.5, mean = ex.hi > GAMMA;
+  const verdict = !sig ? "Not significant: the interval reaches 0.5, so noise alone could explain it." : !mean ? "Significant but not meaningful: A wins too rarely to matter." : "Significant and meaningful: A beats B.";
+  setFont(12 * Math.max(k, 0.85), true); p.fill(...theme.accent); p.textAlign(p.LEFT, p.TOP);
+  p.text(`P(A > B) = ${ex.est.toFixed(2)}  [${ex.lo.toFixed(2)}, ${ex.hi.toFixed(2)}]`, W + 16, 122);
+  setFont(11.5 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(verdict + (NS[ni] <= 10 ? " Rerun: with this few runs the verdict can change." : ""), W + 16, 142, SIDE - 18);
+};
+```
+
+Figure: Is A better than B? Bouthillier et al.'s test on made-up runs: choose the number of runs and the true gap, and Rerun the experiment to see whether the verdict holds.
+
+**In practice.** Twenty-nine full-size training runs are rarely affordable for a large model, so the test is most practical for ablations at small scale, where seeds are cheap; the evaluation side, error bars on benchmark scores, is in [Evaluation Engineering](/ai-model-engineering/evaluation-engineering). Hyperparameter tuning is part of the baseline: an untuned baseline is not a baseline.
