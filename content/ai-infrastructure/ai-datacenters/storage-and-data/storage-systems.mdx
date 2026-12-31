@@ -1,0 +1,320 @@
+---
+title: Storage for Training
+description: How big training datasets and checkpoints are, the file systems that hold them, and how often and how fast to checkpoint
+date: 2026-12-31
+tags: [AI datacenters, storage, checkpointing, file systems]
+order: 1
+---
+
+```notes
+Section 4.1: storage for training, by the numbers.
+- Two kinds of bytes: the dataset, read again and again, and the checkpoint, written in bursts.
+- The systems that hold them: parallel file systems, Meta's Tectonic, DeepSeek's 3FS.
+- Then the trade-off at the heart of it: how often to checkpoint, and how to make it cheap.
+```
+
+## Datasets, Checkpoints and Their Sizes
+
+```notes
+Size the two kinds of bytes before choosing a system.
+- Checkpoint: weights plus optimizer state, about 14 bytes per parameter with mixed-precision Adam; 405B parameters is about 5.7 TB per checkpoint.
+- Text corpora are surprisingly small: Llama 3's 15.6T tokens are about 60 TB. Images and recommendation logs are much larger.
+- The table puts them side by side, with the storage system Meta built: 240 PB.
+- Point: capacity is rarely the problem for LLM text; bandwidth and bursts are.
+```
+
+A training cluster stores two kinds of data with opposite patterns. The **dataset** is written once and read many times, ideally as a steady stream. The **checkpoint** is written in a burst every few minutes and read only after a failure, when every GPU wants its part at once.
+
+> **Definition** (Checkpoint). A checkpoint is the training state saved to persistent storage so that a job can resume after a failure: the model weights, the optimizer state and the position in the data stream.[^cite-checkfreq-state] With mixed-precision Adam, the model states take 16 bytes per parameter in GPU memory: 2 for 16-bit weights, 2 for gradients, and 12 for 32-bit master weights, momentum and variance.[^cite-zero] A checkpoint keeps all of it except the gradients, about **14 bytes per parameter**.
+
+[^cite-checkfreq-state]: CheckFreq saves the data loader's position with a resumable iterator: Mohan et al., 2021 [@mohan2021checkfreq].
+[^cite-zero]: Rajbhandari et al., 2020 [@rajbhandari2020].
+
+| What | Size | Pattern |
+| --- | --- | --- |
+| Checkpoint of an 8B / 70B / 405B model | 0.11 / 0.98 / 5.7 TB (at 14 B per parameter) | burst write; read on restart |
+| Llama 3 pre-training text, 15.6T tokens[^t-llama-tokens] | ≈ 60 TB as text or as 32-bit token IDs | streamed, read once or a few times |
+| High-resolution image datasets[^t-vision] | often over 30 TB | re-read every epoch; 4 GB/s per GPU |
+| Meta's recommendation training data[^t-dlrm] | exabytes, served at tens of TB/s | heavily filtered on read |
+| Storage built for Llama 3[^t-tectonic] | 240 PB on 7,500 SSD servers | 2 TB/s sustained, 7 TB/s peak |
+
+[^t-llama-tokens]: 15.6T tokens; the tokenizer averages 3.94 characters per English token, and its 128K vocabulary needs more than 16 bits per ID: Grattafiori et al., 2024 [@grattafiori2024]. The terabytes are our estimate.
+[^t-vision]: NVIDIA's storage guidance for DGX SuperPOD [@nvidia-superpod-b200].
+[^t-dlrm]: Zhao et al., 2022 [@zhao2022].
+[^t-tectonic]: Grattafiori et al., 2024 [@grattafiori2024].
+
+Table: What a training cluster stores, as published or worked out from published figures (2024–25).
+
+> **Example** (Checkpoint of a 405B model). $405 \times 10^9$ parameters $\times$ 14 bytes $\approx 5.7$ TB. Spread over Llama 3's 16,384 GPUs that is about 350 MB per GPU on average; Meta reports per-GPU checkpoint state ranging from 1 MB to 4 GB.[^cite-shards]
+
+[^cite-shards]: Grattafiori et al., 2024 [@grattafiori2024].
+
+**In practice.** For language models the corpus is small next to the storage built around it: Llama 3's text would fit many times over in its 240 PB system. What drives the design is bandwidth, the steady read of training data and above all the burst of checkpoints, and the larger multimodal and recommendation datasets. How the model states are sharded across GPUs is in [parallelism](/large-language-models/distributed-training#section-parallelism).
+
+## Parallel File Systems and Object Stores
+
+```notes
+The systems that hold these bytes, from fastest to largest.
+- Parallel file system: stripe a file over many servers, keep metadata apart, so one file reads at the speed of many disks. Lustre is the classic.
+- Object store: flat, immutable objects over HTTP; cheap capacity, no in-place updates.
+- Production systems in the table: Lustre on Frontier and NVIDIA's Eos, Meta's Tectonic for Llama 3, DeepSeek's 3FS.
+- The figure is the hierarchy: HBM, host memory, local NVMe, the shared flash tier, the warehouse.
+```
+
+Training storage is a hierarchy, and the tier that matters most is the shared one in the middle: a file system that thousands of GPUs read and write at once.
+
+> **Definition** (Parallel file system, object store). A **parallel file system** splits each file into stripes spread over many storage servers and keeps the namespace on separate metadata servers, so that one client, or thousands, read and write at the combined bandwidth of many servers. In Lustre, metadata servers manage the namespace on metadata targets, object storage servers hold the data on object storage targets, and a file's layout stripes it across targets in a RAID-0 manner.[^cite-lustre] An **object store** keeps immutable objects in a flat namespace, read and written whole over HTTP: cheap, vast capacity, but no in-place updates and no shared POSIX semantics.
+
+[^cite-lustre]: George et al., 2025 [@george2025].
+
+| System | Where | Scale | Bandwidth |
+| --- | --- | --- | --- |
+| Lustre[^t-lustre] | Frontier (ORNL); NVIDIA Eos | 700 PB; 12 PB all-flash | Eos: 4 TB/s |
+| Tectonic on flash[^t-tect] | Meta, Llama 3 | 240 PB on 7,500 servers | 2 TB/s sustained, 7 TB/s peak |
+| 3FS[^t-3fs] | DeepSeek Fire-Flyer 2 | 180 servers, 2,880 NVMe SSDs, over 20 PiB | 8 TB/s read (9 TB/s of NICs) |
+| HDFS[^t-hdfs] | ByteDance MegaScale | checkpoint store | read bandwidth limits recovery |
+
+[^t-lustre]: Lustre runs six of the ten fastest supercomputers: George et al., 2025 [@george2025].
+[^t-tect]: Grattafiori et al., 2024 [@grattafiori2024]; Tectonic itself: Pan et al., 2021 [@pan2021].
+[^t-3fs]: An et al., 2024 [@an2024].
+[^t-hdfs]: Jiang et al., 2024 [@jiang2024].
+
+Table: Shared storage behind large training and HPC systems, as published (2021–25).
+
+Meta's GenAI clusters mount Tectonic through FUSE for data and checkpoints, plus a parallel NFS (Hammerspace) so that code edits reach thousands of nodes at once.[^cite-meta-hammer] Below the shared tier, NVIDIA advises caching the dataset at first read, in the file system's RAM (an order of magnitude faster than remote storage) and on local NVMe.[^cite-cache-tier][^fig-tiers]
+
+[^cite-meta-hammer]: Lee et al., 2024 [@lee2024].
+[^cite-cache-tier]: NVIDIA [@nvidia-superpod-b200].
+[^fig-tiers]: **The tiers.** Solid arrows: training data, toward the GPU; dashed: checkpoints, away from it.
+
+```mermaid
+flowchart LR
+  REG["Other regions"] -- "replicate" --> WH["Warehouse (PB to EB)"]
+  WH -- "stage in" --> PFS["Shared flash tier (TB/s)"]
+  PFS -- "first read" --> NVMe["Local NVMe"]
+  NVMe -- "each epoch" --> DRAM["Host DRAM"]
+  DRAM -- "batches" --> HBM["GPU memory"]
+  HBM -. "snapshot" .-> DRAM
+  DRAM -. "persist" .-> PFS
+```
+
+Figure: The storage hierarchy of a training cluster: training data flows from the warehouse to the GPUs, checkpoints from GPU memory back to the shared tier.
+
+**In practice.** The shared tier is chosen for what it must survive: thousands of clients writing one checkpoint at once, which Meta built its flash Tectonic for, and the loss of whole servers.[^cite-sync] Its network is in [Chapter 3](/ai-datacenters/networking-fabric).
+
+[^cite-sync]: Lee et al., 2024 [@lee2024].
+
+## Checkpoint Bandwidth and Asynchronous Checkpointing
+
+```notes
+The central trade-off: checkpoint often and pay stalls, or seldom and lose work.
+- Bursts: Llama 3's checkpoints saturate the storage fabric for short periods. NVIDIA: write bandwidth at least half the read bandwidth.
+- Worked: 5.7 TB at 80 GB/s is 71 s; at 250 GB/s, 23 s.
+- Asynchronous, two-phase: snapshot to host memory in seconds, persist in the background. MegaScale, DeepSeek (every 5 minutes), CheckFreq, ByteCheckpoint; Google keeps in-memory replicas.
+- Young's first-order optimum: T* = sqrt(2 C M). Llama 3's failure rate gives M about 3.1 hours.
+- Figure: pick the stall and the failure rate; read off the best interval and the work lost.
+```
+
+Checkpoints are written in bursts: Llama 3's saturate its storage fabric for short periods, and Meta aims both to shorten the GPU pause and to checkpoint more often, to lose less work at each failure.[^cite-bursty] NVIDIA's storage guidance for DGX SuperPOD asks for write bandwidth of at least half the read bandwidth, because checkpoints are typically written synchronously and training stops meanwhile; for four scalable units (1,024 GPUs) it specifies 80 GB/s of writes (standard) or 250 GB/s (enhanced).[^cite-spod-write] A 5.7 TB checkpoint of a 405B model takes $5.7\ \text{TB} / 80\ \text{GB/s} \approx 71$ s at the first and 23 s at the second.
+
+[^cite-bursty]: Grattafiori et al., 2024 [@grattafiori2024].
+[^cite-spod-write]: NVIDIA [@nvidia-superpod-b200].
+
+> **Definition** (Asynchronous checkpointing). The checkpoint is split into a short, blocking **snapshot** from GPU memory to host memory, and a background **persist** from host memory to shared storage while training continues. MegaScale's snapshot takes several seconds over PCIe; DeepSeek checkpoints every five minutes this way, writing over 10 GiB/s per node; CheckFreq bounds the overhead to 3.5%; ByteCheckpoint reports stalls 54× shorter on average than open-source baselines.[^cite-async] Google trained Gemini from redundant in-memory copies of the model state instead, and its goodput rose from 85% to 97%.[^cite-gemini]
+
+[^cite-async]: Jiang et al., 2024 [@jiang2024]; An et al., 2024 [@an2024]; Mohan et al., 2021 [@mohan2021checkfreq]; Wan et al., 2025 [@wan2025]. See also GEMINI's in-memory checkpoints [@wang2023gemini].
+[^cite-gemini]: Gemini Team, 2023 [@geminiteam2023].
+
+> **Proposition** (First-order optimal interval). Let a checkpoint stall training for $C$ seconds, let failures arrive on average every $M$ seconds, and let a failure lose half an interval of work on average (the assumption used by GEMINI and ByteCheckpoint). With a checkpoint every $T$ seconds, the fraction of time wasted is
+> $$
+> f(T) = \frac{C}{T} + \frac{T}{2M}, \qquad\text{minimized at}\qquad T^\ast = \sqrt{2CM}, \quad f(T^\ast) = \sqrt{2C/M}.
+> $$
+> This is Young's first-order approximation.[^cite-young]
+
+[^cite-young]: Young, 1974 [@young1974]; the half-interval loss: Wan et al., 2025 [@wan2025].
+
+> **Example** (Llama 3's failure rate). 419 unexpected interruptions in 54 days give $M \approx 3.1$ h, about 11,100 s.[^cite-419] A 71 s blocking checkpoint gives $T^\ast = \sqrt{2 \cdot 71 \cdot 11{,}100} \approx 21$ minutes and 11% of the time lost; a 5 s asynchronous snapshot gives 5.6 minutes and 3%, close to DeepSeek's five-minute interval.[^fig-young]
+
+[^cite-419]: Grattafiori et al., 2024 [@grattafiori2024].
+[^fig-young]: **The figure.** Stalls are this page's worked numbers; restart time, which adds a constant, is left out. Point at the plot to read off a value.
+
+```p5
+// Young's first-order model of checkpointing: the fraction of time wasted,
+// f(T) = C/T (stalls, amber) + T/(2M) (work lost to failures, green), against
+// the interval T on a log scale, with the optimum T* = sqrt(2CM) marked. C and
+// M come from this section's worked numbers: blocking writes of a 5.7 TB
+// checkpoint at 80 or 250 GB/s, or a 5 s asynchronous snapshot; Llama 3's
+// failure rate, or twice it for a cluster twice the size. Point at the plot.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const STALLS = [
+  { label: "80 GB/s", C: 71, words: "blocking write at 80 GB/s" },
+  { label: "250 GB/s", C: 23, words: "blocking write at 250 GB/s" },
+  { label: "Async", C: 5, words: "5 s snapshot to host memory" },
+];
+const MTBF = [
+  { label: "Llama 3", M: 11100, words: "one failure every 3.1 h" },
+  { label: "2× GPUs", M: 5550, words: "one every 1.5 h" },
+];
+let canvas, stall = 0, mtbf = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// The plot: T from 1 to 240 minutes (log), waste from 0 to 40%.
+const X0 = 46 * k, X1 = W - 12, Y0 = 172, Y1 = 14, TMIN = 60, TMAX = 240 * 60, FMAX = 0.4;
+const xt = (T) => X0 + ((X1 - X0) * Math.log(T / TMIN)) / Math.log(TMAX / TMIN);
+const tx = (x) => TMIN * Math.exp(((x - X0) / (X1 - X0)) * Math.log(TMAX / TMIN));
+const yf = (f) => Y0 - ((Y0 - Y1) * Math.min(f, FMAX)) / FMAX;
+const mins = (T) => (T < 600 ? (T / 60).toFixed(1) : Math.round(T / 60)) + " min";
+// Pills: three stalls in a row, two failure rates under them.
+const ROWS = [
+  { y: 1, items: STALLS, get: () => stall, set: (i) => (stall = i) },
+  { y: 28, items: MTBF, get: () => mtbf, set: (i) => (mtbf = i) },
+];
+const pw = (n) => (SIDE - 18 - 6 * (n - 1)) / n;
+const pillAt = (mx, my) => {
+  for (const row of ROWS) {
+    if (my < row.y || my > row.y + 22) continue;
+    const w = pw(row.items.length), i = Math.floor((mx - W - 16) / (w + 6));
+    if (mx >= W + 16 && i >= 0 && i < row.items.length && mx - W - 16 - i * (w + 6) <= w) return [row, i];
+  }
+  return null;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const hit = pillAt(mx, my);
+  if (hit) hit[0].set(hit[1]);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hot = pillAt(mx, my);
+  p.cursor(hot ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const C = STALLS[stall].C, M = MTBF[mtbf].M, Tstar = Math.sqrt(2 * C * M);
+  const parts = [
+    { f: (T) => C / T, hue: amber(), w: 1.5, name: "stalls C/T" },
+    { f: (T) => T / (2 * M), hue: green(), w: 1.5, name: "lost work T/2M" },
+    { f: (T) => C / T + T / (2 * M), hue: theme.accent, w: 2.6, name: "total" },
+  ];
+
+  // Axes, gridlines and labels.
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  [0.1, 0.2, 0.3, 0.4].forEach((f) => p.line(X0, yf(f), X1, yf(f)));
+  p.stroke(...theme.soft, 160);
+  p.line(X0, Y0, X1, Y0);
+  p.line(X0, Y0, X0, Y1);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 0.1, 0.2, 0.3, 0.4].forEach((f) => p.text(`${f * 100}%`, X0 - 4, yf(f)));
+  p.textAlign(p.CENTER, p.TOP);
+  [1, 2, 5, 10, 20, 60, 120, 240].forEach((m) => p.text(m < 60 ? `${m} min` : `${m / 60} h`, xt(m * 60), Y0 + 4));
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("checkpoint interval T (log scale)", X0 + 4, Y0 + 17);
+
+  // The three curves.
+  parts.forEach(({ f, hue, w }) => {
+    p.noFill();
+    p.stroke(...hue);
+    p.strokeWeight(w);
+    p.beginShape();
+    for (let x = X0; x <= X1; x += 2) p.vertex(x, yf(f(tx(x))));
+    p.endShape();
+  });
+  // Curve names, beside their right ends.
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.fill(...amber());
+  p.text("stalls C/T", xt(TMIN * 1.9), yf(Math.min(C / (TMIN * 1.9), FMAX)) - 2);
+  p.fill(...green());
+  p.text("lost work T/2M", X1 - 4, yf(TMAX / (2 * M)) + (TMAX / (2 * M) > FMAX ? 14 : -2));
+  // The optimum.
+  const fs = parts[2].f(Tstar);
+  p.stroke(...theme.accent);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(xt(Tstar), yf(fs), xt(Tstar), Y0);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(xt(Tstar), yf(fs), 7);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text(`T* = ${mins(Tstar)}, ${(fs * 100).toFixed(1)}% lost`, xt(Tstar), yf(fs) - 6);
+  // Pointing: a crosshair and the values there.
+  if (mx >= X0 && mx <= X1 && my >= Y1 && my <= Y0) {
+    const T = tx(mx);
+    p.stroke(...theme.ink, 90);
+    p.strokeWeight(1);
+    p.line(mx, Y1, mx, Y0);
+    parts.forEach(({ f, hue }) => {
+      p.noStroke();
+      p.fill(...hue);
+      p.circle(mx, yf(f(T)), 5);
+    });
+  }
+
+  // The explanation column: the choices, then the numbers.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  ROWS.forEach((row) => {
+    const w = pw(row.items.length);
+    row.items.forEach(({ label }, i) => {
+      const x = W + 16 + i * (w + 6), on = row.get() === i, isHot = hot && hot[0] === row && hot[1] === i;
+      p.noStroke();
+      p.fill(...theme.accent, on ? 255 : isHot ? 70 : 30);
+      p.rect(x, row.y, w, 22, 4);
+      p.fill(...(on ? theme.paper : theme.accent));
+      setFont(11.5 * Math.max(k, 0.85), true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(label, x + w / 2, row.y + 11);
+    });
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`C = ${C} s (${STALLS[stall].words}); ${MTBF[mtbf].words}.`, W + 16, 58, SIDE - 18);
+  if (mx >= X0 && mx <= X1 && my >= Y1 && my <= Y0) {
+    const T = tx(mx);
+    setFont(12.5 * Math.max(k, 0.85), true);
+    p.fill(...theme.accent);
+    p.text(`Every ${mins(T)}: ${(parts[2].f(T) * 100).toFixed(1)}% lost`, W + 16, 100, SIDE - 18);
+    setFont(12 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.text(`${(parts[0].f(T) * 100).toFixed(1)}% in stalls, ${(parts[1].f(T) * 100).toFixed(1)}% redone after failures.`, W + 16, 120, SIDE - 18);
+  } else {
+    setFont(12 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.text("Checkpoint too often and the stalls add up; too seldom and each failure throws away more work. The best interval balances the two.", W + 16, 100, SIDE - 18);
+  }
+};
+```
+
+Figure: Young's first-order model: time lost to checkpoint stalls and to redone work against the checkpoint interval, with this section's worked stalls and Llama 3's failure rate; choose a stall and a failure rate, and point at the plot.
+
+**In practice.** Large jobs checkpoint asynchronously every few minutes, and some also keep state in memory (Gemini, GEMINI). Restoring is the other half: MegaScale has one worker per data-parallel group read each shard and broadcast it.[^cite-ms-restore] Failures are in [Chapter 9](/ai-datacenters/cluster-operations).
+
+[^cite-ms-restore]: Jiang et al., 2024 [@jiang2024].

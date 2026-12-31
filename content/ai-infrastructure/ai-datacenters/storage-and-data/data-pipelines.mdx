@@ -1,0 +1,363 @@
+---
+title: Feeding the Accelerators
+description: Where input pipelines stall, how preprocessing is moved off the training hosts and cached, and how data and training move between datacenters
+date: 2026-12-31
+tags: [AI datacenters, data pipelines, preprocessing, wide-area networks]
+order: 2
+---
+
+```notes
+Section 4.2: from stored bytes to batches on the GPU, and between sites.
+- Input pipelines stall more often than people expect; the evidence is from Microsoft, Google and Meta fleets.
+- Two fixes: move the preprocessing elsewhere, and stop repeating it.
+- At the largest scale data and training cross datacenters, and the wide-area link becomes the bottleneck.
+```
+
+## Data Loading Bottlenecks
+
+```notes
+The input pipeline is three stages running at once: fetch, preprocess, compute. The slowest sets the pace.
+- Definition: fetch stalls and prep stalls (Mohan et al.).
+- The evidence: up to 65% of epoch time in preprocessing; 3 to 24 cores per GPU; 30% of all compute in Google's fleet spent ingesting data; at Meta, storage and preprocessing can out-draw the GPUs.
+- LLM text is light to preprocess; MegaScale still removed redundant loaders.
+- Figure: change cores, data source and GPU speed; a faster GPU makes stalls worse.
+```
+
+An **input pipeline** turns stored data into batches in three stages that run concurrently: **fetch** reads raw examples from storage, **prep** decodes, augments and batches them on CPU cores, and the accelerator computes on the result. Its throughput is that of the slowest stage, so a GPU waits whenever either of the first two falls behind.
+
+> **Definition** (Data stall). The time an accelerator waits for its next batch: a **fetch stall** when the pipeline waits on I/O, a **prep stall** when it waits on preprocessing. Training without stalls is **GPU-bound**.[^cite-stall-def]
+
+[^cite-stall-def]: Mohan et al., 2021 [@mohan2021stalls].
+
+The evidence from production fleets is consistent. On Microsoft's servers, image and audio models spent up to 65% of each epoch in preprocessing, mostly in redundant decoding, needed 3 to 24 CPU cores per GPU to keep up, and thrashed the operating system's page cache.[^cite-stall-findings] Across millions of jobs in Google's fleet, 20% spent more than a third of their compute time in the input pipeline, and 30% of all compute went to ingesting data; most jobs did not saturate their hosts, pointing to software bottlenecks rather than missing hardware.[^cite-google-fleet] At Meta, storage and online preprocessing for some recommendation models draw more power than the GPU trainers.[^cite-meta-power] Language-model text is light to preprocess, but ByteDance still found one data loader per GPU contending for disk bandwidth, and switched to one loader per machine writing to shared memory, since the GPUs of a server sit in the same tensor-parallel group and need the same input.[^cite-megascale-loader][^fig-pipe]
+
+[^cite-stall-findings]: Mohan et al., 2021 [@mohan2021stalls].
+[^cite-google-fleet]: Murray et al., 2021 [@murray2021]; Kuchnik et al., 2022 [@kuchnik2022].
+[^cite-meta-power]: Zhao et al., 2022 [@zhao2022].
+[^cite-megascale-loader]: Jiang et al., 2024 [@jiang2024].
+[^fig-pipe]: **The model.** Made-up rates in samples per second per GPU: 250 per CPU core; 6,000 from a local cache, 1,500 from remote storage; 2,000 for a GPU, 4,000 for one twice as fast.
+
+```p5
+// The input pipeline as three stages that run at once: fetch (storage), prep
+// (CPU cores) and compute (the GPU). Each stage is a pipe as wide as its rate,
+// in samples per second per GPU; the flow through all three is the slowest
+// rate, and the GPU idles for the rest. The rates are made up: 250 samples/s
+// per CPU core; 6,000 from a local cache or 1,500 from remote storage; 2,000
+// for the GPU, or 4,000 for one twice as fast. Choose cores, source and GPU.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const CORES = [3, 6, 12, 24], SOURCES = [6000, 1500], GPUS = [2000, 4000], PER_CORE = 250;
+let canvas, cores = 1, source = 0, gpu = 0, t0 = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const fmt = (n) => Math.round(n).toLocaleString("en-US");
+// Three rows of pills: cores per GPU, data source, GPU speed.
+const ROWS = [
+  { y: 1, labels: CORES.map((c) => `${c} cores`), get: () => cores, set: (i) => (cores = i) },
+  { y: 28, labels: ["Local cache", "Remote"], get: () => source, set: (i) => (source = i) },
+  { y: 55, labels: ["GPU", "GPU ×2"], get: () => gpu, set: (i) => (gpu = i) },
+];
+const pw = (n) => (SIDE - 18 - 6 * (n - 1)) / n;
+const pillAt = (mx, my) => {
+  for (const row of ROWS) {
+    if (my < row.y || my > row.y + 22) continue;
+    const w = pw(row.labels.length), i = Math.floor((mx - W - 16) / (w + 6));
+    if (mx >= W + 16 && i >= 0 && i < row.labels.length && mx - W - 16 - i * (w + 6) <= w) return [row, i];
+  }
+  return null;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const hit = pillAt(mx, my);
+  if (hit) hit[0].set(hit[1]);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hot = pillAt(mx, my);
+  p.cursor(hot ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const rates = [SOURCES[source], CORES[cores] * PER_CORE, GPUS[gpu]];
+  const flow = Math.min(...rates), slow = rates.indexOf(flow), util = flow / rates[2];
+  const names = ["fetch", "prep", "compute"];
+  const where = [source === 0 ? "local NVMe cache" : "remote storage", `${CORES[cores]} CPU cores`, gpu === 0 ? "GPU" : "GPU, twice as fast"];
+  const hues = [green(), amber(), theme.ink];
+
+  // Three pipes, each as tall as its rate (6,000 samples/s = the full height).
+  const top = 28, mid = 92, full = 120, pw3 = (W - 40) / 3;
+  const ht = (r) => (full * Math.min(r, 6000)) / 6000;
+  rates.forEach((r, i) => {
+    const x = 10 + i * (pw3 + 10), h = ht(r), bottleneck = i === slow;
+    p.noStroke();
+    p.fill(...hues[i], 45);
+    p.rect(x, mid - h / 2, pw3, h, 4);
+    p.stroke(...(bottleneck ? theme.accent : hues[i]));
+    p.strokeWeight(bottleneck ? 2.2 : 1);
+    p.noFill();
+    p.rect(x, mid - h / 2, pw3, h, 4);
+    // The flow that actually gets through: the slowest stage's rate.
+    const fh = ht(flow);
+    p.noStroke();
+    p.fill(...theme.accent, 150);
+    p.rect(x, mid - fh / 2, pw3, fh, 2);
+    // Moving dots: samples, at the speed of the flow.
+    p.fill(...theme.paper);
+    const sp = (flow / 2000) * 40, n = 6;
+    for (let j = 0; j < n; j++) {
+      const dx = (((p.millis() - t0) / 1000) * sp + (j * pw3) / n) % pw3;
+      p.circle(x + dx, mid, Math.min(6, fh * 0.6));
+    }
+    p.noStroke();
+    p.fill(...(bottleneck ? theme.accent : theme.ink));
+    setFont(12 * k, true);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(`${names[i]}: ${fmt(r)}/s`, x + pw3 / 2, top - 6);
+    setFont(10.5 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(where[i], x + pw3 / 2, mid + full / 2 + 6);
+  });
+  // GPU utilization, as a bar along the bottom.
+  const by = 190, bx0 = 140 * k, bx1 = W - 60 * k;
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("GPU busy", bx0 - 8, by);
+  p.fill(...theme.soft, 50);
+  p.rect(bx0, by - 7, bx1 - bx0, 14, 2);
+  p.fill(...theme.accent);
+  p.rect(bx0, by - 7, (bx1 - bx0) * util, 14, 2);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`${Math.round(util * 100)}%`, bx1 + 6, by);
+
+  // The explanation column: the choices, then what limits the flow.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  ROWS.forEach((row) => {
+    const w = pw(row.labels.length);
+    row.labels.forEach((label, i) => {
+      const x = W + 16 + i * (w + 6), on = row.get() === i, isHot = hot && hot[0] === row && hot[1] === i;
+      p.noStroke();
+      p.fill(...theme.accent, on ? 255 : isHot ? 70 : 30);
+      p.rect(x, row.y, w, 22, 4);
+      p.fill(...(on ? theme.paper : theme.accent));
+      setFont(11 * Math.max(k, 0.85), true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(label, x + w / 2, row.y + 11);
+    });
+  });
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(slow === 2 ? "GPU-bound: no stall" : `${slow === 0 ? "Fetch" : "Prep"} stall: GPU idle ${Math.round((1 - util) * 100)}%`, W + 16, 88, SIDE - 18);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const lesson =
+    slow === 2
+      ? "Every stage keeps up; the GPU sets the pace. Make the GPU faster and see which stage gives way first."
+      : slow === 1
+        ? `The CPUs preprocess ${fmt(rates[1])} samples/s against the GPU's ${fmt(rates[2])}: ${Math.ceil(rates[2] / PER_CORE)} cores per GPU would keep up.`
+        : "Remote storage cannot keep up. Cache the dataset on local NVMe or in memory, as the next sub-section does.";
+  p.text(lesson, W + 16, 108, SIDE - 18);
+};
+```
+
+Figure: An input pipeline as three concurrent stages whose slowest sets the flow (made-up rates per GPU); choose the CPU cores, the data source and the GPU, and watch which stage becomes the bottleneck.
+
+**In practice.** Buying faster accelerators without more host CPU, memory and storage bandwidth turns a balanced server into a stalled one, so Mohan et al. call for balanced server configurations.[^cite-balanced] Profile before buying: data-stall tools measure fetch and prep stalls separately, and the cure differs, a cache for the first and more cores or offload for the second.
+
+[^cite-balanced]: Mohan et al., 2021 [@mohan2021stalls].
+
+## Preprocessing Offload and Caching
+
+```notes
+Two ideas fix most stalls: move the work, and stop repeating it.
+- Move it: onto the GPU (DALI), or to a pool of CPU servers elsewhere (tf.data service, Meta's DPP, Cachew), sized per job.
+- Stop repeating it: cache raw or decoded data in memory, across servers, and share results between jobs.
+- The table gives each technique's reported effect; note the caveat that random augmentation must not be cached blindly.
+- For LLMs the extreme form is offline: tokenize once, store token IDs.
+```
+
+The cures follow from the two kinds of stall. A prep stall is fixed by more preprocessing compute, on the accelerator or on other machines; a fetch stall by keeping data closer, in memory or on local flash. Both improve further when work done once is not done again.
+
+| Technique | What it changes | Reported effect |
+| --- | --- | --- |
+| GPU preprocessing (DALI)[^t-dali] | decode and augment on the GPU | removes the CPU bottleneck |
+| DNN-aware caching (CoorDL)[^t-coordl] | no thrashing; cache split across servers | up to 5× faster than DALI, one server |
+| tf.data service[^t-tfds] | a separate CPU pool, sized per job | 32× faster, 26× cheaper, on average |
+| Cachew[^t-cachew] | scales workers; caches where it pays | up to 4.1× faster, 1.1–3.8× cheaper |
+| Meta's DPP[^t-dpp] | preprocessing on general-purpose servers | scales to remove data stalls |
+| GPUDirect Storage[^t-gds] | storage-to-GPU DMA, no CPU bounce buffer | less CPU load and latency |
+
+[^t-dali]: NVIDIA, DALI documentation [@nvidia-dali].
+[^t-coordl]: Mohan et al., 2021 [@mohan2021stalls].
+[^t-tfds]: Audibert et al., 2023 [@audibert2023].
+[^t-cachew]: Graur et al., 2022 [@graur2022].
+[^t-dpp]: Zhao et al., 2022 [@zhao2022].
+[^t-gds]: NVIDIA, GPUDirect Storage overview [@nvidia-gds].
+
+Table: Ways to move preprocessing off the training hosts and avoid repeating it, with the effects their authors report.
+
+Caching preprocessed data has a catch. Random augmentations differ in every epoch, so reusing transformed examples can change what the model sees and hurt accuracy; Cachew decides automatically where caching pays, and tf.data service relaxes how often each example is visited, which its authors found did not hurt accuracy.[^cite-cache-caveat] A file format built for loading helps as well: FFCV trains ResNet-50 on ImageNet to 75% accuracy in 20 minutes on one machine by combining such a format with caching, preloading and asynchronous transfers.[^cite-ffcv]
+
+[^cite-cache-caveat]: Graur et al., 2022 [@graur2022]; Audibert et al., 2023 [@audibert2023].
+[^cite-ffcv]: Leclerc et al., 2023 [@leclerc2023].
+
+**In practice.** For language models the extreme form of offload is offline: the corpus is cleaned, deduplicated and tokenized once, in a separate data pipeline, and training streams token IDs ([data pipelines for LLMs](/large-language-models/data-engineering#section-data-pipeline)); FineWeb's 15 trillion tokens were filtered and deduplicated that way from 96 Common Crawl snapshots.[^cite-fineweb] Online preprocessing services matter most for images, video and recommendation data.
+
+[^cite-fineweb]: Penedo et al., 2024 [@penedo2024].
+
+## Data Movement Across Sites
+
+```notes
+At the largest scale, data and training cross datacenters, and the wide-area link becomes the bottleneck.
+- Data gravity: Meta's scheduler moves hundreds of petabytes between regions a day so jobs run where data and GPUs both are; cross-region bandwidth is about 10× below in-region.
+- Training across datacenters: Gemini Ultra ran data parallelism across superpods in several datacenters on Google's network.
+- Low-communication training (DiLoCo and successors) cuts the bandwidth by two to three orders of magnitude.
+- Figure: transfer times for gradients, checkpoints and datasets at several link speeds.
+```
+
+Data has gravity: a job must run where both its data and free GPUs are. Meta's MAST scheduler places training data and jobs across tens of regions; because cross-region bandwidth is about ten times lower than the bandwidth between datacenters within a region, it replicates data ahead of demand, moving hundreds of petabytes between regions daily. That reduced the most overloaded region's demand-to-supply ratio for high-priority GPU jobs from 2.63 to 0.98.[^cite-mast] Google's datacenters are joined by B4, a private software-defined WAN whose central traffic engineering drives links to near 100% utilization.[^cite-b4]
+
+[^cite-mast]: Choudhury et al., 2024 [@choudhury2024].
+[^cite-b4]: Jain et al., 2013 [@jain2013].
+
+Training itself can span sites. Gemini Ultra combined TPU superpods in several datacenters, with model parallelism inside a superpod and data parallelism across them, over Google's network.[^cite-gemini-dc] Where links are thinner, **low-communication training** synchronizes rarely: DiLoCo's workers take many local steps between exchanges and match synchronous training while communicating 500× less; Streaming DiLoCo reaches, in simulation, 95% compute utilization with 1–5 Gbit/s between workers where data parallelism needs 100–300 Gbit/s; INTELLECT-1 trained a 10B model across three continents on links of 0.5–4 Gb/s.[^cite-diloco][^fig-wan]
+
+[^cite-gemini-dc]: Gemini Team, 2023 [@geminiteam2023].
+[^cite-diloco]: Douillard et al., 2023 [@douillard2023]; Douillard et al., 2025 [@douillard2025]; Jaghouar et al., 2024 [@jaghouar2024].
+[^fig-wan]: **The payloads** are this chapter's worked sizes; the link speeds are round numbers, not measured WANs. Point at a cell.
+
+```p5
+// How long it takes to move training data between sites: each row is a
+// payload (one step's bf16 gradients for a 405B model, a 405B checkpoint,
+// Llama 3's text corpus, a petabyte, a hundred petabytes) and each column a
+// link speed, as round numbers. Time = bytes × 8 / bit rate, ignoring
+// overheads. Cells are shaded from seconds (light) to weeks (deep amber).
+// Point at a cell for the arithmetic.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const LOADS = [
+  { name: "405B gradients, one step", bytes: 0.81e12, note: "405B parameters × 2 bytes: what plain data parallelism would exchange every step." },
+  { name: "405B checkpoint", bytes: 5.7e12, note: "14 bytes per parameter: copied off-site for safety, or to resume elsewhere." },
+  { name: "Llama 3 text corpus", bytes: 60e12, note: "About 60 TB: staged once into the region where the job runs." },
+  { name: "1 PB dataset", bytes: 1e15, note: "A large multimodal or recommendation dataset." },
+  { name: "100 PB", bytes: 1e17, note: "MAST moves hundreds of petabytes between Meta's regions every day, spread over many links." },
+];
+const LINKS = [1e9, 10e9, 100e9, 400e9, 3.2e12];
+const LINK_L = ["1 Gb/s", "10 Gb/s", "100 Gb/s", "400 Gb/s", "3.2 Tb/s"];
+let canvas, hover = null;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const human = (s) =>
+  s >= 365 * 86400 ? `${(s / (365 * 86400)).toFixed(s < 3650 * 86400 ? 1 : 0)} years` : s < 60 ? `${s.toFixed(s < 10 ? 1 : 0)} s` : s < 3600 ? `${(s / 60).toFixed(s < 600 ? 1 : 0)} min` : s < 86400 ? `${(s / 3600).toFixed(s < 36000 ? 1 : 0)} h` : `${(s / 86400).toFixed(s < 864000 ? 1 : 0)} days`;
+const LX = 150 * k, X0 = LX + 10, CW = (W - X0) / LINKS.length, Y0 = 24, RH = 32;
+const cellAt = (mx, my) => {
+  const c = Math.floor((mx - X0) / CW), r = Math.floor((my - Y0) / RH);
+  return mx >= X0 && mx <= W && r >= 0 && r < LOADS.length && c >= 0 && c < LINKS.length ? [r, c] : null;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  hover = cellAt(mx, my);
+  p.cursor(p.ARROW);
+  p.background(...theme.paper);
+  // Column heads: link speeds.
+  LINK_L.forEach((l, c) => {
+    p.noStroke();
+    p.fill(...(hover && hover[1] === c ? theme.accent : theme.ink));
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(l, X0 + c * CW + CW / 2, Y0 - 12);
+  });
+  LOADS.forEach(({ name, bytes }, r) => {
+    const y = Y0 + r * RH, on = hover && hover[0] === r;
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(11 * k, on);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, LX, y + RH / 2);
+    LINKS.forEach((bps, c) => {
+      const s = (bytes * 8) / bps;
+      // Shade by the log of the time: 1 s light, 30 days deep.
+      const t = Math.max(0, Math.min(1, Math.log10(Math.max(s, 1)) / Math.log10(30 * 86400)));
+      const fill = amber().map((v, i) => theme.paper[i] + (v - theme.paper[i]) * (0.08 + 0.85 * t));
+      const here = hover && hover[0] === r && hover[1] === c;
+      p.stroke(...(here ? theme.accent : theme.paper));
+      p.strokeWeight(here ? 2 : 1);
+      p.fill(...fill);
+      p.rect(X0 + c * CW + 1, y + 1, CW - 2, RH - 2, 3);
+      p.noStroke();
+      p.fill(...(t > 0.6 ? theme.paper : theme.ink));
+      setFont(11 * k, here);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(human(s), X0 + c * CW + CW / 2, y + RH / 2);
+    });
+  });
+
+  // The explanation column: the cell pointed at.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  if (hover) {
+    const [r, c] = hover, L = LOADS[r], s = (L.bytes * 8) / LINKS[c];
+    setFont(12.5 * Math.max(k, 0.85), true);
+    p.fill(...theme.accent);
+    p.text(`${L.name} over ${LINK_L[c]}: ${human(s)}`, W + 16, 2, SIDE - 18);
+    setFont(12 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    const tb = L.bytes / 1e12;
+    p.text(`${tb >= 1000 ? (tb / 1000).toLocaleString("en-US") + " PB" : tb + " TB"} × 8 bits ÷ ${LINK_L[c]}. ${L.note}`, W + 16, 42, SIDE - 18);
+  } else {
+    setFont(12 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.text("Datasets and checkpoints can cross a wide-area link in hours; one step's gradients cannot cross it every few seconds. Point at a cell.", W + 16, 2, SIDE - 18);
+  }
+};
+```
+
+Figure: Time to move this chapter's payloads between sites at round-number link speeds (time = bytes × 8 / bit rate, no overheads); point at a cell for the arithmetic.
+
+**In practice.** Datasets and checkpoints move between sites ahead of time, by schedulers like MAST; gradients cross sites only where the network is built for it, as for Gemini, or with algorithms that synchronize rarely. Where clusters are built, and the power that decides it, is the subject of [Chapter 7](/ai-datacenters/energy-and-grid).
+
