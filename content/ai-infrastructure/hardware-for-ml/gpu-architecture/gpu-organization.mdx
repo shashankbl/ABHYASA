@@ -1,0 +1,585 @@
+---
+title: How a GPU Is Organized
+description: Streaming multiprocessors and warps, the memory hierarchy from registers to HBM, and the asynchronous copy engines that keep tensor cores busy
+date: 2026-12-31
+tags: [Hardware for ML]
+order: 1
+---
+
+```notes
+Section 2.1: a GPU from the outside in.
+- The compute: clusters of streaming multiprocessors, each with four partitions, each issuing one warp's instruction at a time.
+- The memories: registers, shared memory, L2, HBM, each larger and slower than the last.
+- The plumbing: asynchronous copies and warp specialization, which overlap data movement with math.
+```
+
+## SMs, Warps and SIMT
+
+```notes
+The chip, the SM, the partition, the warp.
+- A100: 8 GPCs of 16 SMs on the full die, 108 enabled in the product (yield). H100 SXM has 132, B200 148.
+- An SM has four partitions, each with a warp scheduler, a quarter of the register file, FP32/INT32/FP64 units and a tensor core.
+- Software side: threads, warps of 32, blocks on one SM, grids across all.
+- SIMT: a warp runs one instruction for all 32 threads; when they branch apart, the paths run one after the other.
+- Step through the figure; the last step is divergence.
+```
+
+A GPU is a set of **streaming multiprocessors** (SMs) sharing an L2 cache and a high-bandwidth DRAM: an A100 has 108 SMs, a 40 MB L2 and up to 2,039 GB/s from 80 GB of HBM2.[^cite-a100org] The SMs are grouped into **GPU processing clusters** (GPCs) of two-SM **texture processing clusters** (TPCs). A full GA100 die has 8 GPCs of 8 TPCs, 128 SMs, of which the A100 product enables 108.[^cite-ga100] The H100 SXM has 132 SMs and the dual-die B200 148, in eight GPCs.[^cite-sm-counts]
+
+[^cite-a100org]: NVIDIA, 2026 [@nvidia-gpubg].
+[^cite-ga100]: NVIDIA, 2020 [@nvidia2020a100].
+[^cite-sm-counts]: H100: Shah et al., 2024 [@shah2024]. B200: Jarmusch and Chandrasekaran, 2025 [@jarmusch2025].
+
+> **Definition** (Warp and SIMT). A kernel runs as a **grid** of **thread blocks**; all threads of a block run on one SM and share its **shared memory**. Within a block, threads are grouped into **warps** of 32, and a warp executes in **SIMT** fashion (single instruction, multiple threads): its threads run the same code in lock step, but each may follow its own branches.[^cite-simt]
+
+[^cite-simt]: NVIDIA, 2026 [@nvidia-cudapm]. Hopper adds an optional level, the **cluster**, a group of blocks scheduled together on one GPC.
+
+An SM is split into four **partitions**, each with its own warp scheduler, a quarter of the register file and of the arithmetic units, and on the A100 one tensor core (the V100's had two).[^cite-partition] Up to 64 warps can be resident on an SM, and the schedulers switch among them to hide the latency of memory and of dependent instructions ([Computer Architecture](/computer-architecture/accelerators#section-gpus) works the arithmetic).[^cite-64warps] When the threads of a warp take different branches, the warp runs each path in turn with the other threads masked off, so divergence costs time.[^fig6-try]
+
+[^cite-partition]: NVIDIA, 2017 [@nvidia2017v100], for Volta's four processing blocks; NVIDIA, 2020 [@nvidia2020a100], for one tensor core per partition on Ampere.
+[^cite-64warps]: The limit: NVIDIA, 2026 [@nvidia-hopper-tg], for Ampere and Hopper. The switching: NVIDIA, 2026 [@nvidia-gpubg].
+[^fig6-try]: **Try it:** step through, or click a step. Counts are the A100's from NVIDIA's whitepaper; which SMs are disabled differs from chip to chip, and the branch in step 4 is made up. Divergence after NVIDIA, 2017 [@nvidia2017v100].
+
+```p5
+// An A100 from the chip down to one warp. Step 1: 8 GPCs of 8 TPCs (2 SMs
+// each), 128 SMs on the full GA100 die, 108 enabled (which ones is made up).
+// Step 2: one SM, four partitions and 192 KB of L1/shared memory. Step 3:
+// one partition, a quarter of the SM's units. Step 4: a warp meets a branch
+// (made-up data): the two paths run one after the other, lanes masked off.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232, k = Math.min(1, W / 680);
+const STEPS = ["The chip", "One SM", "One partition", "A warp branches"];
+const TEXT = [
+  "The full GA100 die has 8 GPCs of 16 SMs. The A100 enables 108 of the 128 (faded ones are off), around a 40 MB L2 and five HBM2 stacks.",
+  "Each SM has four partitions and 192 KB of memory shared between the L1 cache and the programmer's shared memory. A thread block lives here.",
+  "A partition's scheduler issues warp instructions to a quarter of the SM: 16 FP32, 16 INT32 and 8 FP64 lanes, a tensor core and 64 KB of registers.",
+  "If 20 threads take the if and 12 the else, the warp runs both paths, masking off the other threads each time: two passes instead of one.",
+];
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+const stepHit = (mx, my) => {
+  if (mx < W + 16 || mx > W + SIDE - 2 || my < 30 || my > 30 + STEPS.length * 15) return -1;
+  const i = Math.floor((my - 30) / 15);
+  return i < STEPS.length ? i : -1;
+};
+// Which SMs are off: all of GPC 7, and one TPC (2 SMs) in GPCs 2 and 5.
+const off = (g, s) => g === 7 || ((g === 2 || g === 5) && s >= 14);
+const box = (x, y, w, h, label, fillA, bold) => {
+  p.stroke(...theme.accent, 140);
+  p.strokeWeight(1);
+  p.fill(...theme.accent, fillA);
+  p.rect(x, y, w, h, 4);
+  if (label) {
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11 * k, bold);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(label, x + w / 2, y + h / 2);
+  }
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step += c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const DW = W - 8;
+
+  if (step === 0) {
+    // HBM stacks at the sides, the L2 across the middle, 8 GPCs of 16 SMs.
+    const hbmW = 30 * k, gx = hbmW + 12, gw = DW - 2 * gx, gpcW = (gw - 18) / 4, gpcH = (H - 40) / 2 - 12;
+    [0, 1, 2, 3, 4].forEach((i) => {
+      const side = i < 3 ? 0 : 1, row = i < 3 ? i : i - 3;
+      const x = side === 0 ? 2 : DW - hbmW + 2, y = 6 + row * ((H - 12) / 3);
+      box(x, y, hbmW - 4, (H - 12) / 3 - 8, "", 40);
+      p.noStroke();
+      p.fill(...theme.soft);
+      setFont(9.5 * k, false);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text("HBM2", x + (hbmW - 4) / 2, y + ((H - 12) / 3 - 8) / 2);
+    });
+    for (let g = 0; g < 8; g++) {
+      const r = Math.floor(g / 4), c = g % 4;
+      const x = gx + c * (gpcW + 6), y = r === 0 ? 6 : H / 2 + 14;
+      p.stroke(...theme.soft, 120);
+      p.noFill();
+      p.rect(x, y, gpcW, gpcH, 4);
+      p.noStroke();
+      p.fill(...theme.soft);
+      setFont(9.5 * k, true);
+      p.textAlign(p.LEFT, p.TOP);
+      p.text(`GPC ${g}`, x + 4, y + 2);
+      const cw = (gpcW - 10) / 8, ch = (gpcH - 18) / 2;
+      for (let s = 0; s < 16; s++) {
+        const tc = Math.floor(s / 2), sr = s % 2;
+        p.fill(...theme.accent, off(g, s) ? 30 : 200);
+        p.rect(x + 5 + tc * cw + 1, y + 15 + sr * ch + 1, cw - 2, ch - 2, 2);
+      }
+    }
+    box(gx, H / 2 - 9, gw - 6, 18, "L2 cache, 40 MB", 25, true);
+  } else if (step === 1) {
+    // One SM: four partitions over a strip of L1/shared memory.
+    const x0 = 20, w = DW - 40, pw = (w - 18) / 4;
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("One SM (of 108)", x0, 2);
+    for (let i = 0; i < 4; i++) {
+      const x = x0 + i * (pw + 6);
+      box(x, 22, pw, H - 82, "", 30);
+      p.noStroke();
+      p.fill(...theme.ink);
+      setFont(11.5 * k, true);
+      p.textAlign(p.CENTER, p.TOP);
+      p.text(`Partition ${i}`, x + pw / 2, 28);
+      setFont(10.5 * k, false);
+      ["Warp scheduler", "Registers 64 KB", "FP32, INT32, FP64", "Tensor core"].forEach((t, j) => {
+        p.fill(...theme.accent, j === 3 ? 90 : 35);
+        p.rect(x + 6, 50 + j * 30, pw - 12, 24, 3);
+        p.fill(...theme.ink);
+        p.text(t, x + pw / 2, 56 + j * 30);
+      });
+    }
+    box(x0, H - 52, w, 22, "L1 data cache and shared memory, 192 KB", 60, true);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10.5 * k, false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text("Up to 64 resident warps share these", x0 + w / 2, H - 22);
+  } else if (step === 2) {
+    // One partition: the scheduler feeding its lanes.
+    const x0 = 10, w = DW - 20;
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("One partition: a quarter of the SM", x0, 2);
+    box(x0, 22, w * 0.3, 40, "Warp scheduler", 70, true);
+    box(x0 + w * 0.33, 22, w * 0.67, 40, "Register file: 16,384 × 32-bit (64 KB)", 30, false);
+    const lanes = [["FP32", 16], ["INT32", 16], ["FP64", 8]];
+    lanes.forEach(([name, n], j) => {
+      const y = 76 + j * 26;
+      p.noStroke();
+      p.fill(...theme.ink);
+      setFont(11 * k, true);
+      p.textAlign(p.RIGHT, p.CENTER);
+      p.text(name, x0 + 44 * k, y + 9);
+      const lw = (w * 0.58 - 50 * k) / 16;
+      for (let i = 0; i < n; i++) {
+        p.fill(...theme.accent, 150);
+        p.rect(x0 + 52 * k + i * lw, y, lw - 3, 18, 2);
+      }
+    });
+    box(x0 + w * 0.62, 76, w * 0.38, 70, "Tensor core: 256 FP16 FMA per clock", 100, true);
+    box(x0, H - 38, w, 26, "Load/store units to L1 and shared memory", 25, false);
+  } else {
+    // A warp of 32 threads meets a branch: two passes with masks.
+    const x0 = 10, w = DW - 20, lw = (w - 90 * k) / 32;
+    const pos = (i) => (i * 13) % 32 < 20; // made-up data: 20 threads have x > 0
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("if (x > 0) A(); else B();   for the 32 threads of one warp", x0, 2);
+    [["All", () => true, "test x > 0"], ["Pass 1", pos, "run A"], ["Pass 2", (i) => !pos(i), "run B"]].forEach(([name, on, what], r) => {
+      const y = 34 + r * 58;
+      p.noStroke();
+      p.fill(...theme.ink);
+      setFont(12 * k, true);
+      p.textAlign(p.RIGHT, p.CENTER);
+      p.text(name, x0 + 60 * k, y + 12);
+      for (let i = 0; i < 32; i++) {
+        p.fill(...theme.accent, on(i) ? 220 : 30);
+        p.rect(x0 + 72 * k + i * lw, y, lw - 2, 24, 2);
+      }
+      p.fill(...theme.soft);
+      setFont(10.5 * k, false);
+      p.textAlign(p.LEFT, p.TOP);
+      p.text(`${what}: ${Array.from({ length: 32 }, (_, i) => on(i)).filter(Boolean).length} of 32 lanes active`, x0 + 72 * k, y + 28);
+    });
+  }
+
+  // The explanation column: buttons, steps, what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(TEXT[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: An A100 from the chip to one warp: GPCs of SMs, an SM's four partitions, one partition's units, and a warp running both sides of a branch (counts from NVIDIA; which SMs are off and the branch data are made up); step through.
+
+**In practice.** Kernel authors size their thread blocks in multiples of 32 and launch several times as many blocks as there are SMs, so every SM stays busy to the end.[^cite-waves] Performance models of kernels start from these counts ([AI Systems Modeling](/ai-systems-modeling/accelerator-modeling#section-gpu-performance-models)).
+
+[^cite-waves]: NVIDIA, 2026 [@nvidia-gpubg], which suggests at least about four times as many blocks as SMs.
+
+## The Memory Hierarchy: Registers, Shared Memory, L2, HBM
+
+```notes
+Four memories, each about ten times larger and slower than the one above.
+- H100 SXM: registers 256 KB per SM; shared memory up to 228 KB per SM (31 TB/s over the chip); L2 50 MB (12 TB/s); HBM 80 GB (3.35 TB/s).
+- Latency, measured on an H800: shared ~29 cycles, L2 ~263, HBM ~479.
+- Shared memory is the programmer's cache: tiles go there to be reused.
+- Worked example: a 128 × 128 tile reuses each loaded number 128 times; intensity from HBM goes from about 1 to 64.
+- Switch the figure between capacity, bandwidth and latency.
+```
+
+Each SM has its own registers and its own block of fast SRAM, split between an L1 cache and **shared memory**, a scratchpad the program manages itself; the whole chip shares the L2 and the HBM. On an H100 SXM the registers hold 256 KB per SM and shared memory up to 228 KB per SM, carved from a 256 KB block it shares with the L1; the L2 holds 50 MB and the HBM 80 GB.[^cite-h100mem] Bandwidth falls and latency rises at each step down: measured on an H800, a load takes about 29 cycles from shared memory, 263 from L2 and 479 from HBM.[^cite-latency]
+
+[^cite-h100mem]: Shah et al., 2024 [@shah2024]; the carveout from NVIDIA, 2026 [@nvidia-hopper-tg].
+[^cite-latency]: Luo et al., 2024 [@luo2024], on an H800 PCIe (a Hopper GPU with HBM2e).
+
+> **Example** (Why tiles). Multiply two large BF16 matrices with each thread block computing a 128 × 128 tile of the output (sizes made up but typical). Per step along the inner dimension of 64, the block copies a 128 × 64 slice of each input into shared memory, $2 \times 128 \times 64 \times 2 = 32$ KB, and does $2 \times 128 \times 128 \times 64 \approx 2.1$ MFLOP with it: 64 FLOPs per byte from HBM, since each number loaded is used 128 times. Fetching every operand from HBM would give about 0.5.[^fig7-try]
+
+[^fig7-try]: **Try it:** switch between capacity, bandwidth and latency (log scale). H100 SXM capacities and bandwidths from Shah et al.; latencies measured on an H800 by Luo et al. Register bandwidth and latency are not published.
+
+```p5
+// The memory hierarchy of an H100 SXM: capacity (per SM for registers and
+// shared memory, per chip for L2 and HBM), bandwidth over the whole chip, and
+// load latency in cycles (measured on an H800 PCIe). Log scale. Figures from
+// Shah et al. 2024 (Table 1) and Luo et al. 2024 (Table IV).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196, k = Math.min(1, W / 680);
+const LEVELS = [
+  { name: "Registers", cap: 256e3, capL: "256 KB per SM", bw: null, lat: null },
+  { name: "Shared memory", cap: 228e3, capL: "228 KB per SM", bw: 31e12, bwL: "31 TB/s", lat: 29, latL: "29 cycles" },
+  { name: "L2 cache", cap: 50e6, capL: "50 MB", bw: 12e12, bwL: "12 TB/s", lat: 263, latL: "263 cycles" },
+  { name: "HBM3", cap: 80e9, capL: "80 GB", bw: 3.35e12, bwL: "3.35 TB/s", lat: 479, latL: "479 cycles" },
+];
+const VIEWS = ["Capacity", "Bandwidth", "Latency"];
+const LESSON = [
+  "The per-SM memories hold kilobytes; the L2 holds 50 MB for the whole chip, and HBM 1,600 times more again.",
+  "Bandwidth falls as size grows: shared memory gives about nine times the bandwidth of HBM.",
+  "Latency grows down the ladder: an HBM load takes about 16 times as long as one from shared memory.",
+];
+let canvas, view = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 12) / 3;
+const pills = VIEWS.map((label, i) => ({ i, x: W + 16 + i * (PW + 6), y: 1, w: PW, label }));
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+// The value, its label and the log range of the current view.
+const pick = (l) => (view === 0 ? [l.cap, l.capL] : view === 1 ? [l.bw, l.bwL] : [l.lat, l.latL]);
+const RANGE = [[1e5, 1e11], [1e12, 1e14], [10, 1000]];
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (b) view = b.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const L = 116 * k, R = W - 96 * k, [lo, hi] = RANGE[view];
+  const X = (v) => L + ((R - L) * (Math.log10(v) - Math.log10(lo))) / (Math.log10(hi) - Math.log10(lo));
+
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(["Capacity, bytes (log scale)", "Bandwidth over the chip, bytes/s (log scale)", "Load latency, cycles (log scale)"][view], L, 0);
+  LEVELS.forEach((l, i) => {
+    const y = 28 + i * ((H - 36) / 4), [v, label] = pick(l);
+    // The ladder: each level a step further from the arithmetic.
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(12 * k, true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(l.name, L - 10, y + 12);
+    if (v == null) {
+      p.stroke(...theme.soft, 110);
+      p.drawingContext.setLineDash([3, 3]);
+      p.noFill();
+      p.rect(L, y + 2, R - L, 20, 3);
+      p.drawingContext.setLineDash([]);
+      p.noStroke();
+      p.fill(...theme.soft);
+      setFont(11 * k, false);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text("not published", L + 8, y + 12);
+      return;
+    }
+    p.fill(...theme.accent, 70 + 45 * i);
+    p.rect(L, y + 2, Math.max(3, X(v) - L), 20, 0, 3, 3, 0);
+    p.fill(...theme.ink);
+    setFont(11.5 * k, false);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(label, Math.max(L + 3, X(v)) + 6, y + 12);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    const on = b.i === view;
+    p.fill(...theme.accent, on ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 31, W + SIDE - 4, 31);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(LESSON[view], W + 16, 38, SIDE - 18);
+};
+```
+
+Figure: The memory hierarchy of an H100 SXM by capacity, bandwidth and load latency (capacities and bandwidths from Shah et al.; latencies measured on an H800 by Luo et al.); switch the view.
+
+**In practice.** High-performance kernels are written around this ladder: tiles in shared memory, accumulators in registers, as few trips to HBM as possible. FlashAttention is the best-known case: it computes attention tile by tile so the large intermediate matrices never reach HBM ([hardware-aware kernels](/large-language-models/distributed-training#section-hardware-aware-kernels)). HBM itself is [Chapter 6](/hardware-for-ml/memory).
+
+## Asynchronous Copy and Warp Specialization
+
+```notes
+How to keep tensor cores busy while the next tile is on its way.
+- Before Ampere: threads load from global memory into registers, then store into shared memory. Registers and instruction slots go to copying.
+- Ampere: cp.async copies straight from global to shared memory, in the background, with asynchronous barriers.
+- Hopper: TMA, a copy engine for whole tiles (1D to 5D), issued by one thread; plus asynchronous tensor-core instructions.
+- Warp specialization: producer warps only copy, consumer warps only compute, around a circular buffer of stages.
+- Figure: synchronous vs pipelined, and what happens when the copy is slower than the math.
+```
+
+A matrix-multiply kernel loops over tiles: copy the next slices of its inputs into shared memory, multiply, repeat. Done naively, the tensor cores wait during each copy, and the copy itself goes through registers: each thread loads from global memory into a register, then stores it into shared memory. The A100 added an **asynchronous copy** instruction that moves data from global into shared memory directly, without the register file, in the background, with hardware barriers to signal when it has landed.[^cite-cpasync] Hopper went further with the **Tensor Memory Accelerator** (TMA): a copy engine that moves whole one- to five-dimensional tiles between global and shared memory (or to another SM's shared memory in the same cluster), described once by a tensor map and started by a single thread.[^cite-tma]
+
+[^cite-cpasync]: NVIDIA, 2020 [@nvidia2020a100].
+[^cite-tma]: NVIDIA, 2026 [@nvidia-hopper-tg]; NVIDIA, 2026 [@nvidia-asynccopy].
+
+> **Definition** (Warp specialization). In a **warp-specialized** kernel the warps of a block take fixed roles: **producer** warps only move data (issuing TMA copies into a circular buffer of shared-memory stages), and **consumer** warps only compute (issuing tensor-core instructions on stages that have arrived), with barriers passing each stage back and forth.[^cite-ws]
+
+[^cite-ws]: Shah et al., 2024 [@shah2024], who also use Hopper's `setmaxnreg` to give the consumers more registers than the producers, which need few.
+
+Hopper's tensor-core instruction is itself asynchronous and reads its operands straight from shared memory, so a consumer can start one product and do other work meanwhile. With these, FlashAttention-3 reaches 75% of an H100's peak where FlashAttention-2 reached 35%.[^cite-fa3gain] Overlap has a limit, though: once copying a tile takes longer than computing on it, the kernel is memory-bound, however deep its pipeline.[^fig8-try]
+
+[^cite-fa3gain]: Shah et al., 2024 [@shah2024].
+[^fig8-try]: **Try it:** compare synchronous and pipelined, then lengthen the copy. Times are made up: computing a tile takes 4 units.
+
+```p5
+// Six tiles of a matrix-multiply main loop, made-up times: computing a tile
+// takes 4 units, copying it takes 2, 4 or 6. Synchronous: copy, then compute,
+// one after the other. Pipelined (async copy or TMA with two shared-memory
+// stages): the producer copies tile i+1 while the consumer computes tile i,
+// and waits only for a free stage. The bar under each shows the tensor
+// cores' busy share.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 188, k = Math.min(1, W / 680);
+const TILES = 6, COMPUTE = 4, STAGES = 2;
+const MODES = ["Synchronous", "Pipelined"], LOADS = [2, 4, 6];
+let canvas, mode = 1, load = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW1 = (SIDE - 18 - 6) / 2, PW2 = (SIDE - 18 - 12) / 3;
+const pills = [
+  ...MODES.map((label, i) => ({ row: 0, i, x: W + 16 + i * (PW1 + 6), y: 1, w: PW1, label })),
+  ...LOADS.map((l, i) => ({ row: 1, i, x: W + 16 + i * (PW2 + 6), y: 28, w: PW2, label: `Copy ${l}` })),
+];
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+const on = (b) => (b.row === 0 ? mode : load) === b.i;
+// The schedule: start and end of each copy and each compute.
+const schedule = () => {
+  const L = LOADS[load], copies = [], maths = [];
+  for (let i = 0; i < TILES; i++) {
+    if (mode === 0) {
+      const s = i === 0 ? 0 : maths[i - 1][1];
+      copies.push([s, s + L]);
+      maths.push([s + L, s + L + COMPUTE]);
+    } else {
+      // A copy needs the previous copy done and a free stage (tile i - STAGES consumed).
+      const free = i >= STAGES ? maths[i - STAGES][1] : 0;
+      const s = Math.max(i === 0 ? 0 : copies[i - 1][1], free);
+      copies.push([s, s + L]);
+      maths.push([Math.max(s + L, i === 0 ? 0 : maths[i - 1][1]), Math.max(s + L, i === 0 ? 0 : maths[i - 1][1]) + COMPUTE]);
+    }
+  }
+  return { copies, maths, end: maths[TILES - 1][1] };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (!b) return;
+  if (b.row === 0) mode = b.i;
+  else load = b.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const { copies, maths, end } = schedule();
+  const L = 104 * k, R = W - 10, MAXT = TILES * (LOADS[2] + COMPUTE);
+  const X = (t) => L + ((R - L) * t) / MAXT;
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+
+  // Two lanes: the copies (producer) and the tensor cores (consumer).
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Time (made-up units)", L, 0);
+  [["Copy", copies, AMBER, 36], ["Tensor cores", maths, theme.accent, 82]].forEach(([name, spans, col, y]) => {
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(12 * k, true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, L - 10, y + 13);
+    p.fill(...theme.soft, 35);
+    p.rect(L, y, R - L, 26, 3);
+    spans.forEach(([s, e], i) => {
+      p.fill(...col, 210);
+      p.rect(X(s) + 1, y + 2, X(e) - X(s) - 2, 22, 3);
+      p.fill(...theme.paper);
+      setFont(10.5 * k, true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(`${i + 1}`, (X(s) + X(e)) / 2, y + 13);
+    });
+  });
+  // The finish line and the tensor cores' busy share.
+  p.stroke(...theme.ink, 160);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(X(end), 28, X(end), 118);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11.5 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(`done at ${end}`, X(end), 120);
+  const busy = (TILES * COMPUTE) / end;
+  p.textAlign(p.LEFT, p.CENTER);
+  setFont(12 * k, true);
+  p.text("Tensor cores busy", 0, H - 30);
+  p.fill(...theme.soft, 50);
+  p.rect(L, H - 40, R - L, 18, 3);
+  p.fill(...theme.accent);
+  p.rect(L, H - 40, (R - L) * busy, 18, 3);
+  p.fill(...theme.paper);
+  p.text(`${Math.round(busy * 100)}%`, L + 8, H - 31);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    p.fill(...theme.accent, on(b) ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on(b) ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 58, W + SIDE - 4, 58);
+  p.noStroke();
+  const Ld = LOADS[load];
+  const lesson =
+    mode === 0
+      ? `Copy, then compute: the tensor cores sit idle during every copy, ${Math.round((1 - busy) * 100)}% of the time.`
+      : Ld < COMPUTE
+        ? "The next tile's copy hides behind this tile's math. Only the first copy shows."
+        : Ld === COMPUTE
+          ? "Copy and math take equally long: they overlap perfectly, and the tensor cores never wait after the first tile."
+          : "The copy is slower than the math, so the tensor cores wait anyway: the kernel is memory-bound, and more stages would not help.";
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(lesson, W + 16, 66, SIDE - 18);
+};
+```
+
+Figure: Six tiles of a matrix-multiply loop, copied and computed one after the other or pipelined through two shared-memory stages (made-up times; computing a tile takes 4 units); pick the mode and the copy time.
+
+**In practice.** Few people write these pipelines by hand: NVIDIA's CUTLASS library packages TMA, the asynchronous tensor-core instructions and warp-specialized GEMMs as building blocks, and FlashAttention-3 is built from them.[^cite-cutlass] Kernel work is covered in [AI Model Engineering](/ai-model-engineering/kernels-and-profiling#section-custom-kernels) and the software layers in [Chapter 11](/hardware-for-ml/software-stack). Blackwell continues the trend: its tensor-core instruction is issued by a single thread and works with a dedicated tensor memory (Section 2.2).
+
+[^cite-cutlass]: Shah et al., 2024 [@shah2024].
