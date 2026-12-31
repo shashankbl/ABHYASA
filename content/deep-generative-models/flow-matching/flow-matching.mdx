@@ -1,0 +1,951 @@
+---
+title: Flow Matching
+description: Train a continuous normalizing flow by regression onto the velocity of a chosen path from noise to data; the conditional objective that makes this tractable, and why straight optimal-transport paths beat curved diffusion paths
+date: 2026-12-31
+tags: [Generative Models, Flow Matching]
+order: 1
+---
+
+```notes
+Section 9.1: flow matching (Lipman et al., ICLR 2023).
+- Three parts: what a continuous normalizing flow is and why maximum likelihood made it slow to train; the conditional flow matching objective, derived; and the choice of path, straight against curved.
+- Keep the river picture: we learn the current, from where drops start and where they should arrive.
+```
+
+## Continuous Normalizing Flows Revisited
+
+```notes
+Recall the CNF from Chapter 4, in the language flow matching uses.
+- A time-dependent velocity field v_t; its flow phi_t; the pushforward p_t. Time runs from noise (0) to data (1).
+- The continuity equation is the test of "v generates p": mass is conserved; where arrows spread, density falls.
+- The 1-D worked example: a field that shrinks and shifts a Gaussian; the density doubles, and that matches the integral of minus the divergence (ln 2).
+- The problem: maximum likelihood needs an ODE solve for every training step. Flow matching regresses v onto a target field u instead; but u is unknown. Next sub-section fixes that.
+- Figure: play it; the arrows are the exact field for the toy moons; the right panel shows paths in one coordinate.
+```
+
+A **continuous normalizing flow** (CNF) moves samples with a time-dependent **velocity field** $v_t : \mathbb{R}^d \to \mathbb{R}^d$. Its **flow** $\phi_t$ solves $\frac{d}{dt}\phi_t(\mathbf{x}) = v_t(\phi_t(\mathbf{x}))$ with $\phi_0(\mathbf{x}) = \mathbf{x}$, and pushes a simple density $p_0$, such as $\mathcal{N}(\mathbf{0}, \mathbf{I})$, forward to $p_t = [\phi_t]_* p_0$; time runs from noise at $t = 0$ to data at $t = 1$.[^cn-def] [Chapter 4](/deep-generative-models/normalizing-flows) derived how the log-density changes along a path, at rate $-\nabla\cdot v_t$.
+
+> **Definition** (Probability path). A **probability path** is a family of densities $p_t$, $t \in [0, 1]$. A field $v_t$ **generates** it if its flow pushes $p_0$ to every $p_t$; equivalently, the pair satisfies the **continuity equation** $\frac{\partial p_t}{\partial t} + \nabla \cdot (p_t v_t) = 0$, which says that probability mass is neither created nor destroyed, only moved.[^cn-cont]
+
+> **Example** (A shrinking, shifting Gaussian). Take $p_0 = \mathcal{N}(0, 1)$ on the line and the flow $\phi_t(x) = (1 - 0.5t)x + 2t$ (made up). It ends at $p_1 = \mathcal{N}(2, 0.5^2)$, and its field is $v_t(y) = 2 - 0.5\,\frac{y - 2t}{1 - 0.5t}$. A sample starting at $x = 1$ ends at $2.5$, where $p_1(2.5) = 0.484$ is twice $p_0(1) = 0.242$. The divergence predicts it: $\nabla\cdot v_t = -0.5 / (1 - 0.5t)$, so along the path $\log p$ rises by $\int_0^1 0.5/(1 - 0.5t)\,dt = \ln 2$.
+
+Training a CNF by maximum likelihood needs an ODE solve, forward and backward, for every gradient step, and that kept CNFs small.[^cn-mle] **Flow matching** instead regresses the network onto the field of a path chosen in advance: if $u_t$ generates a path $p_t$ that ends near the data, minimize $\mathcal{L}_{\text{FM}}(\theta) = \mathbb{E}_{t \sim \mathcal{U}[0, 1],\, \mathbf{x} \sim p_t}\lVert v_\theta(\mathbf{x}, t) - u_t(\mathbf{x}) \rVert^2$.[^cn-fm] No ODE is solved during training. But neither $p_t$ nor $u_t$ is known in closed form for real data; the next sub-section builds both from single data points.[^cn-try]
+
+[^cn-def]: Lipman et al., 2023 [@lipman2023], §2, Eqs. (1)–(4), after the neural ODEs of Chen et al., 2018 [@chen2018].
+
+[^cn-cont]: Lipman et al., 2023 [@lipman2023], Appendix B, Eq. (26). Many fields generate the same path: adding a divergence-free part, such as a rotation of a rotation-invariant density, leaves it unchanged (§4).
+
+[^cn-mle]: Lipman et al., 2023 [@lipman2023], §1 and §5.
+
+[^cn-fm]: Lipman et al., 2023 [@lipman2023], Eq. (5).
+
+[^cn-try]: **Try it:** Play, step through, or point at the right-hand plot to choose $t$. The data are a made-up mixture of 24 small Gaussians along two moons; the arrows are the exact field of the straight path defined in the next sub-section, and the shading is $p_t$.
+
+```p5
+// A continuous normalizing flow from N(0, I) to a made-up two-moons mixture
+// (24 Gaussians, sd 0.1). The field is the exact marginal velocity of the
+// straight (optimal-transport) path x_t = t x1 + (1 - t) x0, worked out in
+// closed form for the mixture. 300 samples are integrated by RK4 (dt = 0.01).
+// Left: p_t (shading), the field (arrows) and the samples. Right: the first
+// coordinate of 16 samples against t (point to choose t).
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232, k = Math.min(1, W / 680);
+const N = 300, NS = 100, R = 2.6, S2 = 0.01, TRACK = 16;
+let canvas, tNow = 0, si = 0, playing = false, playFrom = 0, playAt = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const rng = (s) => () => {
+  s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gauss = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The data: 24 component means along two moons.
+const MK = [];
+for (let i = 0; i < 12; i++) {
+  const a = (Math.PI * i) / 11;
+  MK.push([1.2 * (Math.cos(a) - 0.5), 1.2 * (Math.sin(a) - 0.25)]);
+  MK.push([1.2 * (0.5 - Math.cos(a)), 1.2 * (0.25 - Math.sin(a))]);
+}
+// The exact field of x_t = t x1 + (1 - t) x0: sum_k w_k [m_k + c (x - t m_k)],
+// with v = t^2 S2 + (1 - t)^2, c = (t S2 - (1 - t)) / v and w_k the posterior
+// weight of component k given x_t = x.
+const field = (x, y, t) => {
+  const v = t * t * S2 + (1 - t) * (1 - t), c = (t * S2 - (1 - t)) / v;
+  let top = -Infinity;
+  const ls = MK.map(([u, w]) => {
+    const l = -((x - t * u) ** 2 + (y - t * w) ** 2) / (2 * v);
+    if (l > top) top = l;
+    return l;
+  });
+  let z = 0, fx = 0, fy = 0;
+  MK.forEach(([u, w], i) => {
+    const e = Math.exp(ls[i] - top);
+    z += e;
+    fx += e * (u + c * (x - t * u));
+    fy += e * (w + c * (y - t * w));
+  });
+  return [fx / z, fy / z];
+};
+const density = (x, y, t) => {
+  const v = t * t * S2 + (1 - t) * (1 - t);
+  let s = 0;
+  for (const [u, w] of MK) s += Math.exp(-((x - t * u) ** 2 + (y - t * w) ** 2) / (2 * v));
+  return s / (MK.length * 2 * Math.PI * v);
+};
+// Integrate once: positions at t = j / NS.
+const SNAP = [];
+{
+  const r = rng(7), X = [];
+  for (let i = 0; i < N; i++) X.push([gauss(r), gauss(r)]);
+  SNAP.push(X.map((q) => q.slice()));
+  const dt = 1 / NS;
+  for (let j = 0; j < NS; j++) {
+    const t = j * dt;
+    for (const q of X) {
+      const k1 = field(q[0], q[1], t);
+      const k2 = field(q[0] + (dt / 2) * k1[0], q[1] + (dt / 2) * k1[1], t + dt / 2);
+      const k3 = field(q[0] + (dt / 2) * k2[0], q[1] + (dt / 2) * k2[1], t + dt / 2);
+      const k4 = field(q[0] + dt * k3[0], q[1] + dt * k3[1], t + dt);
+      q[0] += (dt / 6) * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0]);
+      q[1] += (dt / 6) * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1]);
+    }
+    SNAP.push(X.map((q) => q.slice()));
+  }
+}
+const at = (t, i) => {
+  const j = Math.min(NS - 1, Math.floor(t * NS)), f = t * NS - j;
+  return [SNAP[j][i][0] * (1 - f) + SNAP[j + 1][i][0] * f, SNAP[j][i][1] * (1 - f) + SNAP[j + 1][i][1] * f];
+};
+
+const STEPS = [0, 0.25, 0.5, 0.75, 1];
+const NAMES = ["t = 0, noise", "t = 0.25", "t = 0.5", "t = 0.75", "t = 1, data"];
+const LESSONS = [
+  "Start: 300 samples of p₀ = N(0, I). At t = 0 every arrow points at the mean of the data: the field is E[x₁] − x.",
+  "t = 0.25: the cloud contracts. Mass moves along the arrows and is never lost: that is the continuity equation.",
+  "t = 0.5: where the arrows converge the density rises (negative divergence); where they spread, it falls. The cloud starts to stretch.",
+  "t = 0.75: two moons emerge; the field steers each sample toward the nearer one. The paths in the right panel barely bend.",
+  "t = 1: the samples follow the data. φ₁ is an invertible map from noise to data; no network was trained here, as this field is exact for the toy data.",
+];
+
+const PS = H - 26, PL = PS + 30 + 22 * k, PR = W - 12, PT = 10, PB = H - 34;
+const sx = (x) => PS / 2 + (x * PS) / (2 * R), sy = (y) => 4 + PS / 2 - (y * PS) / (2 * R);
+const tx = (t) => PL + (PR - PL) * t, vy = (v) => (PT + PB) / 2 - (v * (PB - PT)) / (2 * R);
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { play: true, x: W + 140, w: 56, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const nextStep = (dir) => {
+  if (si >= 0) return Math.max(0, Math.min(STEPS.length - 1, si + dir));
+  const i = STEPS.findIndex((t) => t > tNow);
+  return dir > 0 ? (i < 0 ? STEPS.length - 1 : i) : Math.max(0, (i < 0 ? STEPS.length : i) - 1);
+};
+const usable = (c) => c && (c.play || (si >= 0 ? si + c.go >= 0 && si + c.go < STEPS.length : true));
+const goTo = (i) => {
+  si = i;
+  tNow = STEPS[i];
+  playing = false;
+};
+const inPlot = (mx, my) => mx >= PL - 6 && mx <= PR + 6 && my >= PT - 6 && my <= PB + 6;
+const snapT = (mx) => Math.round(Math.max(0, Math.min(1, (mx - PL) / (PR - PL))) * 100) / 100;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const s = stepHit(mx, my, STEPS.length, W, 32);
+  if (s >= 0) return goTo(s);
+  const c = controlAt(mx, my);
+  if (c && usable(c)) {
+    if (c.play) {
+      playing = !playing;
+      if (playing) {
+        if (tNow >= 1) tNow = 0;
+        playFrom = tNow;
+        playAt = p.millis();
+      }
+    } else goTo(nextStep(c.go));
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const over = inPlot(mx, my);
+  if (over && !playing) {
+    tNow = snapT(mx);
+    si = STEPS.indexOf(tNow);
+  }
+  if (playing) {
+    tNow = Math.min(1, playFrom + (p.millis() - playAt) / 4000);
+    si = STEPS.indexOf(Math.round(tNow * 100) / 100);
+    if (tNow >= 1) {
+      tNow = 1;
+      si = STEPS.length - 1;
+      playing = false;
+    }
+  }
+  const hit = controlAt(mx, my);
+  p.cursor(over || stepHit(mx, my, STEPS.length, W, 32) >= 0 || usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const t = Math.min(0.999, tNow);
+
+  // The density p_t as shading, then the field, then the samples.
+  const G = 34, cs = PS / G;
+  let top = 0;
+  const D = [];
+  for (let a = 0; a < G; a++)
+    for (let b = 0; b < G; b++) {
+      const x = -R + ((a + 0.5) * 2 * R) / G, y = R - ((b + 0.5) * 2 * R) / G, d = density(x, y, t);
+      D.push(d);
+      if (d > top) top = d;
+    }
+  p.noStroke();
+  D.forEach((d, i) => {
+    p.fill(...theme.accent, 150 * Math.sqrt(d / top));
+    p.rect(Math.floor(i / G) * cs, 4 + (i % G) * cs, cs + 0.5, cs + 0.5);
+  });
+  p.noFill();
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  p.rect(0.5, 4.5, PS - 1, PS - 1, 3);
+  p.stroke(...amber(), 210);
+  if (t < 0.97) for (let a = 0; a < 9; a++)
+    for (let b = 0; b < 9; b++) {
+      const x = -R + ((a + 0.5) * 2 * R) / 9, y = -R + ((b + 0.5) * 2 * R) / 9;
+      const [u, w] = field(x, y, t), len = Math.hypot(u, w), sc = Math.min(1, 0.45 / (len + 1e-9)) * 0.55;
+      const x2 = sx(x + u * sc), y2 = sy(y + w * sc), ang = Math.atan2(y2 - sy(y), x2 - sx(x));
+      p.line(sx(x), sy(y), x2, y2);
+      p.line(x2, y2, x2 - 4 * Math.cos(ang - 0.5), y2 - 4 * Math.sin(ang - 0.5));
+      p.line(x2, y2, x2 - 4 * Math.cos(ang + 0.5), y2 - 4 * Math.sin(ang + 0.5));
+    }
+  p.noStroke();
+  p.fill(...theme.ink, 200);
+  for (let i = 0; i < N; i++) {
+    const [x, y] = at(tNow, i);
+    if (Math.abs(x) < R && Math.abs(y) < R) p.circle(sx(x), sy(y), 2.8);
+  }
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(`p_t, v_t and samples at t = ${tNow.toFixed(2)}`, PS / 2, PS + 9);
+
+  // The first coordinate of 16 samples against t.
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const v of [-2, -1, 0, 1, 2]) {
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(PL, vy(v), PR, vy(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(v, PL - 6, vy(v));
+  }
+  p.textAlign(p.CENTER, p.TOP);
+  for (const v of [0, 0.25, 0.5, 0.75, 1]) p.text(v, tx(v), PB + 5);
+  p.text("time t (noise → data)", (PL + PR) / 2, PB + 19);
+  p.noFill();
+  for (let i = 0; i < TRACK; i++) {
+    p.stroke(...theme.accent, 140);
+    p.strokeWeight(1.2);
+    p.beginShape();
+    for (let j = 0; j <= Math.floor(tNow * NS); j++) p.vertex(tx(j / NS), vy(SNAP[j][i][0]));
+    p.vertex(tx(tNow), vy(at(tNow, i)[0]));
+    p.endShape();
+    p.stroke(...theme.soft, 50);
+    p.beginShape();
+    for (let j = Math.floor(tNow * NS); j <= NS; j++) p.vertex(tx(j / NS), vy(SNAP[j][i][0]));
+    p.endShape();
+  }
+  p.stroke(...theme.ink, 110);
+  p.line(tx(tNow), PT - 4, tx(tNow), PB);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : (c.play && playing) || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...theme.paper);
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.play && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach((s, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === si);
+    p.fill(...(i === si ? theme.accent : s < tNow ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${NAMES[i]}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 90);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const shown = si >= 0 ? si : STEPS.filter((s) => s <= tNow).length - 1;
+  p.text(si >= 0 ? LESSONS[si] : `t = ${tNow.toFixed(2)}. ` + LESSONS[shown], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A continuous normalizing flow carrying $\mathcal{N}(\mathbf{0}, \mathbf{I})$ to a made-up two-moons mixture: the density path $p_t$ (shading), its exact velocity field (arrows) and 300 samples. Play, step through, or point at the right-hand plot.
+
+**In practice.** CNFs trained by maximum likelihood, such as FFJORD in [Chapter 4](/deep-generative-models/normalizing-flows), stayed at small images because every step simulates the ODE. Flow matching keeps the CNF at sampling time, an ODE solved by any off-the-shelf solver, and removes the simulation from training; with it Lipman et al. trained CNFs on ImageNet at up to $128 \times 128$ pixels.[^cn-scale] Vector calculus for the divergence and the change of variables is in [Calculus](/calculus).
+
+[^cn-scale]: Lipman et al., 2023 [@lipman2023], abstract and Figure 1.
+
+## Conditional Flow Matching
+
+```notes
+The trick that makes the regression tractable: build the path out of one-sample paths.
+- Conditional path p_t(x | x1): noise at 0, a tight Gaussian at x1 at 1. Mix over the data: the marginal path. Mix the conditional fields with posterior weights: the marginal field.
+- Theorem 1: the marginal field generates the marginal path (three-line proof by the continuity equation).
+- Theorem 2: regress onto the conditional field instead; same gradients. The proof is one expansion of a square.
+- Gaussian paths have a closed-form field; the OT path gives the target x1 - (1 - sigma_min) x0. Six lines of code.
+- Worked numbers for one pair.
+- Figure: point anywhere; the thin arrows are conditional fields, weighted; the thick one is their average.
+```
+
+The fix is to build the path from paths that each serve a single data point. For a data point $\mathbf{x}_1 \sim q$, let a **conditional probability path** $p_t(\mathbf{x} \mid \mathbf{x}_1)$ start at the noise, $p_0(\mathbf{x} \mid \mathbf{x}_1) = \mathcal{N}(\mathbf{0}, \mathbf{I})$, and end in a tight Gaussian around the point, $p_1(\mathbf{x} \mid \mathbf{x}_1) = \mathcal{N}(\mathbf{x}_1, \sigma_{\min}^2 \mathbf{I})$, generated by a **conditional field** $u_t(\mathbf{x} \mid \mathbf{x}_1)$. Averaging over the data gives the **marginal path** and, with posterior weights, the **marginal field**:[^cf-mix]
+
+$$
+p_t(\mathbf{x}) = \int p_t(\mathbf{x} \mid \mathbf{x}_1)\, q(\mathbf{x}_1)\, d\mathbf{x}_1, \qquad u_t(\mathbf{x}) = \int u_t(\mathbf{x} \mid \mathbf{x}_1)\, \frac{p_t(\mathbf{x} \mid \mathbf{x}_1)\, q(\mathbf{x}_1)}{p_t(\mathbf{x})}\, d\mathbf{x}_1.
+$$
+
+> **Theorem** (Marginal field). The marginal field $u_t$ generates the marginal path $p_t$, which at $t = 1$ is the data blurred by $\sigma_{\min}$.[^cf-t1]
+
+> **Proof**. Differentiate under the integral and use the continuity equation of each conditional path: $\partial_t p_t = \int \partial_t p_t(\mathbf{x} \mid \mathbf{x}_1) q\, d\mathbf{x}_1 = -\int \nabla\cdot\big(u_t(\mathbf{x} \mid \mathbf{x}_1) p_t(\mathbf{x} \mid \mathbf{x}_1)\big) q\, d\mathbf{x}_1 = -\nabla\cdot(u_t p_t)$, the last step by the definition of $u_t$. ∎
+
+> **Theorem** (Conditional flow matching). The **conditional flow matching** loss $\mathcal{L}_{\text{CFM}}(\theta) = \mathbb{E}_{t,\, \mathbf{x}_1 \sim q,\, \mathbf{x} \sim p_t(\cdot \mid \mathbf{x}_1)}\lVert v_\theta(\mathbf{x}, t) - u_t(\mathbf{x} \mid \mathbf{x}_1) \rVert^2$ differs from $\mathcal{L}_{\text{FM}}$ by a constant independent of $\theta$, so the two have the same gradients.[^cf-t2]
+
+> **Proof**. Expand both squares. The terms $\lVert v_\theta \rVert^2$ have equal expectations, since drawing $\mathbf{x}_1$ and then $\mathbf{x}$ draws $\mathbf{x} \sim p_t$. The cross terms are equal too: $\mathbb{E}_{p_t}\langle v_\theta, u_t \rangle = \iint \langle v_\theta(\mathbf{x}), u_t(\mathbf{x} \mid \mathbf{x}_1) \rangle\, p_t(\mathbf{x} \mid \mathbf{x}_1)\, q(\mathbf{x}_1)\, d\mathbf{x}_1 d\mathbf{x}$, by the definition of $u_t$. What is left does not involve $\theta$. ∎
+
+It is the same move as denoising score matching in [Chapter 6](/deep-generative-models/energy-based): a regression whose target is noisy but whose minimizer, the conditional mean, is the field we want.
+
+[^cf-mix]: Lipman et al., 2023 [@lipman2023], §3.1, Eqs. (6)–(8).
+
+[^cf-t1]: Lipman et al., 2023 [@lipman2023], Theorem 1; proof in Appendix A.
+
+[^cf-t2]: Lipman et al., 2023 [@lipman2023], Theorem 2, Eq. (9); proof in Appendix A.
+
+For **Gaussian conditional paths** $p_t(\mathbf{x} \mid \mathbf{x}_1) = \mathcal{N}(\boldsymbol\mu_t(\mathbf{x}_1), \sigma_t(\mathbf{x}_1)^2\mathbf{I})$ the conditional flow is the affine map $\psi_t(\mathbf{x}_0) = \sigma_t \mathbf{x}_0 + \boldsymbol\mu_t$, and its field is $u_t(\mathbf{x} \mid \mathbf{x}_1) = \frac{\sigma_t'}{\sigma_t}(\mathbf{x} - \boldsymbol\mu_t) + \boldsymbol\mu_t'$.[^cf-gauss] The simplest choice moves the mean and the spread linearly:
+
+> **Definition** (Optimal-transport path). $\boldsymbol\mu_t = t\mathbf{x}_1$ and $\sigma_t = 1 - (1 - \sigma_{\min})t$, so that $\psi_t(\mathbf{x}_0) = (1 - (1 - \sigma_{\min})t)\mathbf{x}_0 + t\mathbf{x}_1$ and $\mathcal{L}_{\text{CFM}} = \mathbb{E}_{t, \mathbf{x}_0, \mathbf{x}_1}\lVert v_\theta(\psi_t(\mathbf{x}_0), t) - (\mathbf{x}_1 - (1 - \sigma_{\min})\mathbf{x}_0) \rVert^2$.[^cf-ot]
+
+```python
+def cfm_step(v_model, x1, opt, sigma_min=1e-4):     # x1: a batch of data
+    x0 = torch.randn_like(x1)                       # noise
+    t = torch.rand(x1.shape[0], *[1] * (x1.dim() - 1))
+    xt = (1 - (1 - sigma_min) * t) * x0 + t * x1    # a point on the straight path
+    loss = ((v_model(xt, t) - (x1 - (1 - sigma_min) * x0)) ** 2).mean()
+    opt.zero_grad(); loss.backward(); opt.step()
+```
+
+> **Example** (One training pair). Take $\sigma_{\min} = 0$, $\mathbf{x}_0 = (0.4, -1.0)$, $\mathbf{x}_1 = (1.5, 0.5)$ and $t = 0.3$ (made up). The network sees $\mathbf{x}_t = 0.7\,\mathbf{x}_0 + 0.3\,\mathbf{x}_1 = (0.73, -0.55)$ and $t$, and is pulled toward $\mathbf{x}_1 - \mathbf{x}_0 = (1.1, 1.5)$. Another pair passing through the same point at the same time pulls toward its own direction; the loss is minimized by their posterior-weighted average, the marginal field.[^cf-try]
+
+[^cf-gauss]: Lipman et al., 2023 [@lipman2023], §4, Eqs. (10)–(11) and Theorem 3.
+
+[^cf-ot]: Lipman et al., 2023 [@lipman2023], §4.1, Eqs. (20)–(23).
+
+[^cf-try]: **Try it:** Point anywhere in the plane to move $\mathbf{x}$; choose $t$ with the pills and step through. The 24 made-up data points stand in for $q$ (with $\sigma_{\min} = 0$).
+
+```p5
+// Conditional and marginal fields for the straight path with sigma_min = 0,
+// on 24 made-up data points along two moons. At a point x and time t each
+// data point x1 gives a conditional velocity (x1 - x) / (1 - t); its weight
+// is the posterior p_t(x | x1) / sum, with p_t(x | x1) = N(t x1, (1 - t)^2 I).
+// The marginal velocity is their weighted average. Point to move x.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236, k = Math.min(1, W / 680);
+const R = 2;
+let canvas, si = 0, ti = 1, X = [-0.3, 0.5];
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const MK = [];
+for (let i = 0; i < 12; i++) {
+  const a = (Math.PI * i) / 11;
+  MK.push([1.2 * (Math.cos(a) - 0.5), 1.2 * (Math.sin(a) - 0.25), 0]);
+  MK.push([1.2 * (0.5 - Math.cos(a)), 1.2 * (0.25 - Math.sin(a)), 1]);
+}
+const ONE = 3; // the data point of step 1
+const TS = [0.25, 0.5, 0.75];
+const weights = (x, y, t) => {
+  const ls = MK.map(([u, w]) => -((x - t * u) ** 2 + (y - t * w) ** 2) / (2 * (1 - t) ** 2));
+  const top = Math.max(...ls), e = ls.map((l) => Math.exp(l - top)), z = e.reduce((a, b) => a + b);
+  return e.map((v) => v / z);
+};
+const marginal = (x, y, t) => {
+  const w = weights(x, y, t);
+  let u = 0, v = 0;
+  MK.forEach(([a, b], i) => {
+    u += (w[i] * (a - x)) / (1 - t);
+    v += (w[i] * (b - y)) / (1 - t);
+  });
+  return [u, v];
+};
+
+const STEPS = ["one data point", "all data points", "weigh them", "average", "regress"];
+const PS = H - 26, BL = PS + 34 + 18 * k, BR = W - 8, BT = 18, BB = H - 40;
+const sx = (x) => PS / 2 + (x * PS) / (2 * R), sy = (y) => 4 + PS / 2 - (y * PS) / (2 * R);
+const ux = (mx) => ((mx - PS / 2) * 2 * R) / PS, uy = (my) => ((4 + PS / 2 - my) * 2 * R) / PS;
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const PW = (SIDE - 30) / 3;
+const pills = TS.map((t, i) => ({ i, x: W + 16 + i * (PW + 6), label: `t = ${t}` }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (my < 28 || my > 50 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + PW));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && si + c.go >= 0 && si + c.go < STEPS.length;
+const inPlane = (mx, my) => mx >= 2 && mx <= PS - 2 && my >= 6 && my <= PS + 2;
+const arrow = (x1, y1, x2, y2, head) => {
+  p.line(x1, y1, x2, y2);
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const s = stepHit(mx, my, STEPS.length, W, 58);
+  if (s >= 0) return (si = s);
+  const pl = pillAt(mx, my);
+  if (pl) return (ti = pl.i);
+  const c = controlAt(mx, my);
+  if (usable(c)) si += c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  if (inPlane(mx, my)) X = [ux(mx), uy(my)];
+  const hit = controlAt(mx, my), hp = pillAt(mx, my);
+  p.cursor(inPlane(mx, my) || hp || stepHit(mx, my, STEPS.length, W, 58) >= 0 || usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const t = TS[ti], [x, y] = X, w = weights(x, y, t), DT = 0.3;
+
+  // The plane: data points, (step 1) one conditional path, the point x.
+  p.noFill();
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  p.rect(0.5, 4.5, PS - 1, PS - 1, 3);
+  if (si >= 3) {
+    p.stroke(...theme.soft, 110);
+    for (let a = 0; a < 8; a++)
+      for (let b = 0; b < 8; b++) {
+        const gx = -R + ((a + 0.5) * 2 * R) / 8, gy = -R + ((b + 0.5) * 2 * R) / 8, [u, v] = marginal(gx, gy, t);
+        const len = Math.hypot(u, v), sc = Math.min(DT, 0.5 / (len + 1e-9));
+        arrow(sx(gx), sy(gy), sx(gx + u * sc), sy(gy + v * sc), 3);
+      }
+  }
+  p.noStroke();
+  MK.forEach(([a, b, m]) => {
+    p.fill(...(m ? green() : amber()), 220);
+    p.circle(sx(a), sy(b), 5);
+  });
+  if (si === 0) {
+    const [a, b] = MK[ONE];
+    p.noFill();
+    p.stroke(...theme.accent, 70);
+    for (const s of [0, 0.25, 0.5, 0.75]) p.circle(sx(s * a), sy(s * b), (2 * (1 - s) * PS) / (2 * R) * 1.0);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(sx(0), sy(0), sx(a), sy(b));
+    p.drawingContext.setLineDash([]);
+  }
+  // Conditional velocities from x, scaled to a step of DT.
+  p.strokeWeight(1.3);
+  MK.forEach(([a, b, m], i) => {
+    if (si === 0 && i !== ONE) return;
+    const al = si === 1 || si === 0 ? 150 : 25 + 230 * Math.sqrt(w[i]);
+    p.stroke(...(m ? green() : amber()), al);
+    p.strokeWeight(si >= 2 ? 0.8 + 3 * w[i] : 1.2);
+    const ex = x + ((DT * (a - x)) / (1 - t)), ey = y + ((DT * (b - y)) / (1 - t));
+    arrow(sx(x), sy(y), sx(ex), sy(ey), 4);
+    if (si === 4) {
+      p.noStroke();
+      p.fill(...(m ? green() : amber()), al);
+      p.circle(sx(ex), sy(ey), 4);
+    }
+  });
+  const [mu, mv] = marginal(x, y, t);
+  if (si >= 3) {
+    p.stroke(...theme.accent);
+    p.strokeWeight(2.6);
+    arrow(sx(x), sy(y), sx(x + DT * mu), sy(y + DT * mv), 7);
+    if (si === 4) {
+      p.noStroke();
+      p.fill(...theme.accent);
+      p.circle(sx(x + DT * mu), sy(y + DT * mv), 7);
+    }
+  }
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.circle(sx(x), sy(y), 7);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(`the point x at t = ${t}`, PS / 2, PS + 9);
+
+  // The posterior weights of the 24 data points.
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const v of [0, 0.5, 1]) {
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(BL, BB - (BB - BT) * v, BR, BB - (BB - BT) * v);
+    p.noStroke();
+    p.text(v.toFixed(1), BL - 6, BB - (BB - BT) * v);
+  }
+  const bw = (BR - BL) / MK.length;
+  const order = MK.map((_, i) => i).sort((i, j) => MK[i][2] - MK[j][2] || i - j);
+  order.forEach((i, j) => {
+    const [, , m] = MK[i];
+    const h = si >= 2 ? (BB - BT) * w[i] : si === 0 ? (i === ONE ? BB - BT : 0) : (BB - BT) / MK.length;
+    p.fill(...(m ? green() : amber()), si === 0 && i !== ONE ? 40 : 220);
+    p.rect(BL + j * bw + 1, BB - h, bw - 2, h);
+  });
+  p.fill(...theme.ink);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(si >= 2 ? "weight of each data point, given x" : "data points (upper moon, lower moon)", (BL + BR) / 2, BB + 6);
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.fill(...amber());
+  p.text("upper moon", BL + (BR - BL) / 4, BB + 21);
+  p.fill(...green());
+  p.text("lower moon", BL + (3 * (BR - BL)) / 4, BB + 21);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...theme.paper);
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  for (const c of pills) {
+    p.noStroke();
+    p.fill(...theme.accent, c.i === ti ? 255 : c === hp ? 90 : 40);
+    p.rect(c.x, 28, PW, 22, 4);
+    p.fill(...(c.i === ti ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + PW / 2, 39);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = 3, colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === si);
+    p.fill(...(i === si ? theme.accent : i < si ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 58 + (i % perCol) * 15);
+  });
+  const ly = 58 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 90);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const best = w.indexOf(Math.max(...w)), sp = Math.hypot(mu, mv).toFixed(2);
+  const L = [
+    `One data point x₁ (circled path): its path runs straight from the noise to x₁, the circles showing σ_t = 1 − t. At x its field is (x₁ − x)/(1 − t).`,
+    `Every data point has its own field at x, all pointing at their own x₁. Each would be a fine target if we knew which x₁ the point x came from.`,
+    `We don't, but x hints at it: the weight of x₁ is how likely x is under its path, p_t(x | x₁), normalized. Here the largest is ${(100 * w[best]).toFixed(0)}%.`,
+    `The marginal field u_t(x) is the weighted average of the arrows: speed ${sp} here. The faint arrows show it across the plane.`,
+    `Training sees (x, t) and one random x₁, and fits its arrow tip. Least squares lands on the mean of the tips: the thick arrow. So regressing on conditional targets learns u_t.`,
+  ];
+  p.text(L[si], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Conditional and marginal fields of the straight path, on 24 made-up data points: each thin arrow is one data point's field at $\mathbf{x}$, its weight is the posterior of that point, and the thick arrow is their average. Point to move $\mathbf{x}$; step through and choose $t$.
+
+**In practice.** Training a flow-matching model is the six lines above: draw noise, a time and a data point, form the point on the path, and regress onto its velocity; sampling solves $\frac{d\mathbf{x}}{dt} = v_\theta(\mathbf{x}, t)$ from $t = 0$ to $1$. Stable Diffusion 3, Movie Gen and Voicebox train exactly this way ([next section](#section-rectified-flows)), and the objective does not need a Gaussian source: Tong et al.'s generalized conditional flow matching joins any two distributions.[^cf-tong]
+
+[^cf-tong]: Tong et al., 2024 [@tong2024], abstract.
+
+## Optimal-Transport Paths vs Diffusion Paths
+
+```notes
+Which path? Diffusion is one choice of Gaussian path; the straight one is another, and simpler.
+- VP diffusion, reversed: mean alpha_{1-t} x1, sd sqrt(1 - alpha^2); its field coincides with the probability-flow ODE. It never reaches pure noise.
+- Worked numbers: at t = 0.5 the diffusion path is still 96% noise; the straight path is halfway.
+- OT conditional paths are straight with constant speed and constant direction; diffusion paths overshoot and backtrack.
+- The marginal OT-path field is not itself optimal transport; minibatch OT couplings straighten it further.
+- Table: same U-Net, FM with OT wins on likelihood, FID and solver calls.
+- Figure: switch to 4 Euler steps and compare where the samples land.
+```
+
+Diffusion models fit the same mould. The **variance-preserving** (VP) diffusion of [Chapter 7](/deep-generative-models/diffusion), run from noise to data, is the Gaussian path with $\boldsymbol\mu_t = \alpha_{1-t}\mathbf{x}_1$ and $\sigma_t = \sqrt{1 - \alpha_{1-t}^2}$, where $\alpha_s = e^{-\frac{1}{2}\int_0^s \beta(r)\,dr}$; its conditional field is the probability-flow ODE of the diffusion, and since $\alpha_1 > 0$ it never quite reaches pure noise.[^ot-vp] Trained with flow matching instead of score matching, the same path gave more stable training.[^ot-stable]
+
+> **Example** (Two paths at the same time). With Lipman et al.'s schedule, $\beta(s) = 0.1 + 19.9s$: at $t = 0.5$ the diffusion path is $\mathbf{x}_t = 0.28\,\mathbf{x}_1 + 0.96\,\mathbf{x}_0$, a signal-to-noise ratio of $0.09$, where the straight path is halfway, $0.5\,\mathbf{x}_1 + 0.5\,\mathbf{x}_0$; at $t = 0.8$ it is $0.81\,\mathbf{x}_1 + 0.58\,\mathbf{x}_0$ against $0.8\,\mathbf{x}_1 + 0.2\,\mathbf{x}_0$ (our arithmetic). The diffusion path leaves its noise late and then hurries.[^ot-sched]
+
+> **Proposition** (Straight conditional paths). On the optimal-transport path each conditional flow $\psi_t(\mathbf{x}_0) = (1 - (1 - \sigma_{\min})t)\mathbf{x}_0 + t\mathbf{x}_1$ is the optimal-transport displacement between $\mathcal{N}(\mathbf{0}, \mathbf{I})$ and $\mathcal{N}(\mathbf{x}_1, \sigma_{\min}^2\mathbf{I})$: particles move in straight lines at constant speed, and the field $u_t(\mathbf{x} \mid \mathbf{x}_1) = g(t)\,h(\mathbf{x} \mid \mathbf{x}_1)$ keeps its direction over time. Diffusion's conditional paths can overshoot and backtrack.[^ot-straight]
+
+> **Remark** (Conditional is not marginal). Straight conditional paths do not make the marginal field an optimal transport; paths of the marginal field still bend where conditional paths cross.[^ot-marg] Pairing noise and data by a minibatch optimal-transport plan, instead of at random, straightens them further.[^ot-tong]
+
+[^ot-vp]: Lipman et al., 2023 [@lipman2023], §4.1, Eqs. (18)–(19) and the paragraph after.
+
+[^ot-stable]: Lipman et al., 2023 [@lipman2023], abstract and §4.1.
+
+[^ot-sched]: Lipman et al., 2023 [@lipman2023], Appendix E.1: $\beta_{\min} = 0.1$, $\beta_{\max} = 20$.
+
+[^ot-straight]: Lipman et al., 2023 [@lipman2023], §4.1, after McCann (1997), and Figures 2–3.
+
+[^ot-marg]: Lipman et al., 2023 [@lipman2023], end of §4.1.
+
+[^ot-tong]: Tong et al., 2024 [@tong2024], abstract.
+
+| Model (same U-Net) | CIFAR-10 NLL | FID | NFE | ImageNet 64 NLL | FID | NFE |
+| :-- | --: | --: | --: | --: | --: | --: |
+| DDPM | 3.12 | 7.48 | 274 | 3.32 | 17.36 | 264 |
+| Score matching | 3.16 | 19.94 | 242 | 3.40 | 19.74 | 441 |
+| Flow matching, diffusion path | 3.10 | 8.06 | 183 | 3.33 | 16.88 | 187 |
+| Flow matching, OT path | **2.99** | **6.35** | **142** | **3.31** | **14.45** | **138** |
+
+Table: Likelihood (bits per dimension), FID and solver calls (NFE, adaptive solver) for one architecture trained four ways; lower is better.[^ot-table]
+
+The straight path wins on all three, and needs about half the network calls of DDPM. The figure draws both kinds of path for the toy data, one pair at a time and as the model's ODE.[^ot-try]
+
+[^ot-table]: Lipman et al., 2023 [@lipman2023], Table 1.
+
+[^ot-try]: **Try it:** Play or step through; switch between conditional paths (each noise point paired with one data point) and the model's marginal ODE. Made-up two-moons data as in Figure 1; right, the mean speed, where 1 is a line run at constant speed.
+
+```p5
+// Two Gaussian paths on the made-up two-moons mixture (24 Gaussians, sd 0.1):
+// the VP diffusion path of Lipman et al. (beta from 0.1 to 20) and the
+// straight OT path (sigma_min = 0), from the same 60 noise draws.
+// "One x1 each": each noise point follows its conditional path to one data
+// point. "Marginal ODE": the exact marginal field of each path, solved by RK4.
+// Right: mean speed |dx/dt| over the mean straight-line length (1 = a line
+// run at constant speed).
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232, k = Math.min(1, W / 680);
+const N = 60, NS = 200, R = 2.6, S2 = 0.01;
+let canvas, tNow = 0, si = 0, mode = 0, playing = false, playFrom = 0, playAt = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const rng = (s) => () => {
+  s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gauss = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+const MK = [];
+for (let i = 0; i < 12; i++) {
+  const a = (Math.PI * i) / 11;
+  MK.push([1.2 * (Math.cos(a) - 0.5), 1.2 * (Math.sin(a) - 0.25)]);
+  MK.push([1.2 * (0.5 - Math.cos(a)), 1.2 * (0.25 - Math.sin(a))]);
+}
+// A Gaussian path x_t = a x1 + sig x0: a(t), a'(t), sig sig'(t), sig^2(t).
+const VP = (t) => {
+  const s = 1 - t, a = Math.exp(-0.5 * (0.1 * s + 0.5 * 19.9 * s * s)), da = 0.5 * (0.1 + 19.9 * s) * a;
+  return [a, da, -a * da, 1 - a * a];
+};
+const OT = (t) => [t, 1, -(1 - t), (1 - t) * (1 - t)];
+const PATHF = [VP, OT];
+const field = (path, x, y, t) => {
+  const [a, da, ssd, s2] = path(t), v = a * a * S2 + s2, c = (a * da * S2 + ssd) / v;
+  let top = -Infinity;
+  const ls = MK.map(([u, w]) => {
+    const l = -((x - a * u) ** 2 + (y - a * w) ** 2) / (2 * v);
+    if (l > top) top = l;
+    return l;
+  });
+  let z = 0, fx = 0, fy = 0;
+  MK.forEach(([u, w], i) => {
+    const e = Math.exp(ls[i] - top);
+    z += e;
+    fx += e * (da * u + c * (x - a * u));
+    fy += e * (da * w + c * (y - a * w));
+  });
+  return [fx / z, fy / z];
+};
+const r = rng(23), X0 = [], X1 = [];
+for (let i = 0; i < N; i++) {
+  X0.push([gauss(r), gauss(r)]);
+  const m = MK[Math.floor(r() * MK.length)];
+  X1.push([m[0] + 0.1 * gauss(r), m[1] + 0.1 * gauss(r)]);
+}
+// Conditional paths in closed form; marginal paths by RK4.
+const cond = (b, t, i) => {
+  const [a, , , s2] = PATHF[b](t), s = Math.sqrt(Math.max(0, s2));
+  return [a * X1[i][0] + s * X0[i][0], a * X1[i][1] + s * X0[i][1]];
+};
+const solve = (path) => {
+  const out = [X0.map((q) => q.slice())], X = X0.map((q) => q.slice()), dt = 1 / NS;
+  for (let j = 0; j < NS; j++) {
+    const t = j * dt;
+    for (const q of X) {
+      const k1 = field(path, q[0], q[1], t);
+      const k2 = field(path, q[0] + (dt / 2) * k1[0], q[1] + (dt / 2) * k1[1], t + dt / 2);
+      const k3 = field(path, q[0] + (dt / 2) * k2[0], q[1] + (dt / 2) * k2[1], t + dt / 2);
+      const k4 = field(path, q[0] + dt * k3[0], q[1] + dt * k3[1], Math.min(1, t + dt));
+      q[0] += (dt / 6) * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0]);
+      q[1] += (dt / 6) * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1]);
+    }
+    out.push(X.map((q) => q.slice()));
+  }
+  return out;
+};
+const COND = [0, 1].map((b) => [...Array(NS + 1)].map((_, j) => X0.map((_, i) => cond(b, j / NS, i))));
+const MARG = [solve(VP), solve(OT)];
+const track = (b) => (mode === 0 ? COND : MARG)[b];
+const posAt = (b, t, i) => {
+  const S = track(b), j = Math.min(NS - 1, Math.floor(t * NS)), f = t * NS - j;
+  return [S[j][i][0] * (1 - f) + S[j + 1][i][0] * f, S[j][i][1] * (1 - f) + S[j + 1][i][1] * f];
+};
+// Mean speed over 4 steps, over the mean straight-line length.
+const speeds = (S) => {
+  let z = 0;
+  for (let i = 0; i < N; i++) z += Math.hypot(S[NS][i][0] - X0[i][0], S[NS][i][1] - X0[i][1]);
+  return [...Array(NS / 4)].map((_, j) => {
+    let a = 0;
+    for (let i = 0; i < N; i++) a += (Math.hypot(S[4 * j + 4][i][0] - S[4 * j][i][0], S[4 * j + 4][i][1] - S[4 * j][i][1]) * NS) / 4;
+    return a / z;
+  });
+};
+const CURVE = [COND.map(speeds), MARG.map(speeds)], VMAX = 4;
+
+const STEPS = [0, 0.25, 0.5, 0.75, 1];
+const NAMES = ["t = 0", "t = 0.25", "t = 0.5", "t = 0.75", "t = 1"];
+const PS = Math.min(H - 26, (W - 200) / 2), PL = 2 * PS + 46 + 10 * k, PR = W - 8, PT = 10, PB = H - 34;
+const sx = (b, x) => b * (PS + 12) + PS / 2 + (x * PS) / (2 * R), sy = (y) => 4 + PS / 2 - (y * PS) / (2 * R);
+const tx = (t) => PL + (PR - PL) * t, fy = (v) => PB - ((PB - PT) * Math.min(v, VMAX)) / VMAX;
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { play: true, x: W + 140, w: 56, label: "Play" },
+];
+const PW = (SIDE - 24) / 2;
+const pills = [
+  { m: 0, x: W + 16, label: "one x₁ each" },
+  { m: 1, x: W + 22 + PW, label: "marginal ODE" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (my < 28 || my > 50 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + PW));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.play || (si + c.go >= 0 && si + c.go < STEPS.length));
+const goTo = (i) => {
+  si = i;
+  tNow = STEPS[i];
+  playing = false;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const s = stepHit(mx, my, STEPS.length, W, 58);
+  if (s >= 0) return goTo(s);
+  const pl = pillAt(mx, my);
+  if (pl) return (mode = pl.m);
+  const c = controlAt(mx, my);
+  if (!usable(c)) return;
+  if (!c.play) return goTo(si + c.go);
+  playing = !playing;
+  if (playing) {
+    if (tNow >= 1) tNow = 0;
+    playFrom = tNow;
+    playAt = p.millis();
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  if (playing) {
+    tNow = Math.min(1, playFrom + (p.millis() - playAt) / 4500);
+    si = Math.max(0, STEPS.filter((s) => s <= tNow + 1e-9).length - 1);
+    if (tNow >= 1) playing = false;
+  }
+  const hit = controlAt(mx, my), hp = pillAt(mx, my);
+  p.cursor(hp || stepHit(mx, my, STEPS.length, W, 58) >= 0 || usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The two planes: paths so far, current points, the data's components.
+  ["diffusion (VP) path", "straight (OT) path"].forEach((label, b) => {
+    const x0 = b * (PS + 12), col = b ? theme.accent : amber(), S = track(b);
+    p.noFill();
+    p.stroke(...theme.soft, 70);
+    p.strokeWeight(1);
+    p.rect(x0 + 0.5, 4.5, PS - 1, PS - 1, 3);
+    p.drawingContext.save();
+    p.drawingContext.beginPath();
+    p.drawingContext.rect(x0 + 1, 5, PS - 2, PS - 2);
+    p.drawingContext.clip();
+    p.noStroke();
+    p.fill(...theme.soft, 70);
+    for (const [u, w] of MK) p.circle(sx(b, u), sy(w), 6);
+    p.noFill();
+    p.stroke(...col, 120);
+    p.strokeWeight(1);
+    for (let i = 0; i < N; i++) {
+      p.beginShape();
+      for (let j = 0; j <= Math.floor(tNow * NS); j += 2) p.vertex(sx(b, S[j][i][0]), sy(S[j][i][1]));
+      const q = posAt(b, tNow, i);
+      p.vertex(sx(b, q[0]), sy(q[1]));
+      p.endShape();
+    }
+    p.noStroke();
+    p.fill(...col);
+    for (let i = 0; i < N; i++) {
+      const q = posAt(b, tNow, i);
+      p.circle(sx(b, q[0]), sy(q[1]), 4);
+    }
+    p.drawingContext.restore();
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.fill(...col);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(label, x0 + PS / 2, PS + 9);
+  });
+
+  // The mean speed against t.
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const v of [0, 1, 2, 3, 4]) {
+    p.stroke(...theme.soft, v === 1 ? 110 : 40);
+    p.strokeWeight(1);
+    p.line(PL, fy(v), PR, fy(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(v, PL - 5, fy(v));
+  }
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("0", tx(0), PB + 5);
+  p.text("1", tx(1), PB + 5);
+  p.text("time t", (PL + PR) / 2, PB + 5);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.ink);
+  p.text("speed (1 = constant)", (PL + PR) / 2, PB + 19);
+  [0, 1].forEach((b) => {
+    p.noFill();
+    p.stroke(...(b ? theme.accent : amber()));
+    p.strokeWeight(2);
+    p.beginShape();
+    CURVE[mode][b].forEach((v, j) => p.vertex(tx((4 * j + 2) / NS), fy(v)));
+    p.endShape();
+  });
+  p.stroke(...theme.ink, 110);
+  p.strokeWeight(1);
+  p.line(tx(tNow), PT - 4, tx(tNow), PB);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : (c.play && playing) || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...theme.paper);
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.play && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  for (const c of pills) {
+    p.noStroke();
+    p.fill(...theme.accent, c.m === mode ? 255 : c === hp ? 90 : 40);
+    p.rect(c.x, 28, PW, 22, 4);
+    p.fill(...(c.m === mode ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + PW / 2, 39);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = 3, colW = (SIDE - 18) / 2;
+  STEPS.forEach((s, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === si);
+    p.fill(...(i === si ? theme.accent : s < tNow ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${NAMES[i]}`, W + 16 + Math.floor(i / perCol) * colW, 58 + (i % perCol) * 15);
+  });
+  const ly = 58 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 90);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const sp = (b) => CURVE[mode][b][Math.min(NS / 4 - 1, Math.floor((tNow * NS) / 4))].toFixed(1);
+  const L = mode === 0
+    ? [
+        "Each noise point is paired with one data point x₁ and moves along its conditional path. Right: mean speed; 1 is a line run at constant speed.",
+        `t = 0.25: every straight path is a quarter of the way along its line, at speed ${sp(1)}; the diffusion path is still 0.06·x₁ + 1.00·x₀, at speed ${sp(0)}.`,
+        `t = 0.5: halfway on the lines, where the diffusion path is 0.28·x₁ + 0.96·x₀; it starts to curve.`,
+        `t = 0.75: diffusion catches up in a rush, at speed ${sp(0)} and rising as t nears 1. The lines keep speed 1.`,
+        "t = 1: both end on their x₁. The straight paths never changed direction or speed: their targets are simple.",
+      ][si]
+    : [
+        "The model's ODE: the exact marginal field of each path, from the same 60 noise points.",
+        `t = 0.25: the straight paths contract toward the data's middle at speed ${sp(1)}; the diffusion paths barely move (${sp(0)}).`,
+        `t = 0.5: ${sp(1)} against ${sp(0)}. The marginal straight paths bend where conditional lines cross, but they keep moving.`,
+        `t = 0.75: ${sp(1)} against ${sp(0)}. Diffusion does most of its work late, where a solver must take small steps.`,
+        "t = 1: both land on the data. The marginal straight path is not quite straight; reflow and minibatch OT (next section) straighten it.",
+      ][si];
+  p.text(L, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The diffusion (VP) path and the straight (OT) path on the made-up two-moons data, from the same noise: conditional paths, or the exact marginal ODE; right, their mean speed. Play or step through, and switch views.
+
+**In practice.** The straight path, under the names flow matching and rectified flow, has replaced the VP path in several recent large models, including Stable Diffusion 3, where it was compared against diffusion formulations ([next section](#section-rectified-flows)). Because the conditional field's direction does not change with $t$, the regression target is simpler, and a sampler needs fewer, larger steps; the samplers of [Chapter 8](/deep-generative-models/diffusion-in-practice) apply unchanged to the learned ODE.

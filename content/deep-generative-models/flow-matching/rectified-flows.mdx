@@ -1,0 +1,843 @@
+---
+title: Rectified Flows and Interpolants
+description: Straighten the paths until one step is enough (rectified flow and reflow), join flows and diffusions in one framework (stochastic interpolants), and see what flow matching needed at the scale of Stable Diffusion 3
+date: 2026-12-31
+tags: [Generative Models, Flow Matching]
+order: 2
+---
+
+```notes
+Section 9.2: the same idea from two other directions, and at scale.
+- Rectified flow (Liu, Gong and Liu): straight lines between paired points, made causal; reflow straightens them further.
+- Stochastic interpolants (Albergo, Boffi, Vanden-Eijnden): any bridge between two densities, plus noise; one velocity and one score give an ODE and a whole family of SDEs with the same marginals.
+- At scale: Stable Diffusion 3's study of rectified flows, its timestep sampling, and later models that train with flow matching.
+```
+
+## Rectified Flow and Reflow
+
+```notes
+Rectified flow: the same regression as flow matching with the straight path, seen as transport between any two distributions.
+- Lines from X0 to X1 cross; a flow cannot (unique ODE solutions). The fit rewires the lines at crossings: roads and traffic.
+- Two theorems: marginals preserved; every convex transport cost goes down.
+- Straightness S(Z); reflow (train again on the flow's own pairs) drives min S to 0 at rate 1/K. Then distill into one step.
+- Table: CIFAR-10. One Euler step of 1-RF gives the mean (FID 378); after one reflow, 12.21; distilled 4.85.
+- Figure: five steps; note the crossing counts and the costs in the bars.
+```
+
+Liu, Gong and Liu reached the straight path from optimal transport. Given samples of two distributions $\pi_0$ and $\pi_1$, paired by any **coupling** $(X_0, X_1)$, they ask for an ODE that carries one to the other along the straight lines $X_t = tX_1 + (1 - t)X_0$ as closely as possible.[^rf-idea]
+
+> **Definition** (Rectified flow). The **rectified flow** induced by $(X_0, X_1)$ is $dZ_t = v(Z_t, t)\,dt$ with $Z_0 \sim \pi_0$ and $v = \arg\min_v \int_0^1 \mathbb{E}\lVert (X_1 - X_0) - v(X_t, t)\rVert^2 dt$, whose minimizer is $v(\mathbf{x}, t) = \mathbb{E}[X_1 - X_0 \mid X_t = \mathbf{x}]$: the average direction of the lines through $\mathbf{x}$ at time $t$.[^rf-def]
+
+With Gaussian $X_0$ independent of the data this is conditional flow matching on the straight path with $\sigma_{\min} = 0$, found concurrently.[^rf-concur] The lines can cross; the flow cannot, because an ODE with unique solutions sends only one path through each point at each time. So the flow rewires the lines at their crossings. In the authors' picture the lines are roads between $\pi_0$ and $\pi_1$, and the flow is the traffic on them, which ignores how the endpoints were paired.[^rf-roads]
+
+> **Theorem** (Rectification). (a) $Z_t$ has the same distribution as $X_t$ at every $t$, so $(Z_0, Z_1)$ is a coupling of $\pi_0$ and $\pi_1$. (b) For every convex cost $c$, $\mathbb{E}[c(Z_1 - Z_0)] \le \mathbb{E}[c(X_1 - X_0)]$.[^rf-thm]
+
+A flow is **straight** when each path is a line traversed at constant speed, measured by $S(Z) = \int_0^1 \mathbb{E}\lVert (Z_1 - Z_0) - \dot Z_t\rVert^2 dt$; then one Euler step, $Z_1 = Z_0 + v(Z_0, 0)$, is exact. **Reflow** trains a new rectified flow on the pairs $(Z_0, Z_1)$ the last one produced. After $K$ reflows the straightest of them has $S \le \mathbb{E}\lVert X_1 - X_0\rVert^2 / K$; the authors advise one or two, as errors accumulate, and then **distillation** of $Z_0 \mapsto Z_1$ into a one-step network.[^rf-reflow]
+
+[^rf-idea]: Liu et al., 2023 [@liu2023], abstract and §1.
+
+[^rf-def]: Liu et al., 2023 [@liu2023], §2.1, Eqs. (1)–(2).
+
+[^rf-concur]: Lipman et al., 2023 [@lipman2023], §5, cites it as concurrent work.
+
+[^rf-roads]: Liu et al., 2023 [@liu2023], §2.1, "Flows avoid crossing", and Figure 2.
+
+[^rf-thm]: Liu et al., 2023 [@liu2023], §2.2; Theorems 3.3 and 3.5.
+
+[^rf-reflow]: Liu et al., 2023 [@liu2023], §2.2, Eq. (3), Theorem 3.7 and Algorithm 1.
+
+| CIFAR-10 (same U-Net) | FID, 1 Euler step | FID, distilled to 1 step | FID, RK45 solve (NFE) |
+| :-- | --: | --: | --: |
+| 1-rectified flow | 378 | 6.18 | **2.58** (127) |
+| 2-rectified flow (one reflow) | 12.21 | **4.85** | 3.36 (110) |
+| 3-rectified flow | **8.15** | 5.21 | 3.96 (104) |
+| VP ODE (diffusion) | 451 | 16.23 | 3.93 (140) |
+
+Table: One-step and fully solved sample quality on CIFAR-10. Reflow makes one step usable; each reflow costs a little quality when solved fully.[^rf-table]
+
+One Euler step of the first rectified flow lands every sample on the mean of the data, hence its FID of 378; the figure shows why.[^rf-try]
+
+[^rf-table]: Liu et al., 2023 [@liu2023], Table 1(a).
+
+[^rf-try]: **Try it:** Step through. 40 made-up noise points and 40 points of the two-moons data of §9.1; the 1-rectified flow is the exact field of the straight path. Step 5 draws the ideal reflow, which follows its lines exactly where they do not cross.
+
+```p5
+// Rectified flow on the made-up two-moons mixture (24 Gaussians, sd 0.1).
+// 40 noise points X0 and 40 data points X1, paired at random. Their rectified
+// flow is the exact marginal field of the straight path (sigma_min = 0),
+// solved by RK4. Reflow pairs each X0 with the end Z1 of its own path.
+// Right: crossings among the 40 segments and the mean squared length E|end - start|^2.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232, k = Math.min(1, W / 680);
+const N = 40, NS = 100, R = 3, S2 = 0.01;
+let canvas, si = 0, shownAt = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const rng = (s) => () => {
+  s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gauss = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+const MK = [];
+for (let i = 0; i < 12; i++) {
+  const a = (Math.PI * i) / 11;
+  MK.push([1.2 * (Math.cos(a) - 0.5), 1.2 * (Math.sin(a) - 0.25)]);
+  MK.push([1.2 * (0.5 - Math.cos(a)), 1.2 * (0.25 - Math.sin(a))]);
+}
+const field = (x, y, t) => {
+  const v = t * t * S2 + (1 - t) * (1 - t), c = (t * S2 - (1 - t)) / v;
+  let top = -Infinity;
+  const ls = MK.map(([u, w]) => {
+    const l = -((x - t * u) ** 2 + (y - t * w) ** 2) / (2 * v);
+    if (l > top) top = l;
+    return l;
+  });
+  let z = 0, fx = 0, fy = 0;
+  MK.forEach(([u, w], i) => {
+    const e = Math.exp(ls[i] - top);
+    z += e;
+    fx += e * (u + c * (x - t * u));
+    fy += e * (w + c * (y - t * w));
+  });
+  return [fx / z, fy / z];
+};
+const r = rng(5), X0 = [], X1 = [];
+for (let i = 0; i < N; i++) {
+  X0.push([gauss(r), gauss(r)]);
+  const m = MK[Math.floor(r() * MK.length)];
+  X1.push([m[0] + 0.1 * gauss(r), m[1] + 0.1 * gauss(r)]);
+}
+const PATH = [X0.map((q) => q.slice())];
+{
+  const Z = X0.map((q) => q.slice()), dt = 1 / NS;
+  for (let j = 0; j < NS; j++) {
+    const t = j * dt;
+    for (const q of Z) {
+      const k1 = field(q[0], q[1], t);
+      const k2 = field(q[0] + (dt / 2) * k1[0], q[1] + (dt / 2) * k1[1], t + dt / 2);
+      const k3 = field(q[0] + (dt / 2) * k2[0], q[1] + (dt / 2) * k2[1], t + dt / 2);
+      const k4 = field(q[0] + dt * k3[0], q[1] + dt * k3[1], t + dt);
+      q[0] += (dt / 6) * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0]);
+      q[1] += (dt / 6) * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1]);
+    }
+    PATH.push(Z.map((q) => q.slice()));
+  }
+}
+const Z1 = PATH[NS];
+const ONE = X0.map(([x, y]) => {
+  const [u, w] = field(x, y, 0);
+  return [x + u, y + w];
+});
+const crossings = (A, B) => {
+  const ccw = (a, b, c) => (c[1] - a[1]) * (b[0] - a[0]) > (b[1] - a[1]) * (c[0] - a[0]);
+  let n = 0;
+  for (let i = 0; i < N; i++)
+    for (let j = i + 1; j < N; j++)
+      if (ccw(A[i], A[j], B[j]) !== ccw(B[i], A[j], B[j]) && ccw(A[i], B[i], A[j]) !== ccw(A[i], B[i], B[j])) n++;
+  return n;
+};
+const cost = (A, B) => A.reduce((s, a, i) => s + (B[i][0] - a[0]) ** 2 + (B[i][1] - a[1]) ** 2, 0) / N;
+const CR = [crossings(X0, X1), crossings(X0, Z1)], CO = [cost(X0, X1), cost(X0, Z1)];
+
+const STEPS = ["random pairs", "rectify", "one Euler step", "reflow pairs", "one step again"];
+const PS = H - 26, BL = PS + 40, BR = W - 8, BT = 24, BB = H - 40;
+const sx = (x) => PS / 2 + (x * PS) / (2 * R), sy = (y) => 4 + PS / 2 - (y * PS) / (2 * R);
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && si + c.go >= 0 && si + c.go < STEPS.length;
+const goTo = (i) => {
+  si = i;
+  shownAt = p.millis();
+};
+const ease = () => Math.min(1, (p.millis() - shownAt) / 1500);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const s = stepHit(mx, my, STEPS.length, W, 32);
+  if (s >= 0) return goTo(s);
+  const c = controlAt(mx, my);
+  if (usable(c)) goTo(si + c.go);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(stepHit(mx, my, STEPS.length, W, 32) >= 0 || usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const e = ease();
+
+  // The plane.
+  p.noFill();
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  p.rect(0.5, 4.5, PS - 1, PS - 1, 3);
+  p.noStroke();
+  p.fill(...theme.soft, 60);
+  for (const [u, w] of MK) p.circle(sx(u), sy(w), 7);
+  p.strokeWeight(1);
+  if (si === 0) {
+    p.stroke(...amber(), 150);
+    for (let i = 0; i < N; i++) p.line(sx(X0[i][0]), sy(X0[i][1]), sx(X0[i][0] + e * (X1[i][0] - X0[i][0])), sy(X0[i][1] + e * (X1[i][1] - X0[i][1])));
+  }
+  if (si === 1 || si === 2) {
+    p.noFill();
+    p.stroke(...theme.accent, si === 1 ? 170 : 60);
+    const upto = si === 1 ? Math.floor(e * NS) : NS;
+    for (let i = 0; i < N; i++) {
+      p.beginShape();
+      for (let j = 0; j <= upto; j++) p.vertex(sx(PATH[j][i][0]), sy(PATH[j][i][1]));
+      p.endShape();
+    }
+  }
+  if (si === 2) {
+    p.stroke(...amber(), 200);
+    for (let i = 0; i < N; i++) p.line(sx(X0[i][0]), sy(X0[i][1]), sx(X0[i][0] + e * (ONE[i][0] - X0[i][0])), sy(X0[i][1] + e * (ONE[i][1] - X0[i][1])));
+  }
+  if (si >= 3) {
+    p.stroke(...green(), si === 3 ? 180 : 70);
+    for (let i = 0; i < N; i++) p.line(sx(X0[i][0]), sy(X0[i][1]), sx(X0[i][0] + (si === 3 ? e : 1) * (Z1[i][0] - X0[i][0])), sy(X0[i][1] + (si === 3 ? e : 1) * (Z1[i][1] - X0[i][1])));
+  }
+  p.noStroke();
+  p.fill(...theme.ink);
+  for (const [x, y] of X0) p.circle(sx(x), sy(y), 4.5);
+  const ends = si === 0 ? X1 : si === 2 ? ONE.map((q, i) => [X0[i][0] + e * (q[0] - X0[i][0]), X0[i][1] + e * (q[1] - X0[i][1])]) : si === 4 ? X0.map((q, i) => [q[0] + e * (Z1[i][0] - q[0]), q[1] + e * (Z1[i][1] - q[1])]) : Z1;
+  p.fill(...(si === 0 ? amber() : si === 2 ? amber() : si === 4 ? green() : theme.accent));
+  if (si !== 1 || e >= 1) for (const [x, y] of ends) p.circle(sx(x), sy(y), 5.5);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(["random pairs (X₀, X₁)", "1-rectified flow", "one Euler step from X₀", "reflow pairs (Z₀, Z₁)", "one step after reflow"][si], PS / 2, PS + 9);
+
+  // Bars: crossings and mean squared length, for the random and the rectified pairs.
+  const half = (BR - BL - 30) / 2;
+  const bars = (x0, label, vals, fmt, top) => {
+    p.stroke(...theme.soft, 90);
+    p.strokeWeight(1);
+    p.line(x0, BB, x0 + half, BB);
+    p.noStroke();
+    const bw = half / 2 - 12;
+    vals.forEach((v, j) => {
+      const on = j === 0 || si >= 3, h = ((BB - BT - 16) * v) / top;
+      p.fill(...(j === 0 ? amber() : green()), on ? 220 : 35);
+      p.rect(x0 + 6 + j * (bw + 12), BB - h, bw, h);
+      setFont(11 * Math.max(k, 0.85), true);
+      p.fill(...theme.ink, on ? 255 : 60);
+      p.textAlign(p.CENTER, p.BOTTOM);
+      p.text(on ? fmt(v) : "?", x0 + 6 + j * (bw + 12) + bw / 2, BB - h - 3);
+      setFont(10.5 * Math.max(k, 0.85), false);
+      p.fill(...theme.soft);
+      p.textAlign(p.CENTER, p.TOP);
+      p.text(j === 0 ? "random" : "reflow", x0 + 6 + j * (bw + 12) + bw / 2, BB + 4);
+    });
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.fill(...theme.ink);
+    p.text(label, x0 + half / 2, BB + 20);
+  };
+  bars(BL, "crossings of 40 lines", CR, (v) => v, Math.max(...CR));
+  bars(BL + half + 30, "mean squared length", CO, (v) => v.toFixed(2), Math.max(...CO));
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...theme.paper);
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = 3, colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === si);
+    p.fill(...(i === si ? theme.accent : i < si ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 90);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const L = [
+    `Noise (dots) joined to data points (amber) drawn independently, by the lines X_t = tX₁ + (1 − t)X₀. They cross ${CR[0]} times; no flow can follow them.`,
+    "The rectified flow moves each point in the average direction of the lines through it. Its paths never cross: they bend where lines met, and keep the same marginals.",
+    "One Euler step, Z₀ + v(Z₀, 0): at t = 0 the average direction from any point aims at the mean of the data, so every sample lands there. Hence FID 378.",
+    `Pair each start with the end of its own path, and draw lines: ${CR[1]} crossing${CR[1] === 1 ? "" : "s"} instead of ${CR[0]}, and the mean squared length falls from ${CO[0].toFixed(2)} to ${CO[1].toFixed(2)}.`,
+    "Trained on these pairs, the new flow follows the lines where they do not cross, so one Euler step lands on Z₁ (drawn as the ideal). This is reflow.",
+  ];
+  p.text(L[si], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Rectified flow on made-up data: random pairs joined by lines, the rectified flow that rewires them, a single Euler step, and reflow; right, crossings and transport cost before and after. Step through.
+
+**In practice.** Reflow and distillation turned a many-step flow into a one-step generator: Liu et al. report FID 4.85 on CIFAR-10 in one step.[^rf-one] The name has outlived the reflow step: Stable Diffusion 3 below calls flow matching with the straight path a "rectified flow". One-step distillation of diffusion models, by other routes, is in [Chapter 8](/deep-generative-models/diffusion-in-practice).
+
+[^rf-one]: Liu et al., 2023 [@liu2023], §1 and Table 1(a).
+
+## Stochastic Interpolants
+
+```notes
+A unifying framework: any bridge between two densities, with an optional latent noise term.
+- Definition: x_t = I(t, x0, x1) + gamma(t) z. Endpoints fixed, gamma zero at both ends.
+- Two regressions give the velocity b and the score s (through the denoiser E[z | x_t]).
+- The corollary: an ODE and a whole family of SDEs, indexed by epsilon(t), all with the interpolant's marginals. epsilon is chosen at sampling time.
+- Special cases: linear I is rectified flow / OT flow matching; the 2023 paper used gamma = 0 and the trigonometric interpolant; one-sided interpolants recover score-based diffusion.
+- Worked 1-D numbers: b = 1.4, s = -1.6; with epsilon = 1 the drift is -0.2.
+- Figure: switch epsilon. The histogram keeps to the curve whatever epsilon is; only the paths change.
+```
+
+Albergo and Vanden-Eijnden built flows from **interpolants** between two densities, learning the velocity by a quadratic loss with no ODE in training.[^si-first] With Boffi they added a latent noise term, which brings diffusions into the same framework.[^si-unify]
+
+> **Definition** (Stochastic interpolant). Between densities $\rho_0$ and $\rho_1$, $\mathbf{x}_t = I(t, \mathbf{x}_0, \mathbf{x}_1) + \gamma(t)\mathbf{z}$ for $t \in [0, 1]$, where $I(0, \mathbf{x}_0, \mathbf{x}_1) = \mathbf{x}_0$ and $I(1, \mathbf{x}_0, \mathbf{x}_1) = \mathbf{x}_1$; $\gamma(0) = \gamma(1) = 0$ and $\gamma(t) > 0$ in between; $(\mathbf{x}_0, \mathbf{x}_1)$ is drawn from a coupling of $\rho_0$ and $\rho_1$; and $\mathbf{z} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$ is independent of them.[^si-def]
+
+> **Theorem** (Velocity and score). The density $\rho(t)$ of $\mathbf{x}_t$ satisfies $\partial_t\rho + \nabla\cdot(b\rho) = 0$ with **velocity** $b(t, \mathbf{x}) = \mathbb{E}[\partial_t I + \dot\gamma(t)\mathbf{z} \mid \mathbf{x}_t = \mathbf{x}]$, the unique minimizer of a quadratic objective; its **score** is $s(t, \mathbf{x}) = -\mathbb{E}[\mathbf{z} \mid \mathbf{x}_t = \mathbf{x}]/\gamma(t)$, likewise learned by regression.[^si-thm]
+
+> **Corollary** (One velocity, many samplers). For any $\epsilon(t) \ge 0$, the ODE $d\mathbf{X}_t = b\,dt$ and the SDE $d\mathbf{X}_t = (b + \epsilon s)\,dt + \sqrt{2\epsilon}\,d\mathbf{W}_t$, started from $\rho_0$, both have the law of $\mathbf{x}_t$ at every time $t$.[^si-gen]
+
+The linear interpolant $I = (1 - t)\mathbf{x}_0 + t\mathbf{x}_1$ with $\gamma = 0$ is the rectified flow above; the first paper used $\gamma = 0$ and the trigonometric $I = \cos(\frac{\pi t}{2})\mathbf{x}_0 + \sin(\frac{\pi t}{2})\mathbf{x}_1$.[^si-trig] When $\rho_0$ is Gaussian, the **one-sided** interpolant $\mathbf{x}_t = \alpha(t)\mathbf{z} + J(t, \mathbf{x}_1)$ suffices, and score-based diffusion is one of its linear cases.[^si-one]
+
+> **Example** (A 1-D interpolant). Let $\rho_1 = \mathcal{N}(2, 0.5^2)$ and $\mathbf{x}_t = (1 - t)\mathbf{z} + t\mathbf{x}_1$ (made up). At $t = 0.5$, $\mathbf{x}_t \sim \mathcal{N}(1, 0.3125)$, and Gaussian conditioning gives $b = 2 - 1.2(x - 1)$ and $s = -(x - 1)/0.3125$. At $x = 1.5$: $b = 1.4$ and $s = -1.6$. With $\epsilon = 1$ the drift is $1.4 - 1.6 = -0.2$, toward the middle, while the noise $\sqrt{2}\,dW$ spreads samples out: the two balance and leave $\rho(t)$ unchanged.[^si-try]
+
+[^si-first]: Albergo and Vanden-Eijnden, 2023 [@albergo2023], abstract.
+
+[^si-unify]: Albergo et al., 2025 [@albergo2025], abstract and Remark 2.
+
+[^si-def]: Albergo et al., 2025 [@albergo2025], Definition 1, Eq. (2.1).
+
+[^si-thm]: Albergo et al., 2025 [@albergo2025], Theorems 6–8 and Remark 9, Eqs. (2.9)–(2.18).
+
+[^si-gen]: Albergo et al., 2025 [@albergo2025], Corollaries 10 and 18, Eqs. (2.20)–(2.33).
+
+[^si-trig]: Albergo and Vanden-Eijnden, 2023 [@albergo2023], Eq. (5).
+
+[^si-one]: Albergo et al., 2025 [@albergo2025], Definition 32 and §4.4.
+
+[^si-try]: **Try it:** Play or step through, and switch $\epsilon$. Same made-up two-moons data, with $\epsilon(t) = \epsilon_0(1 - t)$, which the corollary allows; the right panel is a histogram of the first coordinate against the exact marginal density.
+
+```p5
+// The linear one-sided interpolant x_t = (1 - t) z + t x1 on the made-up
+// two-moons mixture, sampled three ways: the ODE dX = b dt, and the SDE
+// dX = (b + eps s) dt + sqrt(2 eps) dW with eps(t) = eps0 (1 - t), for
+// eps0 = 1 and 4. b and s are exact for the mixture. 300 samples, 200
+// Euler(-Maruyama) steps. Right: histogram of the first coordinate at t
+// against the exact marginal density of x_t.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232, k = Math.min(1, W / 680);
+const N = 300, NS = 200, R = 3, S2 = 0.01, TRACK = 8, EPS = [0, 1, 4];
+let canvas, tNow = 0, si = 0, ei = 1, playing = false, playFrom = 0, playAt = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const rng = (s) => () => {
+  s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gauss = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+const MK = [];
+for (let i = 0; i < 12; i++) {
+  const a = (Math.PI * i) / 11;
+  MK.push([1.2 * (Math.cos(a) - 0.5), 1.2 * (Math.sin(a) - 0.25)]);
+  MK.push([1.2 * (0.5 - Math.cos(a)), 1.2 * (0.25 - Math.sin(a))]);
+}
+// Velocity b and score s of x_t = (1 - t) z + t x1 at (x, y).
+const bs = (x, y, t) => {
+  const v = t * t * S2 + (1 - t) * (1 - t), c = (t * S2 - (1 - t)) / v;
+  let top = -Infinity;
+  const ls = MK.map(([u, w]) => {
+    const l = -((x - t * u) ** 2 + (y - t * w) ** 2) / (2 * v);
+    if (l > top) top = l;
+    return l;
+  });
+  let z = 0, bx = 0, by = 0, sx_ = 0, sy_ = 0;
+  MK.forEach(([u, w], i) => {
+    const e = Math.exp(ls[i] - top);
+    z += e;
+    bx += e * (u + c * (x - t * u));
+    by += e * (w + c * (y - t * w));
+    sx_ -= (e * (x - t * u)) / v;
+    sy_ -= (e * (y - t * w)) / v;
+  });
+  return [bx / z, by / z, sx_ / z, sy_ / z];
+};
+const RUNS = EPS.map((e0, ri) => {
+  const r = rng(31), rn = rng(101 + ri), X = [];
+  for (let i = 0; i < N; i++) X.push([gauss(r), gauss(r)]);
+  const out = [X.map((q) => q.slice())], dt = 1 / NS;
+  for (let j = 0; j < NS; j++) {
+    const t = j * dt, eps = e0 * (1 - t);
+    for (const q of X) {
+      const [bx, by, sx_, sy_] = bs(q[0], q[1], t);
+      q[0] += (bx + eps * sx_) * dt + Math.sqrt(2 * eps * dt) * gauss(rn);
+      q[1] += (by + eps * sy_) * dt + Math.sqrt(2 * eps * dt) * gauss(rn);
+    }
+    if ((j + 1) % 4 === 0) out.push(X.map((q) => q.slice()));
+  }
+  return out;
+});
+const at = (t, i) => {
+  const S = RUNS[ei], n = S.length - 1, j = Math.min(n - 1, Math.floor(t * n)), f = t * n - j;
+  return [S[j][i][0] * (1 - f) + S[j + 1][i][0] * f, S[j][i][1] * (1 - f) + S[j + 1][i][1] * f];
+};
+// Exact density of the first coordinate of x_t.
+const dens1 = (x, t) => {
+  const v = t * t * S2 + (1 - t) * (1 - t);
+  let s = 0;
+  for (const [u] of MK) s += Math.exp(-((x - t * u) ** 2) / (2 * v));
+  return s / (MK.length * Math.sqrt(2 * Math.PI * v));
+};
+
+const STEPS = [0, 0.25, 0.5, 0.75, 1];
+const NAMES = ["t = 0", "t = 0.25", "t = 0.5", "t = 0.75", "t = 1"];
+const PS = H - 26, HL = PS + 36, HR = W - 8, HT = 14, HB = H - 34, XR = 2.6;
+const sx = (x) => PS / 2 + (x * PS) / (2 * R), sy = (y) => 4 + PS / 2 - (y * PS) / (2 * R);
+const hx = (x) => HL + ((x + XR) * (HR - HL)) / (2 * XR);
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { play: true, x: W + 140, w: 56, label: "Play" },
+];
+const PW = (SIDE - 30) / 3;
+const pills = EPS.map((e, i) => ({ i, x: W + 16 + i * (PW + 6), label: e === 0 ? "ODE" : `ε₀ = ${e}` }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (my < 28 || my > 50 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + PW));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.play || (si + c.go >= 0 && si + c.go < STEPS.length));
+const goTo = (i) => {
+  si = i;
+  tNow = STEPS[i];
+  playing = false;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const s = stepHit(mx, my, STEPS.length, W, 58);
+  if (s >= 0) return goTo(s);
+  const pl = pillAt(mx, my);
+  if (pl) return (ei = pl.i);
+  const c = controlAt(mx, my);
+  if (!usable(c)) return;
+  if (!c.play) return goTo(si + c.go);
+  playing = !playing;
+  if (playing) {
+    if (tNow >= 1) tNow = 0;
+    playFrom = tNow;
+    playAt = p.millis();
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  if (playing) {
+    tNow = Math.min(1, playFrom + (p.millis() - playAt) / 4500);
+    si = Math.max(0, STEPS.filter((s) => s <= tNow + 1e-9).length - 1);
+    if (tNow >= 1) playing = false;
+  }
+  const hit = controlAt(mx, my), hp = pillAt(mx, my);
+  p.cursor(hp || stepHit(mx, my, STEPS.length, W, 58) >= 0 || usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const S = RUNS[ei], n = S.length - 1;
+
+  // The plane: tracked paths, then all samples.
+  p.noFill();
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  p.rect(0.5, 4.5, PS - 1, PS - 1, 3);
+  p.stroke(...amber(), 190);
+  for (let i = 0; i < TRACK; i++) {
+    p.beginShape();
+    for (let j = 0; j <= Math.floor(tNow * n); j++) p.vertex(sx(S[j][i][0]), sy(S[j][i][1]));
+    const q = at(tNow, i);
+    p.vertex(sx(q[0]), sy(q[1]));
+    p.endShape();
+  }
+  p.noStroke();
+  p.fill(...theme.accent, 170);
+  for (let i = 0; i < N; i++) {
+    const [x, y] = at(tNow, i);
+    if (Math.abs(x) < R && Math.abs(y) < R) p.circle(sx(x), sy(y), 3);
+  }
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(`samples at t = ${tNow.toFixed(2)}, ${ei === 0 ? "ODE" : "SDE, ε₀ = " + EPS[ei]}`, PS / 2, PS + 9);
+
+  // Histogram of the first coordinate against the exact density.
+  const B = 26, cnt = new Array(B).fill(0), bw = (2 * XR) / B;
+  for (let i = 0; i < N; i++) {
+    const x = at(tNow, i)[0], b = Math.floor((x + XR) / bw);
+    if (b >= 0 && b < B) cnt[b]++;
+  }
+  const tt = Math.min(0.995, tNow);
+  let top = 0;
+  for (let x = -XR; x <= XR; x += 0.02) top = Math.max(top, dens1(x, tt));
+  top = Math.max(top, Math.max(...cnt) / (N * bw)) * 1.08;
+  const hy = (d) => HB - ((HB - HT) * d) / top;
+  p.stroke(...theme.soft, 90);
+  p.line(HL, HB, HR, HB);
+  p.noStroke();
+  p.fill(...theme.accent, 120);
+  cnt.forEach((c, b) => p.rect(hx(-XR + b * bw) + 0.5, hy(c / (N * bw)), hx(-XR + bw) - hx(-XR) - 1, HB - hy(c / (N * bw))));
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.6);
+  p.beginShape();
+  for (let x = -XR; x <= XR; x += 0.02) p.vertex(hx(x), hy(dens1(x, tt)));
+  p.endShape();
+  p.noStroke();
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  for (const v of [-2, -1, 0, 1, 2]) p.text(v, hx(v), HB + 5);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.ink);
+  p.text("first coordinate: samples and exact density", (HL + HR) / 2, HB + 19);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : (c.play && playing) || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...theme.paper);
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.play && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  for (const c of pills) {
+    p.noStroke();
+    p.fill(...theme.accent, c.i === ei ? 255 : c === hp ? 90 : 40);
+    p.rect(c.x, 28, PW, 22, 4);
+    p.fill(...(c.i === ei ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + PW / 2, 39);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = 3, colW = (SIDE - 18) / 2;
+  STEPS.forEach((s, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === si);
+    p.fill(...(i === si ? theme.accent : s < tNow ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${NAMES[i]}`, W + 16 + Math.floor(i / perCol) * colW, 58 + (i % perCol) * 15);
+  });
+  const ly = 58 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 90);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const how = ei === 0
+    ? "The ODE: each sample follows the velocity b; paths are smooth and never cross."
+    : `The SDE with ε₀ = ${EPS[ei]}: the score term pulls samples toward likely regions while the noise pushes them apart; paths jitter${ei === 2 ? " strongly" : ""}.`;
+  const when = tNow < 0.05 ? " All start from the same noise." : tNow > 0.95 ? " At t = 1 every sampler lands on the moons." : " The histogram keeps to the same curve for every ε: same marginals, different paths.";
+  p.text(how + when, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: One interpolant, three samplers: the ODE and two SDEs with different noise levels, on the made-up two-moons data; the histogram of samples keeps to the exact density of $\mathbf{x}_t$ whichever is chosen. Play or step through, and switch $\epsilon_0$.
+
+**In practice.** The framework lets one model, trained once, be sampled deterministically (fast, with an invertible map for likelihoods) or stochastically: the authors show that the SDEs are more robust to errors in the learned drift, which gives control of the likelihood, while the ODE's control is more stringent.[^si-like] The same split between a probability-flow ODE and a family of SDEs appears in the score-based view of [Chapter 7](/deep-generative-models/diffusion); interpolants make the choice of path, coupling and noise level explicit design knobs.
+
+[^si-like]: Albergo et al., 2025 [@albergo2025], abstract and §2.4.
+
+## Flow Matching at Scale
+
+```notes
+What happened when the straight path met billion-parameter models.
+- SD3's notation reverses time: t = 0 is data, t = 1 noise. Velocity target eps - x0.
+- Key claim: the middle timesteps are the hard ones; at the ends the optimal prediction is a mean. So sample t non-uniformly: logit-normal, mode with heavy tails, CosMap.
+- The study: 61 formulations; rf with logit-normal(0, 1) ranked best overall and beat uniform rf; only RF variants with tailored sampling beat the old eps/linear LDM formulation.
+- Resolution shift: more pixels average out more noise, so shift t toward noise; alpha = 3 at 1024.
+- Architecture: MM-DiT, separate weights for text and image streams, joint attention; 8B parameters; validation loss predicts quality.
+- After SD3: Movie Gen (30B, video) and Voicebox (speech) train with flow matching too.
+- Figure: switch samplers and the shift; point at the plot to see the made-up image at that t.
+```
+
+Esser et al. tested rectified flow, the straight path, as the objective of a text-to-image model and scaled it into **Stable Diffusion 3**. Their notation runs time the other way, $\mathbf{z}_t = (1 - t)\mathbf{x}_0 + t\boldsymbol\epsilon$ with $t = 0$ the data, and the network predicts the velocity $\boldsymbol\epsilon - \mathbf{x}_0$ by conditional flow matching.[^sc-rf] They argued that this target is hardest in the middle of $[0, 1]$, because at either end the best prediction is simply the mean of one distribution, and so sampled $t$ from densities that favour the middle.[^sc-mid]
+
+> **Definition** (Logit-normal timesteps). Draw $u \sim \mathcal{N}(m, s^2)$ and set $t = 1/(1 + e^{-u})$; the density is $\pi_{\ln}(t; m, s) = \frac{1}{s\sqrt{2\pi}}\frac{1}{t(1 - t)}\exp\!\big(-\frac{(\mathrm{logit}\,t - m)^2}{2s^2}\big)$, where $m < 0$ favours the data side and $m > 0$ the noise side.[^sc-ln]
+
+Over 61 formulations, trained on ImageNet and CC12M and ranked across sampler settings, rectified flow with logit-normal $(m, s) = (0, 1)$ ranked consistently well. It beat rectified flow with uniform $t$, and only rectified flows with such tailored sampling beat the noise-prediction formulation used by earlier latent diffusion models.[^sc-study] At higher resolutions they also shifted $t$ toward noise, $t_m = \alpha t_n / (1 + (\alpha - 1)t_n)$, since more pixels average away more of the noise; a human preference study chose $\alpha = 3$ at $1024 \times 1024$.[^sc-shift]
+
+> **Example** (Tokens of one image). The autoencoder downsamples by 8 into 16 channels and the transformer cuts $2 \times 2$ patches, so a $1024 \times 1024$ image becomes a $128 \times 128 \times 16$ latent and $64 \times 64 = 4096$ image tokens (our arithmetic).[^sc-tokens]
+
+The backbone, **MM-DiT**, gives text and image tokens separate weights but lets them attend to each other in one sequence; the largest model has 8 billion parameters, and validation loss fell predictably with scale and tracked automatic and human evaluations.[^sc-mmdit] Transformers as denoisers are described in [Chapter 8](/deep-generative-models/diffusion-in-practice).[^sc-try]
+
+[^sc-rf]: Esser et al., 2024 [@esser2024], §2–3, Eqs. (6)–(8).
+
+[^sc-mid]: Esser et al., 2024 [@esser2024], §3.1.
+
+[^sc-ln]: Esser et al., 2024 [@esser2024], §3.1, Eq. (19); also mode sampling, Eq. (20), and CosMap, Eqs. (21)–(22).
+
+[^sc-study]: Esser et al., 2024 [@esser2024], §5.1, Table 1.
+
+[^sc-shift]: Esser et al., 2024 [@esser2024], §5.3.2, Eq. (23) and Figure 6.
+
+[^sc-tokens]: Esser et al., 2024 [@esser2024], §4 and §5.2.1 ($d = 16$ channels; "a factor 8" and "a factor 2").
+
+[^sc-mmdit]: Esser et al., 2024 [@esser2024], abstract, §4 and §5.3.
+
+[^sc-try]: **Try it:** Choose a timestep density and the shift; point at the plot to see a made-up $24 \times 24$ image at that $t$ (SD3's direction: $t = 1$ is noise). The share of training steps with $t$ in $[0.25, 0.75]$ is computed from the density.
+
+```p5
+// Timestep densities for rectified-flow training (Esser et al.): uniform,
+// logit-normal (0, 1), mode sampling (s = 1.29) and CosMap, optionally
+// shifted toward noise by t' = a t / (1 + (a - 1) t) with a = 3. Time runs
+// data (t = 0) to noise (t = 1). Right: a made-up 24 x 24 image at the
+// pointed t, z_t = (1 - t) x0 + t eps, with fixed noise.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, k = Math.min(1, W / 680);
+const G = 24;
+let canvas, di = 1, shift = 0, tPick = 0.5;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const rng = (s) => () => {
+  s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gauss = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// Densities on (0, 1), before the shift.
+const lognorm = (t) => Math.exp(-(Math.log(t / (1 - t)) ** 2) / 2) / (Math.sqrt(2 * Math.PI) * t * (1 - t));
+const cosmap = (t) => 2 / (Math.PI - 2 * Math.PI * t + 2 * Math.PI * t * t);
+// Mode sampling: t = f(u) = 1 - u - s (cos^2(pi u / 2) - 1 + u), density 1 / |f'(u)|.
+const MODE = (() => {
+  const s = 1.29, pts = [];
+  for (let i = 1; i < 2000; i++) {
+    const u = i / 2000, t = 1 - u - s * (Math.cos((Math.PI * u) / 2) ** 2 - 1 + u);
+    const d = -1 - s + ((s * Math.PI) / 2) * Math.sin(Math.PI * u);
+    pts.push([t, 1 / Math.abs(d)]);
+  }
+  return pts.sort((a, b) => a[0] - b[0]);
+})();
+const mode = (t) => {
+  let lo = 0, hi = MODE.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (MODE[mid][0] < t) lo = mid;
+    else hi = mid;
+  }
+  return MODE[lo][1];
+};
+const BASE = [() => 1, lognorm, mode, cosmap];
+const NAMES = ["uniform", "logit-normal (0, 1)", "mode (1.29)", "CosMap"];
+// Shifted density: t' = a t / (1 + (a - 1) t), so t = t' / (a - (a - 1) t').
+const dens = (i, t, sh) => {
+  if (!sh) return BASE[i](t);
+  const a = 3, tt = t / (a - (a - 1) * t);
+  return BASE[i](tt) * (a / (a - (a - 1) * t) ** 2);
+};
+const share = (i, sh) => {
+  let s = 0;
+  for (let j = 0; j < 1000; j++) {
+    const t = 0.25 + (0.5 * (j + 0.5)) / 1000;
+    s += (dens(i, t, sh) * 0.5) / 1000;
+  }
+  return s;
+};
+const mean = (i, sh) => {
+  let s = 0, z = 0;
+  for (let j = 0; j < 2000; j++) {
+    const t = (j + 0.5) / 2000, d = dens(i, t, sh);
+    s += t * d;
+    z += d;
+  }
+  return s / z;
+};
+// The made-up image: a ring and a bar, in [-1, 1]; and its fixed noise.
+const IMG = [], EPS = [];
+{
+  const r = rng(17);
+  for (let a = 0; a < G; a++)
+    for (let b = 0; b < G; b++) {
+      const x = (a + 0.5) / G - 0.5, y = (b + 0.5) / G - 0.5, d = Math.hypot(x, y);
+      IMG.push(Math.abs(d - 0.3) < 0.07 || (Math.abs(x) < 0.05 && Math.abs(y) < 0.22) ? 1 : -1);
+      EPS.push(gauss(r));
+    }
+}
+
+const IS = Math.min(H - 40, 170), PL = 30 + 12 * k, PR = W - IS - 30, PT = 12, PB = H - 34, IX = W - IS - 4;
+const tx = (t) => PL + (PR - PL) * t;
+const YMAX = 3.2, dy = (d) => PB - ((PB - PT) * Math.min(d, YMAX)) / YMAX;
+const PW = (SIDE - 24) / 2;
+const pills = [
+  ...NAMES.map((label, i) => ({ kind: "d", i, x: W + 16 + (i % 2) * (PW + 6), y: 1 + Math.floor(i / 2) * 26, label })),
+  { kind: "s", i: 0, x: W + 16, y: 53, label: "no shift" },
+  { kind: "s", i: 1, x: W + 22 + PW, y: 53, label: "shift α = 3" },
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + PW && my >= c.y && my <= c.y + 22);
+const inPlot = (mx, my) => mx >= PL - 4 && mx <= PR + 4 && my >= 0 && my <= H;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (!c) return;
+  if (c.kind === "d") di = c.i;
+  else shift = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  if (inPlot(mx, my)) tPick = Math.max(0.01, Math.min(0.99, (mx - PL) / (PR - PL)));
+  const hp = pillAt(mx, my);
+  p.cursor(hp || inPlot(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes, the middle band, all densities faint, the chosen one bold.
+  p.noStroke();
+  p.fill(...theme.accent, 18);
+  p.rect(tx(0.25), PT, tx(0.75) - tx(0.25), PB - PT);
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const v of [0, 1, 2, 3]) {
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(PL, dy(v), PR, dy(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(v, PL - 6, dy(v));
+  }
+  p.textAlign(p.CENTER, p.TOP);
+  for (const v of [0, 0.25, 0.5, 0.75, 1]) p.text(v, tx(v), PB + 5);
+  p.text("t   (0 = data, 1 = noise)", (PL + PR) / 2, PB + 19);
+  const curve = (i, sh, col, w) => {
+    p.noFill();
+    p.stroke(...col);
+    p.strokeWeight(w);
+    p.beginShape();
+    for (let j = 1; j < 200; j++) p.vertex(tx(j / 200), dy(dens(i, j / 200, sh)));
+    p.endShape();
+  };
+  for (let i = 0; i < 4; i++) if (i !== di) curve(i, shift, [...theme.soft, 90], 1);
+  if (shift) curve(di, 0, [...theme.accent, 90], 1.2);
+  curve(di, shift, shift ? amber() : theme.accent, 2.4);
+  p.stroke(...theme.ink, 120);
+  p.strokeWeight(1);
+  p.line(tx(tPick), PT - 4, tx(tPick), PB);
+
+  // The image at tPick.
+  const cs = IS / G;
+  p.noStroke();
+  for (let a = 0; a < G; a++)
+    for (let b = 0; b < G; b++) {
+      const v = (1 - tPick) * IMG[a * G + b] + tPick * EPS[a * G + b], f = Math.max(0, Math.min(1, (v + 1.6) / 3.2));
+      p.fill(...theme.paper.map((c, j) => c + (theme.ink[j] - c) * f));
+      p.rect(IX + a * cs, 6 + b * cs, cs + 0.4, cs + 0.4);
+    }
+  p.noFill();
+  p.stroke(...theme.soft, 90);
+  p.rect(IX + 0.5, 6.5, IS - 1, IS - 1);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.TOP);
+  const snr = ((1 - tPick) / tPick) ** 2;
+  p.text(`z_t at t = ${tPick.toFixed(2)}`, IX + IS / 2, IS + 12);
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.text(`signal-to-noise ${snr >= 10 ? snr.toFixed(0) : snr.toPrecision(2)}`, IX + IS / 2, IS + 27);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.kind === "d" ? c.i === di : c.i === shift;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hp ? 90 : 40);
+    p.rect(c.x, c.y, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + PW / 2, c.y + 11);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(NAMES[di] + (shift ? ", shifted" : ""), W + 16, 84);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const sh = (100 * share(di, shift)).toFixed(0), mt = mean(di, shift).toFixed(2);
+  const what = [
+    "Every t equally often, as in the original rectified flow.",
+    "u ~ N(0, 1) through the logistic function: most steps in the middle, almost none at the ends. SD3's best-ranked choice.",
+    "A heavy-tailed alternative whose density stays positive at both ends; s > 0 favours the middle.",
+    "Matches the log-SNR of the cosine schedule (Chapter 7) under the straight path.",
+  ][di];
+  p.text(`${what} ${sh}% of steps fall in [0.25, 0.75]; mean t = ${mt}.${shift ? " The shift moves weight toward noise, as for large images." : ""}`, W + 16, 104, SIDE - 18);
+};
+```
+
+Figure: Timestep densities for training a rectified flow (SD3's convention, $t = 1$ is noise), with the resolution shift, and a made-up $24 \times 24$ image at the pointed $t$. Choose a density and the shift; point at the plot.
+
+**In practice.** Flow matching has since been used beyond images. Meta's Movie Gen (2024), a 30-billion-parameter video transformer, trains with flow matching; in its ablation flow matching beat a diffusion objective in human ratings of quality and text alignment, and its path reaches pure noise without schedule tweaks.[^sc-movie] Voicebox (2023) generates speech with the optimal-transport path ([Chapter 10](/deep-generative-models/multimodal-generation)).[^sc-voice] Scaling laws of the kind found here are discussed for language models in [Scaling Laws](/large-language-models/optimization-and-scaling#section-scaling-laws).
+
+[^sc-movie]: Polyak et al., 2024 [@polyak2024], abstract, §3.1.2 and §3.6.2.
+
+[^sc-voice]: Le et al., 2023 [@le2023], §3.1.
