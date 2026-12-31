@@ -1,0 +1,266 @@
+---
+title: Implementing Autodiff
+description: "A reverse-mode engine in twenty lines of Python, the memory the backward pass must keep and how systems trade it for recomputation, and the designs of autodiff in PyTorch and JAX."
+date: 2026-12-31
+tags: [ML Systems, Autodiff]
+order: 2
+---
+
+```notes
+Section 2.2: from the idea to the systems.
+- Build a reverse-mode engine small enough to read in one slide, and check it against Section 2.1's numbers.
+- See what it has to remember, and what that costs for a real transformer: hundreds of gigabytes.
+- Then the two designs most people use, PyTorch's tape and JAX's transformations, and why each was built that way.
+```
+
+## A Tiny Reverse-Mode Engine
+
+```notes
+Operator overloading in about twenty lines.
+- Each Var keeps its value and, for each input, the local derivative, computed during the forward pass: that is what it saves.
+- backward(): sort the graph into creation order (the tape), seed 1, walk it backwards adding adjoint times local derivative.
+- It reproduces Baydin's numbers: 11.652, 5.5, 1.716.
+- Table: each primitive's rule; note what each must save, which is the next slide's subject.
+```
+
+Operator overloading fits in about twenty lines of Python, and reproduces the example of [Section 2.1](/ml-systems/automatic-differentiation#section-autodiff):
+
+```python
+import math
+class Var:
+    def __init__(self, value, parents=()):  # parents: (input, local derivative) pairs
+        self.value, self.parents, self.grad = value, parents, 0.0
+    def __add__(self, o): return Var(self.value + o.value, ((self, 1.0), (o, 1.0)))
+    def __sub__(self, o): return Var(self.value - o.value, ((self, 1.0), (o, -1.0)))
+    def __mul__(self, o): return Var(self.value * o.value, ((self, o.value), (o, self.value)))
+def log(x): return Var(math.log(x.value), ((x, 1 / x.value),))
+def sin(x): return Var(math.sin(x.value), ((x, math.cos(x.value)),))
+
+def backward(y):
+    tape = []                                  # every Var, in the order it was made
+    def visit(v):
+        if v not in tape:
+            for parent, _ in v.parents: visit(parent)
+            tape.append(v)
+    visit(y); y.grad = 1.0                     # seed: dy/dy = 1
+    for v in reversed(tape):                   # walk the tape backwards
+        for parent, local in v.parents: parent.grad += v.grad * local
+
+x1, x2 = Var(2.0), Var(5.0); y = log(x1) + x1 * x2 - sin(x2); backward(y)
+print(round(y.value, 3), round(x1.grad, 3), round(x2.grad, 3))  # 11.652 5.5 1.716
+```
+
+Each value records the values it was computed from and, for each, the **local derivative** of its operation, worked out during the forward pass; `backward` orders the recorded graph by creation (the tape) and walks it in reverse, adding each adjoint times the local derivative into the inputs. The `+=` matters: a value used twice, like `x1`, receives the sum of both contributions, as PyTorch's engine does for the input of a residual connection.[^cite-accumulate] Each primitive's adjoint rule decides what the forward pass must keep:
+
+[^cite-accumulate]: PyTorch documentation, Autograd mechanics [@ptautograd].
+
+Table: The rules of the tiny engine, and of a tensor engine's matrix product.
+
+| Primitive | Forward | Kept for backward | Adjoint update |
+|---|---|---|---|
+| $c = a + b$ | $a + b$ | nothing | $\bar a \mathrel{+}= \bar c$, $\bar b \mathrel{+}= \bar c$ |
+| $c = a \cdot b$ | $ab$ | $a$ and $b$ | $\bar a \mathrel{+}= \bar c\, b$, $\bar b \mathrel{+}= \bar c\, a$ |
+| $c = \ln a$ | $\ln a$ | $a$ (as $1/a$) | $\bar a \mathrel{+}= \bar c / a$ |
+| $c = \sin a$ | $\sin a$ | $a$ (as $\cos a$) | $\bar a \mathrel{+}= \bar c \cos a$ |
+| $C = AB$ (matrices) | $AB$ | $A$ and $B$ | $\bar A \mathrel{+}= \bar C B^\top$, $\bar B \mathrel{+}= A^\top \bar C$ |
+
+**In practice.** Real engines differ in scale, not in kind: PyTorch's derivative formulas for its built-in operations live in its C++ core, which runs the backward pass in a multithreaded evaluator without holding Python's global interpreter lock.[^cite-pt-core] The matrix rule in the last row is derived in [Matrix Calculus](/calculus/calculus-for-learning#section-matrix-calculus).
+
+[^cite-pt-core]: Paszke et al., 2019 [@paszke2019].
+
+## Memory: What the Backward Pass Keeps
+
+```notes
+Reverse mode's price is memory.
+- Every adjoint rule needs forward values; PyTorch calls them saved tensors (x² saves x; exp saves its output).
+- For a transformer layer: sbh(34 + 5as/h) bytes (Korthikanti et al.). GPT-3 at 2,048 tokens: 2.87 GB a layer, 275 GB for 96 layers, against an 80 GB A100.
+- The remedy is recomputation: checkpoint layer inputs (2sbh, an extra forward, 30–40% time), or only the attention scores (70% saved for 2.7% more FLOPs).
+- Figure: pick a policy and a sequence length.
+```
+
+Reverse mode's cost is memory: storage grows with the number of operations in the forward pass, and with the depth of the computation.[^cite-mem-grow] PyTorch calls what it keeps **saved tensors**: $x \mapsto x^2$ saves its input $x$, while $x \mapsto e^x$ saves its output; each saved tensor carries a version counter, so an in-place write to it before the backward pass raises an error rather than producing a wrong gradient.[^cite-saved]
+
+[^cite-mem-grow]: Baydin et al., 2018 [@baydin2018]; JAX documentation, The Autodiff Cookbook [@jaxcookbook].
+[^cite-saved]: PyTorch documentation, Autograd mechanics [@ptautograd].
+
+> **Example** (A transformer layer's activations). Korthikanti et al. count the bytes a transformer layer saves in 16-bit training: $sbh\,(34 + 5as/h)$, for sequence length $s$, micro-batch $b$, hidden size $h$ and $a$ attention heads. The $5as/h$ term is the attention scores, softmax and dropout, which grow with $s^2$. For GPT-3 ($a = 96$, $h = 12{,}288$, 96 layers) at $s = 2{,}048$ and $b = 1$, $5as/h = 80$, so a layer keeps $2048 \times 12288 \times 114 = 2.87$ GB, and the model 275 GB, against the 80 GB of an A100.[^cite-korth]
+
+[^cite-korth]: Korthikanti et al., 2022 [@korthikanti2022]. Equation 1 and Table 3; the arithmetic is ours.
+
+The remedy trades memory for recomputation. **Activation checkpointing** keeps only some values and recomputes the rest during the backward pass: Chen et al. split an $n$-layer network into $\sqrt n$ segments, keep only the segment boundaries, and train with $O(\sqrt n)$ activation memory for one extra forward pass, cutting a 1,000-layer ResNet from 48 GB to 7 GB for about 30% more time.[^cite-sublinear] Korthikanti et al. recompute selectively: the attention scores are large but cheap, and recomputing only them saves 70% of GPT-3's activation memory for 2.7% more FLOPs, where checkpointing whole layers cost 30–40% more time in their runs.[^cite-selective] JAX exposes the choice as `jax.checkpoint` policies, such as saving only matrix products without batch dimensions.[^cite-jax-policy]
+
+[^cite-sublinear]: Chen et al., 2016 [@chen2016].
+[^cite-selective]: Korthikanti et al., 2022 [@korthikanti2022].
+[^cite-jax-policy]: JAX documentation, Gradient checkpointing [@jaxcheckpoint].
+
+```p5
+// Activation memory of GPT-3 (96 layers, h = 12,288, a = 96, micro-batch 1)
+// under three policies, from Korthikanti et al. (2022): keep everything,
+// sbh(34 + 5as/h) bytes a layer; recompute the attention scores (selective),
+// 34sbh; or keep only each layer's input (full recomputation), 2sbh.
+// Pick a policy and a sequence length.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 210;
+const k = Math.min(1, W / 680);
+const L = 96, Hd = 12288, A = 96;
+const SEQS = [1024, 2048, 4096, 8192];
+const POL = [
+  { name: "Keep all", rest: 34, attn: true, note: "No recomputation: every activation is kept." },
+  { name: "Selective", rest: 34, attn: false, note: "Recompute softmax and dropout of attention: 2.7% more FLOPs for GPT-3 at 2,048 tokens." },
+  { name: "Full", rest: 2, attn: false, note: "Keep only each layer's input and rerun its forward pass: 30–40% more time in the authors' runs." },
+];
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+let canvas, pol = 0, si = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const P3 = (SIDE - 18 - 8) / 3, P4 = (SIDE - 18 - 12) / 4;
+const pills = [
+  ...POL.map((q, i) => ({ row: 0, i, x: W + 16 + i * (P3 + 4), y: 1, w: P3, label: q.name })),
+  ...SEQS.map((s, i) => ({ row: 1, i, x: W + 16 + i * (P4 + 4), y: 27, w: P4, label: `${s / 1024}K` })),
+];
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+const parts = (q, s) => { // bytes per layer: [the 34 or 2 term, the 5as/h term]
+  const sbh = s * Hd;
+  return [q.rest * sbh, q.attn ? sbh * (5 * A * s) / Hd : 0];
+};
+const gb = (bytes) => bytes / 1e9;
+const fmt = (g) => (g >= 1000 ? `${(g / 1000).toFixed(2)} TB` : g >= 10 ? `${Math.round(g)} GB` : g >= 1 ? `${g.toFixed(1)} GB` : `${Math.round(g * 1000)} MB`);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q && q.row === 0) pol = q.i;
+  if (q && q.row === 1) si = q.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hover = pillAt(mx, my);
+  p.cursor(hover ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const s = SEQS[si];
+  const LBL = 92 * k, X0 = LBL + 8, X1 = W - 80 * k;
+  const max = gb(L * (parts(POL[0], s)[0] + parts(POL[0], s)[1]));
+  const xOf = (g) => X0 + (g / max) * (X1 - X0);
+
+  // One bar per policy: the per-layer 34 (or 2) term in green, the attention term in amber, times 96 layers.
+  POL.forEach((q, i) => {
+    const y = 14 + i * 44, [r, a] = parts(q, s), on = i === pol;
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(12 * k, on);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(q.name, LBL, y + 13);
+    p.fill(...GREEN, on ? 230 : 120);
+    p.rect(X0, y, Math.max(1.5, xOf(gb(L * r)) - X0), 26, 2);
+    p.fill(...AMBER, on ? 230 : 120);
+    if (a > 0) p.rect(xOf(gb(L * r)), y, xOf(gb(L * (r + a))) - xOf(gb(L * r)), 26, 2);
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(11.5 * k, on);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(fmt(gb(L * (r + a))), xOf(gb(L * (r + a))) + 6, y + 13);
+  });
+
+  // One A100's 80 GB.
+  const x80 = xOf(80);
+  p.stroke(...theme.soft);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(x80, 6, x80, 146);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("80 GB: one A100", x80 + 4, 140);
+
+  // Legend and the per-layer formula.
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.fill(...GREEN);
+  p.rect(X0, 170, 10, 10, 2);
+  p.fill(...theme.soft);
+  p.text("34sbh (or 2sbh): projections, MLP, norms", X0 + 15, 175);
+  p.fill(...AMBER);
+  p.rect(X0, 188, 10, 10, 2);
+  p.fill(...theme.soft);
+  p.text(`5as²b: attention scores, ${Math.round((5 * A * s) / Hd)}sbh at ${s / 1024}K tokens`, X0 + 15, 193);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  pills.forEach((q) => {
+    const on = q.row === 0 ? q.i === pol : q.i === si;
+    p.fill(...theme.accent, on ? 230 : q === hover ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  const [r, a] = parts(POL[pol], s);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${fmt(gb(r + a))} a layer, ${fmt(gb(L * (r + a)))} in all`, W + 16, 58, SIDE - 18);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(POL[pol].note, W + 16, 80, SIDE - 18);
+};
+```
+
+Figure: Activation memory of GPT-3 in 16-bit training under three policies, from Korthikanti et al.'s formula (micro-batch 1, no model parallelism); pick a policy and a sequence length.
+
+**In practice.** Large-model training always recomputes something: which activations to keep is a configuration choice in every training framework, and choosing it optimally is a search problem of its own. Checkmate solves it exactly as an integer program and trained real networks on inputs up to 5.1× larger.[^cite-checkmate] Checkpointing, rematerialization and offloading are the subject of [Memory Management](/ml-systems/memory-management).
+
+[^cite-checkmate]: Jain et al., 2020 [@jain2020].
+
+## Autodiff in PyTorch and JAX
+
+```notes
+Two production designs, and the reasons the papers give.
+- PyTorch: Python is too dynamic for ahead-of-time transformation, so it records a graph on every run (operator overloading). C++ core, reference counting frees memory at once, version counters make mutation safe.
+- JAX: pure functions, traced to jaxprs and transformed. Forward mode is the base; reverse = linearize + transpose, so only linear primitives need transpose rules.
+- They have converged: torch.func brings JAX's composable transforms to PyTorch; torch.compile differentiates a captured graph.
+- Table: the two side by side.
+```
+
+The two most used systems made opposite choices, and their papers say why. PyTorch differentiates arbitrary Python, and since Python can change almost any behaviour at run time, ahead-of-time source transformation is "cumbersome"; so it uses operator overloading and rebuilds the graph every time the code runs.[^cite-pt-oo] Its documentation draws the consequence: "what you run is what you differentiate", so loops and branches may change the graph from one iteration to the next.[^cite-pt-run] Because GPU memory is scarce, it frees each tensor the moment its reference count reaches zero, rather than waiting for a garbage collector.[^cite-pt-rc]
+
+[^cite-pt-oo]: Paszke et al., 2019 [@paszke2019].
+[^cite-pt-run]: PyTorch documentation, Autograd mechanics [@ptautograd].
+[^cite-pt-rc]: Paszke et al., 2019 [@paszke2019].
+
+JAX differentiates pure functions by transforming them: a trace records only operations on JAX values, so Python side effects are not part of it.[^cite-jax-pure] It traces a function into a jaxpr, and its reverse mode is built from forward mode: **linearize** (a JVP, partially evaluated so that only the linear part remains), then **transpose** that linear program. So every primitive needs a JVP rule, but only the linear primitives need a transpose rule. Frostig et al. note that the belief that two modes need two full sets of rules led tools such as PyTorch to offer only reverse mode.[^cite-decompose] PyTorch has since moved toward JAX: `torch.func` brings JAX's composable transforms, so that `vmap(grad(f))` gives per-sample gradients.[^cite-torchfunc]
+
+[^cite-jax-pure]: JAX documentation, Just-in-time compilation [@jaxjit].
+[^cite-decompose]: Frostig et al., 2021 [@frostig2021].
+[^cite-torchfunc]: PyTorch documentation, torch.func [@pttorchfunc].
+
+Table: Autodiff in PyTorch and JAX, from their papers and documentation.
+
+| | PyTorch | JAX |
+|---|---|---|
+| Gets the graph by | recording each run (operator overloading) | tracing a pure function into a jaxpr |
+| Base mode | reverse; forward via dual tensors | forward (JVP); reverse = linearize + transpose |
+| Mutation | allowed; version counters guard saved tensors | not traced: functions must be pure |
+| Memory | reference counting frees at once; `checkpoint` | residuals; `jax.checkpoint` with policies |
+| Composable transforms | `torch.func`: `grad`, `vmap`, `jvp` | `grad`, `jvp`, `vjp`, `vmap`, `jit` |
+| Compiled backward | `torch.compile`: joint graph via AOTAutograd | `jit` of the transformed jaxpr |
+
+**In practice.** The choice shows in daily use: PyTorch code can print, branch and mutate freely, and pays for it in the effort needed to capture graphs; JAX code must be pure and traceable, and in return differentiates, batches and compiles any function the same way. The compilers behind `torch.compile` and `jit` are covered from the engineer's side in [AI Model Engineering](/ai-model-engineering), and the graph runtimes in [Chapter 3](/ml-systems/dataflow-and-execution).
