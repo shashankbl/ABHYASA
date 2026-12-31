@@ -1,0 +1,490 @@
+---
+title: Audio and Music
+description: Turn sound into a few tokens per frame with a neural codec, generate those tokens with a language model (AudioLM, VALL-E, MusicGen), or generate waveforms and latents directly with diffusion and flow matching
+date: 2026-12-31
+tags: [Generative Models, Multimodal, Audio]
+order: 2
+---
+
+```notes
+Section 10.2: sound.
+- The problem: a second of audio is tens of thousands of numbers. Two answers: compress it into tokens and use a language model, or compress it into a latent and use diffusion.
+- Codecs first (SoundStream, EnCodec), because everything else stands on them; then audio language models; then diffusion and flow matching for audio.
+```
+
+## Neural Audio Codecs and Tokens
+
+```notes
+A codec turns sound into a short sequence of small integers, and back.
+- SoundStream: convolutional encoder with total stride 320, so 75 frames per second at 24 kHz; a residual vector quantizer; a decoder; trained with reconstruction and adversarial losses.
+- Worked numbers: 6 kbps is 80 bits per frame; one codebook would need 2^80 entries; 8 codebooks of 1024 do it.
+- Quantizer dropout: one model for every bitrate from 3 to 18 kbps. 3 kbps beats Opus at 12.
+- EnCodec: the same plan, 24 and 48 kHz, 1.5 to 24 kbps, plus a small transformer for entropy coding (up to 40% fewer bits).
+- Figure: step through the levels; point to move the target vector; watch the error shrink and the reachable grid get finer.
+```
+
+A second of audio at 24 kHz is 24,000 numbers, far too many for a model to treat each as a token. A **neural audio codec** compresses it: a convolutional **encoder** turns the waveform into a short sequence of vectors, a **quantizer** replaces each vector by codebook entries, and a **decoder** turns them back into sound, all trained together with reconstruction and adversarial losses. **SoundStream**'s encoder has total stride $2 \cdot 4 \cdot 5 \cdot 8 = 320$, so 24 kHz audio becomes 75 frames per second.[^nc-ss]
+
+> **Definition** (Residual vector quantization). With $N_q$ codebooks, set $\hat{\mathbf{y}} = \mathbf{0}$ and $\mathbf{r} = \mathbf{y}$; for $i = 1, \dots, N_q$, quantize the residual to the nearest entry of codebook $i$, add it to $\hat{\mathbf{y}}$ and subtract it from $\mathbf{r}$. Each level refines the error of the levels before it.[^nc-rvq]
+
+> **Example** (Bits per frame). At 6 kbps and 75 frames per second each frame gets $6000/75 = 80$ bits. A single vector quantizer would need a codebook of $2^{80}$ vectors; residual quantization with $N_q = 8$ codebooks of $2^{10} = 1024$ vectors spends the same 80 bits from just 8,192 stored vectors.[^nc-bits]
+
+**Quantizer dropout** trains one model for many bitrates: for each training example, use only the first $n_q$ quantizers, with $n_q$ drawn at random from 1 to $N_q$. In listening tests at 24 kHz, SoundStream at 3 kbps beat Opus at 12 kbps and approached EVS at 9.6 kbps.[^nc-drop] **EnCodec** follows the same plan for 24 kHz mono and 48 kHz stereo audio, with up to 32 codebooks of 1024 entries and bandwidths from 1.5 to 24 kbps; it trains against a single multiscale spectrogram discriminator, balances its losses by their share of the gradient, and adds a small transformer that entropy-codes the tokens, compressing them by up to 40% more.[^nc-encodec] The figure runs residual quantization in two dimensions.[^nc-try]
+
+[^nc-ss]: Zeghidour et al., 2022 [@zeghidour2022], abstract and §III.
+
+[^nc-rvq]: Zeghidour et al., 2022 [@zeghidour2022], §III-C, Algorithm 1.
+
+[^nc-bits]: Zeghidour et al., 2022 [@zeghidour2022], §III-C.
+
+[^nc-drop]: Zeghidour et al., 2022 [@zeghidour2022], §III-C and abstract.
+
+[^nc-encodec]: Défossez et al., 2023 [@defossez2023], abstract and §3.
+
+[^nc-try]: **Try it:** Step through the four levels, and point anywhere to move the target vector. Four made-up codebooks of 8 vectors each (3 bits); faint dots are every reconstruction the levels so far can reach.
+
+```p5
+// Residual vector quantization in 2-D with four made-up codebooks of 8
+// vectors (the origin and 7 on a circle, smaller at each level). Each level
+// quantizes the residual left by the levels before it. Faint dots: all 8^n
+// reconstructions reachable with n levels. Right: the error after each level.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 228, k = Math.min(1, W / 680);
+const L = 4, R = 1.35, RAD = [0.9, 0.34, 0.12, 0.045];
+let canvas, si = 0, X = [0.62, 0.41];
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const BOOK = RAD.map((r, l) => [[0, 0], ...[...Array(7)].map((_, j) => [r * Math.cos((2 * Math.PI * j) / 7 + 0.4 * l), r * Math.sin((2 * Math.PI * j) / 7 + 0.4 * l)])]);
+// All reconstructions reachable with n levels.
+const REACH = [[[0, 0]]];
+for (let l = 0; l < L; l++) {
+  const next = [];
+  for (const [a, b] of REACH[l]) for (const [u, v] of BOOK[l]) next.push([a + u, b + v]);
+  REACH.push(next);
+}
+const quantize = ([x, y]) => {
+  const steps = [];
+  let rx = x, ry = y;
+  for (let l = 0; l < L; l++) {
+    let best = 0, bd = Infinity;
+    BOOK[l].forEach(([u, v], j) => {
+      const d = (rx - u) ** 2 + (ry - v) ** 2;
+      if (d < bd) {
+        bd = d;
+        best = j;
+      }
+    });
+    rx -= BOOK[l][best][0];
+    ry -= BOOK[l][best][1];
+    steps.push({ j: best, err: Math.hypot(rx, ry) });
+  }
+  return steps;
+};
+
+const STEPS = ["level 1", "level 2", "level 3", "level 4"];
+const PS = H - 26, BL = PS + 40 + 10 * k, BR = W - 10, BT = 14, BB = H - 40;
+const sx = (x) => PS / 2 + (x * PS) / (2 * R), sy = (y) => 4 + PS / 2 - (y * PS) / (2 * R);
+const ux = (mx) => ((mx - PS / 2) * 2 * R) / PS, uy = (my) => ((4 + PS / 2 - my) * 2 * R) / PS;
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && si + c.go >= 0 && si + c.go < STEPS.length;
+const inPlane = (mx, my) => mx >= 2 && mx <= PS - 2 && my >= 6 && my <= PS + 2;
+const arrow = (x1, y1, x2, y2, head) => {
+  p.line(x1, y1, x2, y2);
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const s = stepHit(mx, my, STEPS.length, W, 32);
+  if (s >= 0) return (si = s);
+  const c = controlAt(mx, my);
+  if (usable(c)) si += c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  if (inPlane(mx, my)) X = [ux(mx), uy(my)];
+  const hit = controlAt(mx, my);
+  p.cursor(inPlane(mx, my) || stepHit(mx, my, STEPS.length, W, 32) >= 0 || usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const Q = quantize(X), n = si + 1;
+
+  // The plane: reachable reconstructions, the chain of codewords, the target.
+  p.noFill();
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  p.rect(0.5, 4.5, PS - 1, PS - 1, 3);
+  p.noStroke();
+  p.fill(...theme.soft, n >= 3 ? 110 : 140);
+  for (const [a, b] of REACH[n]) p.circle(sx(a), sy(b), [4, 3, 2, 1.4][n - 1]);
+  let cx = 0, cy = 0;
+  for (let l = 0; l < n; l++) {
+    const [u, v] = BOOK[l][Q[l].j];
+    p.stroke(...theme.accent, l === n - 1 ? 255 : 150);
+    p.strokeWeight(l === n - 1 ? 2.4 : 1.6);
+    if (Math.hypot(u, v) > 1e-9) arrow(sx(cx), sy(cy), sx(cx + u), sy(cy + v), 6);
+    cx += u;
+    cy += v;
+  }
+  p.stroke(...amber(), 230);
+  p.strokeWeight(1.4);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(sx(cx), sy(cy), sx(X[0]), sy(X[1]));
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(sx(cx), sy(cy), 7);
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.8);
+  p.circle(sx(X[0]), sy(X[1]), 11);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(`${n} level${n > 1 ? "s" : ""}: ${8 ** n} reachable points`, PS / 2, PS + 9);
+
+  // The error after 0..4 levels.
+  const errs = [Math.hypot(X[0], X[1]), ...Q.map((q) => q.err)], top = Math.max(0.6, errs[0]);
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const v of [0, 0.25, 0.5]) {
+    p.stroke(...theme.soft, 40);
+    p.strokeWeight(1);
+    p.line(BL, BB - ((BB - BT) * v) / top, BR, BB - ((BB - BT) * v) / top);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(v.toFixed(2), BL - 6, BB - ((BB - BT) * v) / top);
+  }
+  const bw = (BR - BL) / 5;
+  errs.forEach((e, j) => {
+    const h = ((BB - BT) * Math.min(e, top)) / top, on = j <= n;
+    p.noStroke();
+    p.fill(...(j === n ? theme.accent : on ? theme.ink : theme.soft), on ? 220 : 40);
+    p.rect(BL + j * bw + 8, BB - h, bw - 16, h);
+    setFont(10.5 * Math.max(k, 0.85), j === n);
+    p.fill(...(on ? theme.ink : theme.soft));
+    p.textAlign(p.CENTER, p.BOTTOM);
+    if (on) p.text(e.toFixed(3), BL + j * bw + bw / 2, BB - h - 3);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`${3 * j} bits`, BL + j * bw + bw / 2, BB + 4);
+  });
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.ink);
+  p.text("error |x − x̂| after each level", (BL + BR) / 2, BB + 20);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...theme.paper);
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === si);
+    p.fill(...(i === si ? theme.accent : i < si ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + 4 * 15 + 8;
+  p.stroke(...theme.soft, 90);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const T = [
+    `Codebook 1 holds 8 vectors: 3 bits pick the nearest to the target x (ringed). Error ${errs[1].toFixed(3)}, the dashed residual.`,
+    `Codebook 2, smaller, quantizes that residual: 3 more bits, error ${errs[2].toFixed(3)}. The reachable points form clusters within clusters.`,
+    `Level 3: error ${errs[3].toFixed(3)}. 9 bits now reach ${8 ** 3} points from 24 stored vectors.`,
+    `Level 4: error ${errs[4].toFixed(3)}, 12 bits, ${8 ** 4} points from 32 vectors. Dropping the last levels lowers the bitrate gracefully: quantizer dropout.`,
+  ];
+  const zero = Q[si].j === 0 ? ` This time the nearest entry of codebook ${n} is its zero vector, so this level adds nothing.` : "";
+  p.text(T[si] + zero, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Residual vector quantization in two dimensions with four made-up codebooks of 8 vectors: each level quantizes what the previous levels missed; right, the error after each level. Step through, and point to move the target.
+
+**In practice.** Codec tokens are the vocabulary of audio language models (next), and codec latents the canvas of some diffusion models; the codec's frame rate and number of codebooks set how long the sequences are. The same quantizer idea, with a single codebook, is the VQ-VAE of [Chapter 3](/deep-generative-models/vaes); sampling rates and spectrograms are covered in [Signal Processing](/signal-processing).
+
+## Audio Language Models
+
+```notes
+Once audio is tokens, generate it like text.
+- AudioLM: two kinds of tokens. Semantic (k-means on w2v-BERT features, 25 per second) for long-term structure; acoustic (SoundStream, 50 per second, 12 codebooks) for quality. Three stages: semantic, coarse acoustic (first 4 codebooks), fine acoustic.
+- Results: speech continuations that keep the voice; raters at chance (51.2%), a classifier at 98.6%; piano too.
+- VALL-E: TTS as conditional codec language modeling: phonemes plus a 3-second voice prompt; autoregressive on codebook 1, non-autoregressive on 2 to 8. 60K hours.
+- MusicGen: one transformer with the delay pattern.
+- Worked numbers: 10 s of 8-codebook codes is 6000 tokens; flattened, 6000 steps; VALL-E 757; delay 757.
+- Figure: switch patterns and play; count the steps.
+```
+
+**AudioLM** generates audio with language models over two kinds of tokens. **Semantic tokens**, cluster indices from k-means ($K = 1024$) on an intermediate layer of a self-supervised speech model, w2v-BERT, at 25 per second, capture content and long-term structure but sound poor when decoded. **Acoustic tokens**, SoundStream's codes at 50 frames per second with 12 codebooks (6 kbps, 600 tokens per second), reconstruct the sound well, but a model of them alone continues speech with babbling.[^al-tokens]
+
+> **Definition** (Hierarchical audio LM). Three decoder-only transformers in sequence: (a) semantic modeling, $p(z_t \mid z_{\lt t})$; (b) coarse acoustic modeling, the first $Q' = 4$ codebooks of each frame, flattened, given the semantic tokens; (c) fine acoustic modeling, the remaining 8 codebooks, given the coarse ones.[^al-stages]
+
+Prompted with a few seconds of speech, AudioLM continues it with the same speaker and recording conditions, without any transcript. Human raters told its continuations from real speech 51.2% of the time, no better than chance, while a simple classifier detected them with 98.6% accuracy; trained on piano, it continued piano music.[^al-results]
+
+**VALL-E** recast text-to-speech as **conditional codec language modeling**. EnCodec at 6 kbps gives 8 codebooks of 1024 entries at 75 frames per second, so 10 seconds of speech is a $750 \times 8$ matrix of codes. An autoregressive transformer generates the first codebook from the phonemes and the codes of a 3-second recording of the target speaker; a non-autoregressive one then fills codebooks 2 to 8, one whole codebook per pass. Trained on 60,000 hours of English speech, it imitates unseen voices from the 3-second prompt.[^al-valle] **MusicGen** generates music with a single transformer over 4 codebooks at 50 frames per second, interleaved by a **delay pattern**: codebook $k$ runs $k - 1$ steps behind the first, so 30 seconds takes 1,500 autoregressive steps.[^al-musicgen]
+
+> **Example** (Counting steps). Ten seconds of VALL-E's codes are $750 \times 8 = 6{,}000$ tokens. Flattened one token per step, they take 6,000 sequential steps; VALL-E takes $750 + 7 = 757$; a delay pattern over 8 codebooks would take $750 + 7 = 757$ too (our arithmetic).[^al-try]
+
+[^al-tokens]: Borsos et al., 2023 [@borsos2023], §III-A, §III-B and §IV-B.
+
+[^al-stages]: Borsos et al., 2023 [@borsos2023], §III-C and Figure 2.
+
+[^al-results]: Borsos et al., 2023 [@borsos2023], abstract and §IV, "Subjective evaluation" and "Detecting synthesized speech".
+
+[^al-valle]: Wang et al., 2023 [@wang2023], abstract, §3 and §4.1–4.2.
+
+[^al-musicgen]: Copet et al., 2023 [@copet2023], §2.2 and §3: EnCodec at 32 kHz, 4 codebooks of 2048 entries.
+
+[^al-try]: **Try it:** Choose a pattern, then Play or step. A made-up grid of 12 frames and 4 codebooks; the number in a cell is the step that generates it.
+
+```p5
+// The order in which audio language models generate codec tokens, on a
+// made-up grid of 12 frames x 4 codebooks. Patterns: flattened (one token per
+// step, frame by frame), VALL-E (codebook 1 autoregressively, then each other
+// codebook in one non-autoregressive pass), delay (codebook k lags k - 1
+// steps, as in MusicGen) and parallel (all codebooks of a frame at once).
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 184, k = Math.min(1, W / 680);
+const F = 12, K = 4;
+let canvas, pi = 1, step = 0, playing = false, playFrom = 0, playAt = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+// STEP[pattern][t][k]: the step (1-based) that generates frame t, codebook k.
+const make = (f) => [...Array(F)].map((_, t) => [...Array(K)].map((_, c) => f(t, c)));
+const PATTERNS = [
+  { name: "flattened", at: make((t, c) => t * K + c + 1) },
+  { name: "VALL-E", at: make((t, c) => (c === 0 ? t + 1 : F + c)) },
+  { name: "delay", at: make((t, c) => t + c + 1) },
+  { name: "parallel", at: make((t) => t + 1) },
+];
+const total = (i) => Math.max(...PATTERNS[i].at.flat());
+
+const LX = 86 * Math.max(k, 0.85), CW = Math.min(46, (W - LX - 6) / F), CH = 28, TOP = 22;
+const PW = (SIDE - 24) / 2;
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { play: true, x: W + 140, w: 56, label: "Play" },
+];
+const pills = PATTERNS.map((pt, i) => ({ i, x: W + 16 + (i % 2) * (PW + 6), y: 28 + Math.floor(i / 2) * 26, label: pt.name }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + PW && my >= c.y && my <= c.y + 22);
+const usable = (c) => c && (c.play || (step + c.go >= 0 && step + c.go <= total(pi)));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const pl = pillAt(mx, my);
+  if (pl) {
+    pi = pl.i;
+    step = Math.min(step, total(pi));
+    playing = false;
+    return;
+  }
+  const c = controlAt(mx, my);
+  if (!usable(c)) return;
+  if (!c.play) {
+    playing = false;
+    step += c.go;
+    return;
+  }
+  playing = !playing;
+  if (playing) {
+    if (step >= total(pi)) step = 0;
+    playFrom = step;
+    playAt = p.millis();
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  if (playing) {
+    step = Math.min(total(pi), playFrom + Math.floor((p.millis() - playAt) / 260));
+    if (step >= total(pi)) playing = false;
+  }
+  const hit = controlAt(mx, my), hp = pillAt(mx, my);
+  p.cursor(hp || usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const pt = PATTERNS[pi];
+
+  // Row labels, frame numbers, and the grid.
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.noStroke();
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let c = 0; c < K; c++) {
+    p.fill(...theme.ink);
+    p.text(`codebook ${c + 1}`, LX - 8, TOP + c * CH + CH / 2);
+  }
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.fill(...theme.soft);
+  for (let t = 0; t < F; t++) p.text(t + 1, LX + t * CW + CW / 2, TOP - 4);
+  for (let t = 0; t < F; t++)
+    for (let c = 0; c < K; c++) {
+      const s = pt.at[t][c], done = s <= step, now = s === step;
+      p.stroke(...theme.soft, 90);
+      p.strokeWeight(1);
+      p.fill(...(done ? theme.accent : theme.paper), done ? 255 - 40 * c : 255);
+      p.rect(LX + t * CW + 1.5, TOP + c * CH + 1.5, CW - 3, CH - 3, 3);
+      if (now) {
+        p.noFill();
+        p.stroke(...theme.ink);
+        p.strokeWeight(2.2);
+        p.rect(LX + t * CW + 1.5, TOP + c * CH + 1.5, CW - 3, CH - 3, 3);
+      }
+      if (done) {
+        p.noStroke();
+        p.fill(...theme.paper);
+        setFont(10.5 * Math.max(k, 0.85), now);
+        p.textAlign(p.CENTER, p.CENTER);
+        p.text(s, LX + t * CW + CW / 2, TOP + c * CH + CH / 2);
+      }
+    }
+  // Brackets for VALL-E's two models.
+  if (pi === 1) {
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.noStroke();
+    p.fill(...amber());
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text("AR", LX + F * CW + 4, TOP + CH / 2);
+    p.text("NAR", LX + F * CW + 4, TOP + 2.5 * CH);
+  }
+  const gy = TOP + K * CH + 14;
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`step ${step} of ${total(pi)}: ${step === 0 ? "nothing generated yet" : `${pt.at.flat().filter((s) => s <= step).length} of ${F * K} tokens`}`, LX, gy);
+  setFont(10.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("frames (time) →", LX, gy + 18);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : (c.play && playing) || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...theme.paper);
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.play && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  for (const c of pills) {
+    p.noStroke();
+    p.fill(...theme.accent, c.i === pi ? 255 : c === hp ? 90 : 40);
+    p.rect(c.x, c.y, PW, 22, 4);
+    p.fill(...(c.i === pi ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + PW / 2, c.y + 11);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const T = [
+    `One token per step, all codebooks of a frame before the next frame: ${F}×${K} = ${F * K} steps. Exact, but long: AudioLM's acoustic stages flatten this way.`,
+    `Codebook 1 autoregressively, one frame per step (AR), from the phonemes and the voice prompt; then each finer codebook for all frames in one pass (NAR): ${F} + ${K - 1} = ${F + K - 1} steps.`,
+    `Codebook k lags k − 1 steps, so each step adds one token of every codebook, each after the coarser codes of its frame: ${F} + ${K - 1} = ${F + K - 1} steps. MusicGen's choice.`,
+    `All codebooks of a frame at once: ${F} steps, the fewest, but the codebooks of one frame are predicted without seeing each other.`,
+  ];
+  p.text(T[pi], W + 16, 84, SIDE - 18);
+};
+```
+
+Figure: Four orders for generating codec tokens on a made-up grid of 12 frames and 4 codebooks: flattened, VALL-E's autoregressive-then-parallel split, MusicGen's delay pattern, and fully parallel. Choose a pattern; Play or step.
+
+**In practice.** Codec language models brought the scaling recipe of text models to speech and music, and with it in-context learning: a few seconds of prompt fix the voice or style. The same power raises the risks of [Chapter 12](/deep-generative-models/applications-and-risks); AudioLM's authors trained a classifier to detect their own outputs for this reason.[^al-detect] Autoregressive modeling and tokenization are treated for text in [The Autoregressive Formulation](/large-language-models/language-modeling#section-autoregressive-formulation).
+
+[^al-detect]: Borsos et al., 2023 [@borsos2023], abstract and §IV.
+
+## Diffusion for Audio and Music
+
+```notes
+Diffusion and flow matching skip the tokens.
+- DiffWave: diffusion on the raw waveform, non-autoregressive, a WaveNet-like dilated convolution network. As a vocoder it matched WaveNet (MOS 4.44 vs 4.43) with a few sequential steps instead of one per sample. Also unconditional generation.
+- Stable Audio: latent diffusion over a VAE that shrinks stereo audio 32 times; CLAP text conditioning; timing embeddings (seconds_start, seconds_total) control the length. 95 s of 44.1 kHz stereo in 8 s on an A100.
+- Worked numbers: 95 s stereo is 8.4 million samples, a latent of about 262 thousand numbers.
+- Voicebox: flow matching on mel spectrograms, trained to infill; beat VALL-E on intelligibility and similarity, up to 20 times faster.
+- Table to finish.
+```
+
+Diffusion skips the tokens. **DiffWave** applies a diffusion model directly to the waveform, with a non-autoregressive network of bidirectional dilated convolutions after WaveNet. As a **vocoder**, turning a mel spectrogram into audio, it matched a strong WaveNet in listening tests (mean opinion score 4.44 against 4.43) while needing only a few sequential steps, such as 6, instead of one per sample; a small 2.64-million-parameter version ran more than 5 times faster than real time on one GPU. It also generated speech unconditionally, where it outperformed autoregressive and GAN-based models.[^ad-diffwave]
+
+**Stable Audio** is latent diffusion for long-form music and sound effects. A variational autoencoder shrinks stereo audio at 44.1 kHz by a factor of 1024 in time into 64 channels, an overall compression of 32; a 907-million-parameter U-Net denoises the latents, conditioned through cross-attention on text features from a CLAP encoder and on **timing embeddings**, the second where a training chunk starts and the length of the whole file, which let the user set the output's length.[^ad-sa]
+
+> **Example** (A track in latents). Ninety-five seconds of stereo at 44.1 kHz is $2 \times 95 \times 44{,}100 \approx 8.4$ million samples; the latent is $64 \times 4{,}091 \approx 262{,}000$ numbers (our arithmetic). Stable Audio renders such a track in 8 seconds on an A100 GPU.[^ad-speed]
+
+**Voicebox** applies flow matching with the optimal-transport path of [Chapter 9](/deep-generative-models/flow-matching) to speech: it fills in masked spans of an 80-dimensional mel spectrogram given the surrounding audio and the text, which covers text-to-speech, editing and denoising with one model.[^ad-vb]
+
+| Model (year) | Generator, representation | Conditioning | Reported result |
+| :-- | :-- | :-- | :-- |
+| DiffWave (2021) | Diffusion, raw waveform | Mel spectrogram, class, or none | Vocoder MOS 4.44 against WaveNet's 4.43 |
+| Stable Audio (2024) | Latent diffusion, VAE latents (32× smaller) | CLAP text, start and total seconds | 95 s of 44.1 kHz stereo in 8 s on an A100 |
+| Voicebox (2023) | Flow matching, mel spectrogram | Text and surrounding audio | Word error rate 1.9% against VALL-E's 5.9%, up to 20× faster |
+
+Table: Three non-autoregressive audio generators and a headline result each, as reported by their authors.[^ad-table]
+
+**In practice.** The split between tokens and latents mirrors images: codec language models excel at continuing a voice or a style from a prompt, while latent diffusion and flow matching suit long, structured outputs of a chosen length; Movie Gen generates audio to accompany its videos.[^ad-movie] The diffusion and flow-matching machinery is that of [Chapter 7](/deep-generative-models/diffusion) and [Chapter 9](/deep-generative-models/flow-matching), and how audio samples are scored is in [Chapter 11](/deep-generative-models/evaluation).
+
+[^ad-diffwave]: Kong et al., 2021 [@kong2021], abstract, §1 and §2 ("Fast sampling").
+
+[^ad-sa]: Evans et al., 2024 [@evans2024], abstract and §3.
+
+[^ad-speed]: Evans et al., 2024 [@evans2024], abstract; the 95-second training window is in §1.
+
+[^ad-vb]: Le et al., 2023 [@le2023], abstract and §3.
+
+[^ad-table]: Kong et al., 2021 [@kong2021], abstract; Evans et al., 2024 [@evans2024], abstract; Le et al., 2023 [@le2023], abstract.
+
+[^ad-movie]: Polyak et al., 2024 [@polyak2024], abstract.
