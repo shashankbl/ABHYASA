@@ -1,0 +1,388 @@
+---
+title: Building Evaluation Harnesses
+description: How a benchmark becomes requests to a model and a number, why the prompt and the scoring rule can move that number by tens of points, and what it costs to run evaluations at scale
+date: 2026-12-31
+tags: [AI Model Engineering, Evaluation]
+order: 1
+---
+
+```notes
+Section 9.1: the harness, the program between a benchmark and a score.
+- First what a harness does, with lm-eval and HELM as the two reference designs.
+- Then the uncomfortable part: the same benchmark under two prompt styles gives different numbers and different rankings.
+- Last, cost: a full evaluation suite is a compute job of its own, and three tricks make it cheaper.
+```
+
+## Benchmarks and Harnesses
+
+```notes
+Separate the benchmark (data + task + metric) from the harness (the code that runs it).
+- The Key Problem: two answers can say the same thing in different words, and the best tool for noticing that is the model under test. So most evaluations close the answer space: multiple choice, exact match, unit tests.
+- lm-eval reduces everything to three requests: loglikelihood, rolling loglikelihood (perplexity), generate-until.
+- HELM: 7 metrics on 16 core scenarios for 30 models; coverage went from 17.9% to 96.0% of the core scenarios.
+- Trace the diagram left to right; the YAML config is where the prompt lives.
+```
+
+A **benchmark** is a dataset, a task and a metric; an **evaluation harness** is the software that runs it: it formats each example into a prompt, sends requests to the model, extracts an answer, scores it and aggregates the scores. The hard part is what the authors of the *Language Model Evaluation Harness* (lm-eval) call the **Key Problem**: two answers can mean the same thing in different words, and the best automatic judge of that is a language model, the very thing under test. Evaluations therefore close the answer space (multiple choice, exact match, a verifier such as unit tests), grade with a model, or pay people.[^cite-lm-key]
+
+[^cite-lm-key]: Biderman et al., 2024 [@biderman2024].
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false, "nodeSpacing": 14, "rankSpacing": 26}}}%%
+flowchart LR
+  T["Task config: dataset, split, prompt template, few-shot"] --> R["Requests: loglikelihood, rolling, generate"]
+  R --> M["Model under test: local weights or an API"]
+  M --> E["Answer extraction"] --> S["Score per example"]
+  S --> A["Aggregate + standard error"] --> L["Results, logged samples, versions"]
+```
+
+Figure: The stages of an evaluation harness, after lm-eval's design: the prompt lives in the task configuration, every task becomes one of three request types, and results are reported with their standard error and the code version.
+
+lm-eval is an *orchestration library*: it ships each task with a default configuration and reduces every task to three requests, the **loglikelihood** of a given continuation, the **rolling loglikelihood** of a whole document (perplexity), and **generation** until a stop string.[^cite-lm-req] Multiple choice is scored by loglikelihood: the model picks the answer string with the highest $\log P(a_i \mid x)$, optionally divided by its length in tokens or bytes so that long answers are not penalised.[^cite-lm-mc] Stanford's **HELM** took the opposite, prescriptive design: 7 metrics (accuracy, calibration, robustness, fairness, bias, toxicity, efficiency) on 16 core scenarios, run for 30 models under standard conditions, which raised the share of core scenarios on which the average model had been evaluated from 17.9% to 96.0%.[^cite-helm-core]
+
+[^cite-lm-req]: Biderman et al., 2024 [@biderman2024], Appendix A.
+[^cite-lm-mc]: Biderman et al., 2024 [@biderman2024], Appendix B.
+[^cite-helm-core]: Liang et al., 2023 [@liang2023].
+
+```python
+@torch.no_grad()
+def loglik(model, ctx_ids, cont_ids):
+    """log P(continuation | context): the loglikelihood request."""
+    ids = torch.tensor([ctx_ids + cont_ids])
+    logp = model(ids).logits.log_softmax(-1)[0, :-1]  # position t predicts token t+1
+    lp = logp.gather(-1, ids[0, 1:, None]).squeeze(-1)
+    return lp[-len(cont_ids):].sum().item()           # only the continuation's tokens
+
+# Multiple choice: argmax over the choices of loglik(...) (raw, or per token / per byte)
+```
+
+**In practice.** The same harness runs on every checkpoint during training as well as on the final model, so one configuration file and one library version should produce every number a team reports; lm-eval reports a bootstrapped standard error by default, and HELM releases every prompt and completion.[^cite-lm-practice] What the common benchmarks measure is in the LLM notes' [evaluation section](/large-language-models/distillation-and-evaluation#section-evaluation).
+
+[^cite-lm-practice]: Biderman et al., 2024 [@biderman2024]; Liang et al., 2023 [@liang2023].
+
+## Prompt Formats and Scoring Choices Change Results
+
+```notes
+The same benchmark, implemented two common ways, gives different numbers and a different ranking.
+- Cloze: "Question: … Answer:" and the likelihood of each answer's text. MMLU-style: list the choices A–D and score the letter.
+- On the figure: ARC-Challenge, Mistral-7B goes from 50.1% to 72.4%; GPT-NeoX-20B falls from 38.0% to 26.6%, near chance, and swaps places with Falcon.
+- Formatting alone: up to 76 points on LLaMA-2-13B (Sclar). Answer order and selection method: up to 8 places on a leaderboard (Alzahrani).
+- Lesson: a score without its prompt, scoring rule and harness version is not comparable.
+```
+
+A benchmark does not fix its prompt. ARC was first scored as a **cloze** task (`Question: … Answer:` followed by each answer's text, the likeliest text wins); MMLU lists the choices after letters A–D and scores the **letter**. EleutherAI ran five open models both ways: on ARC-Challenge, Mistral-7B scored 50.1% as cloze and 72.4% MMLU-style, while GPT-NeoX-20B fell from 38.0% to 26.6%, close to the 25% of guessing; it had not learned to answer with a letter.[^cite-lm-table] Even the average matters: MMLU's official score is a micro average over questions, and averaging the 57 subjects instead moves results by several points.[^cite-lm-micro]
+
+Formatting alone moves scores further. Sclar et al. changed only meaning-preserving details (separators, spacing, casing) and saw accuracy differences of up to 76 points for LLaMA-2-13B, with formats that suit one model not suiting another.[^cite-sclar] Reordering answer choices or changing how the answer is selected moved models up to 8 places in leaderboard rankings on benchmarks such as MMLU,[^cite-alzahrani] and models prefer some option letters a priori, a **selection bias** that Zheng et al. traced, across 20 models, to the option tokens themselves.[^cite-zheng-mcq][^fig2-try]
+
+[^cite-lm-table]: Biderman et al., 2024 [@biderman2024], Table 1 (0-shot; each ARC score has a standard error of about 2.5–2.9 points).
+[^cite-lm-micro]: Biderman et al., 2024 [@biderman2024].
+[^cite-sclar]: Sclar et al., 2024 [@sclar2024].
+[^cite-alzahrani]: Alzahrani et al., 2024 [@alzahrani2024].
+[^cite-zheng-mcq]: Zheng et al., 2024 [@zheng2024mcq].
+[^fig2-try]: **Try it:** pick the benchmark, point at a model. The dashed line is chance (25%).
+
+```p5
+// The same five models scored two ways, from Biderman et al. (2024), Table 1
+// (0-shot accuracy, lm-eval v0.4.2). ARC-Challenge: cloze vs MMLU-style.
+// MMLU: "hybrid" (MMLU prompt, answer strings scored) vs MMLU-style (letters).
+// Each line joins one model's two scores; ranks are shown beside the values.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226;
+const k = Math.min(1, W / 680);
+const MODELS = ["GPT-NeoX-20B", "Llama-2-7B", "Falcon-7B", "Mistral-7B", "Mixtral-8x7B"];
+const DATA = [
+  { name: "ARC-C", a: "Cloze", b: "MMLU-style", va: [38.0, 43.5, 40.2, 50.1, 56.7], vb: [26.6, 42.8, 25.9, 72.4, 81.3] },
+  { name: "MMLU", a: "Hybrid", b: "MMLU-style", va: [27.6, 39.8, 29.1, 48.3, 59.7], vb: [24.5, 41.3, 25.4, 58.6, 67.1] },
+];
+let canvas, bi = 0, hover = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = 76, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : DATA.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const XA = 150 * k + 20, XB = W - 150 * k - 20, Y0 = 34, Y1 = H - 14;
+const yOf = (v) => Y1 - ((v - 20) / (85 - 20)) * (Y1 - Y0);
+const ranks = (vals) => vals.map((v) => 1 + vals.filter((u) => u > v).length);
+// Labels pushed apart so close values do not overlap.
+const spread = (ys) => {
+  const order = ys.map((y, i) => [y, i]).sort((a, b) => a[0] - b[0]), out = ys.slice();
+  let last = -1e9;
+  order.forEach(([y, i]) => {
+    out[i] = Math.max(y, last + 13);
+    last = out[i];
+  });
+  return out;
+};
+const lineAt = (mx, my) => {
+  if (mx < XA - 10 || mx > XB + 10) return -1;
+  const d = DATA[bi], t = Math.max(0, Math.min(1, (mx - XA) / (XB - XA)));
+  let best = -1, bd = 9;
+  d.va.forEach((v, i) => {
+    const y = yOf(v) + (yOf(d.vb[i]) - yOf(v)) * t;
+    if (Math.abs(y - my) < bd) (bd = Math.abs(y - my)), (best = i);
+  });
+  return best;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) bi = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), overP = pillAt(mx, my);
+  hover = lineAt(mx, my);
+  p.cursor(overP >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const d = DATA[bi], ra = ranks(d.va), rb = ranks(d.vb);
+  // Axes, gridlines and chance.
+  setFont(11 * k + 1, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(d.a, XA, 4);
+  p.text(d.b, XB, 4);
+  setFont(9.5 * k + 1, false);
+  [30, 50, 70].forEach((v) => {
+    p.stroke(...theme.soft, 45);
+    p.strokeWeight(1);
+    p.line(XA, yOf(v), XB, yOf(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${v}%`, XA + 22, yOf(v) - 7);
+  });
+  p.stroke(...theme.soft, 140);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(XA, yOf(25), XB, yOf(25));
+  p.drawingContext.setLineDash([]);
+  [XA, XB].forEach((x) => {
+    p.stroke(...theme.soft, 120);
+    p.line(x, Y0 - 6, x, Y1);
+  });
+  // One line per model.
+  const la = spread(d.va.map(yOf)), lb = spread(d.vb.map(yOf));
+  d.va.forEach((v, i) => {
+    const on = i === hover, any = hover >= 0;
+    const up = d.vb[i] > v;
+    const col = up ? theme.accent : theme.dark ? [240, 175, 85] : [196, 112, 12];
+    p.stroke(...col, any && !on ? 60 : 230);
+    p.strokeWeight(on ? 3 : 1.8);
+    p.line(XA, yOf(v), XB, yOf(d.vb[i]));
+    p.noStroke();
+    p.fill(...col, any && !on ? 60 : 255);
+    p.circle(XA, yOf(v), on ? 8 : 6);
+    p.circle(XB, yOf(d.vb[i]), on ? 8 : 6);
+    setFont(10 * k + 1, on);
+    p.fill(...theme.ink, any && !on ? 90 : 255);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${MODELS[i]}  ${v.toFixed(1)}  #${ra[i]}`, XA - 8, la[i]);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`#${rb[i]}  ${d.vb[i].toFixed(1)}`, XB + 8, lb[i]);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  DATA.forEach((dd, i) => {
+    const on = i === bi;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === overP ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(dd.name, pillX(i) + PILL / 2, 12);
+  });
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  let title, body;
+  if (hover >= 0) {
+    const delta = d.vb[hover] - d.va[hover];
+    title = MODELS[hover];
+    body = `${d.a}: ${d.va[hover].toFixed(1)}% (rank ${ra[hover]}). ${d.b}: ${d.vb[hover].toFixed(1)}% (rank ${rb[hover]}). The prompt alone moves it ${delta > 0 ? "up" : "down"} ${Math.abs(delta).toFixed(1)} points.`;
+  } else if (bi === 0) {
+    title = "Same questions, two prompts";
+    body = "Cloze scores each answer's text after “Answer:”; MMLU-style lists the choices and scores the letter. Mistral and Mixtral gain over 20 points; NeoX and Falcon drop to chance and swap places.";
+  } else {
+    title = "Strings or letters";
+    body = "Both use MMLU's prompt; hybrid scores the answer strings, MMLU-style the letters. Mistral gains 10 points and Mixtral 7, while NeoX and Falcon fall below 26%, close to guessing.";
+  }
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(title, W + 16, 34, SIDE - 18);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(body, W + 16, 54, SIDE - 18);
+  setFont(11 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("Point at a line for one model. Blue: up; amber: down.", W + 16, H - 34, SIDE - 18);
+};
+```
+
+Figure: Five models scored on the same questions with two common prompt styles (0-shot, from lm-eval's Table 1); pick the benchmark and point at a model to see its scores and ranks.
+
+**In practice.** Report the prompt, the scoring rule, the number of shots and the harness version with every score, and compare models only under one configuration; Sclar et al. recommend reporting the range of a score across plausible formats rather than one format's number.[^cite-sclar-practice] The [compiler](/ai-model-engineering/compilers) and [numerics](/ai-model-engineering/numerics) chapters change a model's outputs too, so a regression test should hold the harness fixed while they change.
+
+[^cite-sclar-practice]: Sclar et al., 2024 [@sclar2024].
+
+## Evaluating at Scale
+
+```notes
+Evaluation is a compute job. HELM's first release: 4,939 runs, 12.2 billion tokens, $38,001 of API calls and about 19,500 GPU hours.
+- Three tricks on the figure, each a bar: one forward pass per question instead of one per choice; reuse the shared few-shot prefix; evaluate on a curated 100-question subset.
+- tinyBenchmarks: 100 curated examples estimate MMLU (14,079 test questions) within about 2% on average.
+- Efficient benchmarking: often 100× less compute on HELM, but rankings can be fragile.
+- Cache every request by a hash of everything that determines its answer.
+```
+
+A full evaluation is a compute job of its own. HELM's first release ran 4,939 model–scenario pairs: about 12.2 billion tokens and 17.4 million queries, \$38,001 for commercial APIs and about 19,500 GPU hours for the open models.[^cite-helm-cost] A single model on HELM costs over 4,000 GPU hours, and the evaluation is repeated on every monitored checkpoint and every prompt variant.[^cite-tiny-cost] Three savings follow from how requests are built:
+
+- *One pass per question.* If each choice is a single token (a letter), the log-probabilities of all choices come out of one forward pass over the prompt, instead of one call per choice.[^cite-lm-free]
+- *Shared prefixes.* MMLU's 5-shot prompts share one subject's five development questions,[^cite-mmlu-dev] so the attention keys and values of that prefix can be computed once and reused; lm-eval's authors note that such KV-cache reuse avoids re-encoding tokens.[^cite-lm-kv]
+- *Fewer, better-chosen questions.* tinyBenchmarks estimates MMLU's score from 100 curated examples instead of its 14,000, with about 2% average error,[^cite-tiny] and Perlitz et al. cut HELM's computation by 100× or more with little loss of reliability, though a leader could change merely by removing a low-ranked model.[^cite-perlitz][^fig3-try]
+
+[^cite-helm-cost]: Liang et al., 2023 [@liang2023].
+[^cite-tiny-cost]: Polo et al., 2024 [@polo2024].
+[^cite-lm-free]: Biderman et al., 2024 [@biderman2024], Appendix B.
+[^cite-mmlu-dev]: Hendrycks et al., 2021 [@hendrycks2021].
+[^cite-lm-kv]: Biderman et al., 2024 [@biderman2024], Appendix B.
+[^cite-tiny]: Polo et al., 2024 [@polo2024].
+[^cite-perlitz]: Perlitz et al., 2024 [@perlitz2024].
+[^fig3-try]: **Try it:** pick the number of shots. Token counts are illustrative: 1,000 four-choice questions of 120 tokens, 150 tokens per shot, 10 per answer.
+
+```p5
+// Tokens a 1,000-question, 4-choice evaluation reads (illustrative sizes:
+// question 120 tokens, each shot 150, each answer 10), with each saving
+// applied on top of the last: one pass per question (single-token answers),
+// the shared few-shot prefix computed once, and a 100-question subset.
+// Bars on a log scale. Pick 0, 5 or 25 shots.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 176;
+const k = Math.min(1, W / 680);
+const SHOTS = [0, 5, 25], N = 1000, C = 4, Q = 120, S = 150, A = 10;
+const ROWS = [
+  { name: "One call per choice", f: (P) => N * C * (P + Q + A) },
+  { name: "One pass per question", f: (P) => N * (P + Q) },
+  { name: "+ shared prefix reused", f: (P) => P + N * Q },
+  { name: "+ 100-question subset", f: (P) => P + 100 * Q },
+];
+let canvas, si = 1, hover = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : SHOTS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const LX = 160 * k + 10, BX0 = LX + 8, BX1 = W - 70 * k - 10, RY = 34, RH = 26, RG = 8;
+const L0 = 3, L1 = 8; // log10 range of the axis: 1,000 … 100 million
+const xOf = (v) => BX0 + ((Math.log10(Math.max(v, 10 ** L0)) - L0) / (L1 - L0)) * (BX1 - BX0);
+const fmt = (v) => (v >= 1e6 ? `${(v / 1e6).toFixed(v >= 1e7 ? 0 : 1)} M` : v >= 1e3 ? `${(v / 1e3).toFixed(0)} k` : `${v}`);
+const rowAt = (mx, my) => (mx < 0 || mx > W ? -1 : ROWS.findIndex((_, i) => my >= RY + i * (RH + RG) && my <= RY + i * (RH + RG) + RH));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) si = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), overP = pillAt(mx, my);
+  hover = rowAt(mx, my);
+  p.cursor(overP >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const P = SHOTS[si] * S, base = ROWS[0].f(P);
+  // Axis ticks.
+  setFont(9.5 * k + 1, false);
+  for (let e = L0; e <= L1; e++) {
+    const x = xOf(10 ** e);
+    p.stroke(...theme.soft, 50);
+    p.strokeWeight(1);
+    p.line(x, RY - 6, x, RY + 4 * (RH + RG) - RG);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(fmt(10 ** e), x, RY - 8);
+  }
+  ROWS.forEach((r, i) => {
+    const v = r.f(P), y = RY + i * (RH + RG), on = i === hover;
+    p.noStroke();
+    setFont(11.5 * k + 1, on);
+    p.fill(...theme.ink);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(r.name, LX, y + RH / 2);
+    p.fill(...theme.accent, on ? 255 : 90 + 40 * i);
+    p.rect(BX0, y, Math.max(2, xOf(v) - BX0), RH, 3);
+    p.fill(...theme.ink);
+    setFont(11 * k + 1, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${fmt(v)}`, xOf(v) + 6, y + RH / 2);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  SHOTS.forEach((s, i) => {
+    const on = i === si;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === overP ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${s}-shot`, pillX(i) + PILL / 2, 12);
+  });
+  const notes = [
+    `Each of the ${C} choices re-reads the whole prompt: ${N.toLocaleString("en")} × ${C} × (prompt + answer).`,
+    "Single-token answers (letters) are all scored from one pass: the choices' probabilities sit in the same output.",
+    SHOTS[si] ? `The ${SHOTS[si]} shots (${P.toLocaleString("en")} tokens) are the same for every question: compute their keys and values once.` : "With no shots there is no shared prefix to reuse.",
+    "A curated subset of 100 questions estimates the full score with about 2% error.",
+  ];
+  const r = hover >= 0 ? hover : 3, v = ROWS[r].f(P);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`${ROWS[r].name}: ${(base / v).toFixed(0)}× fewer`, W + 16, 34, SIDE - 18);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(r === 0 ? notes[0] : notes[r], W + 16, 54, SIDE - 18);
+  setFont(11 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("Point at a bar.", W + 16, H - 18);
+};
+```
+
+Figure: Tokens read by an illustrative 1,000-question, four-choice evaluation, with each saving applied on top of the last (log scale); pick the number of shots and point at a bar.
+
+**In practice.** Cache every request under a key that includes everything that determines its answer (model and revision, prompt, decoding settings, harness version), so a rerun after a crash or a new metric costs nothing, and batch requests to keep the accelerators busy. Use subsets for quick checks during [training](/ai-model-engineering/training-recipes), and the full benchmark, with error bars ([Section 9.2](/ai-model-engineering/evaluation-engineering#section-eval-rigor)), for decisions.
