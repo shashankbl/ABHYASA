@@ -1,0 +1,513 @@
+---
+title: ML Workloads Meet Physics
+description: What neural networks compute, why general-purpose chips stopped improving for free, and why moving data costs more energy than computing with it
+date: 2026-12-31
+tags: [Hardware for ML]
+order: 1
+---
+
+```notes
+Section 1.1: three facts that explain the shape of every ML chip.
+- What networks compute: dot products, packed into matrix multiplications, plus cheap but memory-hungry operations around them.
+- Why general-purpose chips stopped getting faster for free: the end of Dennard scaling.
+- Why data movement, not arithmetic, sets the energy bill.
+```
+
+## What ML Computes: Dense Linear Algebra and Data Movement
+
+```notes
+Start from the operations, not the chips.
+- Three kinds: elementwise (ReLU), reductions (softmax, normalization), dot products (linear layers, convolutions, attention).
+- Dot products are nearly all the FLOPs; the other two are nearly free in FLOPs but not in time.
+- The table: BERT on V100s. 99.8% of FLOPs, only 61% of the time.
+- Define arithmetic intensity and the ops:byte ratio; that comparison decides which resource limits an operation.
+- Figure: the batch size moves a linear layer from memory-bound to math-bound.
+```
+
+The operations of a neural network fall into three kinds.[^cite-cats] **Elementwise** operations (ReLU, scaling, adding a bias) treat each number on its own; **reductions** (softmax, pooling, normalization) combine many numbers into one; **dot-product** operations (fully connected layers, convolutions, the matrix products inside attention) multiply a weight tensor by an activation tensor, and are computed as matrix multiplications. Almost all the arithmetic is in the third kind, but not all the time.
+
+[^cite-cats]: The three categories are NVIDIA's: NVIDIA, 2026 [@nvidia-gpubg].
+
+| Operator class | Share of FLOPs | Share of runtime |
+| --- | --- | --- |
+| Tensor contractions (matrix products) | 99.80% | 61.0% |
+| Statistical normalization (softmax, layer norm) | 0.17% | 25.5% |
+| Elementwise (bias, dropout, activations) | 0.03% | 13.5% |
+
+Table: Where the work and the time go in training BERT, by operator class, measured in PyTorch on V100 GPUs by Ivanov et al.[^t-ivanov]
+
+[^t-ivanov]: Ivanov et al., 2021 [@ivanov2021]. From this they conclude that training "has now become memory-bound".
+
+The 0.2% of FLOPs that take 39% of the time are slow because they read and write a number for every few operations. The ratio decides it.
+
+> **Definition** (Arithmetic intensity). The **arithmetic intensity** of an operation is the number of operations it performs per byte it moves to or from memory. A processor's **ops:byte ratio** is its peak math rate divided by its memory bandwidth. An operation whose intensity is above the processor's ratio is **math-limited**; below it, **memory-limited**.[^cite-ai]
+
+[^cite-ai]: After NVIDIA, 2026 [@nvidia-gpubg], which also gives the V100's ratio (125 FP16 TFLOP/s over about 900 GB/s, 139) and the intensities quoted below.
+
+> **Example** (A linear layer, batch 512 or 1). A layer with 1,024 inputs and 4,096 outputs, in FP16, on a batch of $B$ vectors does $2 \cdot B \cdot 1024 \cdot 4096$ FLOPs and moves $2(1024B + 1024 \cdot 4096 + 4096B)$ bytes (inputs, weights, outputs). For $B = 512$ that is 4.29 GFLOP over 13.6 MB, about 315 FLOPs per byte: math-limited on a V100. For $B = 1$ it is about 1 FLOP per byte: the 8 MB of weights are read to do 8 MFLOP. ReLU does 0.25 FLOP per byte whatever the batch.[^fig1-try]
+
+[^fig1-try]: **Try it:** pick a batch size. Dots right of a GPU's line are math-limited on it; the GPUs' ratios are dense FP16 or BF16 peak over HBM bandwidth from their datasheets.
+
+```p5
+// Arithmetic intensity (FLOPs per byte, log scale) of a 1,024 -> 4,096
+// linear layer in FP16 as the batch grows, beside two fixed operations from
+// NVIDIA's table (ReLU 0.25, 3x3 max pooling 2.25). Vertical lines: three
+// GPUs' ops:byte ratios, dense 16-bit peak over HBM bandwidth (V100 125 TFLOP/s
+// over 0.9 TB/s, A100 312 over 1.555, H100 SXM 989 over 3.35).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 192, k = Math.min(1, W / 680);
+const BATCHES = [1, 16, 128, 512, 4096];
+const GPUS = [["V100", 125 / 0.9], ["A100", 312 / 1.555], ["H100", 989 / 3.35]];
+const L = 112 * k, R = W - 16, TOP = 56, BOT = H - 30;
+const LO = -1, HI = 3.3; // log10 of the axis ends: 0.1 to 2,000 FLOP/B
+let canvas, pick = 3;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 16) / 5;
+const pills = BATCHES.map((b, i) => ({ i, x: W + 16 + i * (PW + 4), y: 1, w: PW, label: b.toLocaleString("en-US") }));
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+const X = (v) => L + ((R - L) * (Math.log10(v) - LO)) / (HI - LO);
+// FLOPs and bytes of the linear layer on a batch of b vectors (2-byte numbers).
+const layer = (b) => {
+  const flops = 2 * b * 1024 * 4096, bytes = 2 * (1024 * b + 1024 * 4096 + 4096 * b);
+  return { flops, bytes, ai: flops / bytes };
+};
+const fmt = (v) => (v >= 1e9 ? `${(v / 1e9).toFixed(2)} G` : v >= 1e6 ? `${(v / 1e6).toFixed(1)} M` : `${Math.round(v / 1e3)} k`);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (b) pick = b.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const cur = layer(BATCHES[pick]);
+
+  // The axis: decades of FLOPs per byte.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Arithmetic intensity, FLOPs per byte (log scale)", L, 0);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  [0.1, 1, 10, 100, 1000].forEach((v) => {
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(v >= 1 ? v.toLocaleString("en-US") : "0.1", X(v), BOT + 8);
+    p.stroke(...theme.soft, 50);
+    p.line(X(v), TOP - 6, X(v), BOT);
+  });
+  p.stroke(...theme.soft, 120);
+  p.line(L, BOT, R, BOT);
+
+  // The GPUs' ops:byte ratios, as vertical lines, labels staggered in rows.
+  GPUS.forEach(([name, r], i) => {
+    const ly = 17 + i * 12;
+    p.stroke(...theme.accent, 110);
+    p.drawingContext.setLineDash([4, 3]);
+    p.line(X(r), ly + 6, X(r), BOT);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.accent);
+    setFont(10.5 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${name} ${Math.round(r)}`, X(r) + 4, ly);
+  });
+
+  // The operations: one row each, a dot at its intensity.
+  const rows = [
+    ["ReLU", 0.25, false],
+    ["Max pool 3×3", 2.25, false],
+    [`Linear, batch ${BATCHES[pick].toLocaleString("en-US")}`, cur.ai, true],
+  ];
+  rows.forEach(([name, v, live], i) => {
+    const y = TOP + 8 + i * ((BOT - TOP - 26) / 2);
+    p.noStroke();
+    p.fill(...(live ? theme.accent : theme.ink));
+    setFont(12 * k, live);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, L - 10, y);
+    p.stroke(...theme.soft, 70);
+    p.line(L, y, X(v), y);
+    p.noStroke();
+    p.fill(...(live ? theme.accent : theme.ink));
+    p.circle(X(v), y, live ? 12 : 9);
+    setFont(11 * k, live);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(v >= 10 ? Math.round(v) : v.toFixed(2), X(v) + 10, y);
+  });
+
+  // The explanation column: the batch sizes, then what this one does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    const on = b.i === pick;
+    p.fill(...theme.accent, on ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 31, W + SIDE - 4, 31);
+  p.noStroke();
+  const bound = GPUS.filter(([, r]) => cur.ai > r).map(([n]) => n);
+  const verdict =
+    bound.length === 3 ? "Math-limited on all three GPUs." :
+    bound.length === 0 ? "Memory-limited on all three: the tensor cores mostly wait for HBM." :
+    `Math-limited on ${bound.join(" and ")}, memory-limited on the rest: a faster chip needs a bigger batch.`;
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(
+    `Batch ${BATCHES[pick].toLocaleString("en-US")}: ${fmt(cur.flops)}FLOP over ${fmt(cur.bytes)}B, ${cur.ai >= 10 ? Math.round(cur.ai) : cur.ai.toFixed(1)} FLOPs per byte. ${verdict}`,
+    W + 16, 38, SIDE - 18,
+  );
+  p.fill(...theme.soft);
+  p.text("The weights are read once per batch, so a larger batch reuses them more.", W + 16, H - 46, SIDE - 18);
+};
+```
+
+Figure: Arithmetic intensity of a 1,024 → 4,096 linear layer in FP16 as the batch grows, against the ops:byte ratios of three GPUs (from their datasheets) and two fixed operations; pick a batch size.
+
+**In practice.** In training, kernels **fuse** the cheap operations into the matrix products so their data never leaves the chip ([kernels](/ai-model-engineering/kernels-and-profiling)); generating text token by token is the memory-limited batch-1 case ([inference optimization](/large-language-models/inference-optimization)). The roofline behind this is in [Computer Architecture](/computer-architecture/accelerators#section-ml-accelerators).
+
+## The End of Dennard Scaling and the Turn to Specialization
+
+```notes
+Why didn't CPUs just get fast enough?
+- Dennard (1974): shrink every dimension and the voltage by the same factor, and power per area stays constant while the chip gets faster.
+- Voltage stopped falling in the mid-2000s; with it went free speed. Power became the limit (Horowitz).
+- Dark silicon: 21% of a chip off at 22 nm, more than half at 8 nm, by Esmaeilzadeh's model.
+- The answer Hennessy and Patterson gave: domain-specific architectures. The TPU is the example: 15–30× faster, 30–80× better per watt.
+- Figure: idealized, not real process data. Step the generations, switch the mode.
+```
+
+In 1974 Dennard and colleagues showed how a MOSFET could be shrunk by scaling its dimensions and voltages together.[^cite-dennard] The consequence, in the standard derivation, follows from a chip's dynamic power $P = \alpha C V^2 f$ (activity, capacitance, voltage, clock). Shrink linear dimensions by a factor $\kappa$: capacitance and voltage fall by $\kappa$, the clock can rise by $\kappa$, and each transistor's power falls by $\kappa^2$, exactly as fast as its area. Power per area stays constant while transistors multiply and get faster: **Dennard scaling**, the free lunch behind decades of faster processors ([Computer Architecture](/computer-architecture/foundations#section-performance) tells the story).
+
+[^cite-dennard]: Dennard et al., 1974 [@dennard1974].
+
+When voltage could no longer fall, because of leakage, the lunch ended. With $V$ fixed, and clocks therefore held, each transistor's power falls only as its capacitance ($1/\kappa$) while transistors per area grow as $\kappa^2$: power density rises by $\kappa$ each generation, and a chip of fixed power can switch a shrinking fraction of its transistors. Horowitz put it plainly: power, not transistor count, became "the principal factor limiting further improvements", and further gains need specialized compute engines.[^cite-horowitz] Modelling multicore chips, Esmaeilzadeh et al. found that 21% of a chip would have to be powered off at 22 nm and more than half at 8 nm (**dark silicon**), leaving a nearly 24-fold gap by 2024 to the old target of doubled performance per generation.[^cite-dark]
+
+[^cite-horowitz]: Horowitz, 2014 [@horowitz2014], from the abstract.
+[^cite-dark]: Esmaeilzadeh et al., 2011 [@esmaeilzadeh2011].
+
+If transistors are no longer the limit but energy is, the way forward is to spend each joule on fewer, more useful operations. Hennessy and Patterson name **domain-specific hardware** first among the innovations that will lead computer architecture's next era.[^cite-golden] Google's first TPU is the textbook case: 65,536 8-bit multiply-accumulate units for the neural networks that made up 95% of its inference demand, 15 to 30 times faster than a contemporary GPU or CPU on them and 30 to 80 times better in performance per watt.[^cite-tpu1] GPUs specialized too: across 47 accelerators, Epoch AI finds FP32 throughput doubling every 2.3 years, in line with Moore's law, while tensor cores in 16-bit formats add about eightfold on the same chip, years of progress at once.[^cite-epoch-trend]
+
+[^cite-golden]: Hennessy and Patterson, 2019 [@hennessy2019].
+[^cite-tpu1]: Jouppi et al., 2017 [@jouppi2017]; the comparisons are with an NVIDIA K80 and an Intel Haswell server.
+[^cite-epoch-trend]: Hobbhahn et al., 2023 [@hobbhahn2023], who find tensor-FP16 gives about 8× a chip's own FP32 on average.
+
+```p5
+// Idealized scaling, not process data. Each generation shrinks dimensions by
+// kappa = sqrt(2), so transistors per area double. Under Dennard scaling the
+// voltage falls with them and every transistor can switch within the same
+// power per area. With the voltage and clock held, power per transistor falls
+// only by kappa, so a fixed power budget lights 1/kappa^g of the chip.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 204, k = Math.min(1, W / 680);
+const KAPPA = Math.SQRT2, GENS = 7;
+const MODES = ["Dennard", "Voltage held"];
+let canvas, gen = 3, mode = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Generations 0-6 in one row of pills, the two modes under them.
+const PW1 = (SIDE - 18 - 24) / GENS, PW2 = (SIDE - 18 - 6) / 2;
+const pills = [
+  ...Array.from({ length: GENS }, (_, i) => ({ row: 0, i, x: W + 16 + i * (PW1 + 4), y: 1, w: PW1, label: `${i}` })),
+  ...MODES.map((label, i) => ({ row: 1, i, x: W + 16 + i * (PW2 + 6), y: 28, w: PW2, label })),
+];
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+const on = (b) => (b.row === 0 ? gen : mode) === b.i;
+// Lit fraction of the chip at a fixed power budget, and power density at full use.
+const lit = () => (mode === 0 ? 1 : Math.pow(KAPPA, -gen));
+const density = () => (mode === 0 ? 1 : Math.pow(KAPPA, gen));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (!b) return;
+  if (b.row === 0) gen = b.i;
+  else mode = b.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The chip: a square of cells whose number doubles each generation; the
+  // cells that can switch within the power budget are lit.
+  const S = H - 40, x0 = 4, y0 = 22;
+  const n = Math.round(4 * Math.pow(KAPPA, gen)), cell = S / n, count = n * n;
+  const litCount = Math.round(count * lit());
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`Generation ${gen}: the same die area`, x0, 0);
+  for (let i = 0; i < count; i++) {
+    const r = Math.floor(i / n), c = i % n;
+    // Light cells in a spread-out order so the dark ones are scattered.
+    const order = (i * 7919) % count;
+    p.fill(...(order < litCount ? theme.accent : theme.soft), order < litCount ? 220 : 45);
+    p.rect(x0 + c * cell + 0.6, y0 + r * cell + 0.6, Math.max(1, cell - 1.2), Math.max(1, cell - 1.2), 1.5);
+  }
+
+  // Three bars beside the chip: transistors, power density at full use, lit share.
+  const bx = x0 + S + 40 * k, bw = W - bx - 70 * k, rows = [
+    ["Transistors", Math.pow(2, gen), 64, `×${Math.pow(2, gen)}`],
+    ["Power per area if all switch", density(), 64, `×${density().toFixed(1)}`],
+    ["Share that can switch", lit() * 100, 100, `${Math.round(lit() * 100)}%`],
+  ];
+  rows.forEach(([name, v, max, label], i) => {
+    const y = y0 + 12 + i * ((S - 20) / 3);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(12 * k, true);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(name, bx, y);
+    p.fill(...theme.soft, 50);
+    p.rect(bx, y + 5, bw, 14, 3);
+    p.fill(...(i === 2 && mode === 1 && gen > 0 ? [196, 112, 12] : theme.accent));
+    if (theme.dark && i === 2 && mode === 1 && gen > 0) p.fill(240, 175, 85);
+    p.rect(bx, y + 5, Math.max(2, (bw * Math.log2(1 + v)) / Math.log2(1 + max)), 14, 3);
+    p.fill(...theme.ink);
+    setFont(12 * k, false);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(label, bx + bw + 8, y + 12);
+  });
+
+  // The explanation column: the choices, and what they show.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    p.fill(...theme.accent, on(b) ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on(b) ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 58, W + SIDE - 4, 58);
+  p.noStroke();
+  const lesson =
+    gen === 0
+      ? "The starting chip: every transistor can switch at full speed within the power budget."
+      : mode === 0
+        ? `${Math.pow(2, gen)}× the transistors, faster, at the same power per area: all of them can work. This was the free lunch.`
+        : `${Math.pow(2, gen)}× the transistors, but at the same voltage and clock they would need ${density().toFixed(1)}× the power. Only ${Math.round(lit() * 100)}% can switch at once: the rest is dark silicon.`;
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(lesson, W + 16, 66, SIDE - 18);
+  p.fill(...theme.soft);
+  p.text("Idealized: κ = √2 per generation.", W + 16, H - 20, SIDE - 18);
+};
+```
+
+Figure: Idealized scaling over six generations (κ = √2 each, no real process data): under Dennard scaling every transistor can switch; with voltage and clock held, a fixed power budget lights a shrinking share. Pick a generation and a mode.
+
+**In practice.** Every chip in this subject makes the same bet, generality traded for matrix products in narrow formats: see [matrix engines](/hardware-for-ml/matrix-engines), [TPUs](/hardware-for-ml/tpus) and [other accelerators](/hardware-for-ml/other-accelerators).
+
+## Energy per Operation and Why Data Movement Dominates
+
+```notes
+The energy bill, operation by operation.
+- Horowitz's 45 nm table: a 32-bit float multiply 3.7 pJ, a read from a small SRAM 5 pJ, a read from DRAM 640 pJ.
+- So one DRAM read costs as much as about 170 multiplies.
+- Eyeriss/Sze, normalized to one MAC: register file 1×, neighbour PE 2×, global buffer 6×, DRAM 200×.
+- Figure: energy per multiply-accumulate as the operands are reused more. Reuse is the whole game.
+- Han's example: 1 billion connections at 20 Hz, 12.8 W just for DRAM.
+```
+
+Arithmetic is cheap and moving its operands is not. Horowitz's energy figures for a 45 nm process, as tabulated by Han et al., make the point (newer processes lower every number, but the ratios hold).
+
+| Operation (32-bit) | Energy (pJ) | Relative to an integer add |
+| --- | --- | --- |
+| Integer add | 0.1 | 1 |
+| Float add | 0.9 | 9 |
+| Register file access | 1 | 10 |
+| Float multiply | 3.7 | 37 |
+| SRAM cache read | 5 | 50 |
+| DRAM read | 640 | 6,400 |
+
+Table: Energy per operation in a 45 nm CMOS process, after Horowitz, from Han et al.[^t-energy]
+
+[^t-energy]: Han et al., 2015 [@han2015]; the figures go back to Horowitz, 2014 [@horowitz2014], whose ISSCC keynote made the same argument.
+
+A DRAM read costs as much as about 170 float multiplies. Han et al. work the consequence: a network with a billion connections, each weight read from DRAM, run 20 times a second, spends $20 \times 10^9 \times 640$ pJ $= 12.8$ W on DRAM reads alone, beyond a phone's power budget.
+
+In the memory hierarchy of the Eyeriss accelerator, normalized to one multiply-accumulate, a value costs 200 times as much to fetch from DRAM, 6 times from the global buffer, 2 times from a neighbouring processing element and once from the local register file.[^cite-sze] So an accelerator is designed around **reuse**: fetch an operand from far away once, then use it many times from nearby.[^fig3-try]
+
+[^cite-sze]: Sze et al., 2017 [@sze2017], after the Eyeriss design.
+[^fig3-try]: **Try it:** pick how many multiply-accumulates use each operand fetched from DRAM; the rest of its uses read the register file. Energies from the table above.
+
+```p5
+// Energy of one 32-bit multiply-accumulate (FP32 multiply 3.7 pJ + add 0.9
+// pJ) with its two operands: each operand comes from DRAM (640 pJ) once per
+// r uses and from the register file (1 pJ) the other times (Horowitz's 45 nm
+// figures, via Han et al.). Pick r; the stacked bar shows where the energy
+// goes, on a linear scale clipped at the first bar.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 176, k = Math.min(1, W / 680);
+const REUSE = [1, 4, 16, 64, 256];
+const MAC = 3.7 + 0.9, DRAM = 640, RF = 1;
+let canvas, pick = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 16) / 5;
+const pills = REUSE.map((r, i) => ({ i, x: W + 16 + i * (PW + 4), y: 1, w: PW, label: `${r}` }));
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+// Energy per MAC for reuse r: compute, register-file reads, DRAM reads.
+const parts = (r) => [MAC, 2 * RF * (1 - 1 / r), (2 * DRAM) / r];
+const AMBER = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const GREEN = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (b) pick = b.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const L = 96 * k, R = W - 70 * k;
+
+  // One bar per reuse factor, on a log scale of picojoules.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Energy per multiply-accumulate, pJ (log scale)", L, 0);
+  const X = (v) => L + ((R - L) * Math.log10(v)) / Math.log10(2000);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  [1, 10, 100, 1000].forEach((v) => {
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(v.toLocaleString("en-US"), X(v), H - 16);
+    p.stroke(...theme.soft, 50);
+    p.line(X(v), 18, X(v), H - 20);
+  });
+  REUSE.forEach((r, i) => {
+    const y = 26 + i * ((H - 50) / REUSE.length), [c, rf, d] = parts(r), total = c + rf + d, cur = i === pick;
+    p.noStroke();
+    p.fill(...(cur ? theme.accent : theme.ink));
+    setFont(12 * k, cur);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`reuse ${r}`, L - 10, y + 9);
+    // Stack the three parts in proportion inside the bar's log length.
+    const len = X(total) - L;
+    let x = L;
+    [[c, GREEN()], [rf, theme.soft], [d, AMBER()]].forEach(([v, col]) => {
+      const w = (len * v) / total;
+      p.fill(...col, cur ? 255 : 150);
+      p.rect(x, y, w, 18);
+      x += w;
+    });
+    p.fill(...theme.ink);
+    setFont(11.5 * k, cur);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${total.toFixed(1)} pJ`, X(total) + 6, y + 9);
+  });
+
+  // The explanation column: the reuse factor, then the split.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    const on = b.i === pick;
+    p.fill(...theme.accent, on ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 31, W + SIDE - 4, 31);
+  p.noStroke();
+  const [c, rf, d] = parts(REUSE[pick]), total = c + rf + d;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const key = [["Arithmetic", c, GREEN()], ["Register file", rf, theme.soft], ["DRAM", d, AMBER()]];
+  key.forEach(([name, v, col], i) => {
+    p.fill(...col);
+    p.rect(W + 16, 40 + i * 18, 10, 10, 2);
+    p.fill(...theme.ink);
+    p.text(`${name}: ${v.toFixed(1)} pJ (${Math.round((100 * v) / total)}%)`, W + 32, 38 + i * 18);
+  });
+  p.text(
+    REUSE[pick] === 1
+      ? "Every operand from DRAM: the arithmetic is under 1% of the energy."
+      : `Each DRAM read now feeds ${REUSE[pick]} MACs; the arithmetic is ${Math.round((100 * c) / total)}% of the energy.`,
+    W + 16, 100, SIDE - 18,
+  );
+};
+```
+
+Figure: Energy of one 32-bit multiply-accumulate and its two operands as each operand fetched from DRAM is reused more (45 nm figures from the table; the rest of the reads hit the register file); pick a reuse factor.
+
+**In practice.** Reuse shapes what follows: systolic arrays pass operands between neighbours ([Chapter 3](/hardware-for-ml/matrix-engines)), GPU kernels reuse tiles in shared memory ([Chapter 2](/hardware-for-ml/gpu-architecture)), and HBM sits beside the chip ([Chapter 6](/hardware-for-ml/memory)). Narrow [formats](/ai-model-engineering/numerics#section-number-formats) shrink both multipliers and bytes.
