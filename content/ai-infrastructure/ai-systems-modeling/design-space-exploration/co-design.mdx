@@ -1,0 +1,645 @@
+---
+title: Hardware–Software Co-Design
+description: Choosing the model and the machine together, through Google's TPU generations, hardware-aware neural architecture search and the hardware choices behind DeepSeek-V3
+date: 2026-12-31
+tags: [AI Systems, Modeling, Co-Design]
+order: 2
+---
+
+```notes
+Section 11.2: co-design, where the workload is a design variable too.
+- Three case studies at three scales: a chip family (TPU), a model family (hardware-aware NAS), one frontier model and its cluster (DeepSeek-V3).
+- Each one used a model of the system to decide, before building.
+```
+
+## Case Study: TPU Generations
+
+```notes
+The TPU family is the longest public record of co-design.
+- TPUv1 (2015): built in about 15 months for inference; deterministic, a huge 8-bit array, small memory bandwidth.
+- Read the table across: v1 to v4, from inference to training supercomputer; and the workload shifted from MLPs and LSTMs to Transformers.
+- Then the figure: Google's own what-if study with its performance model. Click through the four designs: clock helps only CNNs; memory bandwidth helps the four apps that dominated.
+- The lesson: the model told them what the next chip needed.
+```
+
+Google's Tensor Processing Units are the longest public record of an accelerator designed around its workload, one generation at a time. The first, **TPUv1**, deployed in 2015 for inference, had a matrix unit of 65,536 8-bit multiply–accumulators (92 TOPS peak), 28 MiB of software-managed on-chip memory and a deterministic execution model, chosen to meet the 99th-percentile response times of Google's applications rather than to maximize average throughput. On its production workload it was 15–30 times faster than the contemporary K80 GPU and Haswell CPU, with 30–80 times the performance per watt.[^tpu1] Its workload then was 61% multilayer perceptrons, 29% recurrent networks and 5% CNNs; on TPU v4 in 2022 it was 57% Transformers, including 31% large language models.[^tpu4-mix]
+
+| | TPUv1 | TPU v3 | TPU v4 |
+|---|---|---|---|
+| Deployed | 2015 | 2018 | 2020 |
+| Role | inference | training, inference | training |
+| Peak | 92 TOPS (int8) | 123 TFLOPS (bf16) | 275 TFLOPS (bf16, int8) |
+| Clock, process | 700 MHz, 28 nm | 940 MHz, 16 nm | 1050 MHz, 7 nm |
+| Off-chip memory | 8 GiB DDR3, 34 GB/s | 32 GiB HBM2, 900 GB/s | 32 GiB HBM2, 1200 GB/s |
+| Largest system | 4 dies per server | 1,024 chips | 4,096 chips |
+
+Table: Three TPU generations, from Google's papers.[^tpu-table]
+
+TPU v4 added the system level to the design: **optical circuit switches** reconfigure the interconnect of its 4,096 chips for under 5% of system cost and 3% of power, and **SparseCores** speed up embedding-heavy models 5–7 times for 5% of the die. It is 2.1 times as fast as TPU v3 with 2.7 times the performance per watt, about 40% of that gain coming from the process and the rest from the design.[^tpu4] Among the lessons Google drew from three generations: semiconductor technology advances unequally, deep networks grow about 1.5 times a year, and applications limit latency, not batch size.[^tpu4i] Trillium, the sixth generation (2024), has 4.7 times the peak compute of TPU v5e per chip, from larger matrix units and a faster clock, and twice its HBM capacity, HBM bandwidth and interconnect bandwidth.[^trillium]
+
+[^tpu1]: Jouppi et al., 2017 [@jouppi2017]: 40 W busy, 75 W TDP per die.
+
+[^tpu4-mix]: Jouppi et al., 2023 [@jouppi2023], Table 1.
+
+[^tpu-table]: TPUv1: Jouppi et al., 2017 [@jouppi2017], Table 2; v3 and v4: Jouppi et al., 2023 [@jouppi2023], Table 4.
+
+[^tpu4]: Jouppi et al., 2023 [@jouppi2023].
+
+[^tpu4i]: Jouppi et al., 2021 [@jouppi2021], the ten lessons behind TPUv4i.
+
+[^trillium]: Vahdat, 2024 [@vahdat2024].
+
+The team used its performance model to ask what TPUv1 should have been. Four times the memory bandwidth raised average performance three times; a faster clock barely helped, because the MLPs and LSTMs are memory-bound; and a 512 × 512 matrix unit was slightly *slower* than 256 × 256, since tiling a 600 × 600 matrix takes 4 steps of 8 µs instead of 9 of 2 µs. A hypothetical TPU′ with the K80's GDDR5 memory would move the roofline's ridge from 1,350 to 250 operations per weight byte.[^tpu-prime]
+
+[^tpu-prime]: Jouppi et al., 2017 [@jouppi2017], §7; the step times are 32 µs against 18 µs in total. The roofline model itself is in [Chapter 3](/ai-systems-modeling/performance-models).
+
+```p5
+// TPUv1's roofline (log-log): attainable TOPS against operations per byte of
+// weights read, with the six production applications at their intensities
+// from Google's paper (MLP0 200, MLP1 168, LSTM0 64, LSTM1 96, CNN0 2888,
+// CNN1 1750). Pick a what-if design: a 50% faster clock raises the flat roof;
+// GDDR5 memory (about 5.4 times the bandwidth) moves the ridge from 1,350 to
+// 250. The faded dashed roof is the original; the dots sit on the bound for the
+// chosen design, with its gain over the original. Bounds, not measurements.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const L = 46 * k + 12, R = W - 10, T = 8, B = H - 34;
+const LX0 = 1, LX1 = 4, LY0 = 0, LY1 = Math.log10(300);
+const DESIGNS = [
+  { label: "TPUv1", peak: 92, ridge: 1350, say: "The ridge sits at 1,350 operations per weight byte. The MLPs and LSTMs, most of the 2016 workload, are far to its left: bound by the 34 GB/s weight memory." },
+  { label: "Clock +50%", peak: 138, ridge: 2025, say: "A 1,050 MHz clock raises the flat roof to 138 TOPS, but only the CNNs are under it. Google's model: almost no change on average." },
+  { label: "GDDR5", peak: 92, ridge: 250, say: "GDDR5 moves the ridge to 250 and lifts every memory-bound app. Google's model: 2.6× geometric mean, 3.9× weighted mean." },
+  { label: "Both", peak: 138, ridge: 375, say: "Both changes: geometric mean 2.9× in Google's model, weighted mean no better than memory alone. So TPU′ would only have had faster memory." },
+];
+// Each app: name, operations per weight byte, category, and where its label goes
+// (horizontal side and vertical side of the dot), so close neighbours don't collide.
+const APPS = [["MLP0", 200, 0, 1, 1], ["MLP1", 168, 0, -1, -1], ["LSTM0", 64, 1, -1, -1], ["LSTM1", 96, 1, 1, 1], ["CNN0", 2888, 2, 0, 1], ["CNN1", 1750, 2, 0, -1]];
+let canvas, design = 0, from = 0, at = -1e9;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (SIDE - 24) / 2;
+const pills = DESIGNS.map((d, i) => ({ i, label: d.label, x: W + 16 + (i % 2) * (pw + 6), y: 1 + Math.floor(i / 2) * 26, w: pw }));
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const xOf = (I) => L + ((Math.log10(I) - LX0) / (LX1 - LX0)) * (R - L);
+const yOf = (t) => B - ((Math.log10(t) - LY0) / (LY1 - LY0)) * (B - T);
+const bound = (d, I) => Math.min(d.peak, (d.peak * I) / d.ridge);
+const hue = (c) => (c === 0 ? AMBER : c === 1 ? GREEN : theme.ink);
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c && c.i !== design) {
+    from = design;
+    design = c.i;
+    at = p.millis();
+  }
+};
+
+const roof = (d) => {
+  const I0 = Math.max(10, d.ridge / d.peak); // where the slope crosses 1 TOPS, the bottom of the plot
+  p.beginShape();
+  p.vertex(xOf(I0), yOf(bound(d, I0)));
+  p.vertex(xOf(d.ridge), yOf(d.peak));
+  p.vertex(xOf(10000), yOf(d.peak));
+  p.endShape();
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const d = DESIGNS[design], base = DESIGNS[0], e = ease((p.millis() - at) / 900);
+
+  // Grid and axes.
+  setFont(10.5 * k, false);
+  [10, 100, 1000, 10000].forEach((v) => {
+    p.stroke(...theme.soft, 45);
+    p.line(xOf(v), T, xOf(v), B);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(v.toLocaleString("en-US"), xOf(v), B + 4);
+  });
+  [3, 10, 30, 100, 300].forEach((v) => {
+    p.stroke(...theme.soft, 45);
+    p.line(L, yOf(v), R, yOf(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(v, L - 5, yOf(v));
+  });
+  p.stroke(...theme.ink, 160);
+  p.line(L, B, R, B);
+  p.line(L, T, L, B);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("operations per weight byte (log scale)", (L + R) / 2, B + 18);
+  p.push();
+  p.translate(10, (T + B) / 2);
+  p.rotate(-Math.PI / 2);
+  p.text("TOPS (log)", 0, -6);
+  p.pop();
+
+  // The original roof, dashed, and the chosen one.
+  p.noFill();
+  if (design !== 0) {
+    p.stroke(...theme.soft, 160);
+    p.strokeWeight(1.3);
+    p.drawingContext.setLineDash([4, 3]);
+    roof(base);
+    p.drawingContext.setLineDash([]);
+  }
+  p.stroke(...theme.accent);
+  p.strokeWeight(2.2);
+  roof(d);
+  p.stroke(...theme.accent, 110);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(xOf(d.ridge), yOf(d.peak), xOf(d.ridge), B);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(`ridge ${d.ridge.toLocaleString("en-US")}`, xOf(d.ridge) + 4, B - 3);
+
+  // The apps, sliding from the last design's bound to this one's.
+  APPS.forEach(([name, I, c, sx, sy]) => {
+    const y0 = bound(DESIGNS[from], I), y1 = bound(d, I), y = Math.pow(10, Math.log10(y0) + (Math.log10(y1) - Math.log10(y0)) * e);
+    const gain = y1 / bound(base, I);
+    p.noStroke();
+    p.fill(...hue(c));
+    p.circle(xOf(I), yOf(y), 8);
+    setFont(10.5 * k, true);
+    p.textAlign(sx < 0 ? p.RIGHT : sx > 0 ? p.LEFT : p.CENTER, sy > 0 ? p.TOP : p.BOTTOM);
+    p.text(design === 0 ? name : `${name} ${gain.toFixed(1)}×`, xOf(I) + sx * 6, yOf(y) + sy * 6);
+  });
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  pills.forEach((c) => {
+    const on = c.i === design;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hit ? 120 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const tx = W + 16, tw = SIDE - 18;
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${d.label}: ${d.peak} TOPS peak`, tx, 60, tw);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(d.say, tx, 82, tw);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("Amber MLPs, green LSTMs, ink CNNs.", tx, H - 18, tw);
+};
+```
+
+Figure: TPUv1's roofline and three what-if designs, with the six production applications at their published intensities (gains are roofline bounds); pick a design.
+
+**In practice.** Each TPU generation answered the last one's bottleneck, found with a performance model before silicon: memory bandwidth after v1, scale and interconnect for training, embeddings for recommendation models. [Chapter 4](/ai-systems-modeling/accelerator-modeling) builds such models; [Computer Architecture](/computer-architecture/accelerators) describes the chips.
+
+## Model–Hardware Co-Design
+
+```notes
+Now turn it around: keep the hardware, design the model for it.
+- The hardware lottery: ideas win when they suit the hardware of their time.
+- MnasNet put a real phone in the search loop. Derive β = −0.07 from "double the latency, gain 5% accuracy".
+- On the figure, switch the reward: the hard limit picks B; the soft one picks the slower, more accurate C; a steeper weight picks the fast A. The weight is a design decision.
+- Then the shortcuts: latency predictors and lookup tables, once-for-all networks, and EfficientNet-X: FLOPs are not latency on accelerators.
+```
+
+Hooker calls it the **hardware lottery**: a research idea often wins because it suits the available hardware and software, not because it is better.[^hooker] Co-design makes the fit deliberate. **Hardware-aware neural architecture search** (NAS) searches for a network that is accurate *and* fast on a given device, measuring or predicting latency inside the search loop.
+
+MnasNet ran each sampled model on a Pixel phone and maximized a soft-constrained reward, for accuracy $\text{ACC}(m)$, measured latency $\text{LAT}(m)$ and target $T$:[^mnas]
+
+$$
+\text{reward}(m) = \text{ACC}(m) \times \left(\frac{\text{LAT}(m)}{T}\right)^{w}, \qquad w = \begin{cases} \alpha & \text{LAT}(m) \le T,\\ \beta & \text{otherwise.}\end{cases}
+$$
+
+> **Example** (Choosing the weight). The authors observed that doubling latency usually buys about 5% relative accuracy, so two such models should score alike: $a\,(1.05)\,(2l/T)^{\beta} = a\,(l/T)^{\beta}$, which gives $1.05 \cdot 2^{\beta} = 1$ and $\beta = -\ln 1.05 / \ln 2 \approx -0.07$. With $\alpha = \beta = -0.07$ the search sampled about 8,000 models in 4.5 days on 64 TPUv2 devices; the chosen MnasNet reached 75.2% ImageNet accuracy at 78 ms, 1.8 times faster than MobileNetV2.[^mnas-run]
+
+[^hooker]: Hooker, 2020 [@hooker2020].
+
+[^mnas]: Tan et al., 2019 [@tan2019], Eq. (2)–(3).
+
+[^mnas-run]: Tan et al., 2019 [@tan2019], §3 and §5. The figure's four candidates are made up.
+
+Measuring every candidate on the device is slow, so later methods model latency: ProxylessNAS trains a latency predictor, and FBNet sums per-operator latencies from a lookup table.[^proxyless] Once-for-all trains one large network once (about 1,200 V100 GPU-hours) and extracts a subnetwork per device, so $N$ deployments need one training instead of $N$ searches.[^ofa] On datacenter accelerators FLOPs are a poor proxy for latency: EfficientNet-X, searched for TPUs and GPUs, ran up to twice as fast as EfficientNet at comparable accuracy.[^effx] Google's platform-aware NAS found a CNN for TPU v4 1.6 times faster than generic NAS.[^panas]
+
+[^proxyless]: Cai et al., 2019 [@cai2019]; Wu et al., 2019 [@wu2019].
+
+[^ofa]: Cai et al., 2020 [@cai2020].
+
+[^effx]: Li et al., 2021 [@li2021], on TPUv3 and V100.
+
+[^panas]: Jouppi et al., 2023 [@jouppi2023], §4.
+
+```p5
+// MnasNet's reward ACC x (LAT/T)^w for four made-up candidate models, with a
+// target latency T = 80 ms. Each candidate is a hollow dot at its accuracy and
+// a filled dot at its reward; the winner is in the accent. The faint curve is
+// the reward of a model of 75% accuracy at every latency, showing the shape of
+// the penalty. Pick the reward: a hard limit (alpha = 0, beta = -1),
+// MnasNet's soft one (alpha = beta = -0.07), or a steeper soft one (-0.15).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const L = 44 * k + 12, R = W - 12, T = 10, B = H - 34;
+const TGT = 80, X0 = 30, X1 = 180, Y0 = 0.36, Y1 = 0.8;
+const MODELS = [["A", 0.7, 50], ["B", 0.73, 78], ["C", 0.755, 120], ["D", 0.765, 160]];
+const REWARDS = [
+  { label: "Hard limit", a: 0, b: -1, say: "Accuracy counts until 80 ms, then the reward falls as 1/latency. Only A and B are in the running; B is more accurate." },
+  { label: "β = −0.07", a: -0.07, b: -0.07, say: "MnasNet's soft target: C is 50% slower than B but 3.4% more accurate, about the trade the weight was chosen to accept, and wins narrowly." },
+  { label: "β = −0.15", a: -0.15, b: -0.15, say: "A steeper weight prizes speed: fast A now beats every more accurate model. The weight decides which trade-off the search returns." },
+];
+let canvas, choice = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (SIDE - 30) / 3;
+const pills = REWARDS.map((r, i) => ({ i, label: r.label, x: W + 16 + i * (pw + 6), w: pw }));
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const xOf = (ms) => L + ((ms - X0) / (X1 - X0)) * (R - L);
+const yOf = (v) => B - ((v - Y0) / (Y1 - Y0)) * (B - T);
+const reward = (r, acc, lat) => acc * Math.pow(lat / TGT, lat <= TGT ? r.a : r.b);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) choice = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const r = REWARDS[choice];
+  const scored = MODELS.map(([n, acc, lat]) => ({ n, acc, lat, rw: reward(r, acc, lat) }));
+  const win = scored.reduce((a, b) => (b.rw > a.rw ? b : a));
+
+  // Grid, axes and the target.
+  setFont(10.5 * k, false);
+  [40, 80, 120, 160].forEach((v) => {
+    p.stroke(...theme.soft, 45);
+    p.line(xOf(v), T, xOf(v), B);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`${v} ms`, xOf(v), B + 4);
+  });
+  [0.4, 0.5, 0.6, 0.7, 0.8].forEach((v) => {
+    p.stroke(...theme.soft, 45);
+    p.line(L, yOf(v), R, yOf(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(v.toFixed(1), L - 5, yOf(v));
+  });
+  p.stroke(...theme.ink, 160);
+  p.line(L, B, R, B);
+  p.line(L, T, L, B);
+  p.stroke(...AMBER);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(xOf(TGT), T, xOf(TGT), B);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...AMBER);
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("target T = 80 ms", xOf(TGT) + 4, B - 3);
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("measured latency on the device", (L + R) / 2, B + 18);
+  p.push();
+  p.translate(10, (T + B) / 2);
+  p.rotate(-Math.PI / 2);
+  p.text("accuracy and reward", 0, -6);
+  p.pop();
+
+  // The shape of the penalty: a 75%-accurate model at every latency.
+  p.noFill();
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1.2);
+  p.beginShape();
+  for (let ms = X0; ms <= X1; ms += 1) p.vertex(xOf(ms), yOf(Math.max(Y0, reward(r, 0.75, ms))));
+  p.endShape();
+
+  // The candidates: accuracy (hollow), reward (filled), joined.
+  scored.forEach((m) => {
+    const c = m === win ? theme.accent : theme.ink;
+    p.stroke(...c, 120);
+    p.strokeWeight(1.2);
+    p.line(xOf(m.lat), yOf(m.acc), xOf(m.lat), yOf(Math.max(Y0, m.rw)));
+    p.noFill();
+    p.stroke(...c);
+    p.circle(xOf(m.lat), yOf(m.acc), 9);
+    p.noStroke();
+    p.fill(...c);
+    p.circle(xOf(m.lat), yOf(Math.max(Y0, m.rw)), 9);
+    setFont(11.5 * k, true);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(`${m.n}  ${Math.round(m.acc * 1000) / 10}%`, xOf(m.lat) + 7, yOf(m.acc) - 2);
+  });
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  pills.forEach((c) => {
+    const on = c.i === choice;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hit ? 120 : 40);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  });
+
+  // The explanation column: the ranking, then what it means.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const tx = W + 16, tw = SIDE - 18;
+  [...scored].sort((a, b) => b.rw - a.rw).forEach((m, i) => {
+    setFont(12 * Math.max(k, 0.85), m === win);
+    p.fill(...(m === win ? theme.accent : theme.ink));
+    p.text(`${i + 1}.  ${m.n}: reward ${m.rw.toFixed(3)}`, tx, 34 + i * 16);
+  });
+  p.stroke(...theme.soft, 90);
+  p.line(tx, 101, tx + tw, 101);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(r.say, tx, 108, tw);
+};
+```
+
+Figure: MnasNet's reward for four made-up candidates under three choices of the latency weight (hollow: accuracy; filled: reward); pick a reward to see which model the search would keep.
+
+**In practice.** Phone and edge models are now routinely searched against a latency model of their target chip, and datacenter models are shaped by the [roofline](/ai-systems-modeling/performance-models) of theirs. The efficient architectures that resulted are in [Efficient Deep Learning](/deep-learning/efficient-deep-learning).
+
+## Co-Design for LLMs
+
+```notes
+The frontier version: one model designed around its cluster.
+- DeepSeek-V3: 2,048 H800 GPUs, whose NVLink was cut to 400 GB/s. So: no tensor parallelism in training, and routing limited to 4 nodes.
+- The table: MLA cuts KV cache to 70 KB per token, 7 times less than Llama 3.1 405B; MoE cuts training FLOPs per token 10 times.
+- FP8: the accumulation precision of Hopper tensor cores became a hardware request.
+- Work the TPOT bound: 14.76 ms on InfiniBand, 0.82 ms on an NVL72 domain. That is a systems model, used to argue for hardware.
+- Then the figure: click New token a few times in both modes; the mean nodes per token is 5.3 when free, at most 4 when limited.
+```
+
+**DeepSeek-V3**, a mixture-of-experts model with 671B parameters (37B active per token), was trained on 2,048 NVIDIA H800 GPUs in 2.788M GPU-hours.[^dsv3] The H800's NVLink is cut from 900 to 400 GB/s per GPU, so the model and its parallelism were designed around the network: no tensor parallelism in training, pipelines that overlap computation with communication, and expert routing limited to a few nodes.[^ds-h800] Its attention (MLA) compresses the key–value cache, and its experts cut the computation per token:
+
+| Model | Attention | KV cache per token | Training compute per token |
+|---|---|---:|---:|
+| DeepSeek-V3 (MoE, 671B) | MLA | 70.3 KB | 250 GFLOP |
+| Qwen-2.5 72B (dense) | GQA | 327.7 KB | 394 GFLOP |
+| Llama 3.1 405B (dense) | GQA | 516.1 KB | 2,448 GFLOP |
+
+Table: KV cache (BF16) and training compute per token (sequence length 4,096), from DeepSeek's ISCA paper.[^ds-table]
+
+[^dsv3]: DeepSeek-AI, 2024 [@deepseek2024].
+
+[^ds-h800]: Zhao et al., 2025 [@zhao2025], §4.1–4.2.
+
+[^ds-table]: Zhao et al., 2025 [@zhao2025], Tables 1 and 2. GQA: Ainslie et al., 2023 [@ainslie2023]; KV cache sizing is in [Chapter 2](/ai-systems-modeling/workload-characterization).
+
+The co-design ran both ways. DeepSeek trained in FP8 with fine-grained scaling (tiles of 1 × 128 activations, blocks of 128 × 128 weights), and found that Hopper's tensor cores keep only 13 fraction bits when adding FP8 products. Their requests to hardware designers: higher (or configurable) accumulation precision, and native support for group scaling inside the tensor cores, as Blackwell's microscaling formats provide.[^ds-fp8] They also used a systems model to argue for faster scale-up networks:
+
+> **Example** (A bound on decode speed). With one expert per GPU and 32 tokens per GPU, each MoE layer needs two all-to-alls: dispatch in FP8 (1 byte) and combine in BF16 (2 bytes), to 9 experts per token, hidden size about 7,000. Over 400 Gb/s InfiniBand (50 GB/s) that is $3 \times 32 \times 9 \times 7000 / 50 \times 10^9 = 120.96$ µs. Overlapping two micro-batches, a layer takes $2 \times 120.96$ µs, so 61 layers take 14.76 ms per output token: at most 67 tokens per second. At 900 GB/s (an NVL72 domain), the bound is 0.82 ms, about 1,200 tokens per second.[^ds-tpot]
+
+[^ds-fp8]: Zhao et al., 2025 [@zhao2025], §3.1. Quantization for inference is in [Inference Optimization](/large-language-models/inference-optimization).
+
+[^ds-tpot]: Zhao et al., 2025 [@zhao2025], §2.3.2: an idealized bound that ignores computation and latency.
+
+The routing itself was co-designed. NVLink carries about 160 GB/s per GPU in practice against about 40 GB/s for each InfiniBand NIC, so a token sent to experts on several GPUs of one node crosses InfiniBand once and is forwarded over NVLink: its InfiniBand cost is proportional to the number of *nodes* it reaches. DeepSeek-V3 groups its 256 routed experts 32 per node and sends each token to at most 4 nodes, chosen by the sum of their two highest expert scores.[^ds-route] Unrestricted, 8 experts drawn at random from 8 nodes land on $8\,\big(1 - \binom{224}{8} / \binom{256}{8}\big) \approx 5.3$ nodes on average.[^hyper]
+
+[^ds-route]: Zhao et al., 2025 [@zhao2025], §4.3; DeepSeek-AI, 2024 [@deepseek2024], §2.1.2.
+
+[^hyper]: Each node misses all 8 experts with probability $\binom{224}{8}/\binom{256}{8} \approx 0.34$. Try it: press New token in both modes and watch the mean.
+
+```p5
+// Node-limited expert routing in a DeepSeek-V3-style MoE layer: 256 experts,
+// 32 on each of 8 nodes (small squares). A token gets made-up affinity scores
+// (shading); its 8 chosen experts are in the accent. Each node it reaches costs
+// one InfiniBand send (arrow); within a node, NVLink forwards to the GPUs.
+// "Any experts" takes the global top 8; "4 nodes" first keeps the 4 nodes with
+// the highest sum of their top-2 scores, then the top 8 among them. New token
+// draws new scores (seeded); the column keeps the mean over the tokens so far.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196;
+const k = Math.min(1, W / 680);
+const NODES = 8, PER = 32, PICK = 8;
+const NW = (W - 8) / NODES, TOP = 84;
+const CELL = Math.max(4, Math.min(9, (NW - 18) / 8 - 1.5)), NH = 20 + 4 * (CELL + 1.5);
+let canvas, limited = false, token = 0;
+
+// Seeded random scores per token.
+const rngFor = (s) => () => {
+  s |= 0; s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const scoresOf = (n) => {
+  const r = rngFor(1000 + n);
+  return Array.from({ length: NODES * PER }, () => r());
+};
+const route = (sc, lim) => {
+  let allowed = [...Array(NODES).keys()];
+  if (lim) {
+    const nodeScore = allowed.map((n) => sc.slice(n * PER, (n + 1) * PER).sort((a, b) => b - a).slice(0, 2).reduce((a, b) => a + b, 0));
+    allowed = allowed.sort((a, b) => nodeScore[b] - nodeScore[a]).slice(0, 4);
+  }
+  const cands = sc.map((s, e) => [s, e]).filter(([, e]) => allowed.includes(Math.floor(e / PER)));
+  const chosen = cands.sort((a, b) => b[0] - a[0]).slice(0, PICK).map(([, e]) => e);
+  return { chosen, nodes: [...new Set(chosen.map((e) => Math.floor(e / PER)))], allowed };
+};
+const meanNodes = (lim) => {
+  let s = 0;
+  for (let n = 0; n <= token; n++) s += route(scoresOf(n), lim).nodes.length;
+  return s / (token + 1);
+};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (SIDE - 24) / 2;
+const pills = [
+  { kind: "token", label: "New token", x: W + 16, y: 1, w: pw },
+  { kind: "reset", label: "Reset", x: W + 22 + pw, y: 1, w: pw },
+  { kind: "mode", lim: false, label: "Any experts", x: W + 16, y: 27, w: pw },
+  { kind: "mode", lim: true, label: "≤ 4 nodes", x: W + 22 + pw, y: 27, w: pw },
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const usable = (c) => c && (c.kind !== "reset" || token > 0);
+const nodeBox = (n) => ({ x: 4 + n * NW + 3, y: TOP, w: NW - 6, h: NH });
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (!usable(c)) return;
+  if (c.kind === "token") token = Math.min(token + 1, 199);
+  else if (c.kind === "reset") token = 0;
+  else limited = c.lim;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my);
+  p.cursor(usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const sc = scoresOf(token), { chosen, nodes, allowed } = route(sc, limited);
+
+  // The token, and one InfiniBand send to each node it reaches.
+  const src = { x: W / 2, y: 30 };
+  nodes.forEach((n) => {
+    const b = nodeBox(n);
+    p.stroke(...theme.accent, 200);
+    p.strokeWeight(1.8);
+    const tx = b.x + b.w / 2, ty = b.y - 2, a = Math.atan2(ty - src.y, tx - src.x);
+    p.line(src.x, src.y + 11, tx, ty);
+    p.line(tx, ty, tx - 7 * Math.cos(a - 0.4), ty - 7 * Math.sin(a - 0.4));
+    p.line(tx, ty, tx - 7 * Math.cos(a + 0.4), ty - 7 * Math.sin(a + 0.4));
+  });
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.rect(src.x - 40, src.y - 11, 80, 22, 5);
+  p.fill(...theme.paper);
+  setFont(12 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(`token ${token + 1}`, src.x, src.y);
+
+  // The nodes and their experts, shaded by score.
+  for (let n = 0; n < NODES; n++) {
+    const b = nodeBox(n), out = limited && !allowed.includes(n), reached = nodes.includes(n);
+    p.noFill();
+    p.stroke(...(reached ? theme.accent : theme.soft), out ? 90 : 255);
+    p.strokeWeight(reached ? 1.8 : 1);
+    if (out) p.drawingContext.setLineDash([3, 3]);
+    p.rect(b.x, b.y, b.w, b.h, 4);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10.5 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`node ${n + 1}`, b.x + 4, b.y + 3);
+    const cell = CELL, gx = b.x + (b.w - 8 * (cell + 1.5)) / 2, gy = b.y + 18;
+    for (let e = 0; e < PER; e++) {
+      const id = n * PER + e, on = chosen.includes(id), s = sc[id];
+      p.fill(...(on ? theme.accent : theme.paper.map((c, q) => c + (theme.soft[q] - c) * s * 0.6)), out && !on ? 110 : 255);
+      p.rect(gx + (e % 8) * (cell + 1.5), gy + Math.floor(e / 8) * (cell + 1.5), cell, cell, 1.5);
+    }
+  }
+
+  // A legend under the nodes.
+  setFont(11 * k, false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Each node holds 32 experts (squares, darker for a higher score); the token's 8 are in the accent. Each arrow is one InfiniBand send.", 8, TOP + NH + 10, W - 16);
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  pills.forEach((c) => {
+    const on = c.kind === "mode" && c.lim === limited;
+    p.noStroke();
+    p.fill(...theme.accent, c.kind === "mode" ? (on ? 255 : c === hit ? 120 : 40) : !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on || (c.kind !== "mode" && usable(c)) ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const tx = W + 16, tw = SIDE - 18;
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`8 experts on ${nodes.length} nodes: ${nodes.length} InfiniBand sends`, tx, 56, tw);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `Mean over ${token + 1} token${token ? "s" : ""}: ${meanNodes(false).toFixed(2)} nodes free (5.29 expected), ${meanNodes(true).toFixed(2)} limited. ` +
+      (limited ? "Dashed nodes were ruled out first." : "Without NVLink forwarding: 8 sends a token."),
+    tx, 96, tw,
+  );
+};
+```
+
+Figure: Node-limited routing on a made-up token stream: experts chosen freely land on about 5.3 of 8 nodes, each costing an InfiniBand send; limited routing caps it at 4. Press New token; switch modes.
+
+**In practice.** Frontier models are now designed with the cluster in the loop: attention variants sized by the KV cache ([Chapter 7](/ai-systems-modeling/inference-modeling)), expert placement by the bandwidths of [scale-up and scale-out networks](/ai-systems-modeling/communication-modeling), and number formats by what the tensor cores accumulate. IO-aware kernels such as FlashAttention, which tiles attention to cut traffic between HBM and on-chip SRAM (3 times faster on GPT-2), are the same idea at the scale of one operator.[^flash] The architectures are in [Frontier Architectures](/large-language-models/frontier-architectures#section-mixture-of-experts).
+
+[^flash]: Dao et al., 2022 [@dao2022].

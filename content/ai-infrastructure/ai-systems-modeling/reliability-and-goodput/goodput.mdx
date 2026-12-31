@@ -1,0 +1,622 @@
+---
+title: Checkpointing and Goodput
+description: The Young–Daly checkpoint interval derived, the definitions of goodput and effective training time, and how redundancy, spares and elastic training raise them
+date: 2026-12-31
+tags: [AI Systems, Modeling, Reliability]
+order: 2
+---
+
+```notes
+Section 12.2: from failure rates to lost time.
+- Three parts: the optimal checkpoint interval (derive it), goodput and its definitions (simulate it), and the engineering that buys it back (size the spare pool).
+```
+
+## Young–Daly Optimal Checkpoint Interval
+
+```notes
+Derive the classic result on the slide; it takes four lines.
+- Two costs pull in opposite directions: frequent checkpoints waste write time, rare ones waste rework.
+- At the optimum the two are equal, and the waste is the square root of 2δ/M.
+- Figure: start at MTTF 3 h and 30 s writes, then move to 20 minutes and 5-minute writes: the curve has no good point left; the model's assumptions break down.
+- Scaling: τ* falls as one over root N, waste grows as root N.
+```
+
+A **checkpoint** saves the model and optimizer state so a job can resume after a failure. Checkpoint too often and writing wastes time; too rarely, and each failure loses more work. Let the job checkpoint after every $\tau$ of work, each checkpoint stall it for $\delta$ (the **exposed** write time), failures arrive on average every $M$ (the job's MTTF), and each failure cost a restart $R$ plus the work since the last checkpoint.
+
+> **Proposition** (Young's interval). If $\delta \ll \tau \ll M$, the fraction of time wasted is approximately
+> $$
+> W(\tau) = \frac{\delta}{\tau} + \frac{\tau/2 + R}{M},
+> $$
+> which is smallest at $\tau^* = \sqrt{2\delta M}$, where $W(\tau^*) = \sqrt{2\delta/M} + R/M$.
+
+> **Proof**. Per unit of time, a fraction $\delta/\tau$ goes to writing. Failures come at rate $1/M$, each at a uniformly random point of an interval, so each loses $\tau/2$ of work on average, plus $R$. Setting $W'(\tau) = -\delta/\tau^2 + 1/(2M) = 0$ gives $\tau^* = \sqrt{2\delta M}$; there $\delta/\tau^* = \tau^*/(2M) = \sqrt{\delta/(2M)}$, and the two terms add to $\sqrt{2\delta/M}$. ∎
+
+At the optimum, the time spent writing checkpoints equals the expected rework. Young derived the interval in 1974; maximizing availability instead of minimizing lost time gives $\tau = \delta + \sqrt{2(M + R)\delta + \delta^2}$, which approaches Young's when $\delta \ll R \ll M$.[^young] With $M = 1/(N_\text{nodes} r_f)$, Meta writes it as $\Delta^* = \sqrt{2 w_\text{cp} / (N_\text{nodes} r_f)}$:[^kok-dstar] the interval shrinks as $1/\sqrt{N}$, and the waste grows as $\sqrt{N}$.
+
+```python
+def young(delta, M, R=0.0):                   # all in seconds
+    tau = (2 * delta * M) ** 0.5              # optimal interval
+    return tau, delta / tau + (tau / 2 + R) / M
+young(30, 1.8 * 3600, R=600)                  # (623 s, 0.19): 16,384 GPUs, RSC-1
+```
+
+[^young]: Young, 1974 [@young1974], re-derived with the availability-optimal variant by Saxena et al., 2024 [@saxena2024].
+
+[^kok-dstar]: Kokolis et al., 2025 [@kokolis2025], Eq. (3). The example uses their projected MTTF of 1.8 h; the 30 s write and 10 min restart are made up.
+
+```p5
+// The fraction of time wasted against the checkpoint interval tau (log scale),
+// from W = delta/tau (writing checkpoints, amber) + tau/2M (rework after a
+// failure, green) + R/M (restarts, dashed; R = 10 min), total in the accent.
+// The dot is Young's optimum tau* = sqrt(2 delta M). Pick the job's MTTF M and
+// the exposed write time delta; point at the plot to read the waste at any tau.
+// All parameters are illustrative.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const MS = [[1440, "MTTF 24 h"], [180, "3 h"], [20, "20 min"]], DS = [[5, "write 5 min"], [0.5, "30 s"], [5 / 60, "5 s"]];
+const RST = 10, L = 40 * k + 12, R = W - 10, T = 8, B = H - 34, LX0 = -1, LX1 = Math.log10(1440), YMAX = 1;
+let canvas, mi = 1, di = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (SIDE - 30) / 3;
+const pills = [
+  ...MS.map(([, label], i) => ({ row: 0, i, label, x: W + 16 + i * (pw + 6), y: 1, w: pw })),
+  ...DS.map(([, label], i) => ({ row: 1, i, label, x: W + 16 + i * (pw + 6), y: 27, w: pw })),
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const xOf = (m) => L + ((Math.log10(m) - LX0) / (LX1 - LX0)) * (R - L);
+const tauOf = (x) => Math.pow(10, LX0 + ((x - L) / (R - L)) * (LX1 - LX0));
+const yOf = (v) => B - (Math.min(v, YMAX) / YMAX) * (B - T);
+const mins = (m) => (m < 1 ? `${Math.round(m * 60)} s` : m < 120 ? `${m < 10 ? m.toFixed(1) : Math.round(m)} min` : `${(m / 60).toFixed(1)} h`);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c && c.row === 0) mi = c.i;
+  if (c && c.row === 1) di = c.i;
+};
+
+const curve = (f, c, weight, dash) => {
+  p.noFill();
+  p.stroke(...c);
+  p.strokeWeight(weight);
+  if (dash) p.drawingContext.setLineDash([4, 3]);
+  p.beginShape();
+  for (let e = LX0; e <= LX1 + 1e-9; e += 0.02) p.vertex(xOf(Math.pow(10, e)), yOf(f(Math.pow(10, e))));
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my), over = mx >= L && mx <= R && my >= T && my <= B;
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const M = MS[mi][0], d = DS[di][0];
+  const ck = (t) => d / t, rw = (t) => t / (2 * M), rs = RST / M, tot = (t) => ck(t) + rw(t) + rs;
+  const ts = Math.sqrt(2 * d * M), ws = tot(ts);
+
+  // Grid and axes.
+  setFont(10.5 * k, false);
+  [[1, "1 min"], [10, "10 min"], [60, "1 h"], [600, "10 h"]].forEach(([m, label]) => {
+    p.stroke(...theme.soft, 45);
+    p.line(xOf(m), T, xOf(m), B);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(label, xOf(m), B + 4);
+  });
+  [0, 0.25, 0.5, 0.75, 1].forEach((v) => {
+    p.stroke(...theme.soft, 45);
+    p.line(L, yOf(v), R, yOf(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${v * 100}%`, L - 5, yOf(v));
+  });
+  p.stroke(...theme.ink, 160);
+  p.line(L, B, R, B);
+  p.line(L, T, L, B);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("checkpoint interval τ (log scale)", (L + R) / 2, B + 18);
+
+  // The three parts and the total.
+  curve(ck, AMBER, 1.5);
+  curve(rw, GREEN, 1.5);
+  curve(() => rs, theme.soft, 1.3, true);
+  curve(tot, theme.accent, 2.4);
+  setFont(10.5 * k, true);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.fill(...AMBER);
+  p.text("writing δ/τ", xOf(0.3) + 2, Math.max(T + 12, yOf(ck(0.3)) - 3));
+  p.fill(...GREEN);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text("rework τ/2M", R - 4, Math.max(T + 12, yOf(rw(1440)) - 3));
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("restarts R/M", L + 4, yOf(rs) - 2);
+  if (ts >= 0.1 && ws <= YMAX) {
+    p.fill(...theme.accent);
+    p.circle(xOf(ts), yOf(ws), 10);
+  }
+  // The reading under the mouse.
+  if (over) {
+    const t = tauOf(mx);
+    p.stroke(...theme.accent, 120);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(mx, T, mx, B);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.circle(mx, yOf(tot(t)), 7);
+  }
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  pills.forEach((c) => {
+    const on = c.row === 0 ? c.i === mi : c.i === di;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hit ? 120 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const tx = W + 16, tw = SIDE - 18, broken = ws >= 0.5 || ts > M / 3;
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`τ* = √(2δM) = ${mins(ts)}`, tx, 58, tw);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    broken
+      ? `Waste ${ws >= 1 ? "over 100%" : `${Math.round(ws * 100)}%`}: failures come too fast for this write time. The model assumes δ ≪ τ ≪ M, which no longer holds; only faster writes and restarts help.`
+      : `Waste ${Math.round(ws * 100)}%: ${Math.round(ck(ts) * 100)}% writing, ${Math.round(rw(ts) * 100)}% rework (equal at the optimum), ${Math.round(rs * 100)}% restarts.`,
+    tx, 80, tw,
+  );
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...(over ? theme.accent : theme.soft));
+  p.text(over ? `At τ = ${mins(tauOf(mx))}: ${tot(tauOf(mx)) >= 1 ? "over 100% wasted: the job never finishes" : `${Math.round(tot(tauOf(mx)) * 100)}% wasted`}.` : "Point at the plot to read any interval.", tx, H - 34, tw);
+};
+```
+
+Figure: The time wasted to checkpointing, rework and restarts against the checkpoint interval, with Young's optimum (dot); pick the job's MTTF and write time (illustrative values), point to read any interval.
+
+**In practice.** Practitioners compute $\tau^*$ from the job's measured MTTF and its *exposed* write time, which asynchronous checkpointing makes seconds rather than minutes; the formula then says how often to save. The [training-time models](/ai-systems-modeling/training-modeling) multiply their ideal time by $1/(1 - W)$.
+
+## Goodput and Effective Training Time
+
+```notes
+Goodput is the headline number of a large run; define it carefully, because sources differ.
+- Table: Gemini, Llama 3, Meta's ETTR, MegaScale, and Google Cloud's three-factor product.
+- Work the made-up product: 0.98 × 0.92 × 0.40 = 0.36.
+- Figure: the sawtooth. Pick 15 min, then 4 h: each failure drops progress back to the last checkpoint. Then a 30-minute restart.
+- The measured values: Llama above 90%, Gemini 85 to 97%, ByteRobust 97%.
+```
+
+**Goodput** is the share of a job's time that produces lasting progress. Sources measure it in slightly different ways:
+
+| Term | Definition | Source |
+|---|---|---|
+| Goodput | time computing useful new steps over elapsed time of the job | Google, Gemini[^g-gem] |
+| Effective training time | time on useful training over elapsed time | Meta, Llama 3[^g-llama] |
+| ETTR | productive runtime over wall-clock time since the job was first eligible to run, queueing included | Meta, research clusters[^g-kok] |
+| ETTR | iterations × iteration time over total training time | ByteDance, MegaScale[^g-mega] |
+| ML Productivity Goodput | scheduling × runtime × program goodput | Google Cloud[^g-blog] |
+
+Table: Definitions of goodput in published reports.
+
+Google Cloud's product separates three losses. **Scheduling goodput** is the fraction of time all the job's resources are available; **runtime goodput**, the fraction of that time spent making forward progress (what checkpoint and restart time eat into); and **program goodput**, the fraction of the hardware's peak the job extracts, its model FLOPs utilization.[^g-blog]
+
+> **Example** (A product of three). Made-up numbers: resources available 98% of the time, forward progress 92% of that, and 40% model FLOPs utilization give $0.98 \times 0.92 \times 0.40 = 0.36$ of the cluster's peak turned into training.
+
+Published values for large runs: Llama 3 above 90% effective training time; Gemini's goodput rose from 85% to 97% when recovery moved to in-memory replicas; MegaScale above 90% ETTR through more than 100 restarts of a run on over 10,000 GPUs; ByteRobust 97% ETTR over three months on 9,600 GPUs; Meta's research clusters 0.85–0.9 for their largest jobs.[^g-values] The figure shows where runtime goodput goes.[^g-fig]
+
+[^g-gem]: Gemini Team, 2023 [@gemini2023].
+
+[^g-llama]: Grattafiori et al., 2024 [@grattafiori2024], §3.3.4.
+
+[^g-kok]: Kokolis et al., 2025 [@kokolis2025], §III.
+
+[^g-mega]: Jiang et al., 2024 [@jiang2024], §6.3.
+
+[^g-blog]: Singh and Herrington, 2024 [@singh2024].
+
+[^g-values]: In order: Grattafiori et al., 2024 [@grattafiori2024]; Gemini Team, 2023 [@gemini2023]; Jiang et al., 2024 [@jiang2024]; Wan et al., 2025 [@wan2025]; Kokolis et al., 2025 [@kokolis2025].
+
+[^g-fig]: The figure's failures are simulated with a 3-hour MTTF (Llama 3's was 3.1 h) and 1-minute writes; the failure times are the same in every setting.
+
+```p5
+// Two days of one job's progress, simulated: useful work (hours of training
+// kept) against wall-clock time. The job checkpoints every tau of work (each
+// write stalls it 1 min); at each failure (amber tick, mean every 3 h, the same
+// seeded times in every setting) progress falls back to the last checkpoint
+// (amber drop) and the job restarts for R. The dashed diagonal is a job that
+// never fails. Pick tau and R; the column compares the simulated runtime goodput
+// with Young's model, 1 - W(tau).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 212;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const TAUS = [[15, "τ = 15 min"], [60, "1 h"], [240, "4 h"]], RS = [[5, "restart 5 min"], [30, "30 min"]];
+const MTTF = 180, DELTA = 1, END = 2880;
+const L = 40 * k + 12, R = W - 10, T = 8, B = H - 34;
+let canvas, ti = 0, ri = 0;
+
+// Seeded failure times over the two days.
+const rng = ((s) => () => {
+  s |= 0; s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+})(11);
+const FAILS = [];
+for (let t = 0; ; ) {
+  t += -Math.log(1 - rng()) * MTTF;
+  if (t >= END) break;
+  FAILS.push(t);
+}
+
+// Simulate the job minute by minute: compute, write, fail back, restart.
+const simulate = (tau, rst) => {
+  const pts = [[0, 0]], drops = [];
+  let prog = 0, saved = 0, sinceCk = 0, mode = "run", left = 0, f = 0;
+  for (let t = 0; t < END; t++) {
+    if (f < FAILS.length && t >= FAILS[f]) {
+      f++;
+      drops.push([t, prog, saved]);
+      prog = saved;
+      sinceCk = 0;
+      mode = "restart";
+      left = rst;
+      pts.push([t, prog]);
+      continue;
+    }
+    if (mode === "run") {
+      prog += 1;
+      sinceCk += 1;
+      if (sinceCk >= tau) [mode, left] = ["write", DELTA];
+    } else if (--left <= 0) {
+      if (mode === "write") [saved, sinceCk] = [prog, 0];
+      mode = "run";
+    }
+    if (t % 5 === 0) pts.push([t, prog]);
+  }
+  pts.push([END, prog]);
+  return { pts, drops, prog };
+};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (SIDE - 30) / 3, pw2 = (SIDE - 24) / 2;
+const pills = [
+  ...TAUS.map(([, label], i) => ({ row: 0, i, label, x: W + 16 + i * (pw + 6), y: 1, w: pw })),
+  ...RS.map(([, label], i) => ({ row: 1, i, label, x: W + 16 + i * (pw2 + 6), y: 27, w: pw2 })),
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const xOf = (m) => L + (m / END) * (R - L), yOf = (m) => B - (m / END) * (B - T);
+let sim = simulate(TAUS[ti][0], RS[ri][0]);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (!c) return;
+  if (c.row === 0) ti = c.i;
+  else ri = c.i;
+  sim = simulate(TAUS[ti][0], RS[ri][0]);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Grid and axes.
+  setFont(10.5 * k, false);
+  [0, 12, 24, 36, 48].forEach((h) => {
+    p.stroke(...theme.soft, 45);
+    p.line(xOf(h * 60), T, xOf(h * 60), B);
+    p.line(L, yOf(h * 60), R, yOf(h * 60));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`${h} h`, xOf(h * 60), B + 4);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${h} h`, L - 5, yOf(h * 60));
+  });
+  p.stroke(...theme.ink, 160);
+  p.line(L, B, R, B);
+  p.line(L, T, L, B);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("wall-clock time; up: training kept", (L + R) / 2, B + 18);
+
+  // A job that never fails, then this one.
+  p.stroke(...theme.soft, 160);
+  p.strokeWeight(1.2);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(xOf(0), yOf(0), xOf(END), yOf(END));
+  p.drawingContext.setLineDash([]);
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.beginShape();
+  sim.pts.forEach(([t, v]) => p.vertex(xOf(t), yOf(v)));
+  p.endShape();
+  p.stroke(...AMBER);
+  p.strokeWeight(2);
+  sim.drops.forEach(([t, from, to]) => {
+    p.line(xOf(t), yOf(from), xOf(t), yOf(to));
+    p.line(xOf(t), B, xOf(t), B - 6);
+  });
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  pills.forEach((c) => {
+    const on = c.row === 0 ? c.i === ti : c.i === ri;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hit ? 120 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const tx = W + 16, tw = SIDE - 18, tau = TAUS[ti][0], rst = RS[ri][0];
+  const lost = sim.drops.reduce((a, [, from, to]) => a + from - to, 0);
+  const model = 1 - DELTA / tau - (tau / 2 + rst) / MTTF;
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Runtime goodput ${Math.round((sim.prog / END) * 100)}%`, tx, 58, tw);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `${sim.drops.length} failures threw away ${(lost / 60).toFixed(1)} h of work. Young's model predicts ${Math.round(model * 100)}%; one simulated run scatters around it. τ* here is √(2 · 1 · 180) ≈ 19 min.`,
+    tx, 80, tw,
+  );
+};
+```
+
+Figure: Two simulated days of a job's kept progress: each failure (amber) sends it back to its last checkpoint and through a restart; pick the checkpoint interval and restart time, and compare with Young's prediction (illustrative values).
+
+**In practice.** Large runs log every step so goodput is measured, not guessed. Raising it means shrinking $\delta$ and $R$ (next); utilization is modeled in [Chapter 6](/ai-systems-modeling/training-modeling).
+
+## Redundancy and Elastic Training
+
+```notes
+How operators buy goodput back: four families of techniques.
+- Faster checkpoints and recovery: shrink δ and R (CheckFreq, MegaScale's two-stage writes, Gemini's in-memory replicas).
+- Spares: replace a failed node at once. Size the pool with a binomial: walk through the figure; P99 of nodes simultaneously in repair.
+- Redundant computation (Bamboo) and elastic reconfiguration (Oobleck, ReCycle): keep training through the failure.
+- Delta's study: 5% overprovisioning for 99.9% job availability with a 2.2-hour recovery; 2% with 5 minutes. Faster recovery is worth more than spares.
+```
+
+The Young–Daly waste $\sqrt{2\delta/M} + R/M$ points at the remedies: make checkpoints cheap ($\delta$), make recovery fast ($R$), or keep the job running through a failure.
+
+| Approach | Example | Result |
+|---|---|---|
+| Fast, frequent checkpoints | CheckFreq: iteration-level, pipelined with computation | recovery from hours to seconds, overhead within 3.5%[^r-cf] |
+| Two-stage checkpoints | MegaScale: GPU to host memory in seconds, then a background upload | the critical path no longer waits for storage[^r-mega] |
+| Redundant in-memory state | Gemini: recover from an intact replica, not from storage | goodput from 85% to 97%[^r-gem] |
+| Spares | warm standbys, sized from the failure statistics (ByteRobust) | 97% ETTR over three months[^r-br] |
+| Redundant computation | Bamboo: each node also computes its neighbour's layers, in pipeline bubbles | 3.7 times the throughput of checkpointing on preemptible instances[^r-bamboo] |
+| Elastic reconfiguration | Oobleck: $f + 1$ pipeline replicas tolerate $f$ failures; ReCycle: reroute micro-batches to data-parallel peers | up to 29.6 times Bamboo and Varuna; ReCycle up to 1.46 times Oobleck[^r-elastic] |
+
+Table: Techniques that raise goodput, with their reported results.
+
+[^r-cf]: Mohan et al., 2021 [@mohan2021].
+
+[^r-mega]: Jiang et al., 2024 [@jiang2024], §4.4.
+
+[^r-gem]: Gemini Team, 2023 [@gemini2023].
+
+[^r-br]: Wan et al., 2025 [@wan2025].
+
+[^r-bamboo]: Thorpe et al., 2023 [@thorpe2023].
+
+[^r-elastic]: Jang et al., 2023 [@jang2023]; Gandhi et al., 2024 [@gandhi2024].
+
+Spares cut the scheduling part of $R$: Google recommends hot spares, and kept TPU cubes of each Gemini SuperPod as hot standbys.[^r-spares] How many? ByteRobust models machines failing at once as **binomial**, from each machine's historical daily failure rate, and keeps the 99th percentile warm.[^r-p99] The figure applies this with Meta's RSC-1 rate, nodes counted out until repaired. Spares have a price: on NCSA's Delta, keeping a 608-GPU month-long job 99.9% available needed 5% extra GPUs with 2.2-hour recoveries, but 2% with 5-minute ones.[^r-delta]
+
+[^r-spares]: Singh and Herrington, 2024 [@singh2024]; Gemini Team, 2023 [@gemini2023].
+
+[^r-p99]: Wan et al., 2025 [@wan2025], §6.2. The repair window in the figure is our addition, and illustrative.
+
+[^r-delta]: Cui et al., 2025 [@cui2025], by discrete-event simulation from measured availability.
+
+```p5
+// Sizing a pool of spare nodes. Each node fails with probability r_f = 0.0065
+// per day (Meta's RSC-1: 6.50 failures per 1,000 node-days) and stays out for a
+// repair window. The number of a job's nodes out at once is then binomial,
+// Binomial(N, q) with q = 1 - (1 - r_f)^days. The bars are that distribution;
+// the dashed line is its 99th percentile, the spares needed to cover 99% of
+// moments (ByteRobust's rule). Pick the job size and the repair window.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 204;
+const k = Math.min(1, W / 680);
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const NS = [512, 2048, 8192], DAYS = [1, 3, 7], RF = 0.0065;
+const L = 40 * k + 12, R = W - 10, T = 10, B = H - 34;
+let canvas, ni = 1, wi = 0;
+
+// The binomial distribution, by the ratio of successive terms.
+const binom = (n, q) => {
+  const pmf = [Math.pow(1 - q, n)];
+  for (let j = 0; j < n && j < 2000; j++) pmf.push((pmf[j] * (n - j) * q) / ((j + 1) * (1 - q)));
+  return pmf;
+};
+const quantile = (pmf, level) => {
+  let c = 0;
+  for (let j = 0; j < pmf.length; j++) if ((c += pmf[j]) >= level) return j;
+  return pmf.length - 1;
+};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (SIDE - 30) / 3;
+const pills = [
+  ...NS.map((n, i) => ({ row: 0, i, label: `${n.toLocaleString("en-US")} nodes`, x: W + 16 + i * (pw + 6), y: 1, w: pw })),
+  ...DAYS.map((d, i) => ({ row: 1, i, label: `repair ${d} d`, x: W + 16 + i * (pw + 6), y: 27, w: pw })),
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c && c.row === 0) ni = c.i;
+  if (c && c.row === 1) wi = c.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const n = NS[ni], q = 1 - Math.pow(1 - RF, DAYS[wi]), pmf = binom(n, q);
+  const mean = n * q, sd = Math.sqrt(n * q * (1 - q)), p99 = quantile(pmf, 0.99);
+  const lo = Math.max(0, Math.floor(mean - 4.5 * sd)), hi = Math.ceil(mean + 5 * sd) + 1, top = Math.max(...pmf.slice(lo, hi));
+  const xOf = (j) => L + ((j - lo) / (hi - lo)) * (R - L), bw = Math.max(1, (R - L) / (hi - lo) - 1);
+
+  // Axes and ticks.
+  p.stroke(...theme.ink, 160);
+  p.line(L, B, R, B);
+  p.line(L, T, L, B);
+  setFont(10.5 * k, false);
+  const stepT = Math.max(1, Math.round((hi - lo) / 8 / 5) * 5 || 1);
+  for (let j = Math.ceil(lo / stepT) * stepT; j < hi; j += stepT) {
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(j, xOf(j) + bw / 2, B + 4);
+  }
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("nodes out of service at the same moment", (L + R) / 2, B + 18);
+  p.push();
+  p.translate(10, (T + B) / 2);
+  p.rotate(-Math.PI / 2);
+  p.text("probability", 0, -6);
+  p.pop();
+
+  // The bars: within the 99th percentile in the accent, beyond it amber.
+  for (let j = lo; j < hi; j++) {
+    const v = pmf[j] || 0;
+    p.noStroke();
+    p.fill(...(j <= p99 ? theme.accent : AMBER), j <= p99 ? 200 : 230);
+    p.rect(xOf(j), B - (v / top) * (B - T - 14), bw, (v / top) * (B - T - 14));
+  }
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.3);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(xOf(p99) + bw + 0.5, T, xOf(p99) + bw + 0.5, B);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`99th percentile: ${p99}`, xOf(p99) + bw + 5, T);
+
+  // The pills.
+  p.textAlign(p.CENTER, p.CENTER);
+  pills.forEach((c) => {
+    const on = c.row === 0 ? c.i === ni : c.i === wi;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : c === hit ? 120 : 40);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const tx = W + 16, tw = SIDE - 18;
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`${p99} spares: ${((100 * p99) / n).toFixed(1)}% of ${(n * 8).toLocaleString("en-US")} GPUs`, tx, 58, tw);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `On average ${mean.toFixed(1)} nodes are out (q = ${(q * 100).toFixed(2)}% each). Keeping ${p99} spares covers 99% of moments; the amber tail is when the job must wait. Shorter repairs shrink the pool almost in proportion.`,
+    tx, 80, tw,
+  );
+};
+```
+
+Figure: A binomial model of nodes out of service at once, with RSC-1's failure rate: the 99th percentile sets the spare pool; pick the job size (8 GPUs a node) and the repair window (illustrative).
+
+**In practice.** Operators combine all of these, and models like this chapter's set the balance: spares are GPUs that do not train, while each minute of recovery idles the whole job. [Chapter 10](/ai-systems-modeling/scaling-and-forecasting) and [AI Datacenters](/ai-datacenters) take the trade-off to the scale of years.
