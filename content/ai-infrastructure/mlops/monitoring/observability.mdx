@@ -1,0 +1,389 @@
+---
+title: Observability
+description: "Watching a model in production: what to measure at each layer, from inputs and outputs to performance and infrastructure; how to alert and run an on-call rotation without alert fatigue; and the feedback loops and retraining that close the lifecycle."
+date: 2026-12-31
+tags: [MLOps, Monitoring]
+order: 2
+---
+
+```notes
+Section 8.2: from tests that run once to instruments that run always.
+- What to measure, layer by layer.
+- Who is woken up, and when: alerts and on-call.
+- How the model's own actions feed back into its next training set, and when to retrain.
+```
+
+## What to Monitor
+
+```notes
+Observability: monitoring the known questions, plus the logs to answer new ones later.
+- Four layers, bottom to top in the table: infrastructure, inputs, outputs, performance.
+- Sculley et al.'s starting points: prediction bias, action limits, upstream producers.
+- Azure's signals: data quality, data drift, prediction drift, performance; training data as the baseline for inputs, validation data for outputs.
+- Windows: the reference and production windows must not overlap.
+```
+
+Monitoring answers questions decided in advance (is latency within its objective, is any feature drifting?). **Observability**, in Shankar and Parameswaran's sense, adds the ability to ask new questions about the system's past behaviour from telemetry already collected, without gathering new data; for ML pipelines this means detecting, diagnosing and reacting to failures that may sit in any component, often without real-time labels.[^wm-obs] Both start from what is logged at each layer.
+
+[^wm-obs]: Shankar and Parameswaran, 2021 [@shankar2021], §1.
+
+| Layer | What to watch | Example check |
+|---|---|---|
+| Inputs | Data quality: null rate, type errors, out-of-range values[^wm-t-dq]; feature drift; upstream producers' health[^wm-t-up] | 10% of `temperature` values null |
+| Outputs | Prediction drift; prediction bias (predicted against observed label rates)[^wm-t-pb]; action limits[^wm-t-al] | Share of transactions blocked doubles |
+| Performance | Accuracy, precision, recall, or MAE and RMSE against ground truth when it arrives[^wm-t-gt]; an SLO on it[^wm-t-slo] | Accuracy below a 95% objective |
+| Infrastructure | Latency, throughput, utilization; readiness and liveness[^wm-t-inf]; replica counts | p99 latency over its objective |
+
+Table: What to monitor at each layer of a deployed model, with an example check for each (the examples are made up).
+
+[^wm-t-dq]: Microsoft, 2026 [@azmonitor].
+[^wm-t-up]: Sculley et al., 2015 [@sculley2015], §7.
+[^wm-t-pb]: Sculley et al., 2015 [@sculley2015], §7. A null model can match the rates, but a change in the gap is a useful alarm.
+[^wm-t-al]: Sculley et al., 2015 [@sculley2015], §7: limits on actions such as bids or spam flags, broad enough not to fire spuriously.
+[^wm-t-gt]: Microsoft, 2026 [@azmonitor].
+[^wm-t-slo]: Shankar et al., 2022 [@shankar2022], §4.5.6, where an image classifier's pipeline has an SLO of 95% accuracy.
+[^wm-t-inf]: NVIDIA [@tritonarch].
+
+The inputs and outputs are compared with a baseline. Azure's model monitoring recommends training data as the reference for input drift and data quality, validation data for prediction drift, a monitoring frequency set by how fast production data accumulates (daily for heavy traffic, weekly or monthly otherwise), and reference and production windows that do not overlap.[^wm-az] With a made-up weekly monitor, the production window covers the last 7 days and the reference window ends before it begins.
+
+[^wm-az]: Microsoft, 2026 [@azmonitor].
+
+**In practice.** Log every request's features, prediction, model version and latency, keyed so that labels can be joined later; that log is what makes later questions answerable. Dashboards then slice each metric by model version and by segment (country, device, customer type), since a fault in one slice is invisible in the average. The serving metrics themselves come from the model server of [Chapter 7](/mlops/deployment).
+
+## Alerting and On-Call for ML
+
+```notes
+Alerts route problems to people; too many and people stop reading them.
+- Practice from the interviews: one engineer on call per model, one- or two-week rotations, an incident report at the end, a shared bug queue, SLOs.
+- Alert fatigue: "90% of them aren't immediate"; one company built a model to rank alerts, flagging one raised 1,000 times and ignored 45% of the time.
+- Figure: a made-up daily drift score with three real incidents. Point to move the threshold; require two days in a row.
+- Fix it with fewer, better alerts: thresholds set with the data scientist, persistence rules, severities.
+```
+
+An **alert** is a rule that notifies a person when a metric crosses a threshold; an **on-call rotation** decides who that person is. Shankar et al.'s interviewees described the practice: for each model one engineer is on call at any time, rotations last one or two weeks, every incident gets a ticket in a shared queue, and each shift ends with an incident report; some organizations set service level objectives for pipelines, so that a pipeline missing its objective is broken by definition.[^al-oc] Bing's experimentation platform relies on alerts rather than heavy up-front testing to find problems among its many concurrent variants.[^al-bing]
+
+[^al-oc]: Shankar et al., 2022 [@shankar2022], §4.5.6.
+[^al-bing]: Kohavi et al., 2013 [@kohavi2013].
+
+The failure mode is **alert fatigue**: so many false alarms that alerts are silenced and real drops are missed. One interviewee estimated that "90% of them aren't immediate"; another company built an internal tool, itself a model, that flagged an alert raised 1,000 times and ignored 45% of the time; new on-call engineers shadowed a colleague for their first rotation.[^al-fat] Azure's guidance is to set thresholds together with data scientists who know the model, for the same reason.[^al-az][^al-try]
+
+[^al-fat]: Shankar et al., 2022 [@shankar2022], §5.1.2.
+[^al-az]: Microsoft, 2026 [@azmonitor].
+[^al-try]: **Try it:** point at the plot to move the threshold; switch the rule. Made-up scores; real incidents are shaded.
+
+```p5
+// A made-up daily drift score over 90 days (seeded) with three real incidents
+// (shaded, three days each) and noise spikes. Alerts fire when the score
+// crosses the threshold (any day, or two days in a row). Accent alerts fall
+// inside an incident; amber ones are false. Point at the plot to set the
+// threshold; pick the rule.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const k = Math.min(1, W / 680);
+const DAYS = 90, INC = [20, 48, 75], YMAX = 0.4;
+const rng = (s) => () => {
+  s |= 0; s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const inIncident = (d) => INC.some((s) => d >= s && d < s + 3);
+const SCORE = (() => {
+  const r = rng(5), out = [];
+  for (let d = 0; d < DAYS; d++) {
+    const g = Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+    let v = 0.06 * Math.exp(0.35 * g);
+    if (r() < 0.07) v += 0.07 + 0.1 * r(); // a one-day noise spike
+    if (inIncident(d)) v += 0.15 + 0.08 * r();
+    out.push(Math.min(YMAX - 0.01, v));
+  }
+  return out;
+})();
+const L0 = 34 * k + 8, R0 = W - 10, T0 = 8, B0 = H - 34;
+const xOf = (d) => L0 + ((d + 0.5) / DAYS) * (R0 - L0), yOf = (v) => B0 - (v / YMAX) * (B0 - T0);
+let canvas, thr = 0.12, rule = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 4) / 2;
+const pills = [
+  { id: 0, label: "Any day", x: W + 16, y: 1, w: PW },
+  { id: 1, label: "Two in a row", x: W + 16 + PW + 4, y: 1, w: PW },
+];
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+const inPlot = (mx, my) => mx >= L0 && mx <= R0 && my >= T0 && my <= B0;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) rule = q.id;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  p.cursor(hit ? p.HAND : inPlot(mx, my) ? p.CROSS : p.ARROW);
+  if (inPlot(mx, my)) thr = Math.max(0.02, Math.min(YMAX - 0.02, ((B0 - my) / (B0 - T0)) * YMAX));
+  p.background(...theme.paper);
+
+  // Incidents.
+  p.noStroke();
+  p.fill(...theme.accent, 30);
+  INC.forEach((s) => p.rect(xOf(s) - (R0 - L0) / DAYS / 2, T0, (3 * (R0 - L0)) / DAYS, B0 - T0));
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let v = 0; v <= YMAX + 1e-9; v += 0.1) p.text(v.toFixed(1), L0 - 4, yOf(v));
+  p.textAlign(p.CENTER, p.TOP);
+  for (let d = 0; d <= DAYS; d += 15) p.text(`${d}`, xOf(d), B0 + 4);
+  p.text("day; line: daily drift score; shaded: real incidents", (L0 + R0) / 2, B0 + 17);
+
+  p.noFill();
+  p.stroke(...theme.ink, 160);
+  p.strokeWeight(1.2);
+  p.beginShape();
+  SCORE.forEach((v, d) => p.vertex(xOf(d), yOf(v)));
+  p.endShape();
+  // The threshold.
+  p.stroke(...theme.accent);
+  p.drawingContext.setLineDash([5, 4]);
+  p.line(L0, yOf(thr), R0, yOf(thr));
+  p.drawingContext.setLineDash([]);
+
+  // Alerts.
+  let alerts = 0, falseA = 0;
+  const caught = new Set();
+  SCORE.forEach((v, d) => {
+    const fire = rule === 0 ? v > thr : v > thr && d > 0 && SCORE[d - 1] > thr;
+    if (!fire) return;
+    alerts++;
+    const ok = inIncident(d);
+    if (ok) caught.add(INC.find((s) => d >= s && d < s + 3));
+    else falseA++;
+    p.noStroke();
+    p.fill(...(ok ? theme.accent : amber));
+    p.circle(xOf(d), yOf(v), 7);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  pills.forEach((q) => {
+    const on = q.id === rule;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 30, W + SIDE - 4, 30);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Threshold ${thr.toFixed(2)}`, W + 16, 36);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `${alerts} alert${alerts === 1 ? "" : "s"} in 90 days, ${falseA} false; ${caught.size} of 3 incidents caught. ` +
+      (falseA > alerts / 2 && alerts > 0
+        ? "Most pages are noise: this is how alert fatigue starts."
+        : caught.size < 3
+          ? `Quiet, but ${3 - caught.size === 1 ? "a real incident" : "real incidents"} went unnoticed.`
+          : "Every incident caught with few false pages.") +
+      (rule === 1 ? " Requiring two days in a row ignores one-day spikes, at the cost of a day's delay." : ""),
+    W + 16, 56, SIDE - 18,
+  );
+};
+```
+
+Figure: Alerts on a made-up daily drift score with three real incidents; point to move the threshold, and require two days in a row to filter one-day spikes.
+
+**In practice.** Teams page a person only for conditions that need action now (the service is down, an SLO is breached, an action limit is hit), send slower signals such as drift to a queue or a daily report, review each alert's history of being acted on, and give every model an owner and a runbook. The rotation and incident practice comes from site reliability engineering; what is specific to ML is that many alerts are statistical, so their thresholds trade missed incidents against noise, as in the figure.
+
+## Feedback Loops and Retraining
+
+```notes
+A deployed model changes the data it will be retrained on.
+- Sculley et al.: direct loops (the model picks its own training data) and hidden ones (two systems influence each other through the world).
+- Performative prediction: retraining can converge to a stable point, under conditions.
+- Retraining cadence in practice: hourly to monthly, set by convenience; triggers: schedule, drift, performance.
+- Ensign et al.: predictive policing as an urn. Patrols go where incidents were found; incidents are found only where patrols go.
+- Figure: play raw counts, then the corrected counts. The raw estimate runs away; the corrected one settles near the truth.
+```
+
+Monitoring closes the lifecycle by deciding when to retrain, but the data for retraining is shaped by the model being replaced. Sculley et al. distinguish **direct feedback loops**, where a model influences the selection of its own future training data, from **hidden feedback loops**, where two systems influence each other through the world (one picks products to show, another picks reviews; or two firms' trading models); they suggest randomization, or isolating some data from the model's influence, as mitigations.[^fb-sc] Perdomo et al. call predictions that influence the outcome they predict **performative**: ignored, performativity looks like distribution shift and is "routinely addressed with retraining", and they give conditions under which repeated retraining converges to a stable point of nearly minimal loss.[^fb-perf]
+
+[^fb-sc]: Sculley et al., 2015 [@sculley2015], §4.
+[^fb-perf]: Perdomo et al., 2020 [@perdomo2020].
+
+Retraining is routine, which is what lets a loop compound, and its timing is mostly set by convenience: Shankar et al.'s interviewees retrained on cadences from hourly to every few months, none had a scientific procedure for choosing one, and one team matched the cadence to its 3–4 hour training time; others could not retrain until fresh labels arrived.[^fb-cad] Ad models that face constant shift train continuously on fresh data, which is why their delayed labels matter (Section 8.1).[^fb-kt] The triggers are a schedule, a drift alert, or a measured drop in performance, and each new model passes the same validation and release steps as the first ([Chapter 6](/mlops/testing-and-cicd), [Chapter 7](/mlops/deployment)).
+
+[^fb-cad]: Shankar et al., 2022 [@shankar2022], §4.5.1.
+[^fb-kt]: Ktena et al., 2019 [@ktena2019].
+
+Ensign et al. showed how a direct loop runs away. In their model of predictive policing, patrols are sent where past incidents were recorded, and incidents are discovered only where patrols go, so police can be sent back to the same neighbourhood regardless of the true crime rate. Their fix discounts each discovered incident by how often patrols were sent there: if one area receives 90% of the patrols, 90% of its discovered incidents are dropped.[^fb-ens][^fb-try]
+
+[^fb-ens]: Ensign et al., 2018 [@ensign2018], §3.
+[^fb-try]: **Try it:** two areas with made-up incident rates of 0.5 and 0.4 per patrol (true share of A: 56%); eight seeded runs of 1,000 days. Play, or switch to corrected counts.
+
+```p5
+// Ensign et al.'s urn model of a direct feedback loop (made-up rates, seeded).
+// Each day one patrol goes to area A with probability equal to A's share of
+// recorded incidents; it discovers an incident there with probability 0.5 (A)
+// or 0.4 (B). Raw counts record every discovery; corrected counts keep it only
+// if a second draw from the records names the other area. Lines: A's share of
+// records in eight runs; dashed: the true share, 0.5/0.9. Play, Reset, pick.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680);
+const LA = 0.5, LB = 0.4, DAYS = 1000, RUNS = 8, TRUE = LA / (LA + LB);
+const rng = (s) => () => {
+  s |= 0; s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const simulate = (fixed) =>
+  Array.from({ length: RUNS }, (_, j) => {
+    const r = rng(300 + j);
+    let a = 1, b = 1;
+    const share = [];
+    for (let d = 0; d < DAYS; d++) {
+      const toA = r() < a / (a + b);
+      if (r() < (toA ? LA : LB)) {
+        const other = r() < a / (a + b) ? !toA : toA; // the second draw names the other area?
+        if (!fixed || other) { if (toA) a++; else b++; }
+      }
+      share.push(a / (a + b));
+    }
+    return share;
+  });
+const SIMS = [simulate(false), simulate(true)];
+const L0 = 34 * k + 8, R0 = W - 10, T0 = 8, B0 = H - 34;
+const xOf = (d) => L0 + (d / DAYS) * (R0 - L0), yOf = (v) => B0 - v * (B0 - T0);
+let canvas, pol = 0, shown = DAYS, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 4) / 2;
+const pills = [
+  { id: "play", x: W + 16, y: 1, w: 58 },
+  { id: "reset", x: W + 78, y: 1, w: 58 },
+  { id: 0, label: "Raw counts", x: W + 16, y: 27, w: PW },
+  { id: 1, label: "Corrected", x: W + 16 + PW + 4, y: 27, w: PW },
+];
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (!q) return;
+  if (q.id === "play") { if (shown >= DAYS) shown = 0; playing = !playing; }
+  else if (q.id === "reset") { shown = 0; playing = false; }
+  else pol = q.id;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  p.cursor(hit ? p.HAND : p.ARROW);
+  if (playing) { shown = Math.min(DAYS, shown + 20); if (shown >= DAYS) playing = false; }
+  p.background(...theme.paper);
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let v = 0; v <= 1; v += 0.25) p.text(`${v * 100}%`, L0 - 4, yOf(v));
+  p.textAlign(p.CENTER, p.TOP);
+  for (let d = 0; d <= DAYS; d += 200) p.text(`${d}`, xOf(d), B0 + 4);
+  p.text("day; lines: area A's share of recorded incidents, eight runs", (L0 + R0) / 2, B0 + 17);
+
+  p.stroke(...theme.ink, 170);
+  p.strokeWeight(1.2);
+  p.drawingContext.setLineDash([5, 4]);
+  p.line(L0, yOf(TRUE), R0, yOf(TRUE));
+  p.drawingContext.setLineDash([]);
+  SIMS[pol].forEach((run) => {
+    p.noFill();
+    p.stroke(...(pol === 0 ? amber : theme.accent), 170);
+    p.strokeWeight(1.4);
+    p.beginShape();
+    for (let d = 0; d < shown; d += 4) p.vertex(xOf(d), yOf(run[d]));
+    p.endShape();
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  pills.forEach((q) => {
+    const on = q.id === pol || (q.id === "play" && playing);
+    const label = q.id === "play" ? (playing ? "Pause" : "Play") : q.id === "reset" ? "Reset" : q.label;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(label, q.x + q.w / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 56, W + SIDE - 4, 56);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const finals = SIMS[pol].map((r) => r[Math.max(0, shown - 1)]);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Day ${shown}: A's share ${Math.round(Math.min(...finals) * 100)}–${Math.round(Math.max(...finals) * 100)}%`, W + 16, 62);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    pol === 0
+      ? `True share ${Math.round(TRUE * 100)}%. Patrols follow the records and records follow the patrols, so each run drifts to its own answer, mostly toward sending every patrol to A.`
+      : "Each discovery is kept with probability equal to the other area's share of records, undoing the extra patrols. The runs settle near the true 56%.",
+    W + 16, 82, SIDE - 18,
+  );
+};
+```
+
+Figure: A direct feedback loop in Ensign et al.'s urn model of patrols (made-up rates, eight seeded runs); with raw counts the estimate runs away, with corrected counts it settles near the truth. Play, or switch.
+
+**In practice.** Serve a small share of traffic at random (as bandits do, Section 7.2), so that training data includes examples the model did not choose; log what the model did, so its influence can be corrected for; and retrain automatically only behind an evaluation gate ([Chapter 4](/mlops/pipelines)), so a loop or a corrupted batch cannot promote a worse model.

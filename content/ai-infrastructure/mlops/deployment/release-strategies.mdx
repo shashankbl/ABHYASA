@@ -1,0 +1,553 @@
+---
+title: Release Strategies
+description: "Replacing a model that already serves traffic: shadow, canary and blue–green deployments that limit the damage of a bad version, online controlled experiments that measure whether a new one is better, and bandits that shift traffic to the better version while still learning."
+date: 2026-12-31
+tags: [MLOps, Deployment]
+order: 2
+---
+
+```notes
+Section 7.2: three questions about a new version.
+- Is it safe? Shadow, canary, blue–green: limit who sees it until we know.
+- Is it better? A controlled experiment, with enough users and no peeking.
+- Can we learn and earn at once? Bandits move traffic to the winner while testing.
+```
+
+## Shadow, Canary and Blue–Green Deployments
+
+```notes
+Ways to switch versions, ordered by how many users a bad version can reach.
+- Blue–green: two environments, flip the router; rollback is flipping back. Everyone sees the new one at once.
+- Canary: a small share first, then ramp; rollback is rerouting. Also a capacity test in production.
+- Shadow: copy traffic to the new version, discard its answers, compare. No user sees it.
+- Figure: pick a strategy, then make the version bad. Compare the share of traffic exposed before the fault is noticed.
+```
+
+A new model version can fail in ways no offline test catches: a feature computed differently online, a latency spike under real load, worse predictions on this week's users. A release strategy decides how many users a bad version can reach before anyone notices, and how fast it can be taken back.
+
+> **Definition** (Release strategies). In a **blue–green deployment**, two production environments are kept as alike as possible; one (blue) is live while the new release is tested in the other (green), then the router switches all traffic to green, and switching back is the rollback.[^rs-bg] A **canary release** routes a small subset of users to the new version (a random sample, internal users, or a chosen segment), then more as confidence grows; rolling back means rerouting them.[^rs-can] A **shadow deployment** runs the new model beside the current one and sends it a copy of production traffic; its answers are recorded and compared but never returned.[^rs-sh]
+
+[^rs-bg]: Fowler, 2010 [@fowler2010].
+[^rs-can]: Sato, 2014 [@sato2014]. A canary also tests the new version's capacity under real load.
+[^rs-sh]: Sato et al., 2019 [@sato2019]; Azure calls it traffic mirroring and caps it at 50% of traffic, to one deployment [@azrollout].
+
+Model servers support these directly. TensorFlow Serving runs a canary by loading the newest version beside the current one, sending all responses from the current one while teeing a sample of requests to the new one to compare predictions, and rolls back by "aspiring" to an older version again.[^rs-tfs] Azure's managed endpoints script the whole sequence: blue takes all traffic, green is deployed with none and tested in isolation, then receives a mirrored percentage, then a small live percentage, then all of it, and blue is deleted.[^rs-az] Kubernetes' default rolling update replaces pods so that at least 75% of the desired number are up and at most 125% exist, and keeps earlier revisions for rollback.[^rs-k8s][^rs-try]
+
+[^rs-tfs]: Olston et al., 2017 [@olston2017], §2.1.1.
+[^rs-az]: Microsoft, 2026 [@azrollout].
+[^rs-k8s]: Kubernetes documentation [@k8sdeploy]: 25% max unavailable, 25% max surge.
+[^rs-try]: **Try it:** pick a strategy; "Bad version" makes the new model faulty, noticed in hour 4 (all hours made up).
+
+```p5
+// Four ways to bring in a new model version, hour by hour (made up). Bars:
+// share of user traffic answered by the new version (accent); dashed outline:
+// traffic mirrored to it but not returned (shadow). With "Bad version" on, the
+// fault is noticed at hour 4 and the strategy rolls back; the exposure is the
+// traffic the bad version answered. Pick a strategy and toggle the fault.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214;
+const k = Math.min(1, W / 680);
+const HOURS = 10, DETECT = 4;
+const PLANS = [
+  { name: "Shadow", serve: [0, 0, 0, 0, 0, 0, 0, 100, 100, 100], mirror: [0, 10, 10, 50, 50, 50, 50, 0, 0, 0],
+    bad: { serve: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], mirror: [0, 10, 10, 50, 0, 0, 0, 0, 0, 0] },
+    note: "The new model answers mirrored copies for six hours, compared with the live one, and is promoted at hour 7. Extra capacity: up to half the traffic, scored twice.",
+    badNote: "The comparison shows the fault at hour 4, before any user saw an answer from it. Exposure: none. The cost is the duplicate scoring, and only what can be compared offline is checked." },
+  { name: "Canary", serve: [0, 1, 5, 5, 25, 25, 50, 50, 100, 100], mirror: [],
+    bad: { serve: [0, 1, 5, 5, 0, 0, 0, 0, 0, 0] },
+    note: "1% of users, then 5, 25, 50 and 100%, each step held while its metrics are watched. Extra capacity: a few replicas.",
+    badNote: "The fault shows in the canary's metrics at hour 4 and its users are routed back. Exposure: 11% of one hour's traffic, all of it on a few users." },
+  { name: "Blue–green", serve: [0, 0, 0, 100, 100, 100, 100, 100, 100, 100], mirror: [],
+    bad: { serve: [0, 0, 0, 100, 0, 0, 0, 0, 0, 0] },
+    note: "Green is deployed and tested with no traffic, then the router flips everyone at hour 3. Extra capacity: a whole second environment.",
+    badNote: "Everyone gets the bad version for an hour; the rollback is one flip back to blue. Exposure: 100% of one hour's traffic, but recovery is instant." },
+  { name: "Rolling", serve: [0, 25, 50, 75, 100, 100, 100, 100, 100, 100], mirror: [],
+    bad: { serve: [0, 25, 50, 75, 50, 0, 0, 0, 0, 0] },
+    note: "Kubernetes replaces a quarter of the pods at a time (max surge and max unavailable 25%). Extra capacity: up to 25% more pods during the update.",
+    badNote: "By hour 4 most pods run the bad version; rolling back is another rolling update. Exposure: 200% of an hour's traffic." },
+];
+const L0 = 40 * k, R0 = W - 10, T0 = 12, B0 = H - 34;
+const slot = (R0 - L0) / HOURS, yOf = (v) => B0 - (v / 100) * (B0 - T0);
+let canvas, pi = 1, bad = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 4) / 2;
+const pills = [
+  ...PLANS.map((pl, i) => ({ id: i, label: pl.name, x: W + 16 + (i % 2) * (PW + 4), y: 1 + Math.floor(i / 2) * 26, w: PW })),
+  { id: "bad", label: "Bad version", x: W + 16, y: 53, w: SIDE - 18 },
+];
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (!q) return;
+  if (q.id === "bad") bad = !bad;
+  else pi = q.id;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), plan = PLANS[pi];
+  const serve = bad ? plan.bad.serve : plan.serve, mirror = (bad ? plan.bad.mirror : plan.mirror) || [];
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let v = 0; v <= 100; v += 25) p.text(`${v}%`, L0 - 4, yOf(v));
+  p.textAlign(p.CENTER, p.TOP);
+  for (let h = 0; h < HOURS; h++) p.text(`${h}`, L0 + (h + 0.5) * slot, B0 + 4);
+  p.text("hour (made up); bars: share of user traffic answered by the new version", (L0 + R0) / 2, B0 + 17);
+
+  // The hour the fault is noticed.
+  if (bad) {
+    p.noStroke();
+    p.fill(...amber, 30);
+    p.rect(L0 + DETECT * slot, T0, slot, B0 - T0);
+    p.fill(...amber);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text("fault noticed", L0 + (DETECT + 0.5) * slot, T0 + 2);
+  }
+  // Bars.
+  for (let h = 0; h < HOURS; h++) {
+    const x = L0 + h * slot + 3, w = slot - 6, v = serve[h];
+    p.noStroke();
+    p.fill(...(bad && h < DETECT + 1 && v > 0 ? amber : theme.accent), 200);
+    if (v > 0) p.rect(x, yOf(v), w, B0 - yOf(v), 2);
+    if (v > 0 && v < 100) {
+      p.fill(...theme.ink);
+      setFont(10 * k, false);
+      p.textAlign(p.CENTER, p.BOTTOM);
+      p.text(`${v}%`, x + w / 2, yOf(v) - 2);
+    }
+    const m = mirror[h] || 0;
+    if (m > 0) {
+      p.noFill();
+      p.stroke(...theme.accent);
+      p.strokeWeight(1.4);
+      p.drawingContext.setLineDash([4, 3]);
+      p.rect(x, yOf(m), w, B0 - yOf(m), 2);
+      p.drawingContext.setLineDash([]);
+      p.noStroke();
+      p.fill(...theme.accent);
+      setFont(10 * k, false);
+      p.textAlign(p.CENTER, p.BOTTOM);
+      p.text(`${m}% copy`, x + w / 2, yOf(m) - 2);
+    }
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  pills.forEach((q) => {
+    const on = q.id === pi || (q.id === "bad" && bad);
+    const col = q.id === "bad" ? amber : theme.accent;
+    p.fill(...col, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : col));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 82, W + SIDE - 4, 82);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(bad ? plan.badNote : plan.note, W + 16, 88, SIDE - 18);
+};
+```
+
+Figure: Shadow, canary, blue–green and rolling releases as the share of traffic a new version answers, hour by hour (made up); pick a strategy and switch on "Bad version" to compare the exposure.
+
+**In practice.** Strategies are combined: a shadow phase catches crashes, skew between offline and online features, and latency problems without exposing users; a canary then exposes a few users while its error rate and latency are compared with the stable version's; and the version policy of the model server keeps the previous version loaded so that a rollback takes seconds. What to compare during the canary is the monitoring of [Chapter 8](/mlops/monitoring).
+
+## A/B Tests and Online Experiments
+
+```notes
+A safe version may still not be a better one: only an experiment says.
+- Kohavi et al.: controlled experiments are the best design for establishing causality; listen to customers, not the HiPPO.
+- Scale: Bing over 200 concurrent experiments, Booking.com over a thousand; Booking validated about 150 ML models this way.
+- The machinery: OEC, guardrails, A/A tests and sample-ratio checks. Sample size 16σ²/δ²; the worked example.
+- Figure: A/A tests. With a fixed horizon about 1 in 20 is falsely "significant"; peeking daily makes it several times worse.
+```
+
+Offline metrics say a model predicts better; they do not say users or the business are better off. An **online controlled experiment** (an **A/B test**) settles it: users are randomly split between the current version (control) and the new one (treatment), and the difference in a metric is measured. Kohavi et al. call controlled experiments "the best scientific design for establishing a causal relationship between changes and their influence on user-observable behavior", and urge teams to follow the data rather than the Highest Paid Person's Opinion (HiPPO).[^ab-k09] The practice runs at scale: Bing ran over 200 concurrent experiments on any given day, where a 1% revenue improvement was worth over \$10M a year in the US,[^ab-k13] Booking.com more than a thousand,[^ab-book] and Booking.com validated about 150 customer-facing machine learning applications through randomized controlled trials.[^ab-bern]
+
+[^ab-k09]: Kohavi et al., 2009 [@kohavi2009].
+[^ab-k13]: Kohavi et al., 2013 [@kohavi2013].
+[^ab-book]: Kaufman et al., 2017 [@kaufman2017].
+[^ab-bern]: Bernardi et al., 2019 [@bernardi2019].
+
+> **Definition** (Experiment metrics and checks). The **overall evaluation criterion** (OEC) is the small set of metrics the experiment is meant to improve; **guardrail metrics** are ones it must not harm. An **A/A test** splits users between two identical versions, to check that the platform finds no difference; a **sample ratio mismatch** (SRM) test checks that the observed split matches the designed one.[^ab-def]
+
+> **Proposition** (Sample size). To detect a difference $\delta$ in a metric of standard deviation $\sigma$ with 80% power at a 5% significance level, each variant needs roughly $n = 16\sigma^2/\delta^2$ users.[^ab-n]
+
+> **Example** (A small effect is expensive). Larsen et al.'s numbers: 5% of visitors buy, spending \$25 on average with a standard deviation of \$6, so a visitor spends \$1.25. Detecting a 5% change, $\delta = 1.25 \times 0.05$, needs $16 \times 6^2 / \delta^2 = 147{,}456$ users per variant. Detecting a 0.02% change needs 9.2 billion per variant, more than everyone on Earth.[^ab-ex]
+
+[^ab-def]: Larsen et al., 2023 [@larsen2023], §1.
+[^ab-n]: Larsen et al., 2023 [@larsen2023], §2.
+[^ab-ex]: Larsen et al., 2023 [@larsen2023], §2.
+
+Results update in near real time, which tempts experimenters to stop as soon as the p-value dips below 0.05. This **peeking** seriously inflates false positives; sequential tests, which control the error at every look, are the remedy when early stopping is needed (for example, to abort a harmful treatment quickly).[^ab-peek][^ab-try]
+
+[^ab-peek]: Larsen et al., 2023 [@larsen2023], §5.
+[^ab-try]: **Try it:** 60 simulated A/A tests (seeded, made up) over 14 days; the band is $|z| \lt 1.96$. Rerun draws new ones.
+
+```p5
+// Peeking at A/A tests. Each line is one experiment between two identical
+// versions: its z statistic after each day, from a running sum of daily
+// standard-normal differences (seeded random numbers). With a fixed horizon only
+// day 14 counts; peeking daily stops at the first |z| > 1.96. Amber lines are
+// false "wins". Pick the rule; Rerun draws 60 new experiments.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680);
+const N = 60, DAYS = 14, ZMAX = 4;
+const L0 = 34 * k + 8, R0 = W - 10, T0 = 8, B0 = H - 34;
+const xOf = (d) => L0 + ((d - 1) / (DAYS - 1)) * (R0 - L0), yOf = (z) => (T0 + B0) / 2 - (Math.max(-ZMAX, Math.min(ZMAX, z)) / ZMAX) * ((B0 - T0) / 2);
+let canvas, rule = 0, seed = 7, runs = [];
+const rng = (s) => () => {
+  s |= 0; s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const simulate = () => {
+  const r = rng(seed);
+  const gauss = () => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+  runs = Array.from({ length: N }, () => {
+    let s = 0;
+    const z = [];
+    for (let d = 1; d <= DAYS; d++) { s += gauss(); z.push(s / Math.sqrt(d)); }
+    const first = z.findIndex((v) => Math.abs(v) > 1.96);
+    return { z, first, end: Math.abs(z[DAYS - 1]) > 1.96 };
+  });
+};
+simulate();
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 4) / 2;
+const pills = [
+  { id: 0, label: "Fixed horizon", x: W + 16, y: 1, w: PW },
+  { id: 1, label: "Peek daily", x: W + 16 + PW + 4, y: 1, w: PW },
+  { id: "rerun", label: "Rerun", x: W + 16, y: 27, w: 58 },
+];
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (!q) return;
+  if (q.id === "rerun") { seed += 1; simulate(); }
+  else rule = q.id;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The band of "no significant difference".
+  p.noStroke();
+  p.fill(...theme.accent, 22);
+  p.rect(L0, yOf(1.96), R0 - L0, yOf(-1.96) - yOf(1.96));
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, T0, L0, B0);
+  p.line(L0, yOf(0), R0, yOf(0));
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [-3, -1.96, 0, 1.96, 3].forEach((v) => p.text(v === 0 ? "z = 0" : `${v}`, L0 - 4, yOf(v)));
+  p.textAlign(p.CENTER, p.TOP);
+  for (let d = 1; d <= DAYS; d++) p.text(`${d}`, xOf(d), B0 + 4);
+  p.text("day of the experiment", (L0 + R0) / 2, B0 + 17);
+
+  // The experiments.
+  let wins = 0;
+  runs.forEach((run) => {
+    const win = rule === 0 ? run.end : run.first >= 0;
+    if (win) wins++;
+    const stop = rule === 1 && run.first >= 0 ? run.first : DAYS - 1;
+    p.noFill();
+    p.stroke(...(win ? amber : theme.soft), win ? 220 : 70);
+    p.strokeWeight(win ? 1.5 : 1);
+    p.beginShape();
+    for (let d = 0; d <= stop; d++) p.vertex(xOf(d + 1), yOf(run.z[d]));
+    p.endShape();
+    if (win) {
+      p.noStroke();
+      p.fill(...amber);
+      p.circle(xOf(stop + 1), yOf(run.z[stop]), 6);
+    }
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  pills.forEach((q) => {
+    const on = q.id === rule;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 56, W + SIDE - 4, 56);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...amber);
+  p.text(`${wins} of ${N} declared a winner`, W + 16, 62);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    rule === 0
+      ? "Both versions are identical, so every win is a false positive. Judged once, on day 14, about 5% should cross 1.96 by chance."
+      : "Stopping at the first day any experiment looks significant gives chance fourteen tries. The false-positive rate is several times the 5% the test promises.",
+    W + 16, 82, SIDE - 18,
+  );
+};
+```
+
+Figure: Sixty simulated A/A tests over 14 days (seeded, made up); amber lines are false winners under a fixed horizon or under daily peeking. Pick the rule, or rerun.
+
+**In practice.** A model launch is decided by an experiment with its OEC and guardrails fixed in advance, a duration set by the sample size (typically whole weeks), and the platform's A/A and SRM checks passing; offline metrics decide which candidates deserve an experiment. The statistics of tests and confidence intervals are in [Statistical Inference](/statistics-and-probability/inference).
+
+## Bandits for Model Selection
+
+```notes
+An A/B test pays for its clean answer: half the users see the loser for weeks.
+- A bandit treats each model version as an arm and moves traffic toward the best as rewards come in. Background in the RL notes.
+- Clipper: Exp3 picks a model per query; weights fall exponentially with loss.
+- Thompson sampling: sample from each version's posterior, serve the best sample; robust to delayed, batched feedback.
+- Figure: three versions, rewards arriving per batch. Play both policies; compare conversions lost.
+- Offline: Li et al.'s replay evaluates a bandit policy from randomly logged traffic, unbiasedly.
+```
+
+An A/B test keeps its split fixed until the end, so a large share of users sees the worse version for weeks. A **multi-armed bandit** treats each candidate version as an arm and shifts traffic toward the arms that earn more reward, balancing exploration against exploitation; the algorithms (ε-greedy, UCB, Thompson sampling, contextual bandits) are taught in [Bandits](/reinforcement-learning/bandits). Here they choose among models. Clipper casts model selection as a bandit: Exp3 gives each deployed model a weight $s_i$, picks model $i$ with probability $s_i / \sum_j s_j$, and after observing a loss $L \in [0, 1]$ sets $s_i \leftarrow s_i \exp(-\eta L / p_i)$. Its authors argue this is lighter and quicker to converge than manual A/B testing, and show it routing around a model that fails.[^bd-clip]
+
+[^bd-clip]: Crankshaw et al., 2017 [@crankshaw2017], §5.1.
+
+Production feedback arrives late and in batches, which matters for the choice of algorithm. In Chapelle and Li's experiments, Thompson sampling (draw a conversion rate from each arm's Beta posterior, serve the arm with the largest draw) was competitive with UCB and more robust when feedback was delayed, because it randomizes; on news recommendation, UCB did well with short update delays but dropped significantly as the delay grew toward an hour.[^bd-ts] A contextual bandit (LinUCB) raised clicks by 12.5% over a standard context-free bandit on Yahoo!'s front page, measured offline on over 33 million events with Li et al.'s **replay** method: logs collected under uniformly random serving give a provably unbiased offline estimate of a new policy's reward.[^bd-li][^bd-try]
+
+[^bd-ts]: Chapelle and Li, 2011 [@chapelle2011], §§3–4.
+[^bd-li]: Li et al., 2010 [@li2010]; replay: Li et al., 2011 [@li2011].
+[^bd-try]: **Try it:** three made-up versions converting 4.0%, 4.6% and 5.2% of users; 200 users a round, feedback only at the end of each round. Play, or switch policy.
+
+```p5
+// Thompson sampling against an equal three-way split, over 30 rounds of 200
+// users with feedback only at the end of each round (seeded, made up). Bars:
+// each round's traffic share per version; the explanation counts conversions
+// and those lost against always serving the best version. Pick the policy;
+// Play, Reset.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680);
+const RATES = [0.04, 0.046, 0.052], NAMES = ["v1", "v2", "v3"], ROUNDS = 30, PER = 200;
+const L0 = 34 * k + 8, R0 = W - 10, T0 = 24, B0 = H - 34;
+const slot = (R0 - L0) / ROUNDS, yOf = (v) => B0 - v * (B0 - T0);
+const rng = (s) => () => {
+  s |= 0; s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+// Gamma(a) for a ≥ 1 (Marsaglia and Tsang), then Beta from two gammas.
+const gamma = (r, a) => {
+  const d = a - 1 / 3, c = 1 / Math.sqrt(9 * d);
+  for (;;) {
+    let x, v;
+    do { x = Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r()); v = 1 + c * x; } while (v <= 0);
+    v = v * v * v;
+    if (Math.log(1 - r()) < 0.5 * x * x + d - d * v + d * Math.log(v)) return d * v;
+  }
+};
+const beta = (r, a, b) => { const x = gamma(r, a); return x / (x + gamma(r, b)); };
+const run = (thompson) => {
+  const r = rng(thompson ? 11 : 12), S = [0, 0, 0], F = [0, 0, 0], rounds = [];
+  let conv = 0;
+  for (let t = 0; t < ROUNDS; t++) {
+    const n = [0, 0, 0], s = [0, 0, 0];
+    for (let u = 0; u < PER; u++) {
+      let a = u % 3;
+      if (thompson) {
+        const draws = [0, 1, 2].map((i) => beta(r, S[i] + 1, F[i] + 1));
+        a = draws.indexOf(Math.max(...draws));
+      }
+      n[a]++;
+      if (r() < RATES[a]) s[a]++;
+    }
+    for (let i = 0; i < 3; i++) { S[i] += s[i]; F[i] += n[i] - s[i]; }
+    conv += s[0] + s[1] + s[2];
+    rounds.push({ n, conv, exp: n.reduce((acc, m, i) => acc + m * RATES[i], 0) });
+  }
+  return rounds;
+};
+const RUNS = [run(true), run(false)];
+let canvas, pol = 0, shown = ROUNDS, playing = false, last = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 4) / 2;
+const pills = [
+  { id: "play", x: W + 16, y: 1, w: 58 },
+  { id: "reset", x: W + 78, y: 1, w: 58 },
+  { id: 0, label: "Thompson", x: W + 16, y: 27, w: PW },
+  { id: 1, label: "Equal split", x: W + 16 + PW + 4, y: 27, w: PW },
+];
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (!q) return;
+  if (q.id === "play") { if (shown >= ROUNDS) shown = 0; playing = !playing; }
+  else if (q.id === "reset") { shown = 0; playing = false; }
+  else pol = q.id;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const COLS = [theme.soft, amber, theme.accent];
+  p.cursor(hit ? p.HAND : p.ARROW);
+  if (playing && p.millis() - last > 180) {
+    last = p.millis();
+    shown = Math.min(ROUNDS, shown + 1);
+    if (shown >= ROUNDS) playing = false;
+  }
+  const R = RUNS[pol];
+  p.background(...theme.paper);
+
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let v = 0; v <= 1; v += 0.25) p.text(`${v * 100}%`, L0 - 4, yOf(v));
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 5; t <= ROUNDS; t += 5) p.text(`${t}`, L0 + (t - 0.5) * slot, B0 + 4);
+  p.text("round of 200 users; bars: share of traffic per version", (L0 + R0) / 2, B0 + 17);
+
+  for (let t = 0; t < shown; t++) {
+    let y = B0;
+    R[t].n.forEach((m, i) => {
+      const h = (m / PER) * (B0 - T0);
+      p.fill(...COLS[i], 210);
+      p.rect(L0 + t * slot + 1, y - h, slot - 2, h);
+      y -= h;
+    });
+  }
+  // Legend.
+  setFont(10.5 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  NAMES.forEach((nm, i) => {
+    const x = L0 + 4 + i * 140 * k;
+    p.fill(...COLS[i]);
+    p.rect(x, 3, 10, 10, 2);
+    p.fill(...theme.ink);
+    p.text(`${nm} converts ${(RATES[i] * 100).toFixed(1)}%`, x + 14, 8);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  pills.forEach((q) => {
+    const on = q.id === pol || (q.id === "play" && playing);
+    const label = q.id === "play" ? (playing ? "Pause" : "Play") : q.id === "reset" ? "Reset" : q.label;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(label, q.x + q.w / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 56, W + SIDE - 4, 56);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const users = shown * PER, conv = shown ? R[shown - 1].conv : 0;
+  const expected = R.slice(0, shown).reduce((a, x) => a + x.exp, 0), lost = users * RATES[2] - expected;
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`After ${shown} rounds, ${users.toLocaleString("en-US")} users`, W + 16, 62);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    `${conv} conversions. Expected conversions lost against always serving v3: ${lost.toFixed(0)}. ` +
+      (pol === 0
+        ? "Thompson sampling keeps trying the weaker versions a little, and moves most traffic to v3 as its posterior sharpens."
+        : "The equal split learns the most about every version, at the price of serving the two weaker ones to two-thirds of users."),
+    W + 16, 82, SIDE - 18,
+  );
+};
+```
+
+Figure: Thompson sampling against an equal split among three model versions (seeded, made-up conversion rates); the bars show how each policy divides traffic per round. Play, or switch policy.
+
+**In practice.** Bandits suit choices that recur and have a quick, well-defined reward (which ranking model, which thumbnail); a one-off launch decision with many guardrail metrics stays an A/B test. Either way the reward must be defined and monitored for each model,[^bd-prac] and every served version's probability should be logged, so that new policies can be evaluated offline before they reach users.
+
+[^bd-prac]: Sato et al., 2019 [@sato2019].
