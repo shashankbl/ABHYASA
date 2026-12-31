@@ -253,7 +253,9 @@ export function startPresentation(
     const zoom = pz();
     const y = (el: Element) => (el.getBoundingClientRect().top - host.getBoundingClientRect().top) / zoom;
     slides.forEach((slide, i) => {
-      const first = slide.units[0];
+      // The first block that shows: hidden ones (presenter notes, edit-only
+      // blocks in view mode) have no position to place the frame by.
+      const first = slide.units.find((unit) => unit.getClientRects().length > 0) ?? slide.units[0];
       if (i > 0) {
         // Push this slide's first block below the previous frame.
         const want = frames[i - 1].top + height + GAP + PAD_TOP;
@@ -448,7 +450,8 @@ export function startPresentation(
           next.push({ part: p, units: page });
           page = [...carried, unit];
           // A slide that doesn't start with a heading continues one: title it so.
-          if (carried.length === 0 && !isTitle(unit) && !unseen(unit)) page.unshift(continuedTitle(unit, part));
+          // (Carried presenter notes don't show, so they don't count as its title.)
+          if (carried.every(unseen) && !isTitle(unit) && !unseen(unit)) page.unshift(continuedTitle(unit, part));
           on.clear();
           for (const kept of page) on.add(kept);
           render(on);
