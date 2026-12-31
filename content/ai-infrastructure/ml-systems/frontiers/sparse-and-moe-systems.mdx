@@ -49,12 +49,12 @@ With these rules GShard expressed the model through a few sharding annotations a
 // 4 slots, as block-sparse kernels do. Pills choose the capacity factor.
 // The drawing takes W; the explanation sits in a column on the right, SIDE wide.
 const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
-const H = 212;
+const H = 184;
 const k = Math.min(1, W / 680);
 const COUNTS = [14, 5, 9, 3, 11, 8, 4, 10];
 const T = 64, E = 8, BLOCK = 4;
 const FS = [1.0, 1.25, 1.5, 2.0, 0];
-const AL = 34 * k + 10, AR = W - 8, AT = 12, AB = H - 34;
+const AL = 34 * k + 10, AR = W - 8, AT = 26, AB = H - 34;
 let canvas, fi = 0;
 
 const setFont = (size, bold) => {
@@ -78,7 +78,7 @@ const pills = FS.map((f, i) => ({
 }));
 const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
 const cap = (e) => (FS[fi] ? Math.floor((FS[fi] * T) / E) : Math.ceil(COUNTS[e] / BLOCK) * BLOCK);
-const YMAX = 17;
+const YMAX = 18;
 const py = (v) => AB - (v / YMAX) * (AB - AT);
 
 p.setup = () => {
@@ -194,7 +194,7 @@ p.draw = () => {
 
 Figure: Expert capacity with made-up router counts: tokens beyond capacity are dropped, unused slots padded. The pills set the capacity factor; "Dropless" sizes each expert to its load.
 
-The systems that followed attacked the dial. DeepSpeed-MoE reported the same model quality as dense autoregressive language models for about a fifth of the training cost.[^mt-ds] Tutel observed that the load changes every iteration, so a fixed $f$ is either wasteful or lossy; it keeps the minimum capacity each step needs and switches parallelism and pipelining at run time at no cost, speeding up a single MoE layer 4.96 times on 16 A100 GPUs and 5.75 times on 2,048 over the previous state of the art.[^mt-tutel] **MegaBlocks** removed the dial: it writes the experts' computation as block-sparse matrix products, so each expert takes exactly its tokens, padded only to a block; it never drops a token and trained up to 40% faster end to end than Tutel.[^mt-mb]
+The systems that followed attacked the dial. DeepSpeed-MoE reported the same model quality as dense autoregressive language models for about a fifth of the training cost.[^mt-ds] Tutel noted that the load changes every iteration, so any fixed $f$ wastes or drops; it uses the smallest capacity each step needs and switches parallelism at run time for free, speeding up one MoE layer 4.96 times on 16 A100 GPUs and 5.75 times on 2,048.[^mt-tutel] **MegaBlocks** removed the dial: block-sparse kernels let each expert take exactly its tokens, padded only to a block, so no token is dropped; it trained up to 40% faster than Tutel.[^mt-mb]
 
 [^mt-ds]: Rajbhandari et al., 2022 [@rajbhandari2022], §3.4.
 
@@ -202,7 +202,7 @@ The systems that followed attacked the dial. DeepSpeed-MoE reported the same mod
 
 [^mt-mb]: Gale et al., 2022 [@gale2022], abstract and §3–5. Also 2.4× over dense models trained with Megatron-LM.
 
-**In practice.** Recent large MoE models train without dropping: DeepSeek-V3 (671 billion parameters, 37 billion active per token) balances its experts well enough to drop no token in training or inference.[^mt-dsv3] Which parallelism hosts the experts is the subject of [Chapter 5](/ml-systems/large-model-systems).
+**In practice.** DeepSeek-V3 (671 billion parameters, 37 billion active) balances its experts well enough to drop no token.[^mt-dsv3] Expert placement is in [Chapter 5](/ml-systems/large-model-systems).
 
 [^mt-dsv3]: DeepSeek-AI, 2024 [@deepseekv3], §2.1.2.
 
@@ -212,13 +212,17 @@ The systems that followed attacked the dial. DeepSpeed-MoE reported the same mod
 Experts live on different GPUs, so tokens must travel: an all-to-all to dispatch them, another to bring the results back. Per MoE layer, forward and backward.
 - Linear all-to-all: each of n GPUs sends n - 1 chunks of S/n bytes. As n grows, chunks shrink and per-message cost dominates.
 - Hierarchical: exchange inside the node first, over NVLink, then across nodes with fewer, bigger messages. DeepSpeed-MoE: O(p) hops to O(G + p/G) at twice the volume. Tutel's 2DH adds stride copies.
-- Figure: model of both. Small buffers and many GPUs favour hierarchical; large buffers and few GPUs favour linear.
 - DeepSeek-V3: co-design the router with the network. At most 4 nodes per token, so IB traffic is bounded; forward over NVLink. 20 SMs suffice.
+- Figure: model of both. Small buffers and many GPUs favour hierarchical; large buffers and few GPUs favour linear.
 ```
 
 Under **expert parallelism** the experts are spread over devices, so every MoE layer moves tokens twice: an **all-to-all** sends each token to the device of its expert (**dispatch**), and a second brings the results back (**combine**); the backward pass repeats both. In an all-to-all, each participant splits its buffer into one piece per peer and receives one piece from each.[^ec-a2a] The usual implementation, **linear** all-to-all, has each of $n$ GPUs send $n - 1$ messages of $S/n$ bytes for a buffer of $S$ bytes. The buffer is fixed by the model, so the messages shrink as the cluster grows, until per-message overhead, not bandwidth, sets the time and fast links sit idle.[^ec-small]
 
-The fix is a two-level exchange. **Hierarchical all-to-all** first exchanges inside each node, over NVLink, gathering together the data bound for the same remote node, then sends it across nodes in fewer, larger messages. DeepSpeed-MoE cut the number of message hops from $O(p)$ to $O(G + p/G)$ for $p$ GPUs with $G$ per node, at the price of sending the data twice.[^ec-ds] Tutel's two-dimensional hierarchical (2DH) all-to-all adds strided memory copies so that each phase moves contiguous data; its advantage grows as $S/n$ shrinks.[^ec-2dh] The figure models both with the alpha-beta cost of [Chapter 5 of AI Systems Modeling](/ai-systems-modeling/communication-modeling).[^ec-fig]
+The fix is a two-level exchange. **Hierarchical all-to-all** first exchanges inside each node, over NVLink, gathering together the data bound for the same remote node, then sends it across nodes in fewer, larger messages. DeepSpeed-MoE cut the number of message hops from $O(p)$ to $O(G + p/G)$ for $p$ GPUs with $G$ per node, at the price of sending the data twice.[^ec-ds] Tutel's two-dimensional hierarchical (2DH) all-to-all adds strided memory copies so that each phase moves contiguous data; its advantage grows as $S/n$ shrinks.[^ec-2dh]
+
+The other lever is the router. DeepSeek-V3 routes with the network in mind: each token may go to experts on at most 4 nodes, chosen by the experts' scores. A token crosses the InfiniBand network (50 GB/s) once per target node, to the GPU with the same index there, and is forwarded over NVLink (160 GB/s) to its experts, so the two kinds of link work at once. Each token can reach an average of 3.2 experts per node at no extra network cost, and only 20 of the GPU's streaming multiprocessors are needed to drive the transfers.[^ec-dsv3]
+
+The figure models linear and hierarchical all-to-all with the alpha-beta cost of [Chapter 5 of AI Systems Modeling](/ai-systems-modeling/communication-modeling).[^ec-fig]
 
 [^ec-a2a]: Lepikhin et al., 2020 [@lepikhin2020], §3.3.1.
 
@@ -244,7 +248,7 @@ const H = 210;
 const k = Math.min(1, W / 680);
 const G = 8, ALPHA = 3e-6, BNV = 160e9, BIB = 50e9;
 const SS = [1e6, 16e6, 256e6];
-const N0 = 3, N1 = 11, Y0 = -5, Y1 = -1.5; // log2 GPUs; log10 seconds
+const N0 = 4, N1 = 11, Y0 = -5, Y1 = -1.5; // log2 GPUs; log10 seconds
 const AL = 52 * k + 6, AR = W - 12, AT = 8, AB = H - 34;
 let canvas, si = 1, ln = 8;
 
@@ -361,7 +365,7 @@ p.draw = () => {
   p.text(
     `Linear ${fmtT(tl)}, hierarchical ${fmtT(th)}. ${win} wins: ` +
       (th < tl
-        ? `${n - 1} tiny messages of ${((S / n) / 1e3).toFixed(0)} KB cost more than one extra pass over NVLink.`
+        ? `${n - 1} messages of ${((S / n) / 1e3).toFixed(0)} KB each cost more than one extra pass over NVLink.`
         : "the messages are large enough that sending the data twice costs more than the messages saved."),
     W + 16,
     54,
@@ -374,7 +378,6 @@ p.draw = () => {
 
 Figure: Modelled time of one all-to-all against cluster size, linear against hierarchical; bandwidths from a published cluster, per-message cost assumed. The pills set the buffer size; point to choose $n$.
 
-The other lever is the router. DeepSeek-V3 routes with the network in mind: each token may go to experts on at most 4 nodes, chosen by the experts' scores. A token crosses the network (50 GB/s per GPU) once per target node, to the GPU with the same index there, and is forwarded over NVLink (160 GB/s) to its experts, so the two kinds of link work at once. Each token can reach an average of 3.2 experts per node at no extra network cost, and only 20 of the GPU's streaming multiprocessors are needed to drive the transfers.[^ec-dsv3]
 
 [^ec-dsv3]: DeepSeek-AI, 2024 [@deepseekv3], §2.1.2 and §3.2.2. The model uses 8 routed experts but could use up to 13 at the same cost.
 
