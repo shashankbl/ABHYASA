@@ -1,0 +1,675 @@
+---
+title: Scale-Up and Scale-Out Networks
+description: The two networks every training cluster has, how operators wire the larger one for tens of thousands of GPUs, and how its traffic is balanced and kept from congesting
+date: 2026-12-31
+tags: [AI datacenters, networking, InfiniBand, RoCE, Ultra Ethernet]
+order: 1
+---
+
+```notes
+Section 3.1: the logical design of an AI cluster's networks.
+- Three networks: scale-up inside a server or rack, scale-out between them, front-end for everything else.
+- Then how the scale-out fabric is wired at 10,000+ GPUs, and how its few, huge flows are spread over the paths.
+```
+
+## Two Networks per Cluster
+
+```notes
+Start from one GPU: it has two very different ways out, and its host has a third.
+- Definition: scale-up (NVLink-class, a server or rack), scale-out or back-end (one NIC per GPU), front-end (the ordinary datacenter network).
+- The table: 1,800 GB/s against 50 GB/s per GPU is a factor of 36; reach and latency differ by an order of magnitude each.
+- Figure: click through the three; the bars are per GPU on a log scale.
+- Point: the parallelism plan is a mapping of traffic onto these networks.
+```
+
+> **Definition** (Scale-up, scale-out and front-end networks). The **scale-up** (local) network joins a small group of accelerators, a server or a rack, into one domain with memory-like bandwidth: NVLink and NVSwitch in NVIDIA systems. The **scale-out** or **back-end** network joins the scale-up domains into a cluster, usually with one NIC per accelerator, over InfiniBand or RDMA over Converged Ethernet (RoCE). The **front-end** network is the ordinary datacenter network: data ingestion, checkpoints, logs and users.[^cite-ue-types]
+
+[^cite-ue-types]: The three network types, with their reach and latency targets: Hoefler et al., 2025 [@hoefler2025].
+
+| | Scale-up | Scale-out (back-end) | Front-end |
+| --- | --- | --- | --- |
+| Joins | GPUs of a server or rack | Scale-up domains | Hosts, storage, the internet |
+| Example | NVLink 5: 1,800 GB/s per GPU, 72 GPUs[^t-nvlink] | 8 × 400 Gb/s per 8-GPU node[^t-spod] | 4 × 100 Gb/s per 8-GPU node[^t-zionex] |
+| Reach, latency | under 10 m, under 1 µs | under 150 m, under 10 µs | about 1,500 m, over 100 µs |
+
+[^t-nvlink]: Blackwell generation, as of 2026; Hopper had 900 GB/s and 8 GPUs, Vera Rubin 3,000 GB/s: NVIDIA [@nvidia-nvlink].
+[^t-spod]: DGX B200, one NDR 400 Gb/s InfiniBand link per GPU: NVIDIA [@nvidia-superpod-b200].
+[^t-zionex]: Meta's ZionEX (A100 generation): eight 200 Gb/s RoCE NICs on a dedicated back-end, and four 100 Gb/s NICs to the regular network for data ingestion: Zhao et al., 2022 [@zhao2022].
+
+Table: The three networks of a training cluster, with sourced examples (reach and latency are Ultra Ethernet's design targets).
+
+Per GPU, a Blackwell scale-up link carries 1,800 GB/s and a scale-out link 400 Gb/s, or 50 GB/s: a factor of 36, and training plans follow that gap. Llama 3 405B ordered its parallelism from the most bandwidth-hungry, inside a server, to the most latency-tolerant, across the fabric: tensor, context, pipeline, data; its tensor parallelism spanned exactly the eight NVLink-joined GPUs of a server.[^cite-llama-order]
+
+[^cite-llama-order]: Grattafiori et al., 2024 [@grattafiori2024], Section 3.3.
+[^cite-meta-fe]: Gangidi and Zeng, 2024 [@gangidi2024blog], summarizing Gangidi et al., 2024 [@gangidi2024].
+
+```p5
+// The three networks of a training cluster, drawn for two scale-up domains of
+// four GPUs (a server or a rack): the scale-up switch inside each domain, the
+// scale-out (back-end) fabric with one NIC per GPU wired as rails to four leaf
+// switches, and the front-end network from each host CPU to storage and the
+// internet. Under the drawing, each network's bandwidth per GPU on a log scale
+// (sourced examples, see the notes). Click a step, or the drawing, to step on.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const STEPS = ["All three", "Scale-up", "Scale-out (back-end)", "Front-end"];
+const lessons = [
+  "Each GPU sits on two networks for training, and its host on a third. The bars compare their bandwidth per GPU, on a log scale.",
+  "A switch joins the GPUs of one server or rack at 1,800 GB/s each (NVLink 5), within 10 m and a microsecond. Tensor and expert parallelism live here.",
+  "One 400 Gb/s NIC per GPU (50 GB/s), wired as rails: GPU i of every domain goes to leaf i. Pipeline and data parallelism cross this fabric.",
+  "The hosts' own NICs: in Meta's ZionEX about 6 GB/s per GPU. They carry training data in, and checkpoints and logs out.",
+];
+const BARS = [
+  { n: 1, label: "scale-up", v: 1800, note: "1,800 GB/s" },
+  { n: 2, label: "scale-out", v: 50, note: "50 GB/s" },
+  { n: 3, label: "front-end", v: 6.25, note: "≈ 6 GB/s" },
+];
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Category hues, for light and dark paper: scale-up amber, scale-out green.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const hue = (n) => (n === 1 ? amber() : n === 2 ? green() : theme.ink);
+// The steps listed in the explanation column, from y = 2, are buttons too.
+const stepHit = (mx, my) => (mx < W + 16 || mx > width || my < 0 || my >= 2 + STEPS.length * 15 ? -1 : Math.floor(my / 15));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const hit = stepHit(mx, my);
+  if (hit >= 0) step = hit;
+  else if (mx <= W) step = (step + 1) % STEPS.length;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor((mx >= 0 && mx <= W && my >= 0 && my <= H) || stepHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const on = (n) => step === 0 || step === n;
+  const col = (n, a = 255) => [...hue(n), on(n) ? a : 40];
+  const box = (x, y, w, h, label, n, bold) => {
+    p.stroke(...col(n));
+    p.strokeWeight(on(n) && step === n ? 1.6 : 1);
+    p.fill(...theme.paper);
+    p.rect(x, y, w, h, 3);
+    p.noStroke();
+    p.fill(...col(n));
+    setFont(10.5 * k, bold);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(label, x + w / 2, y + h / 2);
+  };
+  const link = (n, x1, y1, x2, y2) => {
+    p.stroke(...col(n, 200));
+    p.strokeWeight(on(n) && step === n ? 2 : 1.2);
+    p.line(x1, y1, x2, y2);
+  };
+
+  // The front-end switch, with storage and the internet beside it.
+  const fx = W * 0.36, sx = W * 0.76;
+  link(3, fx + 60, 25, sx - 66, 25);
+  // Two scale-up domains.
+  const dw = (W - 30) / 2, dxs = [8, 22 + dw];
+  const gx = (d, j) => dxs[d] + 16 + ((j + 0.5) * (dw - 32)) / 4;
+  const lx = (j) => (W * (j + 0.5)) / 4;
+  dxs.forEach((dx, d) => {
+    // The back-end NIC of each GPU, down to its rail's leaf switch.
+    for (let j = 0; j < 4; j++) link(2, gx(d, j), 112, lx(j), 150);
+    // The host CPU, up to the front-end switch.
+    link(3, dx + dw / 2, 50, fx + (d - 0.5) * 60, 34);
+    // The domain, its switch, and the GPUs hanging from it.
+    p.stroke(...col(1, 150));
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([4, 3]);
+    p.noFill();
+    p.rect(dx, 42, dw, 80, 5);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...col(1));
+    setFont(10 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`scale-up domain ${"AB"[d]}`, dx + 6, 46);
+    box(dx + dw / 2 - 22, 50, 44, 15, "CPU", 3, false);
+    p.noStroke();
+    p.fill(...col(1, 220));
+    p.rect(dx + 16, 72, dw - 32, 12, 3);
+    p.fill(...theme.paper);
+    setFont(9.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text("scale-up switch", dx + dw / 2, 78);
+    for (let j = 0; j < 4; j++) {
+      link(1, gx(d, j), 84, gx(d, j), 92);
+      p.stroke(...theme.ink);
+      p.strokeWeight(1);
+      p.fill(...theme.paper);
+      p.rect(gx(d, j) - 15, 92, 30, 20, 3);
+      p.noStroke();
+      p.fill(...theme.ink);
+      setFont(10 * k, false);
+      p.text(`GPU ${j}`, gx(d, j), 102);
+    }
+  });
+  for (let j = 0; j < 4; j++) box(lx(j) - 38, 150, 76, 17, `leaf (rail ${j})`, 2, false);
+  box(fx - 60, 16, 120, 18, "front-end switch", 3, false);
+  box(sx - 66, 16, 132, 18, "storage · internet", 3, false);
+
+  // Bandwidth per GPU, log scale from 1 to 3,000 GB/s.
+  const bx0 = 74 * k, bx1 = W - 74 * k, xv = (v) => bx0 + ((bx1 - bx0) * Math.log10(v)) / Math.log10(3000);
+  BARS.forEach(({ n, label, v, note }, i) => {
+    const y = 184 + i * 15;
+    p.noStroke();
+    p.fill(...col(n));
+    setFont(10.5 * k, step === n);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(label, bx0 - 6, y);
+    p.fill(...col(n, 210));
+    p.rect(bx0, y - 5, xv(v) - bx0, 10, 2);
+    p.fill(...col(n));
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(note, xv(v) + 6, y);
+  });
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(bx0, 224, bx1, 224);
+  [1, 10, 100, 1000].forEach((v) => {
+    p.stroke(...theme.soft, 120);
+    p.line(xv(v), 221, xv(v), 227);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(9.5 * k, false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(v === 1000 ? "1,000 GB/s" : `${v}`, xv(v), 227);
+  });
+
+  // The explanation column: the steps, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 2 + i * 15);
+  });
+  const ly = 2 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The three networks around two scale-up domains of four GPUs, and their bandwidth per GPU on a log scale: NVLink 5, one 400 Gb/s NIC, and ZionEX's front-end (400 Gb/s per eight GPUs); click a step or the drawing.
+
+**In practice.** Meta builds the back-end as a separate, non-blocking RoCE fabric that can evolve and scale on its own, and keeps data ingestion, checkpointing and logging on the front-end.[^cite-meta-fe] Tensor and expert parallelism stay inside scale-up domains, pipeline and data parallelism cross the back-end ([parallelism](/large-language-models/distributed-training#section-parallelism)); as domains grow from 8 GPUs to 72, more traffic leaves the scale-out fabric. The accelerators are in [Chapter 2](/ai-datacenters/compute-hardware).
+
+## Rail-Optimized and Fat-Tree Fabrics at Scale
+
+```notes
+How operators actually wired the back-end for 10,000+ GPUs.
+- Rails: GPU i of every server goes to the same leaf switches, so same-rank traffic is one hop.
+- The table: NVIDIA's reference (rails of 32 nodes), Meta (three tiers, pods of 3,072, 1:7 above), Alibaba HPN (two tiers, two planes, 15K per pod), DeepSeek (two zones of a two-tier tree), and the Rail-only proposal.
+- Figure: switch between rail-optimized and rail-only; click a GPU to send from A0 to it; count the switch hops.
+- Theme: the designs drop bandwidth where the traffic is not, and the scheduler must know the topology.
+```
+
+The back-end of a large cluster is a fat-tree (a folded Clos network; see [datacenter networks](/networking/networks-for-ml#section-datacenter-networks)), but wired with the traffic of training in mind.
+
+> **Definition** (Rail). In a server with $K$ GPUs, the GPUs with the same local rank $i$ across all servers form **rail** $i$. A **rail-optimized** fabric connects each rail to its own set of leaf switches, so that same-rank GPUs are one switch apart, and joins the rails through a spine.[^cite-rail]
+
+[^cite-rail]: Wang et al., 2023 [@wang2023railonly].
+
+Rails match the traffic: with a good parallelization, most exchanges between servers run between GPUs of the same rank, and traffic between ranks stays on NVLink inside a server.[^cite-rail-traffic] NVIDIA's reference design builds a cluster from **scalable units** of 32 DGX B200 nodes, each unit rail-aligned so that a GPU's traffic to the same rail of the other 31 nodes is one hop, and only cross-rail or cross-unit traffic climbs to the spine.[^cite-spod-rail] Operators' own designs, at larger scale:
+
+| Design | Tiers and scale | Oversubscription | Notes |
+| --- | --- | --- | --- |
+| Meta, Llama 3[^t-meta] | 3 tiers; pods of 3,072; 24K GPUs | none in a pod; 1:7 above | Scheduler keeps traffic in a pod |
+| Alibaba HPN[^t-hpn] | 2 tiers, 2 planes; 15K per pod | not stated | Dual ToR, no single point of failure |
+| DeepSeek Fire-Flyer 2[^t-ff] | 2 zones of 2 tiers; 10,000 GPUs | few links between zones | 122 switches, not 200; shared with storage |
+| Rail-only (proposal)[^t-railonly] | rails only, no spine | cross-rail via NVLink | 38–77% lower network cost |
+
+[^t-meta]: Grattafiori et al., 2024 [@grattafiori2024].
+[^t-hpn]: Qian et al., 2024 [@qian2024].
+[^t-ff]: An et al., 2024 [@an2024].
+[^t-railonly]: Wang et al., 2023 [@wang2023railonly]; also 37–75% lower network power, by their cost model.
+
+Table: Back-end fabrics for tens of thousands of GPUs, as published (2023–24).
+
+Each design drops bandwidth where training does not need it. Meta oversubscribes above the pod and keeps jobs inside pods; DeepSeek lets only one pair of nodes talk across its zones; Rail-only drops the spine and forwards the rare cross-rail packet through a GPU of the right rank over NVLink.[^fig-rails]
+
+[^cite-rail-traffic]: Wang et al., 2023 [@wang2023railonly].
+[^cite-spod-rail]: NVIDIA, DGX SuperPOD B200 reference architecture [@nvidia-superpod-b200].
+[^fig-rails]: **Try it.** GPU 0 of server A sends; click any GPU to receive. Hops count switches; Rail-only's cross-rail path borrows a GPU of the target's rank.
+
+```p5
+// A rail-optimized back-end for four servers of four GPUs: GPU r of every
+// server connects to rail switch r, and the rail switches join through two
+// spine switches. GPU 0 of server A sends; click any GPU to receive. Same-
+// server traffic takes NVLink; same-rank traffic one rail switch; other
+// traffic either climbs to the spine (rail-optimized) or, with the spine
+// removed (Rail-only), first crosses NVLink to the GPU of the target's rank.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const S = 4, R = 4, SERVERS = "ABCD";
+const DESIGNS = ["Rail-optimized", "Rail-only"];
+let canvas, design = 0, dst = [2, 2];
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const sw = W / S - 12, sx = (s) => (s * W) / S + 6;
+const gx = (s, r) => sx(s) + 8 + ((r + 0.5) * (sw - 16)) / R;
+const rx = (r) => (W * (r + 0.5)) / R, spx = (i) => W * (0.3 + 0.4 * i);
+const GY = 150, GH = 20, GW = Math.min(30, (sw - 24) / R);
+// Two pills at the top of the explanation column choose the design.
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : DESIGNS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const gpuAt = (mx, my) => {
+  if (my < GY - 2 || my > GY + GH + 2) return null;
+  for (let s = 0; s < S; s++) for (let r = 0; r < R; r++) if (Math.abs(mx - gx(s, r)) <= GW / 2 + 2) return [s, r];
+  return null;
+};
+
+// The route from GPU A0 to dst, as a list of segments, and its switch hops.
+const route = () => {
+  const [s, r] = dst, top = GY, bot = GY + GH, bar = GY + GH + 12;
+  if (s === 0 && r === 0) return { segs: [], hops: 0, words: "Pick another GPU: this is the sender." };
+  if (s === 0)
+    return {
+      segs: [[gx(0, 0), bot, gx(0, 0), bar], [gx(0, 0), bar, gx(0, r), bar], [gx(0, r), bar, gx(0, r), bot]],
+      hops: 0,
+      words: `Same server: NVLink carries it, and the back-end is not touched. GPUs talk most to their neighbours here.`,
+    };
+  if (r === 0)
+    return {
+      segs: [[gx(0, 0), top, rx(0), 102], [rx(0), 102, gx(s, 0), top]],
+      hops: 1,
+      words: `Same rank, same rail: one rail switch, whichever design. Data- and pipeline-parallel traffic is mostly like this.`,
+    };
+  if (design === 0)
+    return {
+      segs: [[gx(0, 0), top, rx(0), 102], [rx(0), 84, spx(0), 36], [spx(0), 36, rx(r), 84], [rx(r), 102, gx(s, r), top]],
+      hops: 3,
+      words: `Different rank: up to rail switch 0, over a spine, down rail ${r}. Three switch hops, and the spine must be built for it.`,
+    };
+  return {
+    segs: [[gx(0, 0), bot, gx(0, 0), bar], [gx(0, 0), bar, gx(0, r), bar], [gx(0, r), bar, gx(0, r), bot], [gx(0, r), top, rx(r), 102], [rx(r), 102, gx(s, r), top]],
+    hops: 1,
+    words: `No spine: NVLink first to A${r}, which forwards on rail ${r}. One switch hop, at the price of a GPU relaying the packet.`,
+  };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const pill = pillAt(mx, my), g = gpuAt(mx, my);
+  if (pill >= 0) design = pill;
+  else if (g) dst = g;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(pillAt(mx, my) >= 0 || gpuAt(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const { segs, hops, words } = route();
+  const spineOff = design === 1;
+
+  // Spine switches, and their links to every rail switch.
+  for (let i = 0; i < 2; i++) {
+    for (let r = 0; r < R; r++) {
+      p.stroke(...theme.soft, spineOff ? 50 : 140);
+      p.strokeWeight(1);
+      if (spineOff) p.drawingContext.setLineDash([3, 3]);
+      p.line(spx(i), 36, rx(r), 84);
+      p.drawingContext.setLineDash([]);
+    }
+  }
+  for (let i = 0; i < 2; i++) {
+    p.stroke(...theme.ink, spineOff ? 60 : 255);
+    if (spineOff) p.drawingContext.setLineDash([3, 3]);
+    p.fill(...theme.paper);
+    p.rect(spx(i) - 46, 16, 92, 20, 3);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.ink, spineOff ? 70 : 255);
+    setFont(10.5 * k, false);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(spineOff ? "spine (removed)" : "spine", spx(i), 26);
+  }
+  // Rail switches, each wired to GPU r of every server.
+  for (let r = 0; r < R; r++) {
+    for (let s = 0; s < S; s++) {
+      p.stroke(...green(), 110);
+      p.strokeWeight(1);
+      p.line(gx(s, r), GY, rx(r), 102);
+    }
+    p.stroke(...green());
+    p.fill(...theme.paper);
+    p.rect(rx(r) - 44, 84, 88, 18, 3);
+    p.noStroke();
+    p.fill(...green());
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`rail switch ${r}`, rx(r), 93);
+  }
+  // Servers: four GPUs on an NVLink bar.
+  for (let s = 0; s < S; s++) {
+    p.stroke(...amber(), 150);
+    p.noFill();
+    p.rect(sx(s), GY - 16, sw, GH + 46, 4);
+    p.noStroke();
+    p.fill(...amber());
+    setFont(10 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`server ${SERVERS[s]}`, sx(s) + 5, GY - 14);
+    p.fill(...amber(), 170);
+    p.rect(gx(s, 0) - 4, GY + GH + 10, gx(s, R - 1) - gx(s, 0) + 8, 4, 2);
+    for (let r = 0; r < R; r++) {
+      p.stroke(...amber(), 170);
+      p.line(gx(s, r), GY + GH, gx(s, r), GY + GH + 10);
+      const isSrc = s === 0 && r === 0, isDst = s === dst[0] && r === dst[1];
+      p.stroke(...(isSrc || isDst ? theme.accent : theme.ink));
+      p.strokeWeight(isDst ? 2 : 1);
+      p.fill(...(isSrc ? theme.accent : theme.paper));
+      p.rect(gx(s, r) - GW / 2, GY, GW, GH, 3);
+      p.noStroke();
+      p.fill(...(isSrc ? theme.paper : isDst ? theme.accent : theme.ink));
+      setFont(10 * k, isSrc || isDst);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(`${SERVERS[s]}${r}`, gx(s, r), GY + GH / 2);
+    }
+  }
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("NVLink", sx(0) + 5, GY + GH + 16);
+  // The route, over everything.
+  p.stroke(...theme.accent);
+  p.strokeWeight(3);
+  segs.forEach(([x1, y1, x2, y2]) => p.line(x1, y1, x2, y2));
+
+  // The explanation column: the two designs, then the route in words.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const hit = pillAt(mx, my);
+  DESIGNS.forEach((name, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === design ? 255 : i === hit ? 70 : 30);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === design ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, pillX(i) + PILL / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`A0 → ${SERVERS[dst[0]]}${dst[1]}: ${hops} switch hop${hops === 1 ? "" : "s"}`, W + 16, 34);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(words, W + 16, 54, SIDE - 18);
+  p.fill(...theme.soft);
+  p.text("Click a GPU to send to it.", W + 16, H - 18);
+};
+```
+
+Figure: A rail-optimized back-end for four servers of four GPUs, and the Rail-only variant without a spine; GPU A0 sends, click any GPU to receive and count the switch hops.
+
+**In practice.** The fabric and the scheduler are designed together: Meta's scheduler learns where each server sits and assigns ranks to match, and its large-cluster all-gather bandwidth rose from as little as 10% of the ideal to over 90% once scheduling and routing became topology-aware.[^cite-meta-sched] Buildings that split a fabric are in [Chapter 8](/ai-datacenters/facility-design).
+
+[^cite-meta-sched]: Lee et al., 2024 [@lee2024]; Gangidi and Zeng, 2024 [@gangidi2024blog].
+
+## Ultra Ethernet and Congestion Control
+
+```notes
+Why ordinary datacenter load balancing fails on training traffic, and what replaced it.
+- Training flows are few, huge and synchronized: low entropy for ECMP's hash.
+- Fixes in production: more flows per GPU pair (16 in Llama 3), hashing on the queue pair (E-ECMP), deep buffers.
+- Congestion control: PFC alone, DCQCN, HPCC, Swift; Meta ran 400G without DCQCN.
+- Ultra Ethernet 1.0: spray packets over all paths, tolerate reordering, drop PFC as a requirement.
+- Figure: compare the three; re-hash to see collisions come and go.
+```
+
+Datacenter networks spread traffic with **equal-cost multi-path** (ECMP) routing: a switch hashes a packet's addresses and ports and sends every packet of a flow along the same one of several equal paths. With thousands of small flows, the hash spreads load evenly. Training traffic is the opposite: few flows, each able to fill a NIC, in synchronized bursts, which Meta calls low entropy, burstiness and elephant flows.[^cite-meta-flows] Two elephants hashed onto one link each get half of it, and the whole collective waits for them; Alibaba names the same problem hash polarization.[^cite-hpn-hash]
+
+[^cite-meta-flows]: Gangidi and Zeng, 2024 [@gangidi2024blog].
+[^cite-hpn-hash]: Qian et al., 2024 [@qian2024].
+
+Operators added entropy. Llama 3's collective library opens 16 flows between each pair of GPUs, and its switches hash on extra fields of the RoCE header (enhanced ECMP); Meta reports up to 40% faster all-reduce from this queue-pair scaling.[^cite-llama-ecmp] ByteDance's MegaScale splits each 400G downlink into two 200G ports, so that an uplink has twice a downlink's bandwidth.[^cite-megascale-net]
+
+[^cite-llama-ecmp]: Grattafiori et al., 2024 [@grattafiori2024]; Gangidi and Zeng, 2024 [@gangidi2024blog].
+[^cite-megascale-net]: Jiang et al., 2024 [@jiang2024].
+
+> **Definition** (Congestion control in RDMA fabrics). RoCE traditionally needs a lossless network, enforced by **priority flow control** (PFC): a congested switch pauses its upstream neighbour, at the risk of head-of-line blocking and congestion spreading. End-to-end schemes slow senders before that: **DCQCN** reacts to ECN marks, **HPCC** to in-network telemetry of link load, and **Swift** to measured delay.[^read-cc]
+
+[^read-cc]: Further reading: DCQCN [@zhu2015], HPCC [@li2019hpcc], Swift [@kumar2020]; the limits of PFC and in-order delivery are summarized by Hoefler et al., 2025 [@hoefler2025].
+
+Practice varies. Meta found DCQCN degraded at 400G and ran its back-end on PFC alone for over a year, relying on deep-buffer spine switches and on the collective library's clear-to-send handshake to limit traffic in flight; MegaScale combined Swift's delay measurement with DCQCN's ECN response.[^cite-cc-practice]
+
+**Ultra Ethernet** 1.0 (2025) changes the transport instead: it sprays each packet onto a path of its own, delivers out of order without reordering cost, runs over lossy Ethernet with optional packet trimming, and offers sender-based (NSCC) and receiver-credit (RCCC) congestion control.[^cite-uec][^fig-ecmp]
+
+[^cite-cc-practice]: Gangidi and Zeng, 2024 [@gangidi2024blog]; Jiang et al., 2024 [@jiang2024].
+[^cite-uec]: A 562-page specification by a consortium announced in 2023 by AMD, Arista, Broadcom, Cisco, Eviden, HPE, Intel, Meta and Microsoft: Hoefler et al., 2025 [@hoefler2025].
+[^fig-ecmp]: **The model.** Four GPUs each send one full-rate flow over four equal uplinks; the step ends when the fullest link drains. Hashes are seeded random, not a real switch's.
+
+```p5
+// Four GPUs behind one leaf switch each send a full-rate flow (an elephant)
+// over four equal uplinks of the same rate. ECMP hashes each flow onto one
+// uplink; with 16 flows per GPU pair the 64 subflows are hashed separately;
+// spraying sends every packet down its own path. Each uplink's bar stacks the
+// flows it carries (100% = its capacity); the step lasts as long as the
+// fullest link needs. Re-hash draws new (seeded, made-up) hash values.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 192;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const N = 4, MODES = ["ECMP", "16 flows", "Spray"];
+const lessons = [
+  "Each flow is hashed onto one uplink by its addresses and ports. With four elephants, two often share a link: it runs at 200%, and the whole step waits for it.",
+  "The library opens 16 flows per GPU pair and switches hash on the queue pair too (E-ECMP): 64 smaller flows even out, though not perfectly.",
+  "Ultra Ethernet gives each packet a new entropy value, so every link carries a quarter of every flow; the receiver tolerates the reordering.",
+];
+let canvas, mode = 0, seed = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const flowHue = (f) => [theme.accent, amber(), green(), theme.ink][f];
+// A small seeded random generator (mulberry32), so a hash is the same every time.
+const rng = (a) => () => {
+  a |= 0;
+  a = (a + 0x6d2b79f5) | 0;
+  let t = Math.imul(a ^ (a >>> 15), 1 | a);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+// load[link][flow]: the share of each flow on each uplink, for a mode and seed.
+const loads = (m, sd) => {
+  const L = Array.from({ length: N }, () => new Array(N).fill(0)), rand = rng(sd * 7919 + m);
+  for (let f = 0; f < N; f++) {
+    if (m === 2) for (let l = 0; l < N; l++) L[l][f] += 1 / N;
+    else {
+      const parts = m === 0 ? 1 : 16;
+      for (let q = 0; q < parts; q++) L[Math.floor(rand() * N)][f] += 1 / parts;
+    }
+  }
+  return L;
+};
+const worst = (L) => Math.max(...L.map((row) => row.reduce((a, b) => a + b, 0)));
+// Start from a seed whose plain hash puts two flows on one link.
+while (Math.abs(worst(loads(0, seed)) - 2) > 1e-9) seed++;
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : MODES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const REHASH = { x: W + 16, y: 29, w: 86 };
+const rehashAt = (mx, my) => mode < 2 && mx >= REHASH.x && mx <= REHASH.x + REHASH.w && my >= REHASH.y && my <= REHASH.y + 22;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const hit = pillAt(mx, my);
+  if (hit >= 0) mode = hit;
+  else if (rehashAt(mx, my)) seed++;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(pillAt(mx, my) >= 0 || rehashAt(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const L = loads(mode, seed), top = worst(L);
+  const rowY = (i) => 24 + i * 40, BH = 22;
+  const leafX = 118 * k, leafW = 42 * k, bx0 = leafX + leafW + 70 * k, bx1 = W - 70 * k;
+  const xl = (load) => bx0 + ((bx1 - bx0) * Math.min(load, 3)) / 3;
+
+  // GPUs on the left, each a flow in its own hue, into the leaf switch.
+  for (let f = 0; f < N; f++) {
+    const y = rowY(f) + BH / 2;
+    p.stroke(...flowHue(f), 200);
+    p.strokeWeight(2);
+    p.line(56 * k, y, leafX, y);
+    p.noStroke();
+    p.fill(...flowHue(f));
+    p.rect(0, y - 11, 56 * k, 22, 3);
+    p.fill(...theme.paper);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`GPU ${f + 1}`, 28 * k, y);
+  }
+  p.stroke(...theme.ink);
+  p.strokeWeight(1);
+  p.fill(...theme.paper);
+  p.rect(leafX, rowY(0) - 4, leafW, rowY(N - 1) + BH + 8 - rowY(0), 4);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10.5 * k, true);
+  p.push();
+  p.translate(leafX + leafW / 2, (rowY(0) + rowY(N - 1) + BH) / 2);
+  p.rotate(-p.HALF_PI);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("leaf switch", 0, 0);
+  p.pop();
+
+  // Uplinks: a bar per link, stacked by flow, against its capacity.
+  for (let l = 0; l < N; l++) {
+    const y = rowY(l), total = L[l].reduce((a, b) => a + b, 0);
+    p.stroke(...theme.soft, 140);
+    p.strokeWeight(1);
+    p.line(leafX + leafW, y + BH / 2, bx0, y + BH / 2);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(`uplink ${l + 1}`, leafX + leafW + 8, y + BH / 2 - 2);
+    p.fill(...theme.soft, 40);
+    p.rect(bx0, y, xl(1) - bx0, BH, 2);
+    let x = bx0;
+    for (let f = 0; f < N; f++) {
+      if (L[l][f] <= 0) continue;
+      const w = xl(L[l][f] + (x - bx0) / ((bx1 - bx0) / 3)) - x;
+      p.fill(...flowHue(f), 210);
+      p.rect(x, y, w, BH);
+      x += w;
+    }
+    const worstLink = Math.abs(total - top) < 1e-9 && top > 1 + 1e-9;
+    p.fill(...(worstLink ? theme.accent : theme.ink));
+    setFont(11 * k, worstLink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${Math.round(total * 100)}%`, x + 6, y + BH / 2);
+  }
+  // 100%: a link's capacity.
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.2);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(xl(1), rowY(0) - 8, xl(1), rowY(N - 1) + BH + 6);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("capacity", xl(1), rowY(0) - 9);
+
+  // The explanation column: modes, re-hash, and the step time.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const hit = pillAt(mx, my);
+  MODES.forEach((name, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === mode ? 255 : i === hit ? 70 : 30);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === mode ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, pillX(i) + PILL / 2, 12);
+  });
+  const can = mode < 2;
+  p.fill(...theme.accent, !can ? 28 : rehashAt(mx, my) ? 255 : 200);
+  p.rect(REHASH.x, REHASH.y, REHASH.w, 22, 4);
+  p.fill(...(can ? theme.paper : theme.accent));
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.text("Re-hash", REHASH.x + REHASH.w / 2, REHASH.y + 11);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Fullest link ${Math.round(top * 100)}%: step × ${top.toFixed(2)}`, W + 16, 60);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[mode], W + 16, 80, SIDE - 18);
+};
+```
+
+Figure: Four elephant flows over four uplinks: hashed one flow per path (ECMP), as 16 subflows each, or sprayed packet by packet (made-up hashes); choose a mode and re-hash to see how often a link is overloaded.
+
+**In practice.** As of 2025 the large training fabrics run either InfiniBand, with adaptive routing in the switches, or RoCE tuned as above; Meta trained Llama 3 on both and tuned them to equal performance.[^cite-both] Ultra Ethernet aims to make that tuning unnecessary; how collectives then use the bandwidth is in [collective communication](/networking/networks-for-ml#section-collective-communication).
+
+[^cite-both]: Grattafiori et al., 2024 [@grattafiori2024].
