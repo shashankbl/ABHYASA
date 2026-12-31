@@ -1,0 +1,426 @@
+---
+title: Shapes, Width and Depth
+description: How the dimensions of a transformer meet the hardware (tile and wave quantization), what the evidence says about width against depth, and the parameter and FLOP budget a shape implies.
+date: 2026-12-31
+tags: [AI Model Engineering, Architecture]
+order: 1
+---
+
+```notes
+Section 5.1: the shape of a model.
+- A transformer is fixed by a handful of numbers: layers, width, heads, MLP width, vocabulary.
+- Three questions: which values run fast on the hardware, how to split parameters between width and depth, and what a shape costs.
+```
+
+## Choosing Dimensions for Hardware
+
+```notes
+Almost all of a transformer's time is matrix multiplication, and GPUs multiply in tiles.
+- Tile quantization: a dimension that isn't a multiple of the tile wastes most of the last tile.
+- Wave quantization: a tile count just past a multiple of the SM count runs a nearly empty extra wave.
+- Alignment: Tensor Cores are most efficient at multiples of 16 bytes, 128 on A100.
+- Example: GPT-3 2.7B has head dimension 80; 20 heads instead of 32 trains almost 20% faster.
+```
+
+A transformer layer spends almost all its time in matrix multiplications (GEMMs): in one study, 68% of a medium model's latency and 95% of a large one's.[^gemm-share] A GPU computes a GEMM in **tiles**: the output matrix is cut into blocks, each block is a thread block on one streaming multiprocessor (SM), and the blocks run in waves of as many as the GPU can hold at once.[^nv-tiles] Two kinds of waste follow from the shapes.
+
+[^gemm-share]: Measured on decoder-only models: Anthony et al., 2024 [@anthony2024].
+[^nv-tiles]: NVIDIA, *Matrix Multiplication Background User's Guide* [@nvidia-gemm].
+
+> **Definition** (Tile and wave quantization). **Tile quantization** is the work wasted when a matrix dimension is not a multiple of the tile size: the last tile does a full tile's arithmetic for a few useful columns. **Wave quantization** is the time wasted when the number of tiles is just above a multiple of the number of SMs: the last wave takes nearly as long as a full one while most SMs idle.
+
+The first rule is alignment. Tensor Cores run most efficiently when the GEMM dimensions are multiples of 16 bytes, 8 elements in FP16, and on the A100 multiples of 128 bytes, 64 elements in FP16.[^nv-align] NVIDIA's own example is the vocabulary: a projection to 33,708 tokens could not use Tensor Cores with older cuBLAS, and adding four padding tokens, to 33,712, fixed it.[^nv-vocab] Anthony et al. turned such observations into a checklist for transformer shapes:[^codesign-rules] a vocabulary divisible by 64; the head dimension $h/a$ and the per-GPU width $h/t$ (with $t$ tensor-parallel GPUs) divisible by a large power of two, with no gain beyond 64; and a microbatch as large as memory allows.
+
+[^nv-align]: The table of alignments by data type: NVIDIA [@nvidia-gemm].
+[^nv-vocab]: Measured on a V100 with cuBLAS 10.1; with cuBLAS 11 the gap is smaller but still there: NVIDIA, *Optimizing Linear/Fully-Connected Layers* [@nvidia-fc].
+[^codesign-rules]: Anthony et al., 2024 [@anthony2024].
+
+Wave quantization is harder to see. NVIDIA's example: a GEMM with $M = 2{,}304$ and $K = 4{,}096$ on an A100, which has 108 SMs and runs one $256 \times 128$ tile per SM. At $N = 1{,}536$ there are $9 \times 12 = 108$ tiles, one full wave; at $N = 1{,}544$ there are 117, and the ninth column of tiles needs a second wave on 9 of the 108 SMs, so throughput roughly halves.[^nv-wave]
+
+[^nv-wave]: The numbers are NVIDIA's [@nvidia-gemm]. Try it: the curve is the idealized share of useful work (every wave takes as long as a full one); point along it, and switch to $M = 27{,}648$, the guide's tile-quantization example.
+
+```p5
+// Tile and wave quantization of one GEMM, M x N x K with K = 4,096, on an
+// A100 (108 SMs, one 256 x 128 tile per SM at a time), after NVIDIA's
+// Matrix Multiplication Background guide. Idealized: every wave takes as long
+// as a full one, so the useful share is M·N / (waves · 108 · 256 · 128).
+// Point along the curve to read it; pick one of the guide's two examples.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206;
+const k = Math.min(1, W / 680);
+const SMS = 108, TM = 256, TN = 128;
+const CASES = [
+  { M: 2304, label: "M = 2,304" },
+  { M: 27648, label: "M = 27,648" },
+];
+const N0 = 128, N1 = 6400;
+const L0 = 40 * k, R0 = W - 10, T0 = 8, B0 = H - 32;
+let canvas, ci = 0, N = 1544;
+
+const tiles = (M, n) => Math.ceil(M / TM) * Math.ceil(n / TN);
+const waves = (M, n) => Math.ceil(tiles(M, n) / SMS);
+const useful = (M, n) => (M * n) / (waves(M, n) * SMS * TM * TN);
+const xOf = (n) => L0 + ((n - N0) / (N1 - N0)) * (R0 - L0);
+const yOf = (v) => B0 - v * (B0 - T0);
+const nAt = (mx) => Math.round((N0 + ((mx - L0) / (R0 - L0)) * (N1 - N0)) / 8) * 8;
+const fmt = (v) => v.toLocaleString("en-US");
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 4) / 2;
+const pills = CASES.map((c, i) => ({ i, x: W + 16 + i * (PW + 4), y: 17, w: PW, label: c.label }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+const inPlot = (mx, my) => mx >= L0 && mx <= R0 && my >= T0 && my <= B0 + 4;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my);
+  if (q) {
+    ci = q.i;
+    N = ci === 0 ? 1544 : 136;
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), M = CASES[ci].M;
+  p.cursor(hit ? p.HAND : inPlot(mx, my) ? p.CROSS : p.ARROW);
+  if (inPlot(mx, my)) N = Math.max(N0, Math.min(N1, nAt(mx)));
+  p.background(...theme.paper);
+
+  // Axes.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let n = 1024; n <= N1; n += 1024) p.text(fmt(n), xOf(n), B0 + 4);
+  p.text("N (columns of the output)", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let v = 0; v <= 1.0001; v += 0.25) p.text(`${Math.round(v * 100)}%`, L0 - 5, yOf(v));
+
+  // The useful share at every multiple of 8.
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.6);
+  p.beginShape();
+  for (let n = N0; n <= N1; n += 8) p.vertex(xOf(n), yOf(useful(M, n)));
+  p.endShape();
+
+  // The point being read.
+  const t = tiles(M, N), w = waves(M, N), u = useful(M, N), last = t - (w - 1) * SMS;
+  p.stroke(...theme.accent, 110);
+  p.strokeWeight(1);
+  p.line(xOf(N), T0, xOf(N), B0);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(xOf(N), yOf(u), 8);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.soft);
+  p.text("NVIDIA's example GEMM", W + 16, 2);
+  pills.forEach((q) => {
+    const on = q.i === ci;
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 48, W + SIDE - 4, 48);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`N = ${fmt(N)}: ${Math.round(u * 100)}% useful`, W + 16, 54);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const used = N % TN === 0 ? TN : N % TN;
+  const text =
+    ci === 0
+      ? `${fmt(t)} tiles of 256 × 128 run in ${w} wave${w > 1 ? "s" : ""} on 108 SMs; the last wave keeps ${last} of them busy. ` +
+        `Full waves fall at N = 1,536, 3,072, 4,608 and 6,144.`
+      : `M fills exactly 108 rows of tiles, one wave per column of tiles, so only the tile edge wastes work: ` +
+        `the last column of tiles holds ${used} of 128 useful columns.`;
+  p.text(text, W + 16, 74, SIDE - 18);
+};
+```
+
+Figure: Idealized share of an A100's math doing useful work in NVIDIA's example GEMMs ($K = 4{,}096$, $256 \times 128$ tiles, 108 SMs), as $N$ grows; point along the curve, and switch between the wave and the tile quantization examples.
+
+**In practice.** Shapes are chosen with these rules before training starts, because a model keeps its shape for life, in training and in every inference. GPT-3 2.7B's shape, reused by several open models, has 32 heads of dimension 80, not a multiple of 64; with 20 heads of 128 instead, the same model trains almost 20% faster.[^gpt3-heads] How the kernels behind these GEMMs work is the subject of [Kernels and Profiling](/ai-model-engineering/kernels-and-profiling).
+
+[^gpt3-heads]: Anthony et al., 2024 [@anthony2024].
+
+## Width Versus Depth
+
+```notes
+With the parameter count fixed, how to split it between width and depth?
+- Kaplan et al.: loss depends only weakly on shape; 6 layers of 4,288 within 3% of 48 of 1,600.
+- Levine et al.: the right depth grows only with the log of the width; GPT-3 175B too deep, 80 layers better.
+- Tay et al.: for T5-sized models, deeper and narrower is more efficient, up to about 32 to 36 layers.
+- MobileLLM: for 125M parameters, 30 layers beat 12.
+- Figure: real shapes against iso-parameter curves; point at a model.
+```
+
+For a fixed number of parameters a model can be wide and shallow or narrow and deep. The evidence says the choice matters less than the total, but not nothing. Kaplan et al. varied the aspect ratio $d_\text{model}/n_\text{layer}$ by a factor of 40 at a fixed parameter count and saw the loss change by only a few percent: a 6-layer model of width 4,288 came within 3% of the loss of a 48-layer model of width 1,600.[^kaplan-shape]
+
+[^kaplan-shape]: Kaplan et al., 2020 [@kaplan2020].
+
+Finer studies find an optimum. Levine et al. proved that the depth up to which self-attention benefits from depth grows only logarithmically with width, and fitted the best depth per size: by their fit GPT-3 175B, at 96 layers, was too deep, and 80 layers of width 13,500 would have been better, while the smaller GPT-3 models were too shallow.[^levine] Tay et al. found the opposite lever useful at T5 scale: a **DeepNarrow** strategy, raising depth before other dimensions, matched the quality of the standard sizes with 50% fewer parameters, and the gains flattened out at about 32 to 36 layers.[^tay] For sub-billion models, MobileLLM found that 30 or even 42 layers did significantly better than 12 at 125M parameters.[^mobilellm]
+
+[^levine]: Levine et al., 2020 [@levine2020].
+[^tay]: Tay et al., 2022 [@tay2022].
+[^mobilellm]: Liu et al., 2024 [@liu2024mobilellm]. Try it: GPT-3's shapes are from Brown et al., 2020 [@brown2020], the others from the papers cited; the dashed curves are $N = 12Ld^2$, exact only for a standard MLP of width $4d$. Point at a model, or pick a family.
+
+```p5
+// Published transformer shapes, depth L against width d (both log scales):
+// GPT-3 as trained (Brown et al., 2020) and Levine et al.'s fitted optimum for
+// the same sizes, Llama 3 (Grattafiori et al., 2024) and MobileLLM (Liu et
+// al., 2024). Dashed: N = 12·L·d² for five parameter counts. Point at a model
+// to read it; pick a family to highlight it.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 218;
+const k = Math.min(1, W / 680);
+const FAMILIES = ["GPT-3", "Levine opt.", "Llama 3", "MobileLLM"];
+const NOTES = [
+  "GPT-3's eight sizes as trained, 12 to 96 layers. Their depth grows slowly with width.",
+  "Levine et al.'s fitted best depth for each GPT-3 size: deeper for the small ones, 80 instead of 96 layers for 175B.",
+  "Llama 3: 32, 80 and 126 layers at widths 4,096, 8,192 and 16,384.",
+  "MobileLLM: sub-billion models made deep and thin, 30 to 54 layers.",
+];
+const M = [
+  [0, "GPT-3 Small", "125M", 12, 768], [0, "GPT-3 Medium", "350M", 24, 1024], [0, "GPT-3 Large", "760M", 24, 1536],
+  [0, "GPT-3 XL", "1.3B", 24, 2048], [0, "GPT-3 2.7B", "2.7B", 32, 2560], [0, "GPT-3 6.7B", "6.7B", 32, 4096],
+  [0, "GPT-3 13B", "13B", 40, 5140], [0, "GPT-3 175B", "175B", 96, 12288],
+  [1, "Optimum for 125M", "125M", 23, 555], [1, "Optimum for 350M", "350M", 32, 886], [1, "Optimum for 760M", "760M", 38, 1220],
+  [1, "Optimum for 1.3B", "1.3B", 42, 1550], [1, "Optimum for 2.7B", "2.7B", 47, 2110], [1, "Optimum for 6.7B", "6.7B", 54, 3150],
+  [1, "Optimum for 13B", "13B", 60, 4200], [1, "Optimum for 175B", "175B", 80, 13500],
+  [2, "Llama 3 8B", "8B", 32, 4096], [2, "Llama 3 70B", "70B", 80, 8192], [2, "Llama 3 405B", "405B", 126, 16384],
+  [3, "MobileLLM-125M", "125M", 30, 576], [3, "MobileLLM-350M", "350M", 32, 960], [3, "MobileLLM-600M", "600M", 40, 1152],
+  [3, "MobileLLM-1B", "1B", 54, 1280], [3, "MobileLLM-1.5B", "1.5B", 54, 1600],
+].map(([f, name, size, L, d]) => ({ f, name, size, L, d }));
+const ISO = [[1e8, "100M"], [1e9, "1B"], [1e10, "10B"], [1e11, "100B"], [1e12, "1T"]];
+const D0 = Math.log10(450), D1 = Math.log10(20000), Y0 = Math.log10(8), Y1 = Math.log10(160);
+const L0 = 36 * k, R0 = W - 8, T0 = 6, B0 = H - 32;
+const xOf = (d) => L0 + ((Math.log10(d) - D0) / (D1 - D0)) * (R0 - L0);
+const yOf = (L) => B0 - ((Math.log10(L) - Y0) / (Y1 - Y0)) * (B0 - T0);
+let canvas, fam = 0;
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const hue = (f) => (f === 2 ? amber() : f === 3 ? green() : theme.ink);
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 18 - 4) / 2;
+const pills = FAMILIES.map((label, i) => ({ i, x: W + 16 + (i % 2) * (PW + 4), y: 1 + Math.floor(i / 2) * 26, w: PW, label }));
+const pillAt = (mx, my) => pills.find((q) => mx >= q.x && mx <= q.x + q.w && my >= q.y && my <= q.y + 22);
+const modelAt = (mx, my) => {
+  let best, bd = 64;
+  M.forEach((m) => {
+    const dd = (xOf(m.d) - mx) ** 2 + (yOf(m.L) - my) ** 2;
+    if (dd < bd) [best, bd] = [m, dd];
+  });
+  return best;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const q = pillAt(mx, my), m = modelAt(mx, my);
+  if (q) fam = q.i;
+  else if (m) fam = m.f;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), over = mx < W ? modelAt(mx, my) : undefined;
+  p.cursor(hit || over ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes, log-scaled.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(L0, B0, R0, B0);
+  p.line(L0, T0, L0, B0);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  [500, 1000, 2000, 5000, 10000, 20000].forEach((d) => p.text(d.toLocaleString("en-US"), xOf(d), B0 + 4));
+  p.text("width d (log scale)", (L0 + R0) / 2, B0 + 17);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [10, 20, 40, 80, 160].forEach((L) => p.text(L, L0 - 5, yOf(L)));
+  p.push();
+  p.translate(9, (T0 + B0) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("layers L", 0, 0);
+  p.pop();
+
+  // Iso-parameter curves N = 12·L·d², dashed.
+  p.drawingContext.setLineDash([3, 4]);
+  ISO.forEach(([N, label]) => {
+    p.noFill();
+    p.stroke(...theme.soft, 140);
+    p.beginShape();
+    let lx, ly;
+    for (let e = D0; e <= D1 + 1e-9; e += 0.02) {
+      const d = 10 ** e, L = N / (12 * d * d);
+      if (L < 8 || L > 160) continue;
+      p.vertex(xOf(d), yOf(L));
+      if (lx === undefined) [lx, ly] = [xOf(d), yOf(L)];
+    }
+    p.endShape();
+    if (lx !== undefined) {
+      p.noStroke();
+      p.fill(...theme.soft);
+      setFont(9.5 * k, false);
+      p.textAlign(p.LEFT, p.TOP);
+      p.text(label, lx + 3, ly + 1);
+    }
+  });
+  p.drawingContext.setLineDash([]);
+
+  // GPT-3 as trained joined to its optimum, when either family is chosen.
+  if (fam <= 1)
+    M.filter((m) => m.f === 0).forEach((m, i) => {
+      const o = M.filter((q) => q.f === 1)[i];
+      p.stroke(...theme.accent, 110);
+      p.strokeWeight(1);
+      p.line(xOf(m.d), yOf(m.L), xOf(o.d), yOf(o.L));
+    });
+
+  // The models: chosen family in the accent, the rest faded.
+  M.forEach((m) => {
+    const on = m.f === fam, c = on ? theme.accent : hue(m.f);
+    p.strokeWeight(on ? 1.8 : 1.2);
+    if (m.f === 1) {
+      p.noFill();
+      p.stroke(...c, on ? 255 : 110);
+    } else {
+      p.noStroke();
+      p.fill(...c, on ? 255 : 110);
+    }
+    p.circle(xOf(m.d), yOf(m.L), m === over ? 10 : 7);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  pills.forEach((q) => {
+    const on = q.i === fam;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 230 : q === hit ? 60 : 22);
+    p.rect(q.x, q.y, q.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.label, q.x + q.w / 2, q.y + 11);
+  });
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 56, W + SIDE - 4, 56);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  if (over) {
+    setFont(12 * Math.max(k, 0.85), true);
+    p.fill(...theme.accent);
+    p.text(over.name, W + 16, 62);
+    setFont(11.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.text(
+      `${over.size} parameters: ${over.L} layers of width ${over.d.toLocaleString("en-US")}, ` +
+        `${Math.round(over.d / over.L)} units of width per layer.`,
+      W + 16, 82, SIDE - 18,
+    );
+  } else {
+    setFont(11.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.text(NOTES[fam], W + 16, 62, SIDE - 18);
+    p.fill(...theme.soft);
+    p.text("Point at a model to read its shape.", W + 16, 150, SIDE - 18);
+  }
+};
+```
+
+Figure: Published shapes, layers against width on log scales, with dashed curves of equal parameter count ($N = 12Ld^2$); GPT-3 is joined to Levine et al.'s fitted optimum for each size. Point at a model, or pick a family.
+
+**In practice.** Depth has a cost the loss doesn't show: layers run one after another, so a deeper model has more sequential steps per token and more pipeline stages, while width splits across GPUs within a layer; Tay et al. name this limit themselves.[^tay-limit] Shapes are therefore chosen by the loss *and* by the hardware: a reasonable aspect ratio, then dimensions that pass the rules of the previous part. Splitting a model across devices is covered in [Distributed Implementation](/ai-model-engineering/distributed-implementation).
+
+[^tay-limit]: Tay et al., 2022 [@tay2022].
+
+## Parameter and FLOP Budgets
+
+```notes
+A shape fixes a budget: parameters, memory, FLOPs per token, FLOPs per run.
+- N ≈ 12·L·d² for a standard block; embeddings V·d on top.
+- Code: Llama 3 8B from its table, 8.0B.
+- FLOPs: 6N per training token, 2N per generated token. Llama 3 405B: 3.8e25.
+- Chinchilla: about 20 tokens per parameter compute-optimal; Llama 3 trains small models far longer on purpose.
+```
+
+A shape fixes the budget. For a standard block (attention with four $d \times d$ projections, an MLP of width $4d$) the non-embedding parameter count is $N \approx 2 d\, n_\text{layer} (2d + 4d) = 12\, n_\text{layer} d^2$, and a forward pass costs about $2N$ FLOPs per token.[^kaplan-n] Modern blocks change the constants: Llama 3 uses grouped-query attention with 8 key-value heads and a SwiGLU MLP with three matrices.[^llama-shape] Counting from the published configuration:
+
+[^kaplan-n]: Kaplan et al., 2020 [@kaplan2020].
+[^llama-shape]: Shapes of the three models (Table 3 of the paper): Grattafiori et al., 2024 [@grattafiori2024].
+
+```python
+def llama_params(L, d, ffn, heads, kv_heads, vocab):
+    hd = d // heads                                # head dimension, 128
+    attn = 2 * d * d + 2 * d * kv_heads * hd       # W_q, W_o; narrower W_k, W_v
+    mlp = 3 * d * ffn                              # SwiGLU: gate, up, down
+    return L * (attn + mlp), 2 * vocab * d         # blocks; embedding + output head
+
+blocks, emb = llama_params(32, 4096, 14336, 32, 8, 128_000)   # Llama 3 8B
+print(f"{blocks / 1e9:.2f}B + {emb / 1e9:.2f}B = {(blocks + emb) / 1e9:.2f}B")
+# 6.98B + 1.05B = 8.03B   (norm weights, about 2·L·d, left out)
+```
+
+Training costs $C \approx 6ND$ FLOPs for $D$ tokens. Which $N$ and $D$ to buy for a given $C$ is the scaling-law question: Chinchilla's estimates put the compute-optimal data at about 20 tokens per parameter, 20.2B tokens for a 1B model and 205B for 10B.[^chinchilla] Production models often depart from it on purpose: Llama 3 405B, about compute-optimal for its $3.8 \times 10^{25}$ FLOPs, was trained on 15.6T tokens, while the smaller Llama 3 models were trained much longer than compute-optimal, because they perform better at the same inference cost.[^llama-budget]
+
+[^chinchilla]: Hoffmann et al., 2022 [@hoffmann2022].
+[^llama-budget]: Grattafiori et al., 2024 [@grattafiori2024].
+
+Table: A shape's budget, for the three Llama 3 models (shapes and token count from the paper; parameters counted as in the code, compute from $6ND$).
+
+| | Llama 3 8B | Llama 3 70B | Llama 3 405B |
+|---|---|---|---|
+| Layers × width | 32 × 4,096 | 80 × 8,192 | 126 × 16,384 |
+| Parameters (blocks + embeddings) | 8.0B | 70.6B | 405.8B |
+| Weights in BF16 | 16 GB | 141 GB | 812 GB |
+| Training FLOPs per token, $6N$ | $4.8 \times 10^{10}$ | $4.2 \times 10^{11}$ | $2.4 \times 10^{12}$ |
+| Chinchilla tokens, $\approx 20N$ | 0.16T | 1.4T | 8.1T |
+
+**In practice.** These budgets are computed before any code runs: they decide how many accelerators a run needs, how long it takes and what it costs. Turning them into time, memory and money is the subject of [AI Systems Modeling](/ai-systems-modeling); the scaling laws themselves are in [Scaling Laws](/large-language-models/optimization-and-scaling#section-scaling-laws).
