@@ -1,0 +1,616 @@
+---
+title: All-Reduce Systems
+description: How data-parallel training moved from parameter servers to ring all-reduce, when compressing gradients saves time, and how BytePS unifies the two designs
+date: 2026-12-31
+tags: [ML Systems, Distributed Training]
+order: 2
+---
+
+```notes
+Section 4.2: synchronous data parallelism without servers.
+- Horovod's move from parameter servers to ring all-reduce, and what DDP added (buckets, overlap).
+- Gradient compression: big ratios on paper, small gains on fast networks.
+- BytePS: all-reduce and the parameter server as two ends of one design.
+```
+
+## From Parameter Servers to All-Reduce
+
+```notes
+Problem: Uber's TensorFlow jobs lost about half their GPUs to communication at 128 GPUs with parameter servers, and the PS setup was hard to get right.
+- Key idea: ring all-reduce, borrowed from HPC via Baidu, implemented on NCCL: every GPU sends and receives the same amount, independent of the number of GPUs.
+- Walk the figure: reduce-scatter (3 steps), then all-gather (3 steps), each GPU sends 6 quarter-chunks.
+- Results: 88% scaling efficiency, about twice standard distributed TensorFlow; Tensor Fusion up to 65%; DDP buckets and overlap.
+```
+
+At Uber in 2017, data-parallel TensorFlow with parameter servers lost about half of its resources to communication on 128 GPUs, and users struggled with the setup: choosing the ratio of servers to workers, starting each process with its role, and restructuring their code.[^cite-sergeev] Horovod replaced the servers with **ring all-reduce**, an algorithm Baidu had championed for deep learning earlier that year, implemented on NVIDIA's NCCL library and launched with MPI.
+
+> **Definition** (Ring all-reduce). $N$ workers form a ring and split their gradient into $N$ chunks. In $N-1$ **reduce-scatter** steps each worker sends one chunk to its successor, which adds it to its own; afterwards each worker holds one chunk fully summed. In $N-1$ **all-gather** steps the summed chunks travel round the ring, replacing old values. Each worker communicates with its two neighbours $2(N-1)$ times.[^cite-sergeev-ring]
+
+In the usual cost model, with latency $\alpha$, time per byte $\beta$ and a gradient of $n$ bytes, the ring costs $2(p-1)\alpha + 2\beta\,\frac{p-1}{p}\,n$ on $p$ machines: each machine sends and receives about $2n$ however many join, while a single parameter server must take in $(p-1)n$.[^cite-agarwal-cost] For large buffers the ring is bandwidth-optimal.[^fig8-try]
+
+[^cite-sergeev]: Sergeev and Del Balso, 2018 [@sergeev2018].
+
+[^cite-sergeev-ring]: Sergeev and Del Balso, 2018 [@sergeev2018], Section 3, after Patarasuk and Yuan.
+
+[^cite-agarwal-cost]: Agarwal et al., 2021 [@agarwal2021], Table 1.
+
+[^fig8-try]: **Try it:** step through, or click a step. Each GPU's gradient has four chunks; the numbers are made up.
+
+```p5
+// Ring all-reduce on four GPUs. Each gradient is split into four chunks
+// (made-up values). Reduce-scatter: in step r, GPU i sends chunk (i - r) mod 4
+// to GPU i+1, which adds it. All-gather: GPU i sends chunk (i + 1 - r) mod 4,
+// which the receiver copies. Shading shows how many GPUs a value sums (1–4).
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 230, k = Math.min(1, W / 680), N = 4;
+const V0 = [[1, 2, 3, 4], [2, 0, 1, 3], [4, 1, 0, 2], [3, 3, 2, 1]];
+const STEPS = ["Start", "Reduce-scatter 1", "Reduce-scatter 2", "Reduce-scatter 3", "All-gather 1", "All-gather 2", "All-gather 3"];
+let canvas, step = 0, since = 0, playing = false;
+
+const mod = (a) => ((a % N) + N) % N;
+const sends = (t) => (t === 0 ? [] : [...Array(N).keys()].map((i) => ({ from: i, to: mod(i + 1), c: t <= N - 1 ? mod(i - (t - 1)) : mod(i + 1 - (t - N)) })));
+const stateAt = (t) => {
+  const v = V0.map((r) => r.slice()), cnt = V0.map((r) => r.map(() => 1));
+  for (let u = 1; u <= t; u++) {
+    const pv = v.map((r) => r.slice()), pc = cnt.map((r) => r.slice());
+    sends(u).forEach(({ from, to, c }) => {
+      if (u <= N - 1) {
+        v[to][c] = pv[to][c] + pv[from][c];
+        cnt[to][c] = pc[to][c] + pc[from][c];
+      } else {
+        v[to][c] = pv[from][c];
+        cnt[to][c] = pc[from][c];
+      }
+    });
+  }
+  return { v, cnt };
+};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  since = p.millis();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      goTo(step + c.go);
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  if (playing && p.millis() - since > 1800) {
+    if (step < STEPS.length - 1) goTo(step + 1);
+    else playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const { v, cnt } = stateAt(step), now = sends(step);
+  const CW = Math.min(30, W / 22), CH = 22, cx = W / 2, cy = H / 2 + 2, rx = Math.min(W * 0.33, 230), ry = H / 2 - 32;
+  const node = (i) => [cx + rx * Math.sin((i * Math.PI) / 2), cy - ry * Math.cos((i * Math.PI) / 2)];
+  const cellX = (i, c) => node(i)[0] - (N * CW) / 2 + c * CW;
+
+  // Arrows round the ring, labelled with the chunk sent in this step.
+  for (let i = 0; i < N; i++) {
+    const [x1, y1] = node(i), [x2, y2] = node(mod(i + 1)), s = now.find((q) => q.from === i);
+    const mxp = (x1 + x2) / 2 + (x2 - x1 === 0 ? 0 : 0.18 * (y2 - y1)) * 0, myp = (y1 + y2) / 2;
+    const ox = (cx - mxp) * -0.25, oy = (cy - myp) * -0.25, qx = mxp + ox, qy = myp + oy;
+    const a0x = x1 + (x2 - x1) * 0.28, a0y = y1 + (y2 - y1) * 0.28, a1x = x1 + (x2 - x1) * 0.72, a1y = y1 + (y2 - y1) * 0.72;
+    p.noFill();
+    p.stroke(...(s ? theme.accent : theme.soft), s ? 230 : 90);
+    p.strokeWeight(s ? 2.2 : 1.2);
+    p.bezier(a0x, a0y, qx, qy, qx, qy, a1x, a1y);
+    const ang = Math.atan2(a1y - qy, a1x - qx);
+    p.noStroke();
+    p.fill(...(s ? theme.accent : theme.soft), s ? 230 : 90);
+    p.triangle(a1x + 6 * Math.cos(ang), a1y + 6 * Math.sin(ang), a1x - 4 * Math.cos(ang - 1.1), a1y - 4 * Math.sin(ang - 1.1), a1x - 4 * Math.cos(ang + 1.1), a1y - 4 * Math.sin(ang + 1.1));
+    if (s) {
+      p.fill(...theme.accent);
+      setFont(10.5 * Math.max(k, 0.85), true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(`chunk ${s.c + 1}${step <= N - 1 ? " (add)" : " (copy)"}`, qx + (qx - cx) * 0.12, qy + (qy - cy) * 0.12);
+    }
+  }
+  // The GPUs and their chunks.
+  for (let i = 0; i < N; i++) {
+    const [x, y] = node(i);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(`GPU ${i + 1}`, x, y - CH / 2 - 2);
+    for (let c = 0; c < N; c++) {
+      const got = now.find((q) => q.to === i && q.c === c), out = now.find((q) => q.from === i && q.c === c);
+      const share = cnt[i][c] / N;
+      p.stroke(...(got ? theme.ink : theme.soft), got ? 255 : 120);
+      p.strokeWeight(got ? 1.8 : 1);
+      p.fill(...theme.accent, 25 + 230 * share * share);
+      p.rect(cellX(i, c), y - CH / 2, CW - 2, CH, 3);
+      p.noStroke();
+      p.fill(...(share > 0.6 ? theme.paper : theme.ink));
+      setFont(10.5 * Math.max(k, 0.85), got || out);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(v[i][c], cellX(i, c) + (CW - 2) / 2, y);
+    }
+  }
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("darker: summed over more GPUs (full sums 10, 6, 6, 10)", 0, H - 1);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const on = usable(c), active = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, active ? 255 : on ? (c === hit ? 70 : 28) : 12);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(active ? theme.paper : theme.accent), on ? 255 : 90);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name.replace("Reduce-scatter", "RS").replace("All-gather", "AG")}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 32 + perCol * 15 + 3, W + SIDE - 4, 32 + perCol * 15 + 3);
+  const say = step === 0
+    ? "Four GPUs, each with its own gradient in four chunks. Goal: every GPU ends with the sum of all four, chunk by chunk."
+    : step <= N - 1
+      ? `Reduce-scatter (RS) ${step}: every GPU sends one chunk to the next and adds the chunk it receives. ${step === N - 1 ? "Now each GPU holds one fully summed chunk." : ""}`
+      : `All-gather (AG) ${step - N + 1}: the summed chunks travel on round the ring and replace the old values. ${step === STEPS.length - 1 ? "Done: each GPU sent 6 chunks, 1.5 times its gradient." : ""}`;
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(say, W + 16, 32 + perCol * 15 + 11, SIDE - 18);
+};
+```
+
+Figure: Ring all-reduce on four GPUs, each gradient in four chunks (made-up values): three reduce-scatter steps leave one summed chunk per GPU, three all-gather steps share them; step through.
+
+Two refinements made it fast in practice. Horovod's **Tensor Fusion** packs many small tensors into one buffer (64 MB by default) before reducing it, since a ring is efficient only on large buffers; it gave up to 65% on models with many layers over TCP. With it, Inception V3 and ResNet-101 scaled at 88% efficiency, about twice as fast as standard distributed TensorFlow.[^cite-sergeev-eval] PyTorch's DDP added **gradient bucketing** with **overlap**: gradients are grouped into buckets in the reverse order of the model's parameters, roughly the order in which the backward pass produces them, and each bucket's all-reduce starts during the backward pass as soon as its gradients are ready; the bucket size alone could change speed by more than two times, and DDP reached near-linear scaling on 256 GPUs.[^cite-li-ddp]
+
+[^cite-sergeev-eval]: Sergeev and Del Balso, 2018 [@sergeev2018], Sections 4 and 5.
+
+[^cite-li-ddp]: Li et al., 2020 [@li2020].
+
+**In practice.** Data-parallel systems have shifted from parameter servers to all-reduce; a tree all-reduce trades the ring's latency term, $2(p-1)\alpha$, for $2\alpha \log p$ at the price of more bandwidth.[^cite-agarwal-shift] [Networks for ML](/networking/networks-for-ml) and [AI Systems Modeling](/ai-systems-modeling/communication-modeling) treat the collectives in detail.
+
+[^cite-agarwal-shift]: Agarwal et al., 2021 [@agarwal2021], Section 2.
+
+## Gradient Compression
+
+```notes
+Problem: if the network is the bottleneck, send fewer bits.
+- Three families: sparsify (top-k), quantize (QSGD), low rank (PowerSGD). Error feedback keeps what was not sent.
+- On the figure: top-2 of 12 coordinates per iteration; switch error feedback off and watch the small coordinates never arrive.
+- Headline ratios are huge (DGC 270-600x). The reality check: on data-centre networks only 6 of 200+ setups were faster than plain all-reduce.
+- Why: encode/decode costs, poor overlap, and sparse formats break all-reduce.
+```
+
+If communication limits scaling, a worker can send less. Three families compress a gradient before it leaves the GPU: **sparsification** sends only the largest entries; **quantization** sends each entry in a few bits, as QSGD does with a tunable number of levels and convergence guarantees;[^cite-alistarh] **low-rank** methods send the factors of a matrix approximation, as PowerSGD does with one step of power iteration.[^cite-vogels]
+
+> **Definition** (Error feedback). A worker keeps a **residual** of what its compressor did not send, adds it to the next gradient before compressing, and keeps the new remainder. Nothing is lost, only delayed; with biased compressors such as top-$k$ or sign, error feedback is needed for convergence and generalization.[^cite-vogels-ef]
+
+[^cite-alistarh]: Alistarh et al., 2017 [@alistarh2017].
+
+[^cite-vogels]: Vogels et al., 2019 [@vogels2019].
+
+[^cite-vogels-ef]: Vogels et al., 2019 [@vogels2019], Section 2, on Karimireddy et al. (2019).
+
+Deep Gradient Compression found 99.9% of the gradient exchange redundant: sending only entries above a threshold, accumulating the rest locally, and adding momentum correction, local gradient clipping, momentum factor masking and warm-up, it compressed gradients 270 to 600 times without losing accuracy (ResNet-50's from 97 MB to 0.35 MB).[^cite-lin][^fig9-try]
+
+[^cite-lin]: Lin et al., 2018 [@lin2018].
+
+[^fig9-try]: **Try it:** step through iterations with error feedback on, then off. Twelve coordinates, top 2 sent; the gradients are made up.
+
+```p5
+// Top-k sparsification with and without error feedback. Twelve coordinates,
+// each with a made-up mean gradient plus seeded noise; each iteration sends
+// the 2 largest entries of (residual + gradient). With error feedback the rest
+// is kept as residual; without it, it is dropped. Lower panel: the running
+// sum of the true gradient (outline) against the running sum actually sent.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 230, k = Math.min(1, W / 680), D = 12, TOP = 2, T = 10;
+const MU = [0.9, -0.6, 0.32, 0.26, -0.22, 0.16, 0.12, -0.1, 0.08, 0.06, -0.05, 0.03];
+const MODES = [{ label: "Error feedback" }, { label: "Drop the rest" }];
+let canvas, mode = 0, it = 1, since = 0, playing = false;
+
+let seed = 5;
+const rand = () => {
+  seed = (seed * 1664525 + 1013904223) % 4294967296;
+  return seed / 4294967296;
+};
+const G = [...Array(T)].map(() => MU.map((m) => m + (rand() - 0.5) * 0.3));
+const run = (ef) => {
+  let res = Array(D).fill(0);
+  const cumG = Array(D).fill(0), cumS = Array(D).fill(0), hist = [];
+  G.forEach((g) => {
+    const acc = g.map((x, j) => x + (ef ? res[j] : 0));
+    const pick = acc.map((x, j) => [Math.abs(x), j]).sort((a, b) => b[0] - a[0]).slice(0, TOP).map((q) => q[1]);
+    g.forEach((x, j) => (cumG[j] += x));
+    pick.forEach((j) => (cumS[j] += acc[j]));
+    res = acc.map((x, j) => (pick.includes(j) || !ef ? 0 : x));
+    hist.push({ acc, pick, cumG: cumG.slice(), cumS: cumS.slice() });
+  });
+  return hist;
+};
+const RUNS = [run(true), run(false)];
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.kind !== "go" || (it + c.go >= 1 && it + c.go <= T));
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 29 || my > 51 ? -1 : MODES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), m = pillAt(mx, my);
+  if (m >= 0) mode = m;
+  else if (usable(c)) {
+    if (c.kind === "go") {
+      it += c.go;
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && it === T) it = 1;
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  if (playing && p.millis() - since > 900) {
+    since = p.millis();
+    if (it < T) it += 1;
+    else playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my), hm = pillAt(mx, my);
+  p.cursor(usable(hit) || hm >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const h = RUNS[mode][it - 1], AL = 46 * k + 12, AR = W - 6, bw = (AR - AL) / D;
+  const panel = (top, bottom, title, scale) => {
+    const zero = (top + bottom) / 2;
+    p.stroke(...theme.soft, 90);
+    p.strokeWeight(1);
+    p.line(AL, zero, AR, zero);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(title, AL, top - 14);
+    return (x) => zero - (x / scale) * ((bottom - top) / 2);
+  };
+  // Upper panel: residual + gradient, the two sent in accent.
+  const ya = panel(18, 102, `Iteration ${it}: ${mode === 0 ? "residual + gradient" : "gradient"}; the 2 largest are sent`, 1.2);
+  h.acc.forEach((x, j) => {
+    const sent = h.pick.includes(j), x0 = AL + j * bw + bw * 0.18, w = bw * 0.64;
+    p.noStroke();
+    p.fill(...(sent ? theme.accent : theme.soft), sent ? 255 : mode === 0 ? 150 : 60);
+    p.rect(x0, Math.min(ya(0), ya(x)), w, Math.abs(ya(x) - ya(0)));
+    if (!sent && mode === 1) {
+      p.stroke(...theme.soft);
+      p.strokeWeight(1);
+      p.line(x0, ya(x), x0 + w, ya(0));
+    }
+  });
+  // Lower panel: running sums.
+  const yb = panel(134, H - 18, "Running sum: true gradient (outline) and what was sent (filled)", 9.5);
+  let err = 0;
+  h.cumG.forEach((x, j) => {
+    const x0 = AL + j * bw + bw * 0.18, w = bw * 0.64, s = h.cumS[j];
+    err += Math.abs(x - s);
+    p.noStroke();
+    p.fill(...theme.accent, 200);
+    p.rect(x0 + 2, Math.min(yb(0), yb(s)), w - 4, Math.abs(yb(s) - yb(0)));
+    p.noFill();
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.2);
+    p.rect(x0, Math.min(yb(0), yb(x)), w, Math.abs(yb(x) - yb(0)));
+  });
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(9.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let j = 0; j < D; j++) p.text(j + 1, AL + (j + 0.5) * bw, H - 14);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const on = usable(c), active = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, active ? 255 : on ? (c === hit ? 70 : 28) : 12);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(active ? theme.paper : theme.accent), on ? 255 : 90);
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  MODES.forEach((m, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === mode ? 255 : i === hm ? 70 : 28);
+    p.rect(pillX(i), 29, PILL, 22, 4);
+    p.fill(...(i === mode ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(m.label, pillX(i) + PILL / 2, 40);
+  });
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`Sent 2 of 12 values (6×); missing ${err.toFixed(1)}`, W + 16, 62, SIDE - 18);
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 84, W + SIDE - 4, 84);
+  const never = h.cumS.filter((s) => s === 0).length;
+  const say = mode === 0
+    ? `What is not sent stays in the residual and grows until it is among the largest. ${never ? `${never} coordinates have not been sent yet` : "Every coordinate has been sent at least once"}; the filled bars follow the outlines.`
+    : `Without error feedback the two large coordinates win every time and the other ${never} are never sent: the "missing" mass grows every iteration.`;
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(say, W + 16, 92, SIDE - 18);
+};
+```
+
+Figure: Top-2 sparsification of a 12-entry gradient over ten iterations (made-up values), with and without error feedback; the lower panel compares what has been sent with the true running sum.
+
+The ratios are striking, but the end-to-end gains on a data-centre network are not. Comparing signSGD, a top-$k$ method and PowerSGD with well-optimized synchronous SGD in more than 200 settings, Agarwal et al. found a speed-up in only 6. Encoding and decoding cost upwards of 50 ms, while the gap between ideal and actual scaling for BERT on 96 GPUs was only about 200 ms; compression competes with the backward pass for the GPU and spoils overlap; and methods that cannot use all-reduce scale badly (ResNet-101 on 96 GPUs: 1042 ms per iteration for signSGD, 470 ms for PowerSGD, 262 ms for plain synchronous SGD). At more than 10 Gbit/s a ratio of 4 or less already suffices for linear scaling.[^cite-agarwal-eval] PowerSGD, designed to be all-reduce compatible, was the only method in its own study to beat SGD on a fast 16-GPU network, cutting training time by 24% for ResNet-18 and 55% for an LSTM.[^cite-vogels-eval]
+
+[^cite-agarwal-eval]: Agarwal et al., 2021 [@agarwal2021], Section 1.
+
+[^cite-vogels-eval]: Vogels et al., 2019 [@vogels2019], Section 1.
+
+**In practice.** Compression pays where bandwidth is scarce: over slow Ethernet, DGC trained AlexNet on 64 nodes more than 40 times faster than on one over 1 Gbit/s, where uncompressed training reached about 30 times over 10 Gbit/s;[^cite-lin-eth] and in training across phones, the setting of federated learning in [Chapter 11](/ml-systems/federated-and-private).
+
+[^cite-lin-eth]: Lin et al., 2018 [@lin2018], Section 5.
+
+## BytePS and Hybrid Designs
+
+```notes
+Observation (BytePS, OSDI 2020): GPU clusters also have spare CPU machines and spare network bandwidth; all-reduce uses only the GPU machines' links, a classic PS needs many servers.
+- Key idea: a communication scheme of which all-reduce and PS are special cases, plus a Summation Service on CPUs (optimizer stays on GPUs).
+- On the figure: drag the number of CPU machines from 0 up to 8 and beyond; the best split moves from pure ring to pure servers.
+- Results: up to 84% faster than all-reduce, 245% than PS, on up to 256 GPUs. P3: order matters too, by when the next forward pass needs each layer.
+```
+
+Clusters that train on GPUs also hold CPUs and network bandwidth that training leaves idle, and neither all-reduce nor the parameter server uses them fully. BytePS (OSDI 2020) does: it defines a communication scheme, proved optimal, in which all-reduce and the parameter server are two special cases, and it splits the optimizer so that the part every optimizer shares, summing gradients, runs as a **Summation Service** on CPUs with AVX instructions, while the model-specific update runs on the GPUs. On jobs of up to 256 GPUs it outperformed the best open-source all-reduce by up to 84% and parameter server by up to 245%.[^cite-jiang]
+
+A simple traffic count shows why spare CPU machines help.[^fig10-try] Take $n$ GPU machines, $k$ CPU machines, a gradient of $M$ bytes and links of bandwidth $B$ each way. A ring all-reduce needs $2\frac{n-1}{n}\frac{M}{B}$. If CPU machines hold the parameters instead, each GPU machine sends $M$ and receives $M$, taking $\frac{M}{B}$, provided the $k$ servers, each handling $\frac{n}{k}M$, keep up: with $k \ge n$ communication is nearly twice as fast as the ring. With fewer servers, the best plan sends part of the gradient each way.
+
+[^cite-jiang]: Jiang et al., 2020 [@jiang2020].
+
+[^fig10-try]: **Try it:** drag the number of CPU machines. This is a simplified count of our own, not the paper's analysis: full-duplex links of equal bandwidth, no computation cost on the servers.
+
+```p5
+// A traffic count for mixing all-reduce with CPU parameter servers, after the
+// idea of BytePS (simplified; not the paper's formula). n = 8 GPU machines,
+// k CPU machines, gradient M = 1 GB, every link 12.5 GB/s each way (100 Gb/s).
+// A fraction x goes through the CPU servers, the rest through a ring among the
+// GPU machines. GPU link time: (x + (1 - x)·2(n-1)/n)·M/B; server: x·(n/k)·M/B.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, k = Math.min(1, W / 680), NG = 8, KMAX = 16, MB = 80; // M/B in ms
+let canvas, kc = 4, dragging = false;
+
+const A = (2 * (NG - 1)) / NG;
+const plan = (kk) => {
+  if (kk === 0) return { x: 0, t: A * MB };
+  const x = Math.min(1, A / (NG / kk + A - 1));
+  return { x, t: Math.max(x + (1 - x) * A, (x * NG) / kk) * MB };
+};
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const TX0 = W + 22, TX1 = W + SIDE - 12, TY = 26;
+const onTrack = (mx, my) => Math.abs(my - TY) < 10 && mx > TX0 - 10 && mx < TX1 + 10;
+const setK = (mx) => (kc = Math.round(Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0))) * KMAX));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  if (onTrack(mx, my)) {
+    dragging = true;
+    setK(mx);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setK(mouse()[0]);
+};
+p.mouseReleased = () => (dragging = false);
+
+p.draw = () => {
+  const [mx, my] = mouse(), overT = onTrack(mx, my);
+  p.cursor(dragging ? "grabbing" : overT ? "grab" : p.ARROW);
+  p.background(...theme.paper);
+  const best = plan(kc), ring = A * MB, servers = kc ? Math.max(1, NG / kc) * MB : Infinity;
+
+  // Schematic: GPU machines in a ring row, CPU machines below.
+  const gw = Math.min(46, (W - 40) / NG - 8), gy = 14, cyy = 78;
+  const gx = (i) => 20 + i * ((W - 40) / NG) + ((W - 40) / NG - gw) / 2;
+  const cw = Math.min(30, (W - 40) / Math.max(1, KMAX) - 6), cx = (j) => W / 2 - (kc * (cw + 6)) / 2 + j * (cw + 6);
+  if (best.x < 1) {
+    p.stroke(...theme.accent, 60 + 180 * (1 - best.x));
+    p.strokeWeight(1 + 3 * (1 - best.x));
+    p.noFill();
+    p.line(gx(0) + gw / 2, gy + 8, gx(NG - 1) + gw / 2, gy + 8);
+  }
+  if (kc > 0 && best.x > 0)
+    for (let i = 0; i < NG; i++)
+      for (let j = 0; j < kc; j++) {
+        p.stroke(...green(), 25 + 120 * best.x);
+        p.strokeWeight(0.8);
+        p.line(gx(i) + gw / 2, gy + 16, cx(j) + cw / 2, cyy);
+      }
+  for (let i = 0; i < NG; i++) {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.4);
+    p.fill(...theme.paper);
+    p.rect(gx(i), gy, gw, 16, 3);
+    p.noStroke();
+    p.fill(...theme.accent);
+    setFont(9 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text("GPU", gx(i) + gw / 2, gy + 8);
+  }
+  for (let j = 0; j < kc; j++) {
+    p.stroke(...green());
+    p.strokeWeight(1.4);
+    p.fill(...theme.paper);
+    p.rect(cx(j), cyy, cw, 14, 3);
+    p.noStroke();
+    p.fill(...green());
+    setFont(8.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text("CPU", cx(j) + cw / 2, cyy + 7);
+  }
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`${NG} GPU machines (ring line: share by all-reduce); ${kc} CPU machines (lines: share by servers)`, 20, cyy + 18);
+
+  // Bars: communication time per step.
+  const BL = 120 * k + 20, BR = W - 50, TM = 160, bx = (t) => BL + (Math.min(t, TM) / TM) * (BR - BL);
+  const bars = [
+    ["Ring all-reduce", ring, theme.accent],
+    ["Servers only", servers, green()],
+    [`Best split (${Math.round(best.x * 100)}% via CPUs)`, best.t, theme.ink],
+  ];
+  bars.forEach(([name, t, col], r) => {
+    const y = 128 + r * 26;
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * Math.max(k, 0.85), r === 2);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, BL - 6, y + 9);
+    p.fill(...col, r === 2 ? 230 : 170);
+    p.rect(BL, y, bx(t) - BL, 18, 3);
+    p.fill(...theme.ink);
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(Number.isFinite(t) ? `${t.toFixed(0)} ms` : "no servers", bx(t) + 5, y + 9);
+  });
+
+  // The explanation column: the slider, then the reading.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("CPU machines", W + 16, TY - 7);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(`k = ${kc}`, TX1, TY - 7);
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(TX0, TY, TX1, TY);
+  const kx = TX0 + (kc / KMAX) * (TX1 - TX0);
+  p.stroke(...theme.accent);
+  p.line(TX0, TY, kx, TY);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(kx, TY, dragging || overT ? 14 : 12);
+  p.stroke(...theme.soft, 80);
+  p.strokeWeight(1);
+  p.line(W + 16, 42, W + SIDE - 4, 42);
+  const say = kc === 0
+    ? `No spare CPUs: all-reduce is all there is, ${ring.toFixed(0)} ms for a 1 GB gradient, since each GPU machine moves 1.75 GB.`
+    : best.x < 1
+      ? `${kc} CPU machines can absorb ${Math.round(best.x * 100)}% of the gradient before they become the bottleneck; the rest goes round the ring. ${best.t.toFixed(0)} ms, ${Math.round((ring / best.t - 1) * 100)}% faster than the ring alone.`
+      : `With ${kc} CPU machines for ${NG} GPU machines, the servers keep up: every GPU machine sends 1 GB and receives 1 GB, ${best.t.toFixed(0)} ms, ${Math.round((ring / best.t - 1) * 100)}% faster than the ring.`;
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(say, W + 16, 50, SIDE - 18);
+};
+```
+
+Figure: Communication time for a 1 GB gradient on 8 GPU machines with 100 Gb/s links, as CPU machines are added (a simplified count, not the paper's formula); drag the slider.
+
+Order matters as well as route. Priority-based Parameter Propagation (P3) observed that the first layers' gradients arrive last in the backward pass but are needed first in the next forward pass; it slices layers finely and sends slices in order of when they will be needed, preempting lower-priority ones, which raised throughput by up to 25% for ResNet-50, 38% for Sockeye and 66% for VGG-19 on clusters with realistic bandwidth.[^cite-jayarajan]
+
+[^cite-jayarajan]: Jayarajan et al., 2019 [@jayarajan2019].
+
+**In practice.** The lasting lesson is to count every link's bytes and to use every link the cluster has, ordered by when the data is needed. Scheduling the jobs that compete for those links across a cluster is [Chapter 9](/ml-systems/cluster-scheduling).

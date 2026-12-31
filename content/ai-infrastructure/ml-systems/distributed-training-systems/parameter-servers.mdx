@@ -1,0 +1,404 @@
+---
+title: Parameter Servers
+description: DistBelief's asynchronous SGD over a sharded parameter server, the key-value parameter server of Li et al., and the consistency models between bulk synchronous and fully asynchronous
+date: 2026-12-31
+tags: [ML Systems, Distributed Training]
+order: 1
+---
+
+```notes
+Section 4.1: the first design for training one model on many machines.
+- DistBelief (2012): model replicas, a sharded parameter server, asynchronous SGD.
+- Li et al. (2014): the parameter server as a general key-value system with consistency as a knob.
+- Then the knob itself: BSP, asynchronous, and stale synchronous parallel.
+```
+
+## DistBelief and Downpour SGD
+
+```notes
+Problem in 2012: GPUs had under 6 GB, and a model that didn't fit gained little from them. Google went to CPU clusters.
+- Two levels: model parallelism inside a replica (up to 144 partitions), data parallelism across replicas.
+- Downpour: each replica fetches, computes, pushes, independently; the server shards apply updates independently too.
+- Trade-off: no waiting and robust to failures, but gradients are computed on stale parameters. Adagrad made it work.
+- Results: 12x on 81 machines for a 1.7B model; a speech model to the same accuracy in a tenth of a GPU's time.
+```
+
+In 2012, training on a GPU sped up little once a model no longer fitted its memory, typically less than 6 GB. DistBelief took the other road: a cluster of CPU machines. A large model is partitioned across machines, up to 144 partitions for the largest, with the framework passing activations between them (**model parallelism**); many copies of the partitioned model, **model replicas**, then train on different shards of the data (**data parallelism**).[^cite-dean]
+
+> **Definition** (Downpour SGD). Each replica, before each mini-batch, fetches the current parameters from a **parameter server** whose state is sharded over many machines (with 10 shards, each holds and updates a tenth of the parameters); it computes a gradient on its mini-batch and pushes it to the shards, which apply it. Replicas never wait for one another, and the shards apply updates independently.[^cite-dean-downpour]
+
+[^cite-dean]: Dean et al., 2012 [@dean2012].
+
+[^cite-dean-downpour]: Dean et al., 2012 [@dean2012], Section 4.1.
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false, "nodeSpacing": 14, "rankSpacing": 46}}}%%
+flowchart LR
+  D1["Data shard 1"] --> R1["Model replica 1"]
+  D2["Data shard 2"] --> R2["Model replica 2"]
+  D3["Data shard 3"] --> R3["Model replica 3"]
+  R1 <-- "fetch w, push Δw" --> PS["Parameter server, sharded: w = (w₁, w₂, w₃)"]
+  R2 <--> PS
+  R3 <--> PS
+```
+
+Figure: Downpour SGD after Dean et al. (2012): replicas of one model, each fed its own data shard, exchange parameters and gradients with a sharded parameter server, each at its own pace.
+
+The design trades consistency for throughput. If a machine fails, only its replica stops, where synchronous SGD would stall; but a replica computes its gradient on parameters that others have already changed, the shards need not have applied the same updates, and the paper admits there is little theory for this on non-convex problems. In practice it worked, and Adagrad's per-parameter learning rates, computed locally on each shard, made it far more robust. A 1.7-billion-parameter image model trained over 12 times faster on 81 machines than on one, and Downpour with Adagrad and 200 replicas brought a speech model to a GPU's accuracy in less than a tenth of the GPU's time.[^cite-dean-eval]
+
+[^cite-dean-eval]: Dean et al., 2012 [@dean2012], Section 5.
+
+**In practice.** The vocabulary stayed: replicas, shards, push and pull. DistBelief's successor, TensorFlow, made the parameter server a pattern of ordinary graph operations, so that users could try new optimizers and consistency schemes without changing the system ([Chapter 3](/ml-systems/dataflow-and-execution)).[^cite-abadi-ps] Data-parallel GPU training later moved from parameter servers to all-reduce ([Section 4.2](#section-allreduce-systems)).
+
+[^cite-abadi-ps]: Abadi et al., 2016 [@abadi2016], Section 3.
+
+## The Parameter Server
+
+```notes
+Li et al. (OSDI 2014): the third-generation parameter server, a general system rather than one algorithm.
+- Server group holds key ranges; worker groups each with a scheduler; push and pull ranges of (key, value) pairs.
+- Sparse data: a worker needs only a small part of the model. 7.8% with 100 workers, 0.15% with 10,000.
+- On the figure: change the number of workers and point at one; its pull shrinks.
+- Filters cut traffic; flexible consistency cut waiting. 2x over a production system with the same algorithm, in 300 lines.
+```
+
+Li and colleagues turned the parameter server into a general system, used for sparse logistic regression, topic models and sketching on petabytes of data, with flexible consistency, elastic scaling and continuous fault tolerance as built-in services.[^cite-li-osdi]
+
+> **Definition** (Parameter server). A **server group** holds the model's parameters as sorted (key, value) pairs, each server a range of keys, and the servers replicate and migrate ranges among themselves for reliability and scaling. **Worker groups** each hold part of the training data, with a scheduler that assigns and reassigns work. A worker **pushes** the (key, value) pairs of a key range to the servers, or **pulls** their current values.[^cite-li-arch]
+
+Ranges matter because real data is sparse. A worker computing gradients on its examples needs only the parameters those examples touch: on the paper's ad-click data (170 billion examples, 65 billion features), each of 100 workers needed 7.8% of the model on average, and each of 10,000 workers only 0.15%, so a worker's share can be cached even when the whole model cannot.[^cite-li-sparse][^fig6-try]
+
+[^cite-li-osdi]: Li et al., 2014 [@li2014osdi].
+
+[^cite-li-arch]: Li et al., 2014 [@li2014nips], Section 2.
+
+[^cite-li-sparse]: Li et al., 2014 [@li2014nips], Section 2.
+
+[^fig6-try]: **Try it:** choose the number of workers, then point at a worker's row. The data is synthetic.
+
+```p5
+// Sparse working sets in a parameter server. 192 synthetic examples each touch
+// 4 of 96 keys (popular keys far more often, a Zipf-like law); four servers
+// each hold a range of 24 keys. Split the examples over 1, 4, 16 or 64
+// workers: each worker pulls only the keys its examples touch.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, k = Math.min(1, W / 680), KEYS = 96, EX = 192, PER = 4, SERVERS = 4;
+const CHOICES = [1, 4, 16, 64];
+let canvas, chosen = 2;
+
+// Seeded data: each example draws PER distinct keys, P(key r) ∝ 1/(r+1).
+let seed = 7;
+const rand = () => {
+  seed = (seed * 1664525 + 1013904223) % 4294967296;
+  return seed / 4294967296;
+};
+const weights = [...Array(KEYS).keys()].map((r) => 1 / (r + 1)), total = weights.reduce((a, b) => a + b, 0);
+const perm = [...Array(KEYS).keys()].sort(() => rand() - 0.5); // popular keys scattered over the ranges
+const draw = () => {
+  let u = rand() * total;
+  for (let r = 0; r < KEYS; r++) if ((u -= weights[r]) <= 0) return perm[r];
+  return perm[KEYS - 1];
+};
+const examples = [...Array(EX)].map(() => {
+  const s = new Set();
+  while (s.size < PER) s.add(draw());
+  return [...s];
+});
+const working = (n) => [...Array(n).keys()].map((w) => {
+  const s = new Set();
+  for (let e = (w * EX) / n; e < ((w + 1) * EX) / n; e++) examples[e].forEach((key) => s.add(key));
+  return s;
+});
+const SETS = CHOICES.map(working);
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 34) / 4, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 20 || my > 42 ? -1 : CHOICES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const AL = 62, GT = 30, GB = H - 24;
+const shownRows = () => Math.min(16, CHOICES[chosen]);
+const rowH = () => Math.min(34, (GB - GT) / shownRows());
+const rowAt = (mx, my) => (mx < AL || mx > W || my < GT || my > GT + shownRows() * rowH() ? -1 : Math.floor((my - GT) / rowH()));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) chosen = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), row = rowAt(mx, my);
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const sets = SETS[chosen], n = CHOICES[chosen], cw = (W - AL - 4) / KEYS;
+
+  // Server ranges.
+  for (let s = 0; s < SERVERS; s++) {
+    const x0 = AL + s * (KEYS / SERVERS) * cw, x1 = x0 + (KEYS / SERVERS) * cw;
+    p.noStroke();
+    p.fill(...theme.soft, s % 2 ? 22 : 10);
+    p.rect(x0, GT - 4, x1 - x0, GB - GT + 4);
+    p.fill(...theme.ink);
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(`server ${s + 1}: keys ${s * 24}–${s * 24 + 23}`, (x0 + x1) / 2, GT - 8);
+  }
+  // Workers' rows: a mark for each key the worker pulls.
+  const rh = rowH();
+  for (let w = 0; w < shownRows(); w++) {
+    const y = GT + w * rh, on = w === row;
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(10 * Math.max(k, 0.85), on);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`worker ${w + 1}`, AL - 6, y + rh / 2);
+    sets[w].forEach((key) => {
+      p.fill(...theme.accent, on ? 255 : row >= 0 ? 90 : 190);
+      p.rect(AL + key * cw + 0.5, y + 1.5, Math.max(1, cw - 1), rh - 3, 1);
+    });
+  }
+  if (n > shownRows()) {
+    p.fill(...theme.soft);
+    setFont(10 * Math.max(k, 0.85), false);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`… and ${n - shownRows()} more workers`, AL, GB + 4);
+  } else {
+    p.fill(...theme.soft);
+    setFont(10 * Math.max(k, 0.85), false);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("a mark: a key the worker must pull", AL, GB + 4);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Workers", W + 16, 2);
+  CHOICES.forEach((c, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === chosen ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), 20, PILL, 22, 4);
+    p.fill(...(i === chosen ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${c}`, pillX(i) + PILL / 2, 31);
+  });
+  const avg = sets.reduce((a, s) => a + s.size, 0) / n;
+  const servers = (s) => new Set([...s].map((key) => Math.floor(key / 24))).size;
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 52, W + SIDE - 4, 52);
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(13 * Math.max(k, 0.85), true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`${((avg / KEYS) * 100).toFixed(0)}% of the model per worker`, W + 16, 60, SIDE - 18);
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const say = row >= 0
+    ? `Worker ${row + 1} holds ${EX / n} examples and pulls ${sets[row].size} of ${KEYS} keys, from ${servers(sets[row])} of the ${SERVERS} servers.`
+    : `Each worker holds ${EX / n} example${EX / n === 1 ? "" : "s"} and pulls on average ${avg.toFixed(1)} of ${KEYS} keys. Popular keys appear in every worker's set; rare ones in few. Point at a worker.`;
+  p.text(say, W + 16, 96, SIDE - 18);
+};
+```
+
+Figure: Which keys each worker must pull when 192 synthetic examples, each touching 4 of 96 keys, are split over more and more workers; choose the number of workers and point at a row.
+
+Two mechanisms keep the traffic small. **Filters** decide what a push sends: only entries that changed by more than a threshold, a random sample, only gradients that can move a weight off zero (a **KKT filter**, for $\ell_1$-regularized problems), or values without their keys when the receiver has cached the key list. And consistency is a knob rather than a fixed rule (next sub-section). On sparse logistic regression over 636 TB of data, with 800 workers and 200 servers, this system ran twice as fast as a production system using the same algorithm under sequential consistency, in 300 lines of code against more than 10,000; key caching halved the traffic, and all the filters together compressed the servers' traffic 40 times and the workers' 12 times.[^cite-li-eval]
+
+[^cite-li-eval]: Li et al., 2014 [@li2014nips], Sections 3.3 and 5.
+
+**In practice.** The design fits any model whose step touches a small, data-dependent part of its parameters, such as the large embedding tables of click-prediction and recommendation models; a dense network, whose every step touches every weight, gains nothing from ranges. [Chapter 6](/ml-systems/data-systems) covers the data side of such systems.
+
+## Consistency: BSP, ASP and SSP
+
+```notes
+The question: how stale may a worker's view of the parameters be?
+- BSP: barrier every iteration, never stale, waits for the slowest. ASP: never waits, no bound.
+- SSP: workers may drift at most s clocks apart; reads see everything older than s clocks, plus their own writes.
+- Theory: SGD under SSP converges, with a bound that grows with (s+1)P.
+- On the figure: s = 0, 1, 3, unbounded. Watch the waiting (amber) vanish as s grows.
+- Results: under BSP, 6x more time on network than compute; with the right staleness, 1:1, and faster convergence.
+```
+
+The trade-off DistBelief made blindly can be stated as a parameter. Each worker counts its iterations in **clocks**; the question is how far apart the clocks may drift.
+
+> **Definition** (Consistency models). Under **bulk synchronous parallel** (BSP), all workers finish clock $c$ before any starts clock $c+1$: no staleness, but every clock waits for the slowest worker. Under **asynchronous parallel** (ASP), workers never wait and nothing bounds how stale a read is. Under **stale synchronous parallel** (SSP) with threshold $s$, the fastest and slowest workers may be at most $s$ clocks apart; a worker at clock $c$ sees all updates from clocks up to $c - s - 1$, possibly some newer ones, and always its own.[^cite-ho]
+
+$s = 0$ is BSP and $s = \infty$ is ASP. The parameter server of Li et al. offers the same choice per task as **bounded delay** $\tau$, with sequential consistency at $\tau = 0$ and eventual consistency at $\tau = \infty$.[^cite-li-delay] Because staleness is bounded, it can be analysed: for SGD on a convex objective with $P$ workers, Ho et al. bound the average regret after $T$ updates by a term in $\sqrt{(s+1)P/T}$, so it still converges, more slowly the larger $s$ or $P$.[^cite-ho-theorem][^fig7-try]
+
+[^cite-ho]: Ho et al., 2013 [@ho2013].
+
+[^cite-li-delay]: Li et al., 2014 [@li2014nips], Section 3.2.
+
+[^cite-ho-theorem]: Ho et al., 2013 [@ho2013], Theorem 1.
+
+[^fig7-try]: **Try it:** choose the staleness threshold. Clock times are made up; worker 3 is sometimes slow.
+
+```p5
+// Stale synchronous parallel with four workers and ten clocks each. A worker
+// may start clock c only when every worker has finished clock c - s - 1.
+// Clock durations are made up (seeded); worker 3 has two slow clocks.
+// Amber: time spent waiting for the slowest worker.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 210, k = Math.min(1, W / 680), P = 4, NC = 10;
+const CHOICES = [{ s: 0, label: "s = 0" }, { s: 1, label: "s = 1" }, { s: 3, label: "s = 3" }, { s: Infinity, label: "s = ∞" }];
+let canvas, chosen = 0;
+
+let seed = 11;
+const rand = () => {
+  seed = (seed * 1664525 + 1013904223) % 4294967296;
+  return seed / 4294967296;
+};
+const DUR = [...Array(P)].map((_, j) => [...Array(NC)].map((_, c) => 0.7 + 0.6 * rand() + (j === 2 && (c === 2 || c === 6) ? 1.8 : 0)));
+const simulate = (s) => {
+  const start = DUR.map(() => []), end = DUR.map(() => []), wait = DUR.map(() => []);
+  for (let c = 0; c < NC; c++)
+    for (let j = 0; j < P; j++) {
+      const own = c ? end[j][c - 1] : 0;
+      const gate = Number.isFinite(s) && c - s - 1 >= 0 ? Math.max(...end.map((e) => e[c - s - 1])) : 0;
+      start[j][c] = Math.max(own, gate);
+      wait[j][c] = start[j][c] - own;
+      end[j][c] = start[j][c] + DUR[j][c];
+    }
+  const total = Math.max(...end.map((e) => e[NC - 1]));
+  const waited = wait.flat().reduce((a, b) => a + b, 0);
+  return { start, end, wait, total, waited };
+};
+const RUNS = CHOICES.map((c) => simulate(c.s)), TMAX = Math.ceil(RUNS[0].total) + 0.5;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + (i % 2) * (PILL + 6), pillY = (i) => 1 + Math.floor(i / 2) * 28;
+const pillAt = (mx, my) => CHOICES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL && my >= pillY(i) && my <= pillY(i) + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) chosen = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const run = RUNS[chosen], AL = 64 * k + 10, AR = W - 8, tx = (t) => AL + (t / TMAX) * (AR - AL);
+  const RT = 8, RH = Math.min(38, (H - 40 - RT) / P);
+
+  for (let j = 0; j < P; j++) {
+    const y = RT + j * RH;
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`worker ${j + 1}`, AL - 6, y + RH / 2);
+    for (let c = 0; c < NC; c++) {
+      const w0 = run.start[j][c] - run.wait[j][c];
+      if (run.wait[j][c] > 0.01) {
+        p.noStroke();
+        p.fill(...amber(), 150);
+        p.rect(tx(w0), y + RH / 2 - 3, tx(run.start[j][c]) - tx(w0), 6, 2);
+      }
+      p.stroke(...theme.paper);
+      p.strokeWeight(1);
+      p.fill(...theme.accent, 120 + 12 * c);
+      p.rect(tx(run.start[j][c]), y + 4, tx(run.end[j][c]) - tx(run.start[j][c]), RH - 8, 3);
+      p.noStroke();
+      p.fill(...theme.paper);
+      setFont(9.5 * Math.max(k, 0.85), true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(c + 1, (tx(run.start[j][c]) + tx(run.end[j][c])) / 2, y + RH / 2);
+    }
+  }
+  const AB = RT + P * RH;
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  p.line(AL, AB + 2, AR, AB + 2);
+  for (let t = 0; t <= TMAX; t += 2) {
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(9.5 * Math.max(k, 0.85), false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(t, tx(t), AB + 5);
+  }
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("time (made-up units); numbers are clocks", AL, AB + 18);
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.line(tx(run.total), RT - 4, tx(run.total), AB + 2);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  CHOICES.forEach((c, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === chosen ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), pillY(i), PILL, 22, 4);
+    p.fill(...(i === chosen ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${c.label}${i === 0 ? " (BSP)" : i === 3 ? " (ASP)" : ""}`, pillX(i) + PILL / 2, pillY(i) + 11);
+  });
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`10 clocks in ${run.total.toFixed(1)}; waiting ${run.waited.toFixed(1)}`, W + 16, 60, SIDE - 18);
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 82, W + SIDE - 4, 82);
+  const say = [
+    "A barrier after every clock: each clock lasts as long as its slowest worker, and the others wait (amber) whenever worker 3 is slow.",
+    "Workers may be one clock apart: a fast worker starts its next clock while the slowest finishes, and only a long delay still blocks it.",
+    "With s = 3 the slow clocks of worker 3 are absorbed. The price: a read may miss up to three clocks of the other workers' updates.",
+    "No bound: nobody waits, and the fast workers finish early. But nothing limits how stale their view of the parameters becomes.",
+  ][chosen];
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(say, W + 16, 90, SIDE - 18);
+};
+```
+
+Figure: Four workers running ten clocks under bulk synchronous, stale synchronous and asynchronous rules (made-up durations); choose the threshold and watch the waiting shrink.
+
+Staleness trades the *quantity* of iterations against their *quality*: a larger $s$ runs more clocks per second, but each clock does less, since it works from older parameters. On topic modelling with 32 machines and 10% mini-batches, BSP spent six times as long on network communication as on computation, while the best staleness, 32, brought the ratio to 1:1; on topic modelling, matrix factorization and Lasso, SSP reached a given objective faster than both BSP and asynchronous execution in all but one setting.[^cite-ho-eval] In the parameter server of Li et al., a bounded delay of 8 gave the best trade-off, 1.6 times faster than sequential consistency.[^cite-li-delay-eval]
+
+[^cite-ho-eval]: Ho et al., 2013 [@ho2013], Section 5.
+
+[^cite-li-delay-eval]: Li et al., 2014 [@li2014nips], Section 5.
+
+**In practice.** Deep learning largely chose BSP. TensorFlow's authors trained Inception-v3 synchronously, citing evidence that it then converges in fewer steps and to a higher accuracy than asynchronously, and cut the straggler cost with backup workers instead of staleness.[^cite-abadi-sync] Synchronous data-parallel SGD is now one of the most widely adopted approaches to distributed training.[^cite-agarwal-sync]
+
+[^cite-abadi-sync]: Abadi et al., 2016 [@abadi2016], Section 6.3.
+
+[^cite-agarwal-sync]: Agarwal et al., 2021 [@agarwal2021].
