@@ -1,0 +1,803 @@
+---
+title: Autoregressive Density Estimation
+description: The chain rule turns any distribution into a product of one-variable conditionals; NADE, MADE, PixelCNN and WaveNet are ways of computing them with one network
+date: 2026-12-31
+tags: [Generative Models]
+order: 1
+---
+
+```notes
+Section 2.1: the chain rule, and the networks that compute the conditionals.
+- From binary vectors (NADE, MADE) to pixels (PixelRNN, PixelCNN) and raw audio (WaveNet).
+```
+
+## The Chain Rule and Ordering
+
+```notes
+The whole family rests on one identity: the chain rule of probability.
+- Exact for any distribution and any ordering: no approximation in the factorization itself.
+- Worked example: two binary variables, both orders give the same joint, 0.45.
+- Figure: step through sampling: pick x₁ from its marginal, then x₂ from the slice. Switch the order; the joint and its probability don't change.
+- The ordering matters in practice: natural for text and audio, a choice for images.
+```
+
+The **chain rule** of probability writes any joint distribution over $D$ variables as a product of one-variable conditionals:[^cite-fvbn]
+
+$$
+p(\mathbf{x}) = \prod_{d=1}^{D} p(x_d \mid x_1, \dots, x_{d-1}) = \prod_{d=1}^{D} p(x_d \mid \mathbf{x}_{\lt d}).
+$$
+
+[^cite-fvbn]: Goodfellow, 2016 [@goodfellow2016], Section 2.3.1, who calls these models fully visible belief networks.
+
+An **autoregressive model** gives each conditional with a network, so $\log p(\mathbf{x}) = \sum_d \log p(x_d \mid \mathbf{x}_{\lt d})$ is exact and is maximized directly. Sampling follows the same order: draw $x_1$, then $x_2$ given $x_1$, and so on. The identity holds for every **ordering** of the variables; text and audio have a natural one, images do not, and the choice can affect how well a given network does.[^cite-order]
+
+[^cite-order]: Bond-Taylor et al., 2022 [@bondtaylor2022], Section 5.
+
+> **Example** (made-up numbers). Two binary variables with $p(x_1{=}1) = 0.6$, $p(x_2{=}1 \mid x_1{=}1) = 0.75$ and $p(x_2{=}1 \mid x_1{=}0) = 0.25$ give $p(1, 1) = 0.6 \cdot 0.75 = 0.45$. In the other order, $p(x_2{=}1) = 0.6 \cdot 0.75 + 0.4 \cdot 0.25 = 0.55$ and $p(x_1{=}1 \mid x_2{=}1) = 0.45 / 0.55 = 0.818$, so again $p(1,1) = 0.55 \cdot 0.818 = 0.45$.
+
+The figure samples from a two-variable distribution in either order.[^fig1-try]
+
+[^fig1-try]: **Try it.** Step through, or press Play at the last step to keep sampling. The joint on a 10 × 10 grid is made up; the draws are seeded.
+
+```p5
+// Sampling with the chain rule from a made-up joint p(x1, x2) on a 10 × 10
+// grid (shaded). Steps: the joint; the first variable's marginal (bars);
+// sample it; the second variable's conditional, the slice through the joint
+// (bars); sample it. Either order gives the same joint and the same p(x).
+// Play at the last step keeps drawing, and the draws pile up where p is large.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222, N = 10;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const C = 16, GX = 24, GY = 8, G = C * N, BAR = 36;
+const STEPS = ["The joint", "First marginal", "Sample the first", "Conditional", "Sample the second"];
+const ORDERS = ["x₁ first", "x₂ first"];
+// The joint: a curved ridge plus a bump, normalized (made up).
+const JOINT = (() => {
+  const w = [];
+  for (let a = 0; a < N; a++) {
+    w.push([]);
+    for (let b = 0; b < N; b++) {
+      const ridge = Math.exp(-((b - (1.5 + 0.085 * a * a)) ** 2) / (2 * 1.0)) * (0.5 + 0.05 * a);
+      const bump = 0.9 * Math.exp(-((a - 7.5) ** 2 + (b - 1.2) ** 2) / (2 * 0.8));
+      w[a].push(ridge + bump + 0.01);
+    }
+  }
+  const total = w.flat().reduce((s, v) => s + v, 0);
+  return w.map((row) => row.map((v) => v / total));
+})();
+const PMAX = Math.max(...JOINT.flat());
+const marg1 = JOINT.map((row) => row.reduce((s, v) => s + v, 0));
+const marg2 = Array.from({ length: N }, (_, b) => JOINT.reduce((s, row) => s + row[b], 0));
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const pick = (probs, u) => {
+  let acc = 0;
+  for (let i = 0; i < probs.length; i++) {
+    acc += probs[i];
+    if (u < acc) return i;
+  }
+  return probs.length - 1;
+};
+// Draw number i in a given order: [x1, x2].
+const draw = (i, order) => {
+  const r = rng(100 + i), u1 = r(), u2 = r();
+  if (order === 0) {
+    const a = pick(marg1, u1), cond = JOINT[a].map((v) => v / marg1[a]);
+    return [a, pick(cond, u2)];
+  }
+  const b = pick(marg2, u1), cond = JOINT.map((row) => row[b] / marg2[b]);
+  return [pick(cond, u2), b];
+};
+let canvas, step = 0, order = 0, round = 0, since = 0, playing = false, pile = [];
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PILL + 6);
+const orderAt = (mx, my) => (my < 28 || my > 50 ? -1 : ORDERS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  since = p.millis();
+  if (step === STEPS.length - 1 && !pile.length) pile.push(draw(round, order));
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), o = orderAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 58);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (o >= 0) {
+    order = o;
+    pile = [];
+    round = 0;
+    playing = false;
+    goTo(step);
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), overOrder = orderAt(mx, my);
+  p.cursor(usable(hit) || overOrder >= 0 || stepHit(mx, my, STEPS.length, W, 58) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > (step === STEPS.length - 1 ? 700 : 1300)) {
+    if (step < STEPS.length - 1) goTo(step + 1);
+    else {
+      round++;
+      pile.push(draw(round, order));
+      if (pile.length > 60) playing = false;
+      since = p.millis();
+    }
+  }
+  const [a, b] = draw(round, order);
+  const first = order === 0 ? a : b;
+  p.background(...theme.paper);
+
+  // The joint: cell (a, b) has x1 = a across, x2 = b upward.
+  const cx = (i) => GX + i * C, cy = (j) => GY + G - (j + 1) * C;
+  for (let i = 0; i < N; i++) {
+    for (let j = 0; j < N; j++) {
+      const inSlice = step >= 2 && (order === 0 ? i === a : j === b);
+      p.noStroke();
+      p.fill(...theme.accent, 25 + 200 * Math.sqrt(JOINT[i][j] / PMAX) * (step >= 2 && !inSlice ? 0.35 : 1));
+      p.rect(cx(i) + 0.5, cy(j) + 0.5, C - 1, C - 1, 2);
+    }
+  }
+  // The slice of the first draw.
+  if (step >= 2) {
+    p.noFill();
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.6);
+    if (order === 0) p.rect(cx(a), GY, C, G, 2);
+    else p.rect(GX, cy(b), G, C, 2);
+  }
+  // The pile of draws, and the current one.
+  if (step === STEPS.length - 1) {
+    p.noStroke();
+    pile.slice(0, -1).forEach(([i, j], n) => {
+      const r = rng(900 + n);
+      p.fill(...theme.ink, 160);
+      p.circle(cx(i) + 3 + r() * (C - 6), cy(j) + 3 + r() * (C - 6), 3.5);
+    });
+    p.stroke(...theme.paper);
+    p.strokeWeight(1.5);
+    p.fill(...theme.ink);
+    p.circle(cx(a) + C / 2, cy(b) + C / 2, 9);
+  }
+  // Axes labels.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("x₁ →", GX + G / 2, GY + G + BAR + 6);
+  p.push();
+  p.translate(GX - 12, GY + G / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("x₂ →", 0, 0);
+  p.pop();
+
+  // The bars: under the grid for x1, to its right for x2.
+  const bars = (probs, along, hi) => {
+    const top = Math.max(...probs);
+    probs.forEach((v, i) => {
+      const len = (v / top) * (BAR - 4);
+      p.noStroke();
+      p.fill(...(i === hi ? theme.accent : theme.ink), i === hi ? 255 : 150);
+      if (along === 1) p.rect(cx(i) + 2, GY + G + 3, C - 4, len, 1);
+      else p.rect(GX + G + 3, cy(i) + 2, len, C - 4, 1);
+    });
+  };
+  if (step >= 1) {
+    const firstMarg = order === 0 ? marg1 : marg2;
+    bars(firstMarg, order === 0 ? 1 : 2, step >= 2 ? first : -1);
+  }
+  if (step >= 3) {
+    const cond = order === 0 ? JOINT[a].map((v) => v / marg1[a]) : JOINT.map((row) => row[b] / marg2[b]);
+    bars(cond, order === 0 ? 2 : 1, step >= 4 ? (order === 0 ? b : a) : -1);
+  }
+
+  // The readout beside the grid: p(x) in both orders.
+  const RX = GX + G + BAR + 28;
+  p.textAlign(p.LEFT, p.TOP);
+  const pa = marg1[a], pb = marg2[b], joint = JOINT[a][b];
+  const lines = [
+    [`x₁ first: p(x₁) · p(x₂ | x₁)`, `= ${pa.toFixed(3)} × ${(joint / pa).toFixed(3)} = ${joint.toFixed(4)}`, order === 0],
+    [`x₂ first: p(x₂) · p(x₁ | x₂)`, `= ${pb.toFixed(3)} × ${(joint / pb).toFixed(3)} = ${joint.toFixed(4)}`, order === 1],
+  ];
+  if (step === STEPS.length - 1) {
+    setFont(12.5 * k, true);
+    p.fill(...theme.ink);
+    p.text(`The draw: x = (${a}, ${b})`, RX, GY + 4);
+    lines.forEach(([l1, l2, on], i) => {
+      setFont(12 * k, on);
+      p.fill(...(on ? theme.accent : theme.ink));
+      p.text(l1, RX, GY + 30 + i * 40);
+      setFont(12 * k, false);
+      p.text(l2, RX + 8, GY + 46 + i * 40);
+    });
+    setFont(12 * k, false);
+    p.fill(...theme.soft);
+    p.text(`log p(x) = ${Math.log(joint).toFixed(2)}, the same in either order.`, RX, GY + 116);
+    p.text(`${pile.length} draw${pile.length === 1 ? "" : "s"} so far.`, RX, GY + 134);
+  }
+
+  // Controls, choices, steps and the explanation.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  ORDERS.forEach((name, i) => {
+    p.fill(...theme.accent, i === order ? 255 : i === overOrder ? 70 : 28);
+    p.rect(pillX(i), 28, PILL, 22, 4);
+    p.fill(...(i === order ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(name, pillX(i) + PILL / 2, 39);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = 3, colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 58 + (i % perCol) * 15);
+  });
+  const ly = 58 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, W + SIDE - 2, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const one = order === 0 ? "x₁" : "x₂", two = order === 0 ? "x₂" : "x₁";
+  const say = [
+    "A joint distribution over two variables with 10 values each (made up): the darker, the likelier.",
+    `Sum the joint over ${two}: the marginal p(${one}), the bars.`,
+    `Draw ${one} from its marginal: ${one} = ${first}.`,
+    `The slice at ${one} = ${first}, rescaled to sum to 1: the conditional p(${two} | ${one}).`,
+    `Draw ${two} from the slice. Play keeps drawing: the dots pile up where the joint is large, whichever order you pick.`,
+  ][step];
+  p.text(say, W + 16, ly, SIDE - 18);
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+};
+```
+
+Figure: Sampling a made-up two-variable distribution with the chain rule: draw the first variable from its marginal, then the second from the slice; step through, switch the order, Play to keep drawing.
+
+**In practice.** Every [large language model](/large-language-models/language-modeling#section-autoregressive-formulation) is this factorization over tokens, left to right. For images the usual ordering is the **raster order**: row by row, left to right.
+
+## NADE and MADE
+
+```notes
+Two ways to compute all D conditionals with one network instead of D networks.
+- **NADE**: one hidden layer, weights shared across the conditionals; a running sum makes all D hidden states cost O(HD).
+- **MADE**: take an ordinary autoencoder and zero out weights so output d sees only inputs before d. One pass, all conditionals.
+- Figure: step through. A plain autoencoder cheats (output 2 sees input 2). Number the inputs, number the hidden units, apply the two mask rules; point at an output to see what it reaches. Shuffle for another order.
+```
+
+Computing each conditional with its own network would need $D$ networks. The **neural autoregressive distribution estimator** (NADE) shares one weight matrix among them, an idea borrowed from the restricted Boltzmann machine.[^cite-nade] For binary data,
+
+$$
+p(x_d = 1 \mid \mathbf{x}_{\lt d}) = \sigma(\mathbf{V}_{d}\, \mathbf{h}_d + b_d), \qquad \mathbf{h}_d = \sigma(\mathbf{W}_{:,\lt d}\, \mathbf{x}_{\lt d} + \mathbf{c}),
+$$
+
+and because $\mathbf{W}_{:,\lt d}\, \mathbf{x}_{\lt d}$ grows by one column at a time, all $D$ hidden layers cost $O(HD)$ instead of $O(HD^2)$. One deep network can also be trained for all $D!$ orderings at once, and an ensemble of orderings scores better than any single one.[^cite-orderless]
+
+[^cite-nade]: Larochelle and Murray, 2011 [@larochelle2011].
+
+[^cite-orderless]: Uria et al., 2016 [@uria2016], Sections 2 and 4.
+
+The **masked autoencoder** (MADE) gets every conditional from one pass of an ordinary autoencoder, by zeroing weights so that output $d$ depends only on inputs earlier in the ordering.[^cite-made]
+
+[^cite-made]: Germain et al., 2015 [@germain2015], Section 4: degrees drawn from $\{1, \dots, D{-}1\}$, and order-agnostic and connectivity-agnostic training.
+
+> **Definition** (MADE masks). Give input $d$ its place in the ordering, and each hidden unit $k$ a **degree** $m(k) \in \{1, \dots, D{-}1\}$: the most inputs it may see. Keep the weight from input $d$ to unit $k$ if $m(k) \ge d$, between hidden layers if $m^{l}(k) \ge m^{l-1}(k')$, and from unit $k$ to output $d$ only if $d > m(k)$.
+
+> **Example** (made-up degrees). With $D = 3$ and one hidden layer of degrees $(1, 2, 2, 1)$, output 2 hears only the units of degree 1, which see $x_1$: it models $p(x_2 \mid x_1)$. Output 3 hears all four units, so it sees $x_1, x_2$; output 1 hears none, and its bias alone gives $p(x_1)$.
+
+```python
+m_in, m_hid = torch.arange(1, D + 1), torch.randint(1, D, (H,))  # places; degrees in 1..D-1
+M_in = (m_hid[:, None] >= m_in).float()   # H × D: unit k sees input d if m(k) ≥ d
+M_out = (m_in[:, None] > m_hid).float()   # D × H: output d hears unit k if d > m(k)
+logits = (W2 * M_out) @ torch.relu((W1 * M_in) @ x + b1) + b2
+```
+
+The figure builds the masks for a small network.[^fig2-try]
+
+[^fig2-try]: **Try it.** Step through; at the last step point at an output to see which inputs reach it. Shuffle draws a new ordering and new degrees (seeded).
+
+```p5
+// MADE's masks on a small network: 4 inputs, two hidden layers of 6 units,
+// 4 outputs (one conditional per input). Steps: a plain autoencoder (every
+// output sees every input, its own included: it can cheat); number the inputs
+// by the ordering; give each hidden unit a degree m(k) in 1..D−1; keep only the
+// allowed weights. Point at an output to trace what reaches it. Shuffle draws a
+// new ordering and new degrees.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222, D = 4, HID = 6;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const STEPS = ["Plain autoencoder", "Order the inputs", "Number hidden units", "Apply the masks"];
+const ROWS = [196, 142, 88, 32]; // inputs, hidden 1, hidden 2, outputs
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+// A network: the ordering place of each input, and the hidden degrees.
+const build = (seed) => {
+  const r = rng(seed), place = [1, 2, 3, 4];
+  if (seed > 0) for (let i = D - 1; i > 0; i--) {
+    const j = Math.floor(r() * (i + 1));
+    [place[i], place[j]] = [place[j], place[i]];
+  }
+  if (seed === 0) return { place, m1: [1, 2, 3, 2, 1, 3], m2: [2, 1, 3, 3, 2, 1] };
+  const m1 = Array.from({ length: HID }, () => 1 + Math.floor(r() * (D - 1)));
+  const lo = Math.min(...m1);
+  const m2 = Array.from({ length: HID }, () => lo + Math.floor(r() * (D - lo)));
+  return { place, m1, m2 };
+};
+let canvas, step = 0, seed = 0, net = build(0);
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "shuffle", x: W + 140, w: 70, label: "Shuffle" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const xs = (n) => Array.from({ length: n }, (_, i) => 40 + ((i + 0.5) * (W - 80)) / n);
+const XIN = xs(D), XHID = xs(HID);
+// Which weights are kept at this step.
+const keep = {
+  w1: (kk, d) => step < 3 || net.m1[kk] >= net.place[d],
+  w2: (kk, j) => step < 3 || net.m2[kk] >= net.m1[j],
+  v: (d, kk) => step < 3 || net.place[d] > net.m2[kk],
+};
+// What reaches each node, as a set of input indices.
+const reach = () => {
+  const h1 = Array.from({ length: HID }, (_, kk) => XIN.map((_, d) => d).filter((d) => keep.w1(kk, d)));
+  const h2 = Array.from({ length: HID }, (_, kk) => [...new Set(h1.flatMap((s, j) => (keep.w2(kk, j) ? s : [])))]);
+  const out = Array.from({ length: D }, (_, d) => [...new Set(h2.flatMap((s, kk) => (keep.v(d, kk) ? s : [])))].sort());
+  return { h1, h2, out };
+};
+const outputAt = (mx, my) => (Math.abs(my - ROWS[3]) > 14 ? -1 : XIN.findIndex((x) => Math.abs(mx - x) < 16));
+const name = (d) => `x${d + 1}`;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) {
+    if (c.kind === "go") step = Math.max(0, Math.min(STEPS.length - 1, step + c.go));
+    else {
+      seed++;
+      net = build(seed);
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), over = outputAt(mx, my);
+  p.cursor(usable(hit) || over >= 0 || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const r = reach();
+  // The traced output: the one pointed at, or the last in the ordering.
+  const traced = over >= 0 ? over : net.place.indexOf(D);
+  const onPath = { h1: new Set(), h2: new Set(), in: new Set(r.out[traced]) };
+  XHID.forEach((_, kk) => {
+    if (keep.v(traced, kk) && r.h2[kk].length) onPath.h2.add(kk);
+  });
+  XHID.forEach((_, j) => {
+    if ([...onPath.h2].some((kk) => keep.w2(kk, j)) && r.h1[j].length) onPath.h1.add(j);
+  });
+
+  // The weights: faint when kept, accent when on the traced output's path.
+  const edge = (x1, y1, x2, y2, on) => {
+    p.stroke(...(on ? theme.accent : theme.ink), on ? 210 : 45);
+    p.strokeWeight(on ? 1.6 : 1);
+    p.line(x1, y1, x2, y2);
+  };
+  XHID.forEach((hx, kk) => XIN.forEach((ix, d) => {
+    if (keep.w1(kk, d)) edge(ix, ROWS[0] - 10, hx, ROWS[1] + 10, onPath.h1.has(kk) && onPath.in.has(d) && step === 3);
+  }));
+  XHID.forEach((hx, kk) => XHID.forEach((jx, j) => {
+    if (keep.w2(kk, j)) edge(jx, ROWS[1] - 10, hx, ROWS[2] + 10, onPath.h2.has(kk) && onPath.h1.has(j) && step === 3);
+  }));
+  XIN.forEach((ox, d) => XHID.forEach((hx, kk) => {
+    if (keep.v(d, kk)) edge(hx, ROWS[2] - 10, ox, ROWS[3] + 10, d === traced && onPath.h2.has(kk) && step === 3);
+  }));
+
+  // The nodes.
+  const node = (x, y, label, on, sub) => {
+    p.stroke(...(on ? theme.accent : theme.soft));
+    p.strokeWeight(on ? 2 : 1);
+    p.fill(...(on ? theme.accent : theme.paper));
+    p.circle(x, y, 22);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.ink));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(label, x, y);
+    if (sub) {
+      p.fill(...theme.soft);
+      setFont(10.5 * Math.max(k, 0.85), false);
+      p.text(sub, x + 22, y);
+    }
+  };
+  XIN.forEach((x, d) => node(x, ROWS[0], name(d), step === 3 && onPath.in.has(d), step >= 1 ? `#${net.place[d]}` : ""));
+  XHID.forEach((x, kk) => node(x, ROWS[1], step >= 2 ? net.m1[kk] : "", step === 3 && onPath.h1.has(kk)));
+  XHID.forEach((x, kk) => node(x, ROWS[2], step >= 2 ? net.m2[kk] : "", step === 3 && onPath.h2.has(kk)));
+  XIN.forEach((x, d) => node(x, ROWS[3], `x̂${d + 1}`, d === traced, step >= 1 ? `#${net.place[d]}` : ""));
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  [["inputs", 0], ["hidden 1", 1], ["hidden 2", 2], ["outputs", 3]].forEach(([l, i]) => p.text(l, 2, ROWS[i] - 16));
+
+  // Controls, steps and the explanation.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((n, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${n}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, W + SIDE - 2, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const sees = (d) => r.out[d].map(name).join(", ");
+  const say = [
+    `Every output sees every input, its own too: x̂${traced + 1} can copy x${traced + 1}. That is no distribution.`,
+    `The ordering puts the inputs in places #1 to #${D}: ${net.place.map((pl, d) => `${name(d)} #${pl}`).join(", ")}.`,
+    "Each hidden unit gets a degree m(k), the most places it may see. Layer 2's degrees are at least layer 1's smallest.",
+    null,
+  ][step];
+  if (say) p.text(say, W + 16, ly, SIDE - 18);
+  else {
+    const order = [...Array(D).keys()].sort((x, y) => net.place[x] - net.place[y]);
+    order.forEach((d, i) => {
+      setFont(12 * Math.max(k, 0.85), d === traced);
+      p.fill(...(d === traced ? theme.accent : theme.ink));
+      p.text(`p(${name(d)}${r.out[d].length ? ` | ${sees(d)}` : ""})`, W + 16, ly + i * 16);
+    });
+    setFont(11.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.soft);
+    p.text("Each output sees only inputs earlier in the order (fewer, if no unit has a high enough degree). Point at an output.", W + 16, ly + D * 16 + 4, SIDE - 18);
+  }
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+};
+```
+
+Figure: MADE's masks on a small network: number the inputs and hidden units, then keep only the weights that respect the ordering; step through, point at an output, Shuffle for another ordering.
+
+**In practice.** Autoregressive networks also make normalizing flows: an autoregressive flow evaluates densities in one parallel pass but samples sequentially, and its inverse does the opposite ([Chapter 4](/deep-generative-models/normalizing-flows)).[^cite-maf] The same trick, a mask instead of separate networks, is the causal mask of the Transformer.
+
+[^cite-maf]: Bond-Taylor et al., 2022 [@bondtaylor2022], Section 6.1.
+
+## PixelRNN, PixelCNN and WaveNet
+
+```notes
+Autoregressive models for images and raw audio.
+- PixelRNN/PixelCNN: raster order, R then G then B within a pixel, a 256-way softmax per colour. Training is parallel, sampling one pixel at a time.
+- PixelCNN's masked 3 × 3 convolutions have a **blind spot**: up to a quarter of the pixels it could use. Gated PixelCNN fixes it with two stacks.
+- WaveNet: causal convolutions with dilations 1, 2, 4, …: the receptive field doubles per layer.
+- Figure: switch model, add layers. Amber = blind spot.
+```
+
+**PixelRNN** and **PixelCNN** model an $n \times n$ image in raster order, and each pixel's colours in turn: $p(x_{i,R} \mid \mathbf{x}_{\lt i})\, p(x_{i,G} \mid \mathbf{x}_{\lt i}, x_{i,R})\, p(x_{i,B} \mid \mathbf{x}_{\lt i}, x_{i,R}, x_{i,G})$. Each colour value is one of 256 classes, predicted by a softmax. Training computes all the conditionals in parallel; generation is sequential.[^cite-pixelrnn] PixelRNN uses two-dimensional LSTM layers. PixelCNN uses **masked convolutions**, faster, but with a receptive field that grows only with depth and has a **blind spot**: up to a quarter of the pixels it could use, above and to the right.[^cite-gated] On CIFAR-10 the original PixelCNN reached 3.14 bits per dimension and the best PixelRNN 3.00; the Gated PixelCNN, which removes the blind spot with two stacks of convolutions, reached 3.03 with less than half PixelRNN's training time.
+
+[^cite-pixelrnn]: van den Oord et al., 2016 [@oord2016pixelrnn], Sections 2–3 and Table 5 (bits per dimension on the CIFAR-10 test set).
+
+[^cite-gated]: van den Oord et al., 2016 [@oord2016conditional], Section 2 and Table 1.
+
+**WaveNet** applies the same idea to raw audio, at least 16,000 samples per second, each quantized to 256 values after a μ-law companding. Its **causal convolutions** see only the past, and **dilation** skips inputs so that the receptive field doubles with every layer.[^cite-wavenet]
+
+[^cite-wavenet]: van den Oord et al., 2016 [@oord2016wavenet], Sections 2.1–2.2. **Try it:** pick a model, then add layers with Next; amber squares are pixels already generated that the model can't see.
+
+> **Example** (receptive field). A causal convolution of filter length 2 with dilations $1, 2, 4, \dots, 512$ sees $1 + (1 + 2 + \dots + 512) = 1024$ samples, 64 ms at 16 kHz. Ten undilated layers would see 11.
+
+```p5
+// How far back an autoregressive convolution can see. PixelCNN: 3 × 3 masked
+// convolutions (mask A, then mask B) on a raster-ordered image: the receptive
+// field (blue) of the pixel being predicted (ink) grows with depth but misses a
+// blind spot (amber) above and to the right. Gated PixelCNN: a vertical stack
+// for the rows above and a horizontal stack for the row so far: no blind spot.
+// WaveNet: causal convolutions with dilations 1, 2, 4, 8, 16, from the last
+// output back to the inputs it sees. Next and Back add and remove layers.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const MODELS = ["PixelCNN", "Gated", "WaveNet"];
+const STEPS = ["One layer", "Two layers", "Three layers", "Four layers", "Five layers"];
+const R = 9, CO = 15, TR = 6, TC = 7; // the grid and the pixel being predicted
+const CELL = Math.min(18, (H - 24) / R, (W * 0.55) / CO);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+let canvas, step = 2, model = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const PILL = (SIDE - 28) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const modelAt = (mx, my) => (my < 28 || my > 50 ? -1 : MODELS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (step + c.go >= 0 && step + c.go < STEPS.length);
+// PixelCNN's receptive field after L layers, as offsets (dr, dc) from the pixel.
+const fieldOf = (L, gated) => {
+  const set = new Set();
+  if (gated) {
+    for (let dr = -L; dr <= -1; dr++) for (let dc = -L; dc <= L; dc++) set.add(`${dr},${dc}`);
+    for (let dc = -L; dc <= -1; dc++) set.add(`0,${dc}`);
+    return set;
+  }
+  const A = [[-1, -1], [-1, 0], [-1, 1], [0, -1]], B = [...A, [0, 0]];
+  let cur = new Set(A.map((o) => o.join(",")));
+  for (let l = 1; l < L; l++) {
+    const next = new Set();
+    cur.forEach((s) => {
+      const [r, c] = s.split(",").map(Number);
+      B.forEach(([a, b]) => next.add(`${r + a},${c + b}`));
+    });
+    cur = next;
+  }
+  cur.forEach((s) => set.add(s));
+  return set;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), m = modelAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 58);
+  if (listed >= 0) step = listed;
+  else if (m >= 0) model = m;
+  else if (usable(c)) step += c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), overModel = modelAt(mx, my), L = step + 1;
+  p.cursor(usable(hit) || overModel >= 0 || stepHit(mx, my, STEPS.length, W, 58) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  let say;
+
+  if (model < 2) {
+    // The image grid, in raster order.
+    const field = fieldOf(L, model === 1), GX = 8, GY = (H - R * CELL) / 2;
+    let seen = 0, blind = 0, made = 0;
+    for (let r = 0; r < R; r++) {
+      for (let c = 0; c < CO; c++) {
+        const x = GX + c * CELL, y = GY + r * CELL, done = r < TR || (r === TR && c < TC), here = r === TR && c === TC;
+        const inField = field.has(`${r - TR},${c - TC}`);
+        p.strokeWeight(1);
+        if (here) {
+          p.noStroke();
+          p.fill(...theme.ink);
+        } else if (!done) {
+          p.stroke(...theme.soft, 90);
+          p.drawingContext.setLineDash([2, 2]);
+          p.noFill();
+        } else if (inField) {
+          p.noStroke();
+          p.fill(...theme.accent, 200);
+        } else {
+          // Made but unseen: amber if in the blind spot (above and to the right, within reach), else faint.
+          const blindHere = model === 0 && r >= TR - L && c > TC && c <= TC + L;
+          p.noStroke();
+          p.fill(...(blindHere ? amber() : theme.soft), blindHere ? 170 : 60);
+        }
+        p.rect(x + 1, y + 1, CELL - 2, CELL - 2, 2);
+        p.drawingContext.setLineDash([]);
+        if (done) made++;
+        if (done && inField) seen++;
+      }
+    }
+    // The blind spot: generated pixels inside the field's bounding box, to the right, that it misses.
+    for (let r = TR - L; r < TR; r++) for (let c = TC + 1; c <= TC + L; c++) if (r >= 0 && c < CO && !field.has(`${r - TR},${c - TC}`)) blind++;
+    // A legend beside the grid.
+    const LX = GX + CO * CELL + 18;
+    const legend = [[theme.ink, 255, "the pixel being predicted"], [theme.accent, 200, "pixels it sees"], [amber(), 170, "blind spot"], [theme.soft, 60, "made, out of reach"]];
+    legend.forEach(([c, a, label], i) => {
+      if (model === 1 && i === 2) return;
+      const y = 40 + i * 22 - (model === 1 && i === 3 ? 22 : 0);
+      p.noStroke();
+      p.fill(...c, a);
+      p.rect(LX, y, 14, 14, 2);
+      p.fill(...theme.ink);
+      setFont(11.5 * k, false);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(label, LX + 20, y + 7);
+    });
+    p.stroke(...theme.soft, 90);
+    p.drawingContext.setLineDash([2, 2]);
+    p.noFill();
+    const ny = 40 + (model === 1 ? 3 : 4) * 22;
+    p.rect(LX, ny, 14, 14, 2);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.text("not generated yet", LX + 20, ny + 7);
+    say = model === 0
+      ? `After ${L} layer${L > 1 ? "s" : ""} of 3 × 3 masked convolutions the pixel sees ${seen} earlier pixels. ${blind ? `${blind} pixels above and to its right were already made but fall in the blind spot.` : "The blind spot opens from the second layer."}`
+      : `A vertical stack sees the rows above, a horizontal stack the row so far: ${seen} earlier pixels after ${L} layer${L > 1 ? "s" : ""}, and no blind spot.`;
+  } else {
+    // WaveNet: inputs at the bottom, one row per layer, dilation 2^(l-1).
+    const T = 32, x0 = 56, dx = (W - x0 - 10) / (T - 1), yIn = H - 16, gap = (yIn - 30) / 5;
+    const y = (l) => yIn - l * gap, xt = (t) => x0 + t * dx;
+    // The nodes the last output depends on, layer by layer.
+    const need = [new Set([T - 1])];
+    for (let l = L; l >= 1; l--) {
+      const d = 2 ** (l - 1), next = new Set();
+      need[0].forEach((t) => {
+        next.add(t);
+        if (t - d >= 0) next.add(t - d);
+      });
+      need.unshift(next);
+    }
+    // need[0] is the inputs, need[L] the output.
+    for (let l = 1; l <= L; l++) {
+      const d = 2 ** (l - 1);
+      for (let t = 0; t < T; t++) {
+        const on = need[l].has(t);
+        [t, t - d].forEach((s) => {
+          if (s < 0) return;
+          p.stroke(...(on ? theme.accent : theme.ink), on ? 220 : 30);
+          p.strokeWeight(on ? 1.6 : 1);
+          p.line(xt(s), y(l - 1), xt(t), y(l));
+        });
+      }
+    }
+    for (let l = 0; l <= L; l++) {
+      for (let t = 0; t < T; t++) {
+        const on = need[l].has(t);
+        p.noStroke();
+        p.fill(...(l === L && t === T - 1 ? theme.ink : on ? theme.accent : theme.soft), on ? 255 : 110);
+        p.circle(xt(t), y(l), on ? 7 : 5);
+      }
+      p.fill(...theme.soft);
+      setFont(10.5 * k, false);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(l === 0 ? "input" : `d = ${2 ** (l - 1)}`, 2, y(l));
+    }
+    say = `${L} layer${L > 1 ? "s" : ""} with dilations 1${L > 1 ? `, …, ${2 ** (L - 1)}` : ""}: the newest output sees the last ${2 ** L} samples. Without dilation it would see ${L + 1}.`;
+  }
+
+  // Controls, models, steps and the explanation.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  MODELS.forEach((n, i) => {
+    p.fill(...theme.accent, i === model ? 255 : i === overModel ? 70 : 28);
+    p.rect(pillX(i), 28, PILL, 22, 4);
+    p.fill(...(i === model ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(n, pillX(i) + PILL / 2, 39);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = 3, colW = (SIDE - 18) / 2;
+  STEPS.forEach((n, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${n}`, W + 16 + Math.floor(i / perCol) * colW, 58 + (i % perCol) * 15);
+  });
+  const ly = 58 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, W + SIDE - 2, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(say, W + 16, ly, SIDE - 18);
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+};
+```
+
+Figure: How far back autoregressive convolutions see: PixelCNN's receptive field and blind spot, the gated version without one, and WaveNet's dilated stack; pick a model and add layers.
+
+**In practice.** These networks live on as priors: a VQ-VAE models its image codes with a PixelCNN and its audio codes with a WaveNet ([Section 2.2](/deep-generative-models/autoregressive#section-autoregressive-at-scale)). Section 2.2 turns to Transformers, whose attention reaches the whole context in one layer.
