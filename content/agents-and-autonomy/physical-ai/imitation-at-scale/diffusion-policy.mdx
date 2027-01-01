@@ -1,0 +1,372 @@
+---
+title: Diffusion and Flow Policies
+description: "Generative action heads: a policy that denoises a chunk of future actions from noise (Diffusion Policy), the flow-matching action expert of the π0 vision-language-action model, and what sampling buys in multimodality and costs in inference latency"
+date: 2027-01-01
+tags: [Physical AI, Imitation Learning, Diffusion]
+order: 2
+---
+
+```notes
+Section 4.2: the answer to the multimodality problem of Section 3.1 that won: generate actions the way image models generate pixels.
+- a. Diffusion Policy: denoise a chunk of actions, conditioned on the observation.
+- b. Flow matching: a straighter path from noise to actions, used as the action head of pi0.
+- c. The bill: several network passes per chunk, and what that means at 50 Hz.
+```
+
+## Diffusion Policy
+
+```notes
+Diffusion as a policy: the image is replaced by a short sequence of future actions, and the observation is the condition.
+- Training: add noise to a demonstrated chunk, learn to predict the noise. Inference: start from noise, denoise K times.
+- On the figure: step 2 shows the first guess is the average of the demonstrations, through the box; by step 3 it has committed to one side. Press New noise to land in the other mode.
+- Evidence: 15 tasks in 4 benchmarks, average improvement 46.9%; real Push-T 19 of 20 with 136 demonstrations, where the best baseline got 4 of 20.
+```
+
+A **diffusion model** learns to reverse a process that gradually adds Gaussian noise to data ([Diffusion](/deep-generative-models/diffusion)). **Diffusion Policy** applies it to actions: the sample is a chunk of future actions $A_t$, and the observation $O_t$ enters only as a condition, so it is encoded once per chunk rather than generated.[^dp-def]
+
+> **Definition** (Diffusion Policy). A noise-prediction network $\varepsilon_\theta(O_t, A_t^k, k)$ is trained on demonstrated chunks $A_t^0$ with $\mathcal{L} = \lVert \varepsilon^k - \varepsilon_\theta(O_t, A_t^0 + \varepsilon^k, k) \rVert^2$, where $\varepsilon^k$ is noise of the variance of step $k$. To act, it starts from $A_t^K \sim \mathcal{N}(0, I)$ and denoises $K$ times,
+> $$
+> A_t^{k-1} = \alpha\big(A_t^k - \gamma\, \varepsilon_\theta(O_t, A_t^k, k) + \mathcal{N}(0, \sigma^2 I)\big),
+> $$
+> with $\alpha, \gamma, \sigma$ set by the noise schedule at step $k$.
+
+The policy sees the last $T_o$ observations, predicts $T_p$ actions and executes the first $T_a$ before predicting again: receding-horizon control. Typical values were $T_o = 2$, $T_p = 16$ and $T_a = 8$; longer execution made the policy slow to react, shorter made it inconsistent.[^dp-hor] The network is a 1-D temporal CNN conditioned on the observation by FiLM, or a transformer that cross-attends to it, with the vision encoder trained end to end.
+
+Chi et al. compared it with the earlier policy classes across 15 tasks from 4 manipulation benchmarks, averaging 3 training seeds and 50 initial conditions in simulation, and report an average improvement of 46.9%. On a real Push-T task, pushing a T-shaped block into place from 136 demonstrations, it succeeded in 19 of 20 trials; implicit BC managed none and an LSTM with a Gaussian-mixture head 4.[^dp-res]
+
+[^dp-def]: Chi et al., 2023 [@chi2023].
+
+[^dp-hor]: Chi et al., 2023 [@chi2023]; $T_a = 8$ was best for most of their tasks.
+
+[^dp-res]: Chi et al., 2023 [@chi2023]. **Try it:** the denoiser in the figure is the ideal one for ten made-up demonstrations, not a trained network; press New noise to start elsewhere.
+
+```p5
+// Diffusion Policy, in miniature. Ten made-up demonstrations go around a box,
+// five above and five below; each is a chunk of 12 waypoints (24 numbers).
+// Sampling starts from Gaussian noise and takes K = 10 deterministic (DDIM)
+// denoising steps with a cosine schedule. The denoiser is the ideal one for
+// these ten chunks (its guess of the clean chunk is a softmax-weighted mean of
+// them), not a trained network. Back/Next/Play, a step, or new noise.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236;
+const k0 = Math.min(1, W / 680); // smaller type on narrow screens
+const K = 10, N = 12, BOX = [0.42, 0.58, 0.36, 0.64];
+const PHASES = [10, 9, 5, 0];
+const STEPS = ["Pure noise (k = 10)", "First guess (k = 9)", "Committing (k = 5)", "Action chunk (k = 0)"];
+const LESSONS = [
+  "The chunk starts as Gaussian noise: 12 waypoints scattered over the table. The dashed line is what the denoiser guesses the clean chunk to be.",
+  "At high noise the denoiser cannot tell which demonstration the noise came from, so its guess is close to their average: a path straight through the box, as squared-error cloning would give.",
+  "Halfway, the noisy chunk is nearer one group of demonstrations; their weight takes over and the guess leaves the box on that side.",
+  "After ten steps the chunk is a clean path around one side of the box. Another noise sample can land on the other side: the policy samples a mode, it does not average them.",
+];
+const seeded = (seed) => () => {
+  seed |= 0;
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gaussOf = (rand) => () => Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand());
+// Demonstrations in scene units (x, y in [0, 1]), stored as 24 numbers in [-1, 1].
+const demoRand = seeded(404);
+const DEMOS = Array.from({ length: 10 }, (_, d) => {
+  const s = d < 5 ? 1 : -1, A = 0.22 + 0.025 * (d % 5) + 0.02 * demoRand(), lag = 0.04 * (demoRand() - 0.5);
+  const out = [];
+  for (let i = 1; i <= N; i++) {
+    const x = 0.08 + (0.84 * i) / N + lag * Math.sin((Math.PI * i) / N);
+    const y = 0.5 + s * A * Math.sin((Math.PI * i) / (N + 1));
+    out.push(2 * x - 1, 2 * y - 1);
+  }
+  return out;
+});
+const abar = (k) => Math.max(1e-4, Math.cos(((k / K + 0.008) / 1.008) * (Math.PI / 2)) ** 2);
+const guess = (x, k) => {
+  const a = abar(k), sa = Math.sqrt(a);
+  const lw = DEMOS.map((d) => -d.reduce((s, v, j) => s + (x[j] - sa * v) ** 2, 0) / (2 * (1 - a)));
+  const top = Math.max(...lw), w = lw.map((v) => Math.exp(v - top)), z = w.reduce((s, v) => s + v, 0);
+  const x0 = x.map((_, j) => DEMOS.reduce((s, d, i) => s + (w[i] / z) * d[j], 0));
+  const above = w.slice(0, 5).reduce((s, v) => s + v, 0) / z;
+  return { x0, above };
+};
+const sample = (seed) => {
+  const gauss = gaussOf(seeded(seed));
+  let x = Array.from({ length: 2 * N }, gauss);
+  const xs = { [K]: x }, g = {};
+  for (let k = K; k >= 1; k--) {
+    const { x0, above } = guess(x, k);
+    g[k] = { x0, above };
+    const a = abar(k), b = k - 1 === 0 ? 1 : abar(k - 1);
+    const eps = x.map((v, j) => (v - Math.sqrt(a) * x0[j]) / Math.sqrt(1 - a));
+    x = x.map((_, j) => Math.sqrt(b) * x0[j] + Math.sqrt(1 - b) * eps[j]);
+    xs[k - 1] = x;
+  }
+  g[0] = { x0: x, above: g[1].above };
+  return { xs, g };
+};
+let canvas, step = 0, seed = 7, run = sample(seed), playing = false, kNow = K, lastTick = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 2, x: W + 140, w: 70, label: "Play" },
+];
+const noiseBtn = { x: W + 16, w: 96, label: "New noise" };
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const noiseAt = (mx, my) => my >= 28 && my <= 50 && mx >= noiseBtn.x && mx <= noiseBtn.x + noiseBtn.w;
+const usable = (c) => c && (c.go === 2 ? true : step + c.go >= 0 && step + c.go < STEPS.length);
+const TOP = 58;
+const goTo = (s) => {
+  step = s;
+  kNow = PHASES[s];
+  playing = false;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, TOP), c = controlAt(mx, my);
+  if (listed >= 0) goTo(listed);
+  else if (c && c.go === 2) {
+    if (playing) playing = false;
+    else {
+      playing = true;
+      if (kNow === 0) kNow = K;
+      step = 0;
+      lastTick = p.millis();
+    }
+  } else if (usable(c)) goTo(step + c.go);
+  else if (noiseAt(mx, my)) {
+    seed += 1;
+    run = sample(seed);
+    kNow = PHASES[step];
+  }
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const [mx, my] = mouse(), hit = controlAt(mx, my), onNoise = noiseAt(mx, my);
+  p.cursor(usable(hit) || onNoise || stepHit(mx, my, STEPS.length, W, TOP) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - lastTick > 450) {
+    lastTick = p.millis();
+    kNow -= 1;
+    if (kNow <= 0) (kNow = 0), (playing = false);
+    step = PHASES.reduce((s, kp, i) => (kNow <= kp ? i : s), 0);
+  }
+  controls[2].label = playing ? "Pause" : "Play";
+  p.background(...theme.paper);
+
+  // The table, the box and the demonstrations.
+  const SX0 = 10, SX1 = W - 10, SY0 = 22, SY1 = H - 12;
+  const sx = (u) => SX0 + ((u + 1) / 2) * (SX1 - SX0), sy = (v) => SY1 - ((v + 1) / 2) * (SY1 - SY0);
+  const cx = (u) => Math.max(SX0 + 2, Math.min(SX1 - 2, sx(u))), cy = (v) => Math.max(SY0 + 2, Math.min(SY1 - 2, sy(v)));
+  p.noFill();
+  p.stroke(...theme.soft, 90);
+  p.strokeWeight(1);
+  p.rect(SX0, SY0, SX1 - SX0, SY1 - SY0, 4);
+  p.noStroke();
+  p.fill(...theme.ink, 200);
+  p.rect(sx(2 * BOX[0] - 1), sy(2 * BOX[3] - 1), sx(2 * BOX[1] - 1) - sx(2 * BOX[0] - 1), sy(2 * BOX[2] - 1) - sy(2 * BOX[3] - 1), 3);
+  p.fill(...theme.paper);
+  setFont(10.5 * k0, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("box", sx(0), sy(0));
+  DEMOS.forEach((d) => {
+    p.noFill();
+    p.stroke(...GREEN, 70);
+    p.strokeWeight(1.2);
+    p.beginShape();
+    p.vertex(sx(2 * 0.08 - 1), sy(0));
+    for (let i = 0; i < N; i++) p.vertex(sx(d[2 * i]), sy(d[2 * i + 1]));
+    p.endShape();
+  });
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.circle(sx(2 * 0.08 - 1), sy(0), 9);
+
+  // The current noisy chunk x_k, and the denoiser's guess of the clean chunk.
+  const x = run.xs[kNow], gk = run.g[kNow];
+  if (kNow > 0) {
+    p.noFill();
+    p.stroke(...AMBER, 200);
+    p.strokeWeight(1.4);
+    p.drawingContext.setLineDash([5, 4]);
+    p.beginShape();
+    p.vertex(sx(2 * 0.08 - 1), sy(0));
+    for (let i = 0; i < N; i++) p.vertex(sx(gk.x0[2 * i]), sy(gk.x0[2 * i + 1]));
+    p.endShape();
+    p.drawingContext.setLineDash([]);
+  }
+  p.noFill();
+  p.stroke(...theme.accent, kNow === 0 ? 255 : 150);
+  p.strokeWeight(kNow === 0 ? 2.6 : 1.3);
+  p.beginShape();
+  for (let i = 0; i < N; i++) p.vertex(cx(x[2 * i]), cy(x[2 * i + 1]));
+  p.endShape();
+  p.noStroke();
+  for (let i = 0; i < N; i++) {
+    p.fill(...theme.accent);
+    p.circle(cx(x[2 * i]), cy(x[2 * i + 1]), kNow === 0 ? 6 : 5);
+  }
+  setFont(11 * k0, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`Denoising step k = ${kNow} of ${K}: the chunk (blue) and the guess of the clean chunk (amber, dashed)`, SX0 + 2, 9);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k0, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.fill(...theme.accent, onNoise ? 70 : 30);
+  p.rect(noiseBtn.x, 28, noiseBtn.w, 22, 11);
+  p.fill(...theme.accent);
+  setFont(11 * Math.max(k0, 0.85), false);
+  p.text(noiseBtn.label, noiseBtn.x + noiseBtn.w / 2, 39);
+  const above = gk.above;
+  setFont(10.5 * Math.max(k0, 0.85), false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`above ${Math.round(above * 100)}% · below ${Math.round((1 - above) * 100)}%`, noiseBtn.x + noiseBtn.w + 8, 39);
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k0, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, TOP + i * 15);
+  });
+  const ly = TOP + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k0, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A diffusion policy samples a chunk of 12 waypoints: from noise, its first guess is the average path through the box; within a few steps it commits to one side (made up, ideal denoiser). Step through, play, or draw new noise.
+
+**In practice.** Later systems adopted Diffusion Policy as a policy class: Mobile ALOHA reports results with it, UMI uses it for all its tasks, and the data-scaling study of [Section 4.1](/physical-ai/imitation-at-scale#section-teleoperation-and-act) trained it on 40,000 demonstrations.[^dp-use] The sampler's details, schedules and fast samplers are in [Diffusion in Practice](/deep-generative-models/diffusion-in-practice).
+
+[^dp-use]: Fu et al., 2024 [@fu2024]; Chi et al., 2024 [@chi2024]; Lin et al., 2024 [@lin2024].
+
+## Flow-Matching Action Heads
+
+```notes
+Flow matching: the same idea as diffusion with a straight path from noise to data, trained by regressing a velocity.
+- The loss on the slide is pi0's: mix noise and the action chunk, predict their difference.
+- Read the diagram: a 3B vision-language model reads the images and the instruction once; a 300M action expert attends to its cache and integrates 10 Euler steps.
+- Chunks of 50 actions, at up to 50 Hz. Pre-trained on over 10,000 hours from 7 robot configurations.
+- Evidence and its limits: 10 episodes per task, scored by the authors' rubric; better than OpenVLA and Octo out of the box.
+```
+
+**Flow matching** trains a network to predict the velocity that carries noise to data along a chosen path; sampling integrates that velocity from noise ([Flow Matching](/deep-generative-models/flow-matching)). With a straight path it is simple to state for action chunks. π0 uses this as the action head of a vision-language-action model:[^fm-pi0]
+
+> **Definition** (Flow-matching action head). For a demonstrated chunk $A_t = [a_t, \ldots, a_{t+H-1}]$, noise $\epsilon \sim \mathcal{N}(0, I)$ and $\tau \in [0, 1]$, form $A_t^\tau = \tau A_t + (1 - \tau)\epsilon$ and train $\mathcal{L}(\theta) = \lVert v_\theta(A_t^\tau, o_t) - (A_t - \epsilon) \rVert^2$. To act, start from $A_t^0 = \epsilon$ and take Euler steps $A_t^{\tau + \delta} = A_t^\tau + \delta\, v_\theta(A_t^\tau, o_t)$ up to $\tau = 1$.
+
+π0 uses chunks of $H = 50$ actions and 10 steps ($\delta = 0.1$), and samples $\tau$ during training from a beta distribution that favours the noisy end; the authors argue that predicting the mean action given an observation is harder than predicting the mean image given a caption, so the noisy levels need more training.[^fm-tau] The network is a 3-billion-parameter vision-language model, PaliGemma, with a separate 300-million-parameter **action expert**, initialized from scratch, for the robot's state and actions. Within the expert, all action tokens attend to one another. The image and language part is computed once per chunk and cached; only the expert runs at each of the 10 steps.[^fm-arch]
+
+π0 was pre-trained on over 10,000 hours of demonstrations from 7 robot configurations and 68 tasks, plus open datasets, then post-trained per task. Prompted directly after pre-training, it scored far above OpenVLA and Octo trained on the same mixture, near perfect on shirt folding and the easier table-bussing tasks. Each score averages 10 episodes per task and method, graded by the authors' rubrics with partial credit.[^fm-res]
+
+[^fm-res]: Black et al., 2024 [@black2024]; a company's own evaluation. The baselines got fewer training steps, for lack of time; a π0 trained for as few still beat them.
+
+[^fm-pi0]: Black et al., 2024 [@black2024].
+
+[^fm-tau]: Black et al., 2024 [@black2024], their Appendix B.
+
+[^fm-arch]: Black et al., 2024 [@black2024]: 3.3 billion parameters in all.
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  I["2–3 camera images"] --> V["Vision-language model (PaliGemma, 3B)"]
+  L["Language command"] --> V
+  V -- "keys and values, cached once per chunk" --> E["Action expert (300M)"]
+  Q["Joint angles"] --> E
+  N["Noisy chunk, 50 actions"] --> E
+  E --> U["Velocity"]
+  U -- "Euler step, 10 times" --> C["Action chunk: 1 s at 50 Hz"]
+```
+
+Figure: π0's flow-matching head: the vision-language model reads the images and instruction once per chunk; the small action expert turns noise into a 50-step chunk in 10 Euler steps.
+
+**In practice.** Flow-matching heads on vision-language backbones are one of two families of robot foundation models; the other predicts discretized action tokens autoregressively, like text ([Chapter 6](/physical-ai/vla-models)). The backbone is a [large language model](/large-language-models) extended to images, and the pre-training data are the subject of [Chapter 5](/physical-ai/robot-data).
+
+## What Generative Policies Buy and Cost
+
+```notes
+The trade in one line: expressive action distributions, paid for with several network passes per chunk.
+- Buy: multimodal actions (Push-T), high-dimensional chunks, stable training compared with energy models.
+- Cost: read the table, all as reported: 0.1 s for Diffusion Policy on a 3080, 73 ms for pi0 on a 4090, about 750 ms for the autoregressive FAST variant.
+- Made-up latency, real rate: at 50 Hz, 100 ms is 5 control steps; synchronous inference pauses the robot. Real-time chunking plans the next chunk while executing the current one.
+- Distillation (Consistency Policy) cuts the steps by an order of magnitude.
+```
+
+What sampling buys was measured above: policies that keep separate modes apart (Push-T, [Section 3.1](/physical-ai/learning-to-act#section-behaviour-cloning)'s box), that produce long chunks of high-dimensional actions, 14 numbers per step for two arms, and that train stably: Chi et al. found one set of hyperparameters worked across their tasks, where implicit BC was prone to instability.[^gp-stable] What it costs is inference: every chunk takes several passes of the network instead of one. With control period $\Delta t$ and latency $\delta$, the **inference delay** $d = \lfloor \delta / \Delta t \rfloor$ counts the control steps between taking an observation and having its chunk.[^gp-d] At 50 Hz ($\Delta t = 20$ ms) a chunk that takes 100 ms has $d = 5$: a robot that waits for each chunk pauses 5 steps every time, and the pauses themselves are states the demonstrations never showed.
+
+Table: Inference cost of action heads, as reported by their authors; latency per chunk.
+
+| Policy (year) | Network passes per chunk | Reported latency | Hardware |
+| :-- | :-- | :-- | :-- |
+| ACT (2023)[^gp-1] | one (CVAE decoder) | about 10 ms | RTX 2080 Ti |
+| Diffusion Policy (2023)[^gp-2] | 10 DDIM steps (100 in training) | 0.1 s | RTX 3080 |
+| π0 (2024)[^gp-3] | image encoders, 1 prefix pass, 10 flow steps | 73 ms on board, 86 ms over Wi-Fi | RTX 4090 |
+| π0 with FAST tokens (2025)[^gp-4] | 30–60 autoregressive tokens through the 2B backbone | about 750 ms | RTX 4090 |
+| π0.5 with real-time chunking (2025)[^gp-5] | 5 denoising steps | 97 ms (76 ms without), plus 10–20 ms of LAN | RTX 4090 |
+
+Two remedies are in use. **Distillation** trains a student that takes one or a few steps: Consistency Policy, distilled from a Diffusion Policy, sped inference up by an order of magnitude over the fastest alternative while keeping competitive success, running on a laptop GPU.[^gp-cp] **Asynchronous execution** computes the next chunk while the current one runs. Real-time chunking freezes the actions that will execute during inference and inpaints the rest of the new chunk to match them; it needs no retraining of a diffusion or flow policy, and kept high success on precise real tasks, lighting a match among them, with 100–200 ms of latency added on purpose.[^gp-rtc] Diffusion Policy's own receding-horizon position control held its peak success in simulation with up to 4 steps of latency.[^gp-lat]
+
+[^gp-stable]: Chi et al., 2023 [@chi2023].
+
+[^gp-d]: Black et al., 2025 [@black2025].
+
+[^gp-1]: Zhao et al., 2023 [@zhao2023].
+
+[^gp-2]: Chi et al., 2023 [@chi2023]; their real-world experiments used 16 inference steps.
+
+[^gp-3]: Black et al., 2024 [@black2024]: 14 ms image encoders, 32 ms observation pass, 27 ms for the 10 flow steps, with 3 images.
+
+[^gp-4]: Pertsch et al., 2025 [@pertsch2025]; against under 100 ms for the flow version. FAST matched the flow version's performance while training up to 5× faster.
+
+[^gp-5]: Black et al., 2025 [@black2025]; they cite no better than 321 ms for an inference-optimized 7B OpenVLA on an A100.
+
+[^gp-cp]: Prasad et al., 2024 [@prasad2024].
+
+[^gp-rtc]: Black et al., 2025 [@black2025]; scored on 6 real bimanual tasks and 12 simulated ones.
+
+[^gp-lat]: Chi et al., 2023 [@chi2023].
+
+**In practice.** Latency is part of a policy's design: UMI matches observation and action latencies between data collection and deployment,[^gp-umi] and chunk length, execution horizon and denoising steps are chosen with the control rate and the robot's computer. Running the model off board adds network delay; putting it on board is a question of [edge hardware](/hardware-for-ml). The one direct comparison of the two action heads on the same model found the trade cutting both ways: with FAST tokens, π0 trained up to 5× faster and followed language more closely in the authors' evaluations, while the flow head was several times faster at inference.[^gp-fast]
+
+[^gp-umi]: Chi et al., 2024 [@chi2024].
+
+[^gp-fast]: Pertsch et al., 2025 [@pertsch2025].
