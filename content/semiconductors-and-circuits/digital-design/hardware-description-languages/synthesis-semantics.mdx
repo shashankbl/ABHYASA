@@ -1,0 +1,348 @@
+---
+title: From HDL to Gates
+description: Which constructs become hardware and which only simulate, the latches and priority chains code can imply by accident, and the languages and tools above RTL
+date: 2027-01-01
+tags: [Digital Design]
+order: 2
+---
+
+```notes
+Section 6.2: what synthesis does with the code of 6.1.
+- Three parts: the synthesisable subset, the accidental hardware (latches, priority chains, simulation mismatches), and what lies above RTL: VHDL, Chisel, high-level synthesis.
+- The recurring test: does the simulator's behaviour match the hardware's? Each pitfall is a case where it does not.
+```
+
+## What Synthesises and What Doesn't
+
+```notes
+- A simulator runs any legal code; a synthesis tool builds hardware from a subset. IEEE 1364.1 standardised that subset for Verilog so tools agree.
+- The rule of thumb: hardware has a fixed structure. Loops with constant bounds unroll; delays, waits on events and file I/O have no hardware.
+- Walk the table: each row is our own run of the same code in Icarus and in Yosys. The delay row is the dangerous one: dropped without a word.
+- The flow diagram is what Yosys's synth command runs: elaborate, turn processes into muxes and registers, optimise, extract FSMs, map to gates.
+```
+
+A simulator runs any legal code; a synthesis tool builds hardware from a **synthesisable subset**. IEEE 1364.1 standardised that subset for Verilog, and its meaning, so that every compliant tool builds the same circuit from the same code; Yosys, for one, rejects the constructs it lists as non-synthesisable.[^syn-std] The rule behind the subset is that hardware has a fixed structure: anything that can be unrolled or decided when the design is elaborated synthesises, while delays, waits on events and file input and output have no hardware to become. We ran a few cases through both tools:
+
+Table: The same code in simulation (Icarus Verilog 12) and synthesis (Yosys 0.33, generic gates): our runs.
+
+| Code | Icarus Verilog | Yosys |
+| :-- | :-- | :-- |
+| `assign #5 y = ~a;` | `y` follows `a` 5 time units later | one inverter; the delay dropped, with no warning |
+| `initial q = 1'b1;` on a register | `q` starts at 1 | an `init` value on the flip-flop[^syn-init] |
+| `for (int i = 0; i < 8; i++) n += x[i];` | a loop, run each time `x` changes | unrolled into 27 gates (a population count) |
+| `always @(a) y = a & b;` | `y` misses changes of `b` | one AND gate: the sensitivity list is ignored |
+| `wait (a);` | waits until `a` is 1 | error: it cannot resolve `wait` |
+
+[^syn-std]: The purpose of IEEE 1364.1, from its abstract [@ieee13641]; Yosys's list of unsupported features [@yosysverilog].
+
+[^syn-init]: Yosys calls this initialising a register "FPGA-style" and keeps it as an `init` attribute [@yosysverilog].
+
+---
+
+```notes
+- The synth script of Yosys, in its coarse and fine halves. Every other tool has the same shape.
+- proc: always blocks become multiplexers and registers; latches appear here. fsm: state machines are found and re-encoded (Chapter 5). memory: arrays become RAMs.
+- techmap and abc: generic cells, then optimised gates or LUTs. The result is a netlist, the input of Chapters 10 and 11.
+```
+
+Synthesis itself is a pipeline of passes. Yosys's generic `synth` command runs, in order: `hierarchy` (elaborate the modules and parameters), `proc` (turn `always` processes into multiplexers, registers and latches), word-level optimisation with `opt`, `fsm` and `memory`, then `techmap` to generic gates and `abc` to optimise and map them.[^syn-flow]
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  R["RTL: SystemVerilog"] --> HI["hierarchy: elaborate"] --> PR["proc: processes to muxes, registers"] --> OP["opt, fsm, memory: word-level"] --> TM["techmap: generic gates"] --> AB["abc: optimise, map"] --> N["netlist"]
+```
+
+Figure: The passes of Yosys's generic synthesis script, from RTL to a gate-level netlist.
+
+[^syn-flow]: The script of `synth`, in the Yosys command reference [@yosyssynth]; our runs used the same script in Yosys 0.33.
+
+**In practice.** Keep simulation-only code, such as delays, `$display` and file I/O, in testbenches, or fence it off for synthesis; Yosys accepts `$display` only in unconditional `initial` blocks, as a check at synthesis time.[^syn-display] Always simulate the netlist as well as the RTL for anything that matters: the rows above where the two columns disagree are exactly the bugs RTL simulation cannot see.
+
+[^syn-display]: The Yosys Verilog notes [@yosysverilog].
+
+## Inferred Latches, Mux Trees and Common Pitfalls
+
+```notes
+- The most common accidental hardware: a latch. A combinational block that leaves its output unassigned on some path must remember it, and memory without a clock is a latch.
+- Our 3-to-1 multiplexer: sel = 11 is not covered. Yosys built a latch; with always_comb it refused. The fix is one line: assign a default first.
+- Mux trees: an if-else chain means priority, a cascade of 2-to-1 muxes; a case means selection, one parallel mux. After optimisation the depth difference was small in our run, 8 versus 7.
+```
+
+A combinational block must assign its outputs on every path. If some input value leaves an output unassigned, the block must remember the old value, and memory without a clock is a **latch**: level-sensitive, hard to time, and almost never intended.[^lat-611] In our run, a 3-to-1 multiplexer whose `case` left `sel = 2'b11` uncovered synthesised, in a plain `always @*` block, to a multiplexer feeding a latch (`$_DLATCH_N_`); in an `always_comb` block Yosys stopped with an error instead. Assigning a default first, `y = 1'b0;` before the `case`, removed the latch.
+
+An `if`/`else if` chain means **priority**: the first true condition wins, and Yosys built our 8-way chain as a cascade of eight 2-to-1 multiplexers; a `case` on a select means **selection**, and became one parallel multiplexer (`$pmux`). After gate-level optimisation the longest paths were 8 and 7, a smaller gap than the folklore suggests. `unique` and `priority` tell the tool that the conditions are exclusive or complete; Yosys turns them into its `parallel_case` and `full_case` attributes.[^lat-uniq]
+
+[^lat-611]: "Dangers of Verilog: incomplete specification", MIT 6.111 lecture 3 [@mit6111verilog]; lecture 5 adds that latches are often inserted by mistake [@mit6111seq].
+
+[^lat-uniq]: `unique` and `priority` in the Yosys notes [@yosysverilog].
+
+---
+
+```notes
+- Pick the version, then step. With the default, y is 0 whenever sel = 11. Without it, y keeps whatever it last had: 1, even after a falls.
+- The simulator agrees with the hardware here: the latch is real, it is just not what anyone wanted.
+- Close with the habits: read the log for latches, let always_comb make them errors, one always block per signal.
+```
+
+In our simulation the latch version held $y = 1$ after $a$ fell; the version with a default did not.[^lat-try]
+
+[^lat-try]: **Try it:** choose a version and step through our simulation.
+
+```p5
+// A 3-to-1 multiplexer whose case leaves sel = 11 uncovered, with and without
+// a default assignment: the hardware Yosys built (a multiplexer feeding a latch,
+// or a plain multiplexer with 0 on the fourth input) and our Icarus Verilog run.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 216;
+const k = Math.min(1, W / 680);
+const RUN = [
+  { sel: "00", a: 1, latch: 1, def: 1 },
+  { sel: "11", a: 1, latch: 1, def: 0 },
+  { sel: "11", a: 0, latch: 1, def: 0 },
+];
+const STEPS = ["sel = 00, a = 1", "sel = 11, a = 1", "sel = 11, a = 0"];
+const SAY = [
+  ["sel = 00 selects a, so y = 1. The latch is open (transparent): it passes the multiplexer's output.", "sel = 00 selects a, so y = 1."],
+  ["sel = 11 is not covered: the latch closes and holds the last value, 1.", "sel = 11 hits the default: y = 0."],
+  ["a falls, but the latch is still closed: y stays 1. That is memory nobody asked for.", "Still y = 0: a does not matter when sel = 11."],
+];
+const MODES = ["No default", "Default first"];
+let canvas, step = 0, mode = 0;
+
+const setFont = (size, bold, mono) => {
+  p.textFont(mono ? "JetBrains Mono" : "Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+const pillW = (SIDE - 18 - 6) / 2;
+const pillAt = (mx, my) => (my < 29 || my > 49 ? -1 : MODES.findIndex((m, i) => mx >= W + 16 + i * (pillW + 6) && mx <= W + 16 + i * (pillW + 6) + pillW));
+const stepHit = (mx, my, count, x0, top) => {
+  if (mx < x0 + 16 || mx > width || my < top - 2 || my > top + count * 15 - 2) return -1;
+  const i = Math.floor((my - top + 2) / 15);
+  return i < count ? i : -1;
+};
+const wire = (pts, c, wgt) => {
+  p.stroke(...c);
+  p.strokeWeight(wgt);
+  p.noFill();
+  p.beginShape();
+  pts.forEach(([x, y]) => p.vertex(x, y));
+  p.endShape();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), m = pillAt(mx, my), s = stepHit(mx, my, STEPS.length, W, 58);
+  if (m >= 0) mode = m;
+  else if (s >= 0) step = s;
+  else if (usable(c)) step += c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || pillAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, 58) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const r = RUN[step], y = mode === 0 ? r.latch : r.def, selIdx = parseInt(r.sel, 2);
+  const vals = [r.a, 0, 0, 0]; // a, b, c, and the default 0
+
+  // The multiplexer.
+  const mx0 = 90 * k, mw = 34, my0 = 24, mh = 150;
+  const ins = mode === 0 ? ["a", "b", "c"] : ["a", "b", "c", "0"];
+  const n = ins.length;
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.2);
+  p.fill(...theme.paper);
+  p.quad(mx0, my0, mx0 + mw, my0 + 18, mx0 + mw, my0 + mh - 18, mx0, my0 + mh);
+  ins.forEach((nm, i) => {
+    const iy = my0 + ((i + 0.5) * mh) / n, on = i === selIdx;
+    wire([[mx0 - 50 * k, iy], [mx0, iy]], on ? theme.accent : theme.soft, on ? 2 : 1);
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink));
+    setFont(12 * k, on, true);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${nm} = ${i === 0 ? r.a : 0}`, mx0 - 54 * k, iy);
+    p.fill(...theme.soft);
+    setFont(9.5 * k, false, true);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(["00", "01", "10", "11"][i], mx0 + 3, iy - 1);
+  });
+  wire([[mx0 + mw / 2, my0 + mh + 14], [mx0 + mw / 2, my0 + mh - 9]], theme.ink, 1);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * k, true, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(`sel = ${r.sel}`, mx0 + mw / 2, my0 + mh + 16);
+  const mout = selIdx < n ? vals[selIdx] : null;
+  const outY = my0 + mh / 2;
+
+  if (mode === 0) {
+    // The latch: enabled while sel is a covered value.
+    const lx = mx0 + mw + 70 * k, lw = 66, lh = 58, open = selIdx < 3;
+    wire([[mx0 + mw, outY], [lx, outY]], open ? theme.accent : theme.soft, open ? 2 : 1);
+    p.stroke(...amber());
+    p.strokeWeight(2);
+    p.fill(...amber(), 30);
+    p.rect(lx, outY - lh / 2, lw, lh, 4);
+    p.noStroke();
+    p.fill(...amber());
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text("latch", lx + lw / 2, outY - lh / 2 - 3);
+    setFont(10.5 * k, false, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text("D", lx + 4, outY);
+    p.text("EN", lx + 4, outY + lh / 2 - 9);
+    p.textAlign(p.CENTER, p.CENTER);
+    setFont(10.5 * k, true);
+    p.text(open ? "open" : "closed: holds", lx + lw / 2, outY - 12);
+    wire([[lx - 12, outY + lh / 2 + 16], [lx - 12, outY + lh / 2 - 9], [lx, outY + lh / 2 - 9]], amber(), 1);
+    p.noStroke();
+    p.fill(...amber());
+    setFont(10 * k, false, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`EN = (sel ≠ 11) = ${open ? 1 : 0}`, lx - 18, outY + lh / 2 + 18);
+    wire([[lx + lw, outY], [lx + lw + 60 * k, outY]], theme.accent, 2);
+  } else wire([[mx0 + mw, outY], [mx0 + mw + 196 * k, outY]], theme.accent, 2);
+  // The output.
+  const ox = mode === 0 ? mx0 + mw + 70 * k + 66 + 64 * k : mx0 + mw + 200 * k;
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.fill(...theme.accent, y ? 150 : 20);
+  p.rect(ox, outY - 18, 52, 36, 5);
+  p.noStroke();
+  p.fill(...(y ? theme.paper : theme.ink));
+  setFont(16 * k, true, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(`y=${y}`, ox + 26, outY);
+  p.fill(...theme.soft);
+  setFont(11 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(mode === 0 ? "Yosys: $_MUX_ and $_DLATCH_N_ cells (always @*);\nalways_comb: error, latch inferred" : "Yosys: 10 gates, no latch", W * 0.5, H - 34);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  MODES.forEach((m, i) => {
+    const x = W + 16 + i * (pillW + 6), on = i === mode;
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(on ? theme.accent : theme.paper));
+    p.rect(x, 29, pillW, 20, 10);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(m, x + pillW / 2, 39);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 58 + i * 15);
+  });
+  const ly = 58 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, width - 2, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(SAY[step][mode], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Our 3-to-1 multiplexer with `sel = 11` left uncovered: without a default, Yosys built a latch that holds $y = 1$ after $a$ falls; with a default first, a plain multiplexer. Choose a version and step.
+
+**In practice.** Read the synthesis log for inferred latches and treat each as a bug unless it was meant, or let `always_comb` turn it into an error as above. Two more pitfalls come from simulation semantics: an incomplete sensitivity list (the table in the previous sub-section), which `always_comb` and `always @*` avoid (in our run, both updated when the missing input changed), and a variable assigned from two `always` blocks, which 6.111 warns against because the blocks run in parallel.[^lat-practice] Sutherland and Mills catalogue many more.[^lat-gotchas]
+
+[^lat-practice]: One always block per signal, and race conditions between blocks: MIT 6.111, lecture 5 [@mit6111seq].
+
+[^lat-gotchas]: Including a chapter on RTL modelling pitfalls [@sutherland2007].
+
+## Other HDLs and High-Level Synthesis
+
+```notes
+- VHDL: the other standard HDL, IEEE 1076, in the same place in the flow as SystemVerilog.
+- Chisel: not a new language but a Scala library; the design is a program that generates hardware, and it emits Verilog. Its paper's numbers: a third of the code, the same area, an 8 times faster simulator.
+- FIRRTL: the compiler in the middle, so transformations are written once.
+- HLS: start from C or C++, let the tool schedule operations into cycles and build the datapath and controller of Chapter 5. Cong et al.: fewer resources than hand-coded RTL on one design; Nane et al.: results vary a lot across tools.
+```
+
+**VHDL**, standardised as IEEE 1076, is the other classic HDL: a formal notation for every phase of creating electronic systems, from development and verification to synthesis and testing; it fills the same place in the flow as SystemVerilog.[^hls-vhdl] Newer languages raise the level of abstraction in two ways. **Hardware construction languages** embed hardware description in a software language, so that a design is a program that *generates* circuits: Chisel, embedded in Scala, emits Verilog for FPGA or ASIC synthesis and a fast C++ simulator.[^hls-chisel] Its compiler framework, FIRRTL, transforms technology-independent RTL into technology-specific RTL.[^hls-firrtl] **High-level synthesis** (HLS) starts from an untimed program in C or C++ and lets the tool schedule its operations into clock cycles, building the datapath and controller of [Chapter 5](/digital-design/state-machines) itself.[^hls-cong]
+
+Table: Results reported by the papers cited (their designs, tools and processes).
+
+| Approach | Reported result |
+| :-- | :-- |
+| Chisel vs hand-written Verilog | a 3-stage RISC processor in 1,046 lines instead of 3,020; a 64-bit fused multiply-add in 65 nm at 7 ns, 62,197 µm² vs 62,881 µm²[^hls-t1] |
+| Chisel's C++ simulator vs a commercial Verilog simulator | booting an OS on a 5-stage RISC pipeline: 694 s vs 5,390 s, 7.8× faster[^hls-t2] |
+| HLS (AutoPilot) vs hand-coded RTL | a sphere decoder on a Xilinx FPGA: 11–31% fewer FPGA resources[^hls-t3] |
+| HLS tools compared | one commercial and three academic tools on common C benchmarks: different languages, optimisations and quality of results[^hls-t4] |
+
+[^hls-vhdl]: From the abstract of IEEE 1076-2019 [@ieee1076].
+
+[^hls-chisel]: Bachrach et al., 2012 [@bachrach2012].
+
+[^hls-firrtl]: Izraelevitz et al., 2017 [@izraelevitz2017].
+
+[^hls-cong]: Cong et al., 2011, on HLS for FPGAs [@cong2011].
+
+[^hls-t1]: Bachrach et al., 2012, section 6 [@bachrach2012].
+
+[^hls-t2]: The same section [@bachrach2012].
+
+[^hls-t3]: From the abstract of Cong et al., 2011 [@cong2011].
+
+[^hls-t4]: Nane et al., 2016 [@nane2016].
+
+---
+
+```notes
+- The map of the languages: everything ends as a netlist, through an RTL synthesis step.
+- Chisel goes through FIRRTL to Verilog; HLS goes from C++ to RTL; hand-written SystemVerilog or VHDL goes straight in.
+- The trade-off is control versus productivity. RTL fixes every register; HLS decides them for you; Chisel keeps RTL control but writes it with a program.
+```
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  C["C, C++"] --> H["HLS"] --> RTL["RTL"]
+  S["Chisel"] --> F["FIRRTL"] --> RTL
+  M["SystemVerilog, VHDL"] --> RTL
+  RTL --> SY["logic synthesis"] --> NL["netlist"]
+```
+
+Figure: Three ways into the flow: high-level synthesis from C or C++, a hardware construction language through its compiler, or hand-written RTL; all meet at logic synthesis.
+
+**In practice.** Cong et al. argued in 2011 that HLS had reached a "tipping point", especially for FPGA designs.[^hls-practice] The Chisel paper lists caches, floating-point units, a 64-bit five-stage processor and a vector unit already built with it.[^hls-chisel2] The trade is control for productivity: RTL fixes every register, HLS chooses them. For ML hardware, see [Hardware for ML](/hardware-for-ml).
+
+[^hls-practice]: Cong et al., 2011, abstract [@cong2011].
+
+[^hls-chisel2]: Bachrach et al., 2012, section 10 [@bachrach2012].
