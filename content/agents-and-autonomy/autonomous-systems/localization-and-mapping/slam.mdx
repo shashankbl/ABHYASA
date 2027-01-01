@@ -1,0 +1,563 @@
+---
+title: Simultaneous Localization and Mapping
+description: The SLAM problem as joint estimation of pose and map, the filters that first solved it (EKF-SLAM and FastSLAM), and the sparse graph optimization on which today's systems are built
+date: 2027-01-01
+tags: [Autonomous Systems, SLAM, Localization]
+order: 1
+---
+
+```notes
+Section 3.1: building a map while localizing in it.
+- First the problem: why pose and map must be estimated together, and what a loop closure does.
+- Then the two classic filters: EKF-SLAM (one big Gaussian) and FastSLAM (particles, each with its own small map).
+- Then the modern form: a graph of poses and constraints, solved as sparse least squares.
+```
+
+## The SLAM Problem
+
+```notes
+The chicken-and-egg: a map needs a pose, a pose needs a map.
+- Dead reckoning drifts; a loop closure (seeing a known place again) resets the error. Without loop closures SLAM is just odometry (Cadena et al.).
+- Define online vs full SLAM on the board.
+- The key insight: all landmark errors are correlated through the robot's pose.
+- Figure 1: step through. Watch the matrix fill in as the robot drives (ρ(x, L4) = 0.93), then the loop closure at step 6 shrinks every bar at once.
+```
+
+A robot with a map can localize itself, and a robot that knows its pose can build a map. **Simultaneous localization and mapping** (SLAM) must do both at once, from the same noisy measurements.[^cite-dwb] Odometry alone drifts without bound; with a map of distinguishable landmarks, the robot can reset its error by recognizing a place it has visited, a **loop closure**. Without loop closures, SLAM reduces to odometry.[^cite-cad-loop]
+
+> **Definition** (SLAM). A robot with pose $x_k$ at time $k$ applies controls $u_{1:k}$ and receives observations $z_{1:k}$ of a map $m$, for instance landmark positions $m_1, \dots, m_K$. **Online SLAM** estimates the current pose and the map, $p(x_k, m \mid z_{1:k}, u_{1:k}, x_0)$; **full SLAM** estimates the whole trajectory, $p(x_{0:k}, m \mid z_{1:k}, u_{1:k}, x_0)$.
+
+The problem has been studied since the mid-1980s. Cadena et al. call 1986–2004 the **classical age**, which introduced the main probabilistic formulations (extended Kalman filters, Rao–Blackwellized particle filters, maximum likelihood), and 2004–2015 the **algorithmic-analysis age**, which studied observability, convergence and consistency, understood the role of sparsity, and produced the main open-source libraries.[^cite-cad-ages]
+
+What makes the problem joint is **correlation**. Every landmark is placed from a pose that is itself uncertain, so landmarks seen from the same stretch of road share that pose's error. Their positions relative to each other are known better than their absolute positions, and a correction to one propagates to all. Figure 1 shows this in the one case where the Kalman filter of [Chapter 2](/autonomous-systems/state-estimation) is exact: a linear, Gaussian world.[^fig1-setup][^fig1-try]
+
+[^cite-dwb]: Durrant-Whyte and Bailey, 2006 [@durrantwhyte2006].
+[^cite-cad-loop]: Cadena et al., 2016 [@cadena2016].
+[^fig1-setup]: **The setup.** Made up: a 12 m circular track, four landmarks, odometry σ = 0.3 m per 3 m move, range σ = 0.2 m. Positions along the track are 1-D, so the model is linear.
+[^fig1-try]: **Try it.** Step through. Bars are ±2σ; the matrix shows the correlation ρ between estimates, darker for stronger.
+
+```p5
+// 1-D SLAM on a 12 m circular track: the state is the robot's position x and
+// four landmarks L1–L4. Motion and range measurements are linear with
+// Gaussian noise, so the Kalman filter is exact. Made-up numbers: odometry
+// σ = 0.3 m per 3 m move, range σ = 0.2 m. A new landmark is initialized
+// from the robot (mean x + z; it copies the robot's covariance row, plus R).
+// Left: the track, estimates with ±2σ arcs (true positions as soft outlines).
+// Right: the correlation matrix ρ of the five estimates.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226;
+const k = Math.min(1, W / 680);
+const L = 12, RV = 0.04, TRUE_M = [2, 5, 8, 11];
+const STEPS = ["Start", "See L1", "Drive, see L2", "Drive, see L3", "Drive, see L4", "Loop closure"];
+// Each step: measured move, its variance, true move, landmark seen, measured range.
+const ACTS = [null, [0, 0, 0, 0, 2.1], [3.2, 0.09, 3, 1, 1.9], [2.8, 0.09, 3, 2, 2.15], [3.25, 0.09, 3, 3, 1.95], [2.9, 0.09, 3, 0, 2.05]];
+const NS = 5, NAMES = ["x", "L1", "L2", "L3", "L4"];
+const states = (() => {
+  let mean = [0, 0, 0, 0, 0], P = Array.from({ length: NS }, () => Array(NS).fill(0)), known = [true, false, false, false, false], xt = 0;
+  const out = [{ mean: [...mean], P: P.map((r) => [...r]), known: [...known], xt, pre: 0, seen: -1 }];
+  for (let s = 1; s < ACTS.length; s++) {
+    const [u, q, tu, li, z] = ACTS[s], i = li + 1;
+    mean[0] += u;
+    P[0][0] += q;
+    xt += tu;
+    const pre = Math.sqrt(P[0][0]), preL = P.map((r, j) => Math.sqrt(r[j]));
+    if (!known[i]) {
+      mean[i] = mean[0] + z;
+      for (let j = 0; j < NS; j++) if (j !== i) P[i][j] = P[j][i] = P[0][j];
+      P[i][i] = P[0][0] + RV;
+      known[i] = true;
+    } else {
+      // z = m_i + 12 - x on the second lap (the track wraps round).
+      const HP = P[i].map((v, j) => v - P[0][j]), S = HP[i] - HP[0] + RV, y = z - (mean[i] + L - mean[0]);
+      const K = HP.map((v) => v / S);
+      mean = mean.map((v, j) => v + K[j] * y);
+      P = P.map((row, a) => row.map((v, b) => v - K[a] * HP[b]));
+    }
+    out.push({ mean: [...mean], P: P.map((r) => [...r]), known: [...known], xt, pre, preL, seen: i });
+  }
+  return out;
+})();
+const sd = (st, i) => Math.sqrt(st.P[i][i]);
+const rho = (st, i, j) => (st.P[i][i] > 0 && st.P[j][j] > 0 ? st.P[i][j] / Math.sqrt(st.P[i][i] * st.P[j][j]) : 0);
+const f2 = (v) => v.toFixed(2);
+const LESSONS = [
+  () => "The robot starts at 0 on a 12 m loop, so its position is certain. Four landmarks lie ahead, not yet seen.",
+  (s) => `It measures L1 2.1 m ahead. Seen from a known position, L1 gets exactly the sensor's uncertainty: σ = ${f2(sd(s, 1))} m.`,
+  (s) => `Odometry says 3.2 m, so the robot's σ grows to ${f2(sd(s, 0))} m. L2 inherits it: σ = ${f2(sd(s, 2))} m, and ρ(x, L2) = ${f2(rho(s, 0, 2))}: if the robot is further on than thought, so is L2.`,
+  (s) => `Errors pile up: σ(x) = ${f2(sd(s, 0))} m, σ(L3) = ${f2(sd(s, 3))} m. A new landmark is as uncertain as the pose it was seen from.`,
+  (s) => `σ(L4) = ${f2(sd(s, 4))} m and ρ(x, L4) = ${f2(rho(s, 0, 4))}. The matrix has filled in: every estimate shares the robot's drift.`,
+  (s) => `Back at the start it sees L1 again: a loop closure. The correction flows through the correlations: σ(x) ${f2(s.pre)} → ${f2(sd(s, 0))} m, σ(L4) ${f2(s.preL[4])} → ${f2(sd(s, 4))} m, σ(L3) ${f2(s.preL[3])} → ${f2(sd(s, 3))} m.`,
+];
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const st = states[step];
+  // The track: position s (metres) → angle, clockwise from the top.
+  const RAD = Math.min(86, (H - 44) / 2), CX = RAD + 44, CY = H / 2 + 4;
+  const ang = (s) => (s / L) * p.TWO_PI - p.HALF_PI;
+  const at = (s, r = RAD) => [CX + r * Math.cos(ang(s)), CY + r * Math.sin(ang(s))];
+  p.noFill();
+  p.stroke(...theme.soft, 110);
+  p.strokeWeight(6);
+  p.circle(CX, CY, 2 * RAD);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("start", CX, CY - RAD + 16);
+  p.text("12 m loop", CX, CY);
+  const arc = (s, sig, r, colour) => {
+    if (sig <= 0.001) return;
+    p.noFill();
+    p.stroke(...colour);
+    p.strokeWeight(3);
+    p.arc(CX, CY, 2 * r, 2 * r, ang(s - 2 * sig), ang(s + 2 * sig));
+  };
+  // Landmarks: true position (soft outline) and estimate with its ±2σ arc.
+  TRUE_M.forEach((m, j) => {
+    const [tx, ty] = at(m, RAD + 16), i = j + 1;
+    p.noFill();
+    p.stroke(...theme.soft);
+    p.strokeWeight(1);
+    p.rect(tx - 5, ty - 5, 10, 10, 2);
+    if (st.known[i]) {
+      arc(st.mean[i], sd(st, i), RAD + 16, [...theme.accent, 150]);
+      const [ex, ey] = at(st.mean[i], RAD + 16);
+      p.noStroke();
+      p.fill(...theme.accent);
+      p.rect(ex - 4.5, ey - 4.5, 9, 9, 2);
+    }
+    const [lx, ly] = at(m, RAD + 33);
+    p.noStroke();
+    p.fill(...(st.seen === i ? theme.accent : theme.ink));
+    setFont(11 * k, st.seen === i);
+    p.text(NAMES[i], lx, ly);
+  });
+  // The robot: true position (soft dot) and the estimate with its ±2σ arc.
+  const xs = st.mean[0] % L;
+  arc(xs, sd(st, 0), RAD - 12, [...amber(), 200]);
+  const [rtx, rty] = at(st.xt % L, RAD);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.circle(rtx, rty, 7);
+  const [rx, ry] = at(xs, RAD);
+  if (st.seen > 0) {
+    const [sx, sy] = at(st.mean[st.seen], RAD + 16);
+    p.stroke(...theme.accent, 160);
+    p.strokeWeight(1.2);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(rx, ry, sx, sy);
+    p.drawingContext.setLineDash([]);
+  }
+  p.push();
+  p.translate(rx, ry);
+  p.rotate(ang(xs) + p.HALF_PI);
+  p.fill(...amber());
+  p.noStroke();
+  p.triangle(8, 0, -5, -5, -5, 5);
+  p.pop();
+
+  // The correlation matrix.
+  const MX = CX + RAD + 74, cw = Math.min(40, (W - MX - 30) / NS), chh = 21, MY = 34;
+  setFont(11.5 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Correlation ρ between estimates", MX - 18, 4);
+  setFont(10.5 * k, false);
+  NAMES.forEach((n, i) => {
+    p.fill(...theme.ink);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(n, MX + i * cw + cw / 2, MY - 2);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(n, MX - 4, MY + i * chh + chh / 2);
+  });
+  for (let i = 0; i < NS; i++)
+    for (let j = 0; j < NS; j++) {
+      const x = MX + j * cw, y = MY + i * chh, on = st.known[i] && st.known[j] && (st.P[i][i] > 0 || i === j) && (st.P[j][j] > 0 || i === j);
+      if (!on) {
+        p.noFill();
+        p.stroke(...theme.soft, 120);
+        p.strokeWeight(1);
+        p.rect(x + 1, y + 1, cw - 2, chh - 2, 2);
+        continue;
+      }
+      const r = i === j ? (st.P[i][i] > 0 ? 1 : 0) : rho(st, i, j), t = Math.min(1, Math.abs(r));
+      p.noStroke();
+      p.fill(...theme.paper.map((c, q) => c + (theme.accent[q] - c) * t * 0.85));
+      p.rect(x + 1, y + 1, cw - 2, chh - 2, 2);
+      p.fill(...(t > 0.55 ? theme.paper : theme.ink));
+      setFont(9.5 * Math.max(k, 0.85), false);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(i === j && st.P[i][i] === 0 ? "–" : r.toFixed(2), x + cw / 2, y + chh / 2);
+    }
+  // σ under the matrix.
+  setFont(10.5 * k, false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("σ (m):", MX - 38, MY + NS * chh + 8);
+  NAMES.forEach((n, i) => {
+    p.fill(...(i === 0 ? amber() : theme.accent));
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(st.known[i] ? f2(sd(st, i)) : "?", MX + i * cw + cw / 2, MY + NS * chh + 8);
+  });
+
+  // The explanation column: buttons, steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step](st), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: 1-D SLAM on a circular track, with the robot (amber) and four landmarks (blue) as ±2σ arcs and the correlation matrix of their estimates; made-up noise; step through to the loop closure.
+
+[^cite-cad-ages]: Cadena et al., 2016 [@cadena2016].
+[^cite-lev-prior]: Levinson et al., 2007 [@levinson2007].
+
+**In practice.** A road vehicle rarely runs full SLAM while driving: it localizes against a map built beforehand, with SLAM methods, from earlier drives ([Section 3.2](/autonomous-systems/localization-and-mapping#section-maps-and-odometry)).[^cite-lev-prior] SLAM proper runs where no map exists or the map is its own product: indoor and warehouse robots, drones, planetary rovers, and the mapping vehicles themselves.
+
+## EKF-SLAM and FastSLAM
+
+```notes
+Two filters, two ways to represent the same posterior.
+- EKF-SLAM: one Gaussian over robot and all landmarks; covariance is (2K+3)²; observing one landmark changes every entry, so each update costs O(K²). In 2002 that capped maps at a few hundred landmarks.
+- FastSLAM's insight: given the robot's path, landmarks are independent. Write the factorization on the board.
+- So: particles for the path, and in each particle K small 2×2 Kalman filters. O(MK), and with a tree O(M log K).
+- Results as reported: 50,000 landmarks with 100 particles in simulation; 8.3 cm residual map error on a real robot.
+- Data association: EKF commits once; each FastSLAM particle can guess, and wrong guesses die out in resampling.
+```
+
+**EKF-SLAM** keeps one Gaussian over the robot pose and all landmarks. For a planar robot and $K$ point landmarks, the state has $2K + 3$ numbers and the covariance $(2K + 3)^2$ entries. Observing a single landmark changes every entry, because every estimate is correlated with every other (Figure 1), so each update takes time quadratic in $K$; in 2002 this limited EKF-SLAM to a few hundred landmarks. It also decides each measurement's **data association** (which landmark it came from) once, and a wrong decision can make it fail catastrophically.[^cite-fs-ekf]
+
+**FastSLAM** (Montemerlo, Thrun, Koller and Wegbreit, 2002) starts from a conditional independence: if the robot's path $s^t$ were known, the landmark estimates would be independent of each other.[^cite-fs-fact] The posterior therefore factors exactly:
+
+$$
+p(s^t, \theta \mid z^t, u^t, n^t) = p(s^t \mid z^t, u^t, n^t) \prod_{k=1}^{K} p(\theta_k \mid s^t, z^t, u^t, n^t),
+$$
+
+with landmarks $\theta_k$ and data associations $n^t$. FastSLAM samples the path with a particle filter, and each of its $M$ particles carries $K$ two-dimensional Kalman filters, one per landmark: a **Rao–Blackwellized particle filter**. A naive update takes $O(MK)$ time; storing each particle's landmarks in a balanced binary tree that shares unchanged branches brings it to $O(M \log K)$. Each particle can make its own data-association guess, and particles that guessed wrongly tend to disappear at resampling.[^cite-fs-tree]
+
+Table: The two filters compared, from Montemerlo et al. (2002); the results are those reported there.[^cite-fs-table]
+
+| | EKF-SLAM | FastSLAM |
+| --- | --- | --- |
+| Posterior | One Gaussian over pose and map | Particles over paths, a Gaussian per landmark per particle |
+| Update cost, $K$ landmarks, $M$ particles | $O(K^2)$ | $O(M \log K)$ |
+| Data association | Decided once per measurement | A guess per particle |
+| Reported scale | A few hundred landmarks | 50,000 landmarks with 100 particles (simulation) |
+| Reported accuracy | | 8.3 cm mean residual map error (real robot, 10 particles) |
+
+[^cite-fs-ekf]: Montemerlo et al., 2002 [@montemerlo2002].
+[^cite-fs-fact]: Montemerlo et al., 2002 [@montemerlo2002].
+[^cite-fs-tree]: Montemerlo et al., 2002 [@montemerlo2002].
+[^cite-fs-table]: Montemerlo et al., 2002 [@montemerlo2002].
+
+**In practice.** Both filters marginalize away the past, so a correction can only reach past poses through the landmarks. Large-scale mapping has moved to the smoothing formulation of the next sub-section, which Cadena et al. describe as the de facto standard.[^cite-cad-std] Filters survive where a small state must be updated at high rate: the particle-filter localizer against a prior map ([Section 3.2](/autonomous-systems/localization-and-mapping#section-maps-and-odometry)) is FastSLAM's path filter without the mapping.
+
+[^cite-cad-std]: Cadena et al., 2016 [@cadena2016].
+
+## Graph-Based SLAM and Factor Graphs
+
+```notes
+The formulation used today: a graph, not a filter.
+- Nodes are poses (and landmarks); edges are constraints from odometry and from loop closures (Grisetti et al.).
+- MAP estimation with Gaussian noise = nonlinear least squares: write Cadena's equation.
+- Solved by Gauss–Newton; the normal equations are sparse, with the sparsity of the graph; GTSAM, g2o, Ceres, iSAM solve tens of thousands of variables in seconds.
+- Factor graphs (Dellaert and Kaess) make the factorization explicit; iSAM updates the factorization incrementally.
+- Figure 2: odometry leaves a 1.5 m gap; add the closure edge and optimize: the gap is spread over the loop and the error to the truth falls from 0.85 m to 0.07 m.
+```
+
+**Graph-based SLAM** builds a graph whose nodes are robot poses (and, if used, landmarks) and whose edges are constraints between them, from odometry and from observations; the map is the configuration of nodes most consistent with the edges.[^cite-grisetti] Cadena et al. write the same problem as **maximum a posteriori** (MAP) estimation over all variables $\mathcal{X}$ (poses and landmarks) given measurements $z_k = h_k(\mathcal{X}_k) + \epsilon_k$. With Gaussian noise of information matrix $\Omega_k$, it becomes nonlinear least squares:[^cite-cad-map]
+
+$$
+\mathcal{X}^\star = \arg\max_{\mathcal{X}} \, p(\mathcal{X} \mid Z) = \arg\min_{\mathcal{X}} \sum_{k} \lVert h_k(\mathcal{X}_k) - z_k \rVert^2_{\Omega_k}.
+$$
+
+Gauss–Newton or Levenberg–Marquardt solves it by repeated linearization. The matrix of each linear solve is sparse, with the sparsity pattern of the graph, which is what makes large problems tractable: libraries such as GTSAM, g2o, Ceres and iSAM solve problems with tens of thousands of variables in a few seconds.[^cite-cad-sparse] A **factor graph** makes the structure explicit: variables are nodes, each measurement is a factor joining the variables it depends on.[^cite-dellaert] **iSAM** updates a QR factorization of the sparse information matrix as measurements arrive, recalculating only the entries that change and reordering variables periodically to avoid fill-in.[^cite-isam][^fig2-try]
+
+[^cite-grisetti]: Grisetti et al., 2010 [@grisetti2010].
+[^cite-cad-map]: Cadena et al., 2016 [@cadena2016].
+[^cite-cad-sparse]: Cadena et al., 2016 [@cadena2016].
+[^cite-dellaert]: Dellaert and Kaess, 2017 [@dellaert2017].
+[^cite-isam]: Kaess et al., 2008 [@kaess2008].
+[^fig2-try]: **Try it.** Step through. Made up: each odometry edge has the same small bias. Positions only (no headings), so the problem is linear and one Gauss–Newton step solves it.
+
+```p5
+// A pose graph on a made-up loop of 16 steps. Odometry edges measure each
+// step with a small constant bias (0.07, 0.045) m plus noise, so dead
+// reckoning ends 1.5 m from where it started. A loop-closure edge says the
+// last pose is back at the first. Least squares over positions (x0 fixed)
+// spreads the error over the loop. Positions only, so the problem is linear
+// and one Gauss–Newton step is the exact solution.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220;
+const k = Math.min(1, W / 680);
+const N = 16, AX = 4, BY = 2.2;
+const STEPS = ["True loop", "Odometry only", "Loop closure", "Optimize"];
+const TRUE = Array.from({ length: N + 1 }, (_, i) => [AX * Math.cos((2 * Math.PI * i) / N - Math.PI / 2), BY * Math.sin((2 * Math.PI * i) / N - Math.PI / 2) + BY]);
+let seed = 7;
+const rand = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+const ODO = [];
+for (let i = 0; i < N; i++) ODO.push([TRUE[i + 1][0] - TRUE[i][0] + 0.07 + (rand() - 0.5) * 0.1, TRUE[i + 1][1] - TRUE[i][1] + 0.045 + (rand() - 0.5) * 0.1]);
+const DR = [TRUE[0]];
+ODO.forEach((d, i) => DR.push([DR[i][0] + d[0], DR[i][1] + d[1]]));
+const CLOSE = [0.04, -0.03]; // measured x_N − x_0
+// Normal equations per coordinate (unknowns x_1 … x_N), solved by elimination.
+const solve = (c) => {
+  const M = Array.from({ length: N }, () => Array(N + 1).fill(0));
+  for (let i = 0; i < N; i++) {
+    const d = ODO[i][c], a = i - 1, b = i; // rows of poses i and i+1
+    M[b][b] += 1;
+    M[b][N] += d;
+    if (a >= 0) {
+      M[a][a] += 1;
+      M[a][N] -= d;
+      M[a][b] -= 1;
+      M[b][a] -= 1;
+    } else M[b][N] += TRUE[0][c];
+  }
+  M[N - 1][N - 1] += 1;
+  M[N - 1][N] += CLOSE[c] + TRUE[0][c];
+  for (let i = 0; i < N; i++)
+    for (let r = 0; r < N; r++)
+      if (r !== i) {
+        const f = M[r][i] / M[i][i];
+        for (let q = i; q <= N; q++) M[r][q] -= f * M[i][q];
+      }
+  return M.map((row, i) => row[N] / row[i]);
+};
+const SX = solve(0), SY = solve(1);
+const OPT = [TRUE[0], ...SX.map((x, i) => [x, SY[i]])];
+const cost = (P, closure) =>
+  ODO.reduce((s, d, i) => s + (P[i + 1][0] - P[i][0] - d[0]) ** 2 + (P[i + 1][1] - P[i][1] - d[1]) ** 2, 0) +
+  (closure ? (P[N][0] - P[0][0] - CLOSE[0]) ** 2 + (P[N][1] - P[0][1] - CLOSE[1]) ** 2 : 0);
+const rms = (P) => Math.sqrt(P.reduce((s, q, i) => s + (q[0] - TRUE[i][0]) ** 2 + (q[1] - TRUE[i][1]) ** 2, 0) / P.length);
+const gap = Math.hypot(DR[N][0] - DR[0][0], DR[N][1] - DR[0][1]);
+const LESSONS = [
+  "The robot drives a loop and comes back to where it started: 16 poses, about 1.2 m apart.",
+  `Chaining the odometry edges (dead reckoning): each carries a small bias, and the end lands ${gap.toFixed(2)} m from the start. Mean error to the truth: ${rms(DR).toFixed(2)} m.`,
+  `Place recognition says pose 16 is pose 0: a loop-closure edge (amber). Stretched across the gap, it carries all the cost: ${cost(DR, true).toFixed(2)} m².`,
+  `Least squares spreads the gap over all 17 edges: cost ${cost(DR, true).toFixed(2)} → ${cost(OPT, true).toFixed(3)} m², mean error to the truth ${rms(DR).toFixed(2)} → ${rms(OPT).toFixed(2)} m.`,
+];
+let canvas, step = 0, t0 = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const ease = (t) => (t < 0 ? 0 : t > 1 ? 1 : t * t * (3 - 2 * t));
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const go = (s) => {
+  if (s === step) return;
+  step = s;
+  t0 = p.millis();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) go(listed);
+  else if (usable(c)) go(c.go === 0 ? 0 : step + c.go);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  // World (metres) to pixels.
+  const S = Math.min((H - 34) / 5.2, (W * 0.62) / 8.8), OX = 14 + 4.3 * S, OY = H - 16;
+  const px = ([x, y]) => [OX + x * S, OY - y * S];
+  const u = step === 3 ? ease((p.millis() - t0) / 1400) : 0;
+  const P = step === 0 ? TRUE : DR.map((q, i) => [q[0] + (OPT[i][0] - q[0]) * u, q[1] + (OPT[i][1] - q[1]) * u]);
+  // The true loop, faint, from step 1 on.
+  if (step > 0) {
+    p.noFill();
+    p.stroke(...theme.soft, 110);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.beginShape();
+    TRUE.forEach((q) => p.vertex(...px(q)));
+    p.endShape();
+    p.drawingContext.setLineDash([]);
+  }
+  // Odometry edges, coloured by how far each is stretched.
+  for (let i = 0; i < N; i++) {
+    const r = Math.hypot(P[i + 1][0] - P[i][0] - ODO[i][0], P[i + 1][1] - P[i][1] - ODO[i][1]);
+    p.stroke(...(step === 0 ? theme.soft : theme.ink), step === 0 ? 160 : 200);
+    p.strokeWeight(1.4 + Math.min(3, r * 20));
+    p.line(...px(P[i]), ...px(P[i + 1]));
+  }
+  // The loop-closure edge.
+  if (step >= 2) {
+    p.stroke(...amber());
+    p.strokeWeight(2.2);
+    p.drawingContext.setLineDash([5, 3]);
+    p.line(...px(P[N]), ...px(P[0]));
+    p.drawingContext.setLineDash([]);
+  }
+  P.forEach((q, i) => {
+    const [x, y] = px(q);
+    p.noStroke();
+    p.fill(...(i === 0 ? theme.ink : i === N ? amber() : theme.accent));
+    p.circle(x, y, i === 0 || i === N ? 9 : 6.5);
+  });
+  setFont(10.5 * k, false);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  const [x0, y0] = px(P[0]);
+  p.text("pose 0", x0 + 8, y0 + 8);
+  if (step > 0) {
+    const [xn, yn] = px(P[N]);
+    p.fill(...amber());
+    p.text("pose 16", xn + 8, yn);
+  }
+  // A readout of the cost and error, right of the drawing.
+  const RX = OX + 4.6 * S + 20;
+  setFont(11.5 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Sum of squared residuals", RX, 6);
+  const rows = [
+    ["Odometry edges", step === 0 ? 0 : cost(P, false)],
+    ["Loop closure", step >= 2 ? (P[N][0] - P[0][0] - CLOSE[0]) ** 2 + (P[N][1] - P[0][1] - CLOSE[1]) ** 2 : 0],
+  ];
+  const BW = W - RX - 6, top = Math.max(...rows.map((r) => r[1]), 0.001);
+  rows.forEach(([name, v], i) => {
+    const y = 30 + i * 40;
+    setFont(11 * k, false);
+    p.fill(...theme.ink);
+    p.text(`${name}: ${v.toFixed(3)} m²`, RX, y);
+    p.fill(...(i ? amber() : theme.accent), 170);
+    p.rect(RX, y + 16, Math.max(1, (BW * v) / Math.max(top, cost(DR, true))), 9, 2);
+  });
+  setFont(11 * k, false);
+  p.fill(...theme.ink);
+  p.text(`Mean error to the truth: ${step === 0 ? "0.00" : rms(P).toFixed(2)} m`, RX, 116);
+  p.fill(...theme.soft);
+  p.text("Thicker edge = more stretched.", RX, 136);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A pose graph around a made-up loop: odometry edges (ink), a loop-closure edge (amber), and least squares spreading the 1.5 m gap over the loop; step through.
+
+**In practice.** The graph is the back-end of modern systems: ORB-SLAM corrects a loop by optimizing a pose graph,[^cite-orb-pg] and driving maps are built by aligning several passes of the same streets with offline SLAM ([Section 3.2](/autonomous-systems/localization-and-mapping#section-maps-and-odometry)).[^cite-lev-passes] The same least squares is bundle adjustment in computer vision ([Structure from Motion](/computer-vision/multi-view-and-3d#section-stereo-and-sfm)), and factor graphs are the graphical models of [probabilistic machine learning](/machine-learning/probabilistic-models).
+
+[^cite-orb-pg]: Mur-Artal et al., 2015 [@murartal2015].
+[^cite-lev-passes]: Levinson and Thrun, 2010 [@levinson2010].
