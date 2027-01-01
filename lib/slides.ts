@@ -605,7 +605,6 @@ export function startPresentation(
 
   const html = doc.documentElement;
   const overflow = html.style.overflow;
-  const snap = html.style.scrollSnapType;
   let started = false;
 
   function setMode(next: Mode) {
@@ -624,8 +623,6 @@ export function startPresentation(
     host.classList.toggle("presenting", presenting);
     if (presenting) win.getSelection()?.removeAllRanges();
     html.style.overflow = presenting ? "hidden" : overflow;
-    // In the stack, scrolling settles on a slide's frame.
-    html.style.scrollSnapType = presenting ? snap : "y proximity";
     if (next === "full" && !doc.fullscreenElement && doc.fullscreenEnabled) {
       void html.requestFullscreen().catch(() => setMode("window"));
     } else if (next !== "full" && doc.fullscreenElement) {
@@ -899,7 +896,6 @@ export function startPresentation(
     for (const el of [...units, ...containers]) el.classList.remove("slide-off");
     for (const unit of units) unit.style.removeProperty("zoom");
     html.style.overflow = overflow;
-    html.style.scrollSnapType = snap;
   }
 
   const controller: Controller = { setMode, stop };
