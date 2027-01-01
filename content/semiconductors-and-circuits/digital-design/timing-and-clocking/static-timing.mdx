@@ -1,0 +1,736 @@
+---
+title: Static Timing Analysis
+description: How a synchronous design is checked for speed without simulating it, from the setup and hold inequalities to arrival times, required times and slack on a timing graph, and the corners and on-chip variation that every sign-off adds
+date: 2027-01-01
+tags: [Digital Design]
+order: 1
+---
+
+```notes
+Section 7.1: how we know a chip will run at its clock frequency before it exists.
+- Two inequalities per register-to-register path: setup (the path is fast enough) and hold (it is not too fast).
+- Static timing analysis checks them on every path at once, without input patterns: arrival times forward, required times backward, slack.
+- Then the real world: corners, on-chip variation and the pessimism that has to be removed again.
+```
+
+## Setup and Hold Constraints
+
+```notes
+Start from one path: register, logic, register, one clock.
+- Four delays: the register's clock-to-Q (propagation and contamination) and the logic's (propagation and contamination).
+- Setup: the slowest data must arrive before the next edge, minus the setup time. The period is in it.
+- Hold: the fastest data must not arrive before the hold time. The period is not in it.
+- That asymmetry is the key point: a hold bug fails at every frequency.
+```
+
+A synchronous circuit is registers and combinational logic, with every register on one clock. It works if every register input obeys the **dynamic discipline**: it is stable and valid for a **setup time** $t_{\text{setup}}$ before the rising clock edge and a **hold time** $t_{\text{hold}}$ after it.[^cite-dd] Two delays describe any block: the **propagation delay**, an upper bound on when its output is stable after its inputs are, and the **contamination delay**, a lower bound on how long the old output survives.[^cite-delays] For a register they are measured from the clock edge, $t_{pcq}$ and $t_{ccq}$; for logic, $t_{pd}$ and $t_{cd}$.
+
+[^cite-dd]: Terman, 2017 [@terman2017seq].
+[^cite-delays]: Terman, 2017 [@terman2017seq].
+
+> **Proposition** (Setup and hold constraints). A path from register R1 through combinational logic to register R2, both clocked with period $T_c$, works if
+> $$T_c \ge t_{pcq} + t_{pd} + t_{\text{setup}} \qquad \text{and} \qquad t_{ccq} + t_{cd} \ge t_{\text{hold}}.$$
+
+> **Proof.** The edge at $t = 0$ launches new data. R1's output is final by $t_{pcq}$ and the logic's by $t_{pcq} + t_{pd}$; R2 samples at the next edge, $T_c$, and needs its input $t_{\text{setup}}$ before it, which is the first inequality. At the same edge $t = 0$, R2 samples the old data and needs it held until $t_{\text{hold}}$; the old value first gives way at $t_{ccq} + t_{cd}$, which is the second. $\blacksquare$
+
+The two checks differ in kind. Setup contains $T_c$, so a slow path can always be rescued by a slower clock. Hold does not: a hold violation fails at every frequency and is fixed only by adding delay to the short path. Between two registers with no logic, where contamination delays are usually shorter than hold times, designers insert dummy logic such as two inverters in series.[^cite-hold][^fig1-try]
+
+[^cite-hold]: Terman, 2017 [@terman2017seq].
+[^fig1-try]: **Try it:** step through one cycle, then pick a period. The delays are those of the 6.004 example below.
+
+```p5
+// Setup and hold on one register-to-register path, with the timing of MIT
+// 6.004's worked example: register tpcq 3 ns, tccq 1 ns, setup 2 ns, hold 2 ns;
+// logic tpd 5 ns, tcd 1 ns. Step through the launch, the two outputs and the
+// two checks; pick the clock period to watch the setup slack change sign.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226, k = Math.min(1, W / 680);
+const T = { pcq: 3, ccq: 1, pd: 5, cd: 1, su: 2, ho: 2 };
+const PERIODS = [8, 10, 12];
+const STEPS = ["Launch edge", "Register output Q1", "Logic output D2", "Setup check", "Hold check"];
+const T0 = -1.5, T1 = 15, L = 44 * k + 8, R = W - 6;
+const X = (t) => L + ((R - L) * (t - T0)) / (T1 - T0);
+const Y = { clk: 40, q1: 96, d2: 150 }, AX = H - 20;
+let canvas, step = 0, per = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const PW = (SIDE - 18 - 12) / 3;
+const pills = PERIODS.map((t, i) => ({ i, x: W + 16 + i * (PW + 6), w: PW, label: `Tc = ${t} ns` }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (my < 28 || my > 50 ? undefined : pills.find((b) => mx >= b.x && mx <= b.x + b.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+const stepHit = (mx, my, count, left, top) => {
+  if (mx < left + 16 || mx > left + SIDE) return -1;
+  const i = Math.floor((my - top) / 15);
+  return i >= 0 && i < count ? i : -1;
+};
+
+// A bus waveform: segments [t0, t1, kind] with kind "v" (valid, labelled) or "x" (changing).
+const bus = (y, segs, alpha) => {
+  const h = 8;
+  for (const [a, b, kind, label] of segs) {
+    const x0 = X(Math.max(a, T0)), x1 = X(Math.min(b, T1));
+    if (x1 <= x0) continue;
+    if (kind === "x") {
+      p.noStroke();
+      p.fill(...amber(), 0.35 * alpha);
+      p.rect(x0, y - h, x1 - x0, 2 * h);
+      p.stroke(...amber(), alpha);
+      p.strokeWeight(1);
+      for (let x = x0 - 2 * h; x < x1; x += 7) p.line(Math.max(x0, x), y + h - Math.max(0, x0 - x), Math.min(x1, x + 2 * h), y - h + Math.max(0, x + 2 * h - x1));
+    } else {
+      p.stroke(...theme.ink, alpha);
+      p.strokeWeight(1.3);
+      p.line(x0, y - h, x1, y - h);
+      p.line(x0, y + h, x1, y + h);
+      if (label && x1 - x0 > 28) {
+        p.noStroke();
+        p.fill(...theme.ink, alpha);
+        setFont(10.5 * k, false);
+        p.textAlign(p.CENTER, p.CENTER);
+        p.text(label, (x0 + x1) / 2, y);
+      }
+    }
+  }
+};
+const bracket = (x0, x1, y, label, col) => {
+  p.stroke(...col);
+  p.strokeWeight(1.2);
+  p.line(x0, y, x1, y);
+  p.line(x0, y - 3, x0, y + 3);
+  p.line(x1, y - 3, x1, y + 3);
+  p.noStroke();
+  p.fill(...col);
+  setFont(10.5 * k, true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(label, (x0 + x1) / 2, y + 3);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my);
+  if (usable(c)) step += c.go;
+  const b = pillAt(mx, my);
+  if (b) per = b.i;
+  const s = stepHit(mx, my, STEPS.length, W, 58);
+  if (s >= 0) step = s;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), hp = pillAt(mx, my), sh = stepHit(mx, my, STEPS.length, W, 58);
+  p.cursor(usable(hit) || hp || sh >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const Tc = PERIODS[per];
+  const setup = Tc - T.su - (T.pcq + T.pd), hold = T.ccq + T.cd - T.ho;
+
+  // Row labels and the two clock edges.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11.5 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("CLK", 2, Y.clk);
+  if (step >= 1) p.text("Q1", 2, Y.q1);
+  if (step >= 2) p.text("D2", 2, Y.d2);
+  p.drawingContext.setLineDash([3, 3]);
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  for (const t of [0, Tc]) p.line(X(t), Y.clk - 18, X(t), AX);
+  p.drawingContext.setLineDash([]);
+
+  // The clock: 50% duty, rising at 0 and Tc.
+  p.noFill();
+  p.stroke(...(step === 0 ? theme.accent : theme.ink));
+  p.strokeWeight(1.6);
+  p.beginShape();
+  const hi = Y.clk - 12, lo = Y.clk + 12;
+  let level = lo; // low before the edge at t = 0 (high for the half period before it)
+  p.vertex(X(T0), level);
+  for (let t = 0; t < T1; t += Tc / 2) {
+    p.vertex(X(t), level);
+    level = level === lo ? hi : lo;
+    p.vertex(X(t), level);
+  }
+  p.vertex(X(T1), level);
+  p.endShape();
+
+  // Q1 and D2 waveforms: old, changing, new, changing again at the next launch.
+  if (step >= 1) {
+    bus(Y.q1, [[T0, T.ccq, "v", "old"], [T.ccq, T.pcq, "x"], [T.pcq, Tc + T.ccq, "v", "new"], [Tc + T.ccq, Tc + T.pcq, "x"], [Tc + T.pcq, T1, "v", "next"]], step === 1 ? 255 : 200);
+    if (step === 1) {
+      bracket(X(0), X(T.ccq), Y.q1 + 14, "tccq", theme.accent);
+      bracket(X(0), X(T.pcq), Y.q1 + 30, "tpcq", theme.accent);
+    }
+  }
+  if (step >= 2) {
+    const e = T.ccq + T.cd, l = T.pcq + T.pd;
+    bus(Y.d2, [[T0, e, "v", "old"], [e, l, "x"], [l, Tc + e, "v", "new"], [Tc + e, Tc + l, "x"], [Tc + l, T1, "v", ""]], 255);
+    if (step === 2) {
+      bracket(X(T.ccq), X(e), Y.d2 + 14, "+tcd", theme.accent);
+      bracket(X(T.pcq), X(l), Y.d2 + 30, "+tpd", theme.accent);
+    }
+  }
+  // The checks: a window that must see stable data, and the slack.
+  if (step >= 3) {
+    const c = setup >= 0 ? green() : amber();
+    p.noStroke();
+    p.fill(...c, step === 3 ? 60 : 30);
+    p.rect(X(Tc - T.su), Y.d2 - 14, X(Tc) - X(Tc - T.su), 28);
+    if (step === 3) {
+      bracket(X(T.pcq + T.pd), X(Tc - T.su), Y.d2 + 22, `setup slack ${setup > 0 ? "+" : setup < 0 ? "\u2212" : ""}${Math.abs(setup)} ns`, c);
+      p.fill(...c);
+      setFont(10.5 * k, true);
+      p.textAlign(p.CENTER, p.BOTTOM);
+      p.text("tsetup", (X(Tc - T.su) + X(Tc)) / 2, Y.d2 - 15);
+    }
+  }
+  if (step >= 4) {
+    const c = hold >= 0 ? green() : amber();
+    p.noStroke();
+    p.fill(...c, 60);
+    p.rect(X(0), Y.d2 - 14, X(T.ho) - X(0), 28);
+    p.fill(...c);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text("thold", (X(0) + X(T.ho)) / 2, Y.d2 - 15);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`hold slack ${hold} ns`, X(T.ho), Y.d2 + 25);
+  }
+
+  // Time axis.
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.line(L, AX, R, AX);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= 14; t += 2) p.text(t === 14 ? "14 ns" : `${t}`, X(t), AX + 4);
+
+  // The explanation column: buttons, periods, steps, what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  for (const b of pills) {
+    const on = b.i === per;
+    p.fill(...theme.accent, on ? 255 : b === hp ? 70 : 28);
+    p.rect(b.x, 28, b.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, 39);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 58 + i * 15);
+  });
+  const ly = 58 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const text = [
+    "Both registers share the clock. At t = 0 its rising edge launches new data out of register R1.",
+    "Q1 keeps its old value for tccq = 1 ns, may glitch, and holds the new value by tpcq = 3 ns.",
+    "The logic adds tcd = 1 ns to the earliest change and tpd = 5 ns to the latest: D2 may change from 2 ns and is final at 8 ns.",
+    `D2 must be stable 2 ns before the next edge, at ${Tc - T.su} ns. It is stable at 8 ns: slack ${setup < 0 ? "\u2212" : ""}${Math.abs(setup)} ns${setup < 0 ? ", violated: slow the clock" : setup === 0 ? ", just met" : ""}.`,
+    "D2 must hold its old value until 2 ns after the edge. It first changes at 2 ns: slack 0, just met, whatever the period.",
+  ][step];
+  p.text(text, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: One register-to-register path over a clock cycle, with the delays of MIT 6.004's worked example; step through the launch and the two checks, and pick a period to see the setup slack change sign.
+
+> **Example** (A worked path). MIT's 6.004 gives registers with $t_{pcq} = 3$ ns, $t_{ccq} = 1$ ns, $t_{\text{setup}} = t_{\text{hold}} = 2$ ns, and logic with $t_{pd} = 5$ ns. Then $T_c \ge 3 + 5 + 2 = 10$ ns, a clock of at most 100 MHz, and hold requires the logic's contamination delay to be at least $2 - 1 = 1$ ns.[^cite-example]
+
+[^cite-example]: Terman, 2017 [@terman2017seq].
+
+**In practice.** $t_{pcq} + t_{\text{setup}}$ is **sequencing overhead**: time in every cycle that does no useful logic, so designers pick registers that minimise both.[^cite-overhead] Because manufacturing spreads $t_{pd}$ from die to die, a vendor can test copies of one design and sell the faster dies at a higher clock rate.[^cite-binning] How registers are built is in [Sequential Logic](/digital-design/sequential-logic); cutting logic into pipeline stages to shorten $t_{pd}$ is in [Processor Design](/computer-architecture/processor-design).
+
+[^cite-overhead]: Terman, 2017 [@terman2017seq].
+[^cite-binning]: Terman, 2017 [@terman2017seq].
+
+## Paths, Slack and Critical Paths
+
+```notes
+Now the whole chip: millions of paths. We cannot simulate them all with input patterns.
+- STA: build a timing graph, walk it forward for arrival times and backward for required times.
+- Slack at every pin; negative is a violation. The least-slack path is the critical path.
+- Hitchcock's 1982 program at IBM already reported slack at each block.
+- Figure: step through the walks on a small made-up graph; click a node to see its numbers.
+```
+
+A chip has millions of register-to-register paths, far too many to exercise with simulation patterns. **Static timing analysis** (STA) checks them all without any: it needs no input patterns, unlike a simulator, and produces none, unlike a test-pattern generator. Hitchcock's Timing Analysis program at IBM, described in 1982 and designed for large digital computers, reported the **slack** at each block as the measure of how severe a timing problem is.[^cite-hitchcock] Today's open-source timer OpenSTA reads a Verilog netlist, Liberty cell libraries, SDC timing constraints and SPEF parasitics.[^cite-opensta]
+
+[^cite-hitchcock]: Hitchcock, 1982 [@hitchcock1982].
+[^cite-opensta]: OpenROAD Project, 2027 [@openroad-sta].
+
+> **Definition** (Timing graph and slack). A **timing graph** has a vertex for every pin and an edge for every way a signal passes from pin to pin, through a gate or along a wire. The **arrival time** $a(v)$ at a pin is the latest time (for setup) a transition can reach it after the launching edge, found by walking forward from the **startpoints** (register clock pins, inputs). The **required time** $r(v)$ is found by walking backward from the **endpoints** (register data pins, outputs), starting from the capturing edge minus the setup time. The **slack** is $s(v) = r(v) - a(v)$; negative slack is a violation.[^cite-glossary]
+> $$a(v) = \max_{u \to v}\big(a(u) + d_{uv}\big), \qquad r(u) = \min_{u \to v}\big(r(v) - d_{uv}\big).$$
+
+[^cite-glossary]: OpenROAD Project, 2027 [@openroad-tags].
+
+Each walk visits every edge once, so classic STA runs in time linear in the size of the circuit and can be updated incrementally.[^cite-linear] The **critical path** is the path of least slack; it sets the fastest clock the design supports. Hold checks use the same graph with earliest arrivals, minimum delays.[^cite-minmax][^fig2-try]
+
+[^cite-linear]: Chen et al., 2008 [@chen2008].
+[^cite-minmax]: OpenROAD Project, 2027 [@openroad-tags].
+[^fig2-try]: **Try it:** step through the forward and backward walks, or click a gate. Delays in ps are made up; $T_c = 500$ ps, setup 60 ps.
+
+```p5
+// Static timing analysis on a small made-up timing graph: three launch
+// registers (clock-to-Q 80 ps), six gates with delays in ps, two capture
+// registers (setup 60 ps, period 500 ps). Step through: delays, arrival times
+// (forward, max), required times (backward, min), slack, the critical path.
+// Click a node to see how its numbers were found.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222, k = Math.min(1, W / 680);
+const TC = 500, SU = 60;
+const N = [
+  { id: "R1", col: 0, row: 0, d: 80, reg: 1 },
+  { id: "R2", col: 0, row: 1, d: 80, reg: 1 },
+  { id: "R3", col: 0, row: 2, d: 80, reg: 1 },
+  { id: "G1", col: 1, row: 0, d: 120, in: ["R1", "R2"] },
+  { id: "G2", col: 1, row: 1, d: 110, in: ["R2", "R3"] },
+  { id: "G3", col: 1, row: 2, d: 90, in: ["R3"] },
+  { id: "G4", col: 2, row: 0.5, d: 150, in: ["G1", "G2"] },
+  { id: "G5", col: 2, row: 1.5, d: 130, in: ["G2", "G3"] },
+  { id: "G6", col: 3, row: 0.5, d: 100, in: ["G4"] },
+  { id: "R4", col: 4, row: 0.5, d: 0, in: ["G6"], end: 1 },
+  { id: "R5", col: 4, row: 1.5, d: 0, in: ["G5"], end: 1 },
+];
+const by = Object.fromEntries(N.map((n) => [n.id, n]));
+for (const n of N) n.out = N.filter((m) => (m.in || []).includes(n.id)).map((m) => m.id);
+// Forward: arrival; backward: required; then slack.
+for (const n of N) n.a = n.reg ? n.d : Math.max(...n.in.map((u) => by[u].a)) + n.d;
+for (const n of [...N].reverse()) n.r = n.end ? TC - SU : Math.min(...n.out.map((v) => by[v].r - by[v].d));
+for (const n of N) n.s = n.r - n.a;
+// The critical path: from the worst endpoint back through the latest input.
+const crit = new Set();
+let cur = N.filter((n) => n.end).reduce((w, n) => (n.s < w.s ? n : w));
+while (cur) {
+  crit.add(cur.id);
+  cur = cur.in ? cur.in.map((u) => by[u]).reduce((w, u) => (u.a > w.a ? u : w)) : null;
+}
+const STEPS = ["Cell delays", "Arrival times (forward)", "Required times (backward)", "Slack", "Critical path"];
+const BW = 52 * k + 8, BH = 26, X0 = 8 + BW / 2, DX = (W - 16 - BW) / 4;
+const pos = (n) => [X0 + n.col * DX, 52 + n.row * 62];
+let canvas, step = 0, pick = null;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+const stepHit = (mx, my, count, left, top) => {
+  if (mx < left + 16 || mx > left + SIDE) return -1;
+  const i = Math.floor((my - top) / 15);
+  return i >= 0 && i < count ? i : -1;
+};
+const sgn = (v) => (v > 0 ? `+${v}` : v < 0 ? `\u2212${-v}` : "0");
+const nodeAt = (mx, my) => N.find((n) => {
+  const [x, y] = pos(n);
+  return Math.abs(mx - x) <= BW / 2 && Math.abs(my - y) <= BH / 2;
+});
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my);
+  if (usable(c)) { step += c.go; pick = null; }
+  const s = stepHit(mx, my, STEPS.length, W, 32);
+  if (s >= 0) { step = s; pick = null; }
+  const n = nodeAt(mx, my);
+  if (n) pick = n === pick ? null : n;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), sh = stepHit(mx, my, STEPS.length, W, 32), hn = nodeAt(mx, my);
+  p.cursor(usable(hit) || sh >= 0 || hn ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const sc = (n) => (n.s < 0 ? amber() : green());
+
+  // Edges.
+  for (const n of N) for (const u of n.in || []) {
+    const [x0, y0] = pos(by[u]), [x1, y1] = pos(n), on = step === 4 && crit.has(n.id) && crit.has(u);
+    p.stroke(...(on ? theme.accent : theme.soft), on ? 255 : 120);
+    p.strokeWeight(on ? 3 : 1.2);
+    p.line(x0 + BW / 2, y0, x1 - BW / 2, y1);
+  }
+  // Nodes: registers square-cornered with a clock mark, gates rounded.
+  for (const n of N) {
+    const [x, y] = pos(n), on = n === pick, lit = step === 4 && crit.has(n.id);
+    p.stroke(...(on || lit ? theme.accent : theme.ink), on || lit ? 255 : 170);
+    p.strokeWeight(on || lit ? 2 : 1.2);
+    p.fill(...(step >= 3 ? sc(n) : theme.accent), step >= 3 ? 45 : n === hn ? 30 : 12);
+    p.rect(x - BW / 2, y - BH / 2, BW, BH, n.reg || n.end ? 1 : 8);
+    if (n.reg || n.end) {
+      const cx = n.reg ? x - BW / 2 : x + BW / 2 - 8;
+      p.noFill();
+      p.line(n.reg ? cx : cx + 8, y + BH / 2 - 8, n.reg ? cx + 6 : cx + 2, y + BH / 2 - 4);
+    }
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    const inside = step >= 3 ? sgn(n.s) : n.end ? "D" : `${n.d}`;
+    p.text(`${n.id} ${inside}`, x, y);
+    // Arrival above, required below.
+    setFont(10.5 * k, false);
+    if (step >= 1) {
+      p.fill(...(step === 1 ? theme.accent : theme.soft));
+      p.textAlign(p.CENTER, p.BOTTOM);
+      p.text(`a ${n.a}`, x, y - BH / 2 - 2);
+    }
+    if (step >= 2) {
+      p.fill(...(step === 2 ? theme.accent : theme.soft));
+      p.textAlign(p.CENTER, p.TOP);
+      p.text(`r ${n.r}`, x, y + BH / 2 + 2);
+    }
+  }
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("launch registers", X0, H - 2);
+  p.text("gates (delays in ps)", X0 + 1.5 * DX, H - 2);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(`capture: ${TC} \u2212 ${SU} = ${TC - SU}`, W - 4, H - 2);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  if (pick) {
+    const n = pick, ins = (n.in || []).map((u) => by[u].a);
+    const how = n.reg ? `its clock-to-Q, ${n.d}` : n.end ? `its input's, ${ins[0]}` : `max(${ins.join(", ")}) + ${n.d}`;
+    const req = n.end ? `${TC} \u2212 ${SU}` : n.out.length > 1 ? `min(${n.out.map((v) => `${by[v].r} \u2212 ${by[v].d}`).join(", ")})` : `${by[n.out[0]].r} \u2212 ${by[n.out[0]].d}`;
+    p.fill(...theme.accent);
+    setFont(13 * Math.max(k, 0.85), true);
+    p.text(n.id, W + 16, ly, SIDE - 18);
+    p.fill(...theme.ink);
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.text(`Arrival ${n.a} = ${how}. Required ${n.r} = ${req}. Slack ${sgn(n.s)} ps.`, W + 16, ly + 18, SIDE - 18);
+    return;
+  }
+  p.fill(...theme.ink);
+  const text = [
+    "Each gate's delay is in ps. Registers launch at clock-to-Q 80 ps; R4 and R5 capture.",
+    "Forward: a gate's arrival is its latest input's plus its delay. R4 sees 450 ps, R5 sees 320 ps.",
+    `Backward: data must reach R4 and R5 by ${TC - SU} ps; subtract each delay, keep the earliest.`,
+    "Slack is required minus arrival. Amber is negative: the path through G1, G4 and G6 misses by 10 ps.",
+    "The critical path is the chain of worst slack. Speed up any gate on it, or lengthen the period by 10 ps.",
+  ][step];
+  p.text(text, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Static timing analysis on a small made-up timing graph: arrival times forward, required times backward, slack and the critical path; step through, or click a node to see how its numbers were found.
+
+> **Remark** (Pessimism by construction). STA does not ask whether a path can actually carry a transition: it assumes every path can. A path no input can exercise is a **false path**, and one designed to take several cycles is a **multicycle path**; both are declared to the timer as exceptions, with `set_false_path` and `set_multicycle_path`.[^cite-exceptions]
+
+[^cite-exceptions]: OpenROAD Project, 2027 [@openroad-sta-cmds].
+
+**In practice.** A timer summarises a design by its worst negative slack (WNS) and its total negative slack (TNS), the sum over endpoints, with commands such as OpenSTA's `report_tns`.[^cite-tns] It also updates delays, arrival and required times incrementally, on query, so that it can run inside optimization tools.[^cite-incremental] That is how synthesis, placement and routing use it, in [ASIC Flow](/digital-design/asic-flow).
+
+[^cite-tns]: OpenROAD Project, 2027 [@openroad-tags]; the command, OpenROAD Project, 2027 [@openroad-sta-cmds].
+[^cite-incremental]: OpenROAD Project, 2027 [@openroad-sta].
+
+## Corners, Variation and OCV
+
+```notes
+The delays in the graph are not one number.
+- Process, voltage, temperature: sign-off repeats STA at corners, slow to fast. Advanced nodes have so many that people speak of corner explosion.
+- On-chip variation: even on one die, derate late paths up and early paths down.
+- That double-counts the shared part of the clock tree: CRPR gives it back.
+- Figure: pick a corner, turn derating on, then CRPR. The slow corner with OCV fails until the pessimism is removed.
+- Statistical timing is the principled version; OpenSTA does it with LVF libraries.
+```
+
+A gate's delay depends on the manufacturing **process**, the supply **voltage** and the **temperature** (PVT). Sign-off therefore repeats STA at **corners**, library characterizations at chosen PVT points, from slow to fast. Advanced nodes need so many voltage islands, modes and process variants that the count grows exponentially, a problem called **corner explosion**.[^cite-corners] In OpenSTA, a **scene** pairs a **mode**, the SDC constraints of one way of operating such as mission or scan, with the Liberty libraries and parasitics of one corner, so a single run covers multi-corner, multi-mode analysis.[^cite-mcmm]
+
+[^cite-corners]: Kim et al., 2021 [@kim2021].
+[^cite-mcmm]: OpenROAD Project, 2027 [@openroad-sta-examples].
+
+> **Definition** (On-chip variation and CRPR). Nominally identical cells on one die also differ. **On-chip variation** (OCV) derating multiplies late (max) delays by a factor above 1 and early (min) delays by one below 1; in a setup check the launch clock and data are late and the capture clock early. OpenSTA's example derates early paths by 0.9 and late ones by 1.1.[^cite-derate] Where launch and capture clocks share a stretch of the clock tree, that stretch cannot be slow and fast at once; **clock reconvergence pessimism removal** (CRPR) computes the double-counted amount and adds it back.[^cite-crpr]
+
+[^cite-derate]: OpenROAD Project, 2027 [@openroad-sta-examples].
+[^cite-crpr]: OpenROAD Project, 2027 [@openroad-tags].
+
+Corners, derating and pessimism removal together cost the classic timer its linear run time and its incrementality.[^cite-chen][^fig3-try]
+
+[^cite-chen]: Chen et al., 2008 [@chen2008].
+[^fig3-try]: **Try it:** pick the slow corner, turn derating on, then CRPR. Delays, corner factors and period (800 ps) are illustrative.
+
+```p5
+// One setup check under corners and on-chip variation. A clock tree with a
+// common stretch (200 ps) and two branches (150 ps each) clocks a launch and a
+// capture register; the data path is clock-to-Q 80 ps plus logic 430 ps;
+// period 800 ps, setup 50 ps. Corner factors scale every delay (slow 1.25,
+// fast 0.8); OCV derates late paths by 1.1 and early ones by 0.9; CRPR gives
+// back the pessimism on the common stretch. All numbers are illustrative.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222, k = Math.min(1, W / 680);
+const D = { common: 200, launch: 150, capture: 150, cq: 80, logic: 430 }, TC = 800, SU = 50;
+const CORNERS = [{ name: "Slow", f: 1.25 }, { name: "Typical", f: 1 }, { name: "Fast", f: 0.8 }];
+let canvas, corner = 1, ocv = 0, crpr = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const P3 = (SIDE - 18 - 12) / 3, P2 = (SIDE - 18 - 6) / 2;
+const pills = [
+  ...CORNERS.map((c, i) => ({ row: 0, i, x: W + 16 + i * (P3 + 6), y: 1, w: P3, label: c.name })),
+  ...["No OCV", "OCV ±10%"].map((label, i) => ({ row: 1, i, x: W + 16 + i * (P2 + 6), y: 28, w: P2, label })),
+  ...["CRPR off", "CRPR on"].map((label, i) => ({ row: 2, i, x: W + 16 + i * (P2 + 6), y: 55, w: P2, label })),
+];
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+const on = (b) => [corner, ocv, crpr][b.row] === b.i;
+const calc = () => {
+  const f = CORNERS[corner].f, late = ocv ? 1.1 : 1, early = ocv ? 0.9 : 1;
+  const c = D.common * f, lc = c * late, la = D.launch * f * late, cq = D.cq * f * late, lg = D.logic * f * late;
+  const ec = c * early, ca = D.capture * f * early, credit = crpr ? lc - ec : 0;
+  const arrival = lc + la + cq + lg, required = TC + ec + ca - SU + credit;
+  return { lc, la, cq, lg, ec, ca, credit, arrival, required, slack: required - arrival };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (!b) return;
+  if (b.row === 0) corner = b.i;
+  else if (b.row === 1) ocv = b.i;
+  else crpr = b.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my), v = calc();
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const r = (x) => Math.round(x);
+
+  // The circuit: clock source, common buffers, two branches, two registers, logic.
+  const y1 = 30, y2 = 92, xs = 14, xc = xs + 0.22 * W, xf1 = 0.5 * W, xf2 = 0.88 * W;
+  const buf = (x, y, lab, col) => {
+    p.stroke(...col);
+    p.strokeWeight(1.3);
+    p.fill(...theme.paper);
+    p.triangle(x - 9, y - 8, x - 9, y + 8, x + 7, y);
+    p.noStroke();
+    p.fill(...col);
+    setFont(10.5 * k, false);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(lab, x, y - 10);
+  };
+  p.stroke(...theme.soft);
+  p.strokeWeight(1.3);
+  p.line(xs, y2, xc, y2);
+  p.line(xc, y2, xc, y1);
+  p.line(xc, y1, xf1 - 18, y1);
+  p.line(xc, y2, xf2 - 18, y2);
+  p.line(xf1 + 18, y1, xf2 - 18, y1);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.circle(xs, y2, 7);
+  buf((xs + xc) / 2, y2, `common ${r(v.lc)}${ocv ? ` / ${r(v.ec)}` : ""}`, crpr ? theme.accent : theme.ink);
+  buf((xc + xf1) / 2 - 10, y1, `launch ${r(v.la)}`, theme.ink);
+  buf((xc + xf2) / 2, y2, `capture ${r(v.ca)}`, theme.ink);
+  // R1 sits on the launch branch; R2 takes data at the top and its clock at the bottom.
+  for (const [x, top, h, lab] of [[xf1, y1 - 15, 30, "R1"], [xf2, y1 - 15, y2 - y1 + 27, "R2"]]) {
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.3);
+    p.fill(...theme.paper);
+    p.rect(x - 18, top, 36, h, 2);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(lab, x, top + h / 2);
+  }
+  p.stroke(...theme.accent, 160);
+  p.fill(...theme.paper);
+  p.ellipse((xf1 + xf2) / 2, y1, 0.24 * W, 26);
+  p.fill(...theme.accent, 30);
+  p.ellipse((xf1 + xf2) / 2, y1, 0.24 * W, 26);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(`logic ${r(v.lg)} (+ clock-to-Q ${r(v.cq)})`, (xf1 + xf2) / 2, y1);
+
+  // The timeline: data arrival against required time.
+  const L = 64 * k + 8, R = W - 46 * k, MAX = 1300, X = (t) => L + ((R - L) * t) / MAX;
+  const yA = 140, yR = 172, bh = 13;
+  const seg = (y, parts) => {
+    let t = 0;
+    for (const [d, col, a] of parts) {
+      p.fill(...col, a);
+      p.rect(X(t), y - bh / 2, X(t + d) - X(t), bh);
+      t += d;
+    }
+    return t;
+  };
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("arrival", L - 6, yA);
+  p.text("required", L - 6, yR);
+  seg(yA, [[v.lc, theme.soft, 120], [v.la, theme.soft, 70], [v.cq, theme.ink, 110], [v.lg, theme.ink, 170]]);
+  seg(yR, [[TC, theme.soft, 55], [v.ec, theme.soft, 120], [v.ca, theme.soft, 70]]);
+  // Setup comes off the required time; CRPR's credit goes on.
+  const base = TC + v.ec + v.ca;
+  p.fill(...amber(), 120);
+  p.rect(X(base - SU), yR - bh / 2, X(base) - X(base - SU), bh);
+  if (v.credit > 0) {
+    p.fill(...theme.accent, 200);
+    p.rect(X(base - SU), yR - bh / 2 - 4, X(base - SU + v.credit) - X(base - SU), 4);
+  }
+  const col = v.slack >= 0 ? green() : amber();
+  p.stroke(...col);
+  p.strokeWeight(2);
+  p.line(X(v.arrival), yA - 11, X(v.arrival), yR + 11);
+  p.line(X(v.required), yA - 11, X(v.required), yR + 11);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`${r(v.arrival)}`, X(Math.max(v.arrival, v.required)) + 5, yA);
+  p.text(`${r(v.required)}`, X(Math.max(v.arrival, v.required)) + 5, yR);
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.line(L, H - 22, R, H - 22);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= 1200; t += 200) p.text(t === 1200 ? "1200 ps" : `${t}`, X(t), H - 18);
+
+  // The explanation column: the three choices and the verdict.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    p.fill(...theme.accent, on(b) ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on(b) ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 11);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 84, W + SIDE - 4, 84);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...col);
+  setFont(13 * Math.max(k, 0.85), true);
+  p.text(`Setup slack ${v.slack >= 0 ? "+" : "\u2212"}${Math.abs(r(v.slack))} ps`, W + 16, 90, SIDE - 18);
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const why = !ocv
+    ? `Every delay is scaled by ${CORNERS[corner].f}. Launch clock, clock-to-Q and logic add up against the period plus the capture clock, less setup.`
+    : crpr
+      ? `CRPR adds back ${r(v.credit)} ps (the blue sliver): the common buffers were counted slow for launch and fast for capture.`
+      : "Launch clock and data run 10% slow, the capture clock 10% fast. The common buffers are counted both ways.";
+  p.text(why, W + 16, 110, SIDE - 18);
+};
+```
+
+Figure: One setup check under process corners and on-chip variation, with clock reconvergence pessimism removal; pick a corner, turn derating and CRPR on and off. All delays and factors are illustrative.
+
+Fixed derates are crude: they apply the same margin to a short path and a long one. **Statistical** timing treats a delay as a distribution instead. Hitchcock's program already produced standard deviations so that a statistical design could replace a worst-case one,[^cite-hitch-stat] and IBM's block-based statistical timer propagates arrival and required times in a first-order form with correlated and independent parts, on industrial ASICs of over two million gates.[^cite-ssta]
+
+[^cite-hitch-stat]: Hitchcock, 1982 [@hitchcock1982].
+[^cite-ssta]: Visweswariah et al., 2004 [@visweswariah2004].
+
+**In practice.** Statistical libraries in the Liberty Variation Format (LVF) describe each delay by a normal or skew-normal distribution; OpenSTA reads them and checks a chosen quantile, three standard deviations by default.[^cite-lvf] Where corners and constraints come from in the flow is in [ASIC Flow](/digital-design/asic-flow).
+
+[^cite-lvf]: OpenROAD Project, 2027 [@openroad-sta-examples].
