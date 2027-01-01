@@ -1,0 +1,528 @@
+---
+title: End-to-End Driving
+description: Networks that map sensors to steering or to a plan, from ALVINN and PilotNet to planning-oriented models, and why a policy copied from demonstrations drifts off the states it was taught
+date: 2027-01-01
+tags: [Autonomous Systems, Imitation Learning, End-to-End Driving]
+order: 1
+---
+
+```notes
+Section 9.1: learning the whole driving function from data.
+- Three steps: the first road-following networks (1989, 2016); why copying a driver fails in closed loop and the fixes; networks that keep the modules but train them for the plan.
+- Keep asking: what did the paper measure, on what roads or benchmark, and what did it leave out.
+```
+
+## From ALVINN to PilotNet
+
+```notes
+The two landmark road followers, 27 years apart.
+- ALVINN (1989): 1,217 inputs (a 30 × 32 video retina, an 8 × 32 laser range retina, one feedback unit), 29 hidden units, 45 curvature outputs; trained on 1,200 simulated road images; drove the NAVLAB van at 0.5 m/s on a 400 m path.
+- PilotNet / DAVE-2 (2016): a 9-layer CNN from pixels to 1/r; about 72 hours of data; roughly 98% autonomy on one typical New Jersey drive, by the authors' own metric.
+- The trick that made it work: side cameras and synthetic shifts teach the network how to recover. Step through the figure.
+- Caveat: the autonomy metric counts lateral control only; lane changes and turns were excluded.
+```
+
+A modular stack passes hand-designed quantities between its stages: boxes, tracks, a lane map, a trajectory. An end-to-end system lets a network find its own intermediate features, trained only on the final signal a human driver provides.
+
+> **Definition** (End-to-end driving policy). A policy $\pi_\theta$ that maps raw sensor observations $o_t$, and possibly a route command $c_t$, directly to a control $u_t$ (steering, acceleration) or to a short future trajectory, with parameters $\theta$ fitted to logged human driving: $\theta^\star = \arg\min_\theta \sum_t \ell\big(\pi_\theta(o_t, c_t), u_t^{\text{human}}\big)$.
+
+**ALVINN** (Autonomous Land Vehicle In a Neural Network) was a three-layer network trained by backpropagation to follow roads on Carnegie Mellon's NAVLAB van. Its 1,217 inputs were a 30 × 32 video "retina" (the blue band of the camera image, which gave the best road contrast), an 8 × 32 laser range-finder retina and one unit saying whether the road was lighter than its surroundings; 29 hidden units fed 45 outputs that encoded the turn curvature as a bump of activity. Trained for 40 epochs on 1,200 *simulated* road images, it drove the van at half a metre per second along a 400 m path through a wooded part of the campus.[^cite-alvinn]
+
+[^cite-alvinn]: Pomerleau, 1989 [@pomerleau1989].
+
+Twenty-seven years later NVIDIA's **PilotNet** (DAVE-2) did the same with a convolutional network: a normalisation layer, five convolutional and three fully connected layers, about 250 thousand parameters, mapping a YUV camera image to the inverse turning radius $1/r$ (chosen so that driving straight is $0$, not $\infty$). It was trained on about 72 hours of driving in varied weather and lighting, and ran at 30 frames per second.[^cite-pilotnet]
+
+[^cite-pilotnet]: Bojarski et al., 2016 [@bojarski2016].
+
+Table: The two road followers as their papers describe them. "Autonomy" is PilotNet's own metric: the share of time not spent in interventions, each counted as 6 s; lane changes and turns are excluded.[^cite-pilot-table]
+
+| | ALVINN (1989) | PilotNet / DAVE-2 (2016) |
+| --- | --- | --- |
+| Input | 30 × 32 video + 8 × 32 range image | 66 × 200 YUV image |
+| Network | 1 hidden layer, 29 units | 9 layers, 5 of them convolutional |
+| Output | 45 curvature units | $1/r$ (one number) |
+| Training data | 1,200 simulated road images | about 72 hours of real driving |
+| Reported result | 0.5 m/s on a 400 m wooded path | about 98% autonomy on one typical drive; 10 miles of highway with no intervention |
+
+[^cite-pilot-table]: Pomerleau, 1989 [@pomerleau1989]; Bojarski et al., 2016 [@bojarski2016].
+
+A network trained only on a good driver's images never sees the car off-centre, so it never learns to steer back. PilotNet's answer was to record three cameras, left, centre and right, and to synthesise further views shifted and rotated from the lane centre, each labelled with the steering that would bring the car back.[^cite-pilot-cams][^fig1-try]
+
+[^cite-pilot-cams]: Bojarski et al., 2016 [@bojarski2016]. Its predecessor DAVE, a radio-controlled car, averaged about 20 m between crashes in complex environments.
+[^fig1-try]: **Try it:** step through, or click a step. The camera offset (0.6 m), the 20 m return distance and the labels are made up; the labelling idea is PilotNet's.
+
+```p5
+// How side cameras and synthetic shifts teach a driving network to recover.
+// Left: the lane from above, the car and its three cameras. Right: what the
+// chosen camera sees. A camera offset d from the lane centre with heading error
+// psi is labelled with the curvature that brings the car back to the centre
+// L metres ahead: kappa = -2 (d + psi L) / L^2. All numbers are made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236, L = 20, LANE = 3.6;
+const k = Math.min(1, W / 680);
+const STEPS = ["Centre camera", "Left camera", "Right camera", "Synthetic shift", "Test time"];
+const TEXT = [
+  "The human drives down the middle. The centre camera's image is paired with the human's steering: on this straight road, 1/r = 0.",
+  "The left camera sits 0.6 m left of centre, so its image looks as if the car had drifted left. It is labelled with a right turn that returns to the centre 20 m ahead.",
+  "The right camera sees the car as if it were 0.6 m right, and gets the mirror label: a left turn.",
+  "More views are synthesised from the images: here 1.0 m right and turned 3° further right. The label is a sharper left turn.",
+  "On the road only the centre camera is used. When the car drifts, the image looks like a side view from training, and the network steers back.",
+];
+// [offset d (m, + right), heading psi (rad, + right)] of the view being labelled
+const POSES = [[0, 0], [-0.6, 0], [0.6, 0], [1.0, (3 * Math.PI) / 180], [0.45, (1.5 * Math.PI) / 180]];
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const buttons = [
+  { name: "Back", x: W + 16, go: -1 },
+  { name: "Next", x: W + 78, go: 1 },
+];
+const buttonAt = (mx, my) => (my < 1 || my > 23 ? undefined : buttons.find((b) => mx >= b.x && mx <= b.x + 56));
+const usable = (b) => b && step + b.go >= 0 && step + b.go < STEPS.length;
+// Which of the numbered steps in the explanation column is under the mouse.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const kappa = (d, psi) => (-2 * (d + psi * L)) / (L * L);
+const fmt = (x) => (Math.abs(x) < 5e-5 ? "0.0000" : (x > 0 ? "+" : "−") + Math.abs(x).toFixed(4));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = buttonAt(mx, my), s = stepHit(mx, my, STEPS.length, W, 32);
+  if (usable(b)) step += b.go;
+  else if (s >= 0) step = s;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(usable(buttonAt(mx, my)) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const [d, psi] = POSES[step];
+  const kap = kappa(d, psi);
+
+  // The lane from above, stretched sideways so offsets show: 20 m ahead fills
+  // the height (SY px per metre), the lane and its shoulders the width (SX).
+  const TW = Math.min(W * 0.36, 230), cx = TW / 2, SY = (H - 40) / 24, SX = TW / (LANE + 2.6);
+  const carY = H - 22 - 2.2 * SY, ux = (m) => cx + m * SX, uy = (m) => carY - m * SY;
+  p.noStroke();
+  p.fill(...theme.soft, 30);
+  p.rect(ux(-LANE / 2), 14, LANE * SX, H - 14);
+  p.stroke(...theme.ink, 160);
+  p.strokeWeight(1.5);
+  p.line(ux(-LANE / 2), 14, ux(-LANE / 2), H);
+  p.line(ux(LANE / 2), 14, ux(LANE / 2), H);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([4, 5]);
+  p.stroke(...theme.soft);
+  p.line(cx, 14, cx, H);
+  p.drawingContext.setLineDash([]);
+
+  // The real car, always in the centre (except at test time, where it has drifted).
+  const drawCar = (dx, h, faded) => {
+    p.push();
+    p.translate(ux(dx), carY);
+    p.rotate(h);
+    p.stroke(...theme.ink, faded ? 90 : 220);
+    p.strokeWeight(1.2);
+    p.fill(...theme.paper);
+    if (faded) p.drawingContext.setLineDash([3, 3]);
+    p.rect(-0.9 * SX, -2.0 * SY, 1.8 * SX, 4.4 * SY, 3);
+    p.drawingContext.setLineDash([]);
+    p.pop();
+  };
+  if (step !== 4) drawCar(0, 0, step === 3);
+  // The view whose label we are making: a camera (dot) at offset d, heading psi.
+  const real = step === 0 || step === 4;
+  if (!real) drawCar(d, psi, false);
+  if (step === 4) drawCar(d, psi, false);
+  // Cameras on the real car (steps 0-2) or on the shifted view (step 3).
+  const cams = step <= 2 ? [-0.6, 0, 0.6] : [0];
+  for (const c of cams) {
+    const on = (step === 0 && c === 0) || (step === 1 && c < 0) || (step === 2 && c > 0);
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.soft));
+    p.circle(ux(c), carY - 1.1 * SY, on ? 8 : 6);
+  }
+  if (step >= 3) {
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.circle(ux(d) + Math.sin(psi) * 1.1 * SY, carY - 1.1 * SY, 8);
+  }
+  // The recovery path: y(s) = d + psi s + kappa s^2 / 2, for s in 0 … L.
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.beginShape();
+  for (let s = 0; s <= L; s += 0.5) p.vertex(ux(d + psi * s + (kap * s * s) / 2), uy(s + 1.1));
+  p.endShape();
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(ux(0), uy(L + 1.1), 6);
+  setFont(11 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`centre, ${L} m ahead`, ux(0) + 7, uy(L + 1.1));
+
+  // What the chosen camera sees: a lane in perspective, shifted by -d, turned by psi.
+  const vx0 = TW + 24, vw = W - vx0 - 6, vy0 = 30, vh = H - 74, vcx = vx0 + vw / 2, hor = vy0 + vh * 0.38;
+  p.stroke(...theme.ink, 120);
+  p.strokeWeight(1);
+  p.fill(...theme.soft, 18);
+  p.rect(vx0, vy0, vw, vh, 3);
+  const vp = vcx - psi * vw * 4; // the vanishing point moves against the heading
+  const base = (m) => vcx + (m - d) * (vw / 5.4); // where a lateral offset meets the image bottom
+  p.noStroke();
+  p.fill(...theme.soft, 70);
+  p.quad(vp - 1, hor, vp + 1, hor, Math.min(vx0 + vw, base(LANE / 2)), vy0 + vh, Math.max(vx0, base(-LANE / 2)), vy0 + vh);
+  p.stroke(...theme.ink, 200);
+  p.strokeWeight(1.5);
+  p.line(vp, hor, base(-LANE / 2), vy0 + vh);
+  p.line(vp, hor, base(LANE / 2), vy0 + vh);
+  p.drawingContext.setLineDash([5, 6]);
+  p.stroke(...theme.paper);
+  p.line(vp, hor, base(0), vy0 + vh);
+  p.drawingContext.setLineDash([]);
+  // Keep the lines inside the view box.
+  p.noStroke();
+  p.fill(...theme.paper);
+  p.rect(vx0 - 60, vy0, 59, vh + 1);
+  p.rect(vx0 + vw + 1, vy0, 80, vh + 1);
+  p.stroke(...theme.ink, 120);
+  p.noFill();
+  p.rect(vx0, vy0, vw, vh, 3);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12 * k, true);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(step === 0 ? "Centre camera" : step === 1 ? "Left camera" : step === 2 ? "Right camera" : step === 3 ? "Synthesised view" : "Centre camera, drifted", vx0, vy0 - 4);
+  setFont(12.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  const lab = step === 4 ? "network steers" : "label";
+  p.text(lab, vx0, vy0 + vh + 8);
+  const lw = p.textWidth(lab) + 10;
+  setFont(13 * k, true);
+  p.fill(...theme.accent);
+  p.text(`1/r = ${fmt(kap)} m⁻¹  ${Math.abs(kap) < 5e-5 ? "(straight)" : kap > 0 ? "(right)" : "(left)"}`, vx0 + lw, vy0 + vh + 7);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const hit = buttonAt(mx, my);
+  for (const b of buttons) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(b) ? 28 : b === hit ? 200 : 255);
+    p.rect(b.x, 1, 56, 22, 4);
+    p.fill(...(usable(b) ? theme.paper : theme.soft));
+    setFont(12, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(b.name, b.x + 28, 12);
+  }
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, W + SIDE - 2, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(TEXT[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Teaching a network to recover: side cameras and synthesised shifts give off-centre views, each labelled with the steering that returns to the lane centre (numbers made up); step through.
+
+**In practice.** Recovery augmentation is still standard in learned driving and robot policies. The metric is the weaker part: PilotNet's 98% counts only time in lateral control on one drive; [Chapter 11](/autonomous-systems/safety-and-verification) covers what a safety case needs instead.
+
+## Imitation Learning and Covariate Shift
+
+```notes
+Why copying fails, in one sentence: the learner is trained on the expert's states and tested on its own.
+- The bound: error ε per step on the expert's states can cost up to T²ε over T steps; DAgger's on-policy labels bring it to order Tε. The full algorithm and a figure are in the RL notes; link, don't repeat.
+- Driving fixes: ChauffeurNet's synthesised perturbations and extra losses (30 million examples were not enough); conditional imitation for route commands; CILRS and the inertia problem.
+- On the figure: the cloned model wins the open-loop test and loses the road. ChauffeurNet saw exactly this.
+```
+
+Behaviour cloning treats driving as supervised learning on logged pairs $(o_t, u_t)$. The learner is trained on the distribution of states the *expert* visits, $d_{\pi^\star}$, but deployed on the states it visits itself, $d_{\pi}$. That change of input distribution is **covariate shift**, and each small mistake moves the car to states where the next mistake is more likely.
+
+> **Proposition** (Compounding error). If a policy's expected 0-1 loss against the expert, measured on the expert's states, is $\varepsilon$, then over a task of $T$ steps with costs in $[0, 1]$, $J(\pi) \le J(\pi^\star) + T^2 \varepsilon$, and this quadratic growth can occur. Dataset aggregation (**DAgger**), which collects expert labels on the learner's own states and retrains on all the data, gives guarantees that grow linearly in $T$.[^cite-dagger]
+
+[^cite-dagger]: Ross et al., 2011 [@ross2011], stating Ross and Bagnell (2010); the algorithm and a figure are in [Reinforcement Learning](/reinforcement-learning/exploration-offline-imitation#section-offline-and-imitation).
+
+A human cannot label every state a car drifts into, so driving work found cheaper ways. Waymo's **ChauffeurNet** found cloning on 30 million examples (about 60 days of driving) "still not enough". It synthesised perturbed trajectories (midpoint jittered by up to 0.5 m, heading by up to $\pi/3$, smoothed back to the logged path), let them collide or leave the road, and added losses that penalise those events.[^cite-chauffeur] **Conditional imitation learning** adds the route: a command (follow lane, left, right, straight) selects one of several output branches.[^cite-cil]
+
+[^cite-chauffeur]: Bansal et al., 2019 [@bansal2019].
+[^cite-cil]: Codevilla et al., 2018 [@codevilla2018]; tested in simulation and on a 1/5-scale robotic truck.
+
+More data does not fix everything. A ResNet-34 cloner trained on over 400 hours of simulated driving still showed high variance across seeds and **causal confusion**: a stopped car in the data almost always stays stopped, so the policy learned that low speed predicts no acceleration (the **inertia problem**).[^cite-cilrs] Evaluation has the same trap: ChauffeurNet's plain cloning model had the lower open-loop error on 10,000 logged examples, yet its full model was "a far better driver" in closed loop.[^cite-openloop][^fig2-try]
+
+[^cite-cilrs]: Codevilla et al., 2019 [@codevilla2019].
+[^cite-openloop]: Bansal et al., 2019 [@bansal2019].
+[^fig2-try]: **Try it:** step through. A toy model of lateral offset: the cloned policy is slightly more accurate near the centre but never learned to correct; the other learned a correction at the price of more noise. All made up, seeded.
+
+```p5
+// Open-loop versus closed-loop evaluation of two made-up driving policies.
+// The state is the lateral offset x (lane edges at ±1). The expert steers
+// u* = -0.15 x. Cloned: u = +0.012 x + noise 0.03 (1 + 3|x|): accurate near
+// the centre, never learned to correct. Perturbed: u = -0.12 x + noise 0.05.
+// Open loop scores each on logged expert states; closed loop lets it drive.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200, T = 240, N = 6;
+const k = Math.min(1, W / 680);
+const STEPS = ["Open-loop test", "Cloned model drives", "Perturbed model drives", "The verdict"];
+let canvas, step = 0, t0 = 0;
+
+// A seeded random source, so the figure is the same every time.
+const rng = (seed) => () => {
+  seed |= 0;
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gauss = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+const MODELS = [
+  { name: "Cloned", col: () => (theme.dark ? [240, 175, 85] : [196, 112, 12]), u: (x, r) => 0.012 * x + 0.03 * (1 + 3 * Math.abs(x)) * gauss(r) },
+  { name: "Perturbed", col: () => (theme.dark ? [110, 205, 150] : [36, 135, 82]), u: (x, r) => -0.12 * x + 0.05 * gauss(r) },
+];
+// Open loop: mean |u - u*| over logged expert states x ~ N(0, 0.1).
+for (const m of MODELS) {
+  const r = rng(7);
+  let e = 0;
+  for (let i = 0; i < 2000; i++) {
+    const x = 0.1 * gauss(r);
+    e += Math.abs(m.u(x, r) + 0.15 * x);
+  }
+  m.open = e / 2000;
+  // Closed loop: N rollouts of T steps from the centre, stopped at the edge.
+  const r2 = rng(9);
+  m.runs = [];
+  for (let j = 0; j < N; j++) {
+    const xs = [0];
+    let x = 0;
+    for (let t = 1; t < T && Math.abs(x) <= 1; t++) {
+      x += m.u(x, r2);
+      xs.push(x);
+    }
+    m.runs.push(xs);
+  }
+  m.exits = m.runs.filter((xs) => Math.abs(xs[xs.length - 1]) > 1).length;
+}
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const buttons = [
+  { name: "Back", x: W + 16, go: -1 },
+  { name: "Next", x: W + 78, go: 1 },
+];
+const buttonAt = (mx, my) => (my < 1 || my > 23 ? undefined : buttons.find((b) => mx >= b.x && mx <= b.x + 56));
+const usable = (b) => b && step + b.go >= 0 && step + b.go < STEPS.length;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const go = (s) => {
+  if (s !== step) t0 = p.millis();
+  step = s;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = buttonAt(mx, my), s = stepHit(mx, my, STEPS.length, W, 32);
+  if (usable(b)) go(step + b.go);
+  else if (s >= 0) go(s);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(usable(buttonAt(mx, my)) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const grow = Math.min(1, (p.millis() - t0) / 1500);
+
+  // Open-loop bars.
+  const BW = Math.min(150, W * 0.24), by0 = 40, by1 = H - 34, maxE = 0.05;
+  setFont(12 * k, true);
+  p.fill(...theme.ink);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Open loop", 4, 4);
+  setFont(11 * k, false);
+  p.fill(...theme.soft);
+  p.text("mean steering error on logged states", 4, 20, BW + 20);
+  MODELS.forEach((m, i) => {
+    const x = 14 + i * (BW / 2), h = ((by1 - by0) * m.open) / maxE;
+    p.fill(...m.col(), step === 0 || step === 3 ? 230 : 80);
+    p.rect(x, by1 - h, BW / 2 - 24, h, 2);
+    p.fill(...theme.ink);
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(m.open.toFixed(3), x + (BW / 2 - 24) / 2, by1 - h - 3);
+    setFont(11 * k, false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(m.name, x + (BW / 2 - 24) / 2, by1 + 4);
+  });
+  p.stroke(...theme.soft);
+  p.line(6, by1, BW, by1);
+
+  // Closed-loop traces: time to the right, offset up and down.
+  const gx0 = BW + 40, gx1 = W - 8, gy = (H + 14) / 2, gs = (H - 64) / 2.3;
+  const X = (t) => gx0 + ((gx1 - gx0) * t) / (T - 1), Y = (x) => gy - x * gs;
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Closed loop", gx0, 4);
+  setFont(11 * k, false);
+  p.fill(...theme.soft);
+  p.text(`lateral offset over ${T} steps, ${N} drives each`, gx0 + 74 * k, 5);
+  p.fill(...theme.soft, 25);
+  p.rect(gx0, Y(1), gx1 - gx0, Y(-1) - Y(1));
+  p.stroke(...theme.ink, 150);
+  p.line(gx0, Y(1), gx1, Y(1));
+  p.line(gx0, Y(-1), gx1, Y(-1));
+  p.drawingContext.setLineDash([3, 4]);
+  p.stroke(...theme.soft);
+  p.line(gx0, gy, gx1, gy);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("edge", gx0 - 4, Y(1));
+  p.text("centre", gx0 - 4, gy);
+  p.text("edge", gx0 - 4, Y(-1));
+  MODELS.forEach((m, i) => {
+    const show = step === 3 || step === i + 1;
+    if (!show) return;
+    const frac = step === 3 ? 1 : grow;
+    for (const xs of m.runs) {
+      const n = Math.max(2, Math.floor(xs.length * frac));
+      p.noFill();
+      p.stroke(...m.col(), 210);
+      p.strokeWeight(1.3);
+      p.beginShape();
+      for (let t = 0; t < n; t++) p.vertex(X(t), Y(Math.max(-1.08, Math.min(1.08, xs[t]))));
+      p.endShape();
+      if (n === xs.length && Math.abs(xs[xs.length - 1]) > 1) {
+        const ex = X(n - 1), ey = Y(Math.sign(xs[n - 1]) * 1.08);
+        p.strokeWeight(2);
+        p.line(ex - 4, ey - 4, ex + 4, ey + 4);
+        p.line(ex - 4, ey + 4, ex + 4, ey - 4);
+      }
+    }
+  });
+  p.strokeWeight(1);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  const hit = buttonAt(mx, my);
+  for (const b of buttons) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(b) ? 28 : b === hit ? 200 : 255);
+    p.rect(b.x, 1, 56, 22, 4);
+    p.fill(...(usable(b) ? theme.paper : theme.soft));
+    setFont(12, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(b.name, b.x + 28, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, W + SIDE - 2, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const [A, B] = MODELS;
+  const text = [
+    `Scored on logged expert states, the cloned model is closer to the expert: ${A.open.toFixed(3)} against ${B.open.toFixed(3)}. By this test it is the better driver.`,
+    `Now it drives. Each small error moves the car where the data never was, and nothing pulls it back: ${A.exits} of ${N} drives leave the lane.`,
+    `The perturbed model was trained on drifted states with recovery labels. Its steering is noisier, but it returns to the centre: ${B.exits} of ${N} drives leave.`,
+    "The model with the worse open-loop score is the better driver. Only closed-loop tests, in simulation or on the road, see it.",
+  ][step];
+  p.text(text, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Open-loop versus closed-loop evaluation of two made-up policies: the cloned one scores better on logged states and then drifts off the lane when it drives; step through.
+
+**In practice.** Learned planners are now judged in closed loop, in simulators such as those of [Section 9.2](#section-simulation-and-world-models), and fleets supply DAgger-like labels when safety drivers take over. Offline reinforcement learning, which also learns only from logs, is in [Reinforcement Learning](/reinforcement-learning/exploration-offline-imitation).
+
+## Planning-Oriented Networks
+
+```notes
+The middle road between a modular stack and one opaque network.
+- UniAD (CVPR 2023): tracking, mapping, motion forecasting, occupancy and planning in one network, linked by learned queries, trained for the plan.
+- The reported gain on nuScenes: planning L2 error and collision rate down 51.2% and 56.3% against ST-P3, the authors' numbers.
+- Then the caveat, from another group: 73.9% of nuScenes is driving straight, and ego status alone does well in open loop. Treat open-loop planning scores with care.
+- The survey (Chen et al.) lists the open problems: multi-modality, interpretability, causal confusion, robustness, world models.
+```
+
+Between a hand-built stack and one network from pixels to steering lie **modular end-to-end** designs: the familiar modules remain, but they are networks, connected by learned features rather than fixed interfaces, and trained together for the final plan. **UniAD** puts the full stack in one network and orders it around planning: a TrackFormer detects and tracks agents, a MapFormer segments the road, a MotionFormer forecasts every agent's motion, an OccFormer predicts future occupancy, and a planner uses the ego-vehicle query to output waypoints while keeping clear of predicted occupied space. The modules talk through **queries**, learned vectors that each stage refines and passes on.[^cite-uniad]
+
+[^cite-uniad]: Hu et al., 2023 [@hu2023uniad].
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  C["Multi-camera images"] --> B["Bird's-eye-view features"]
+  B --> T["TrackFormer: detect and track agents"]
+  B --> M["MapFormer: lanes, crossings, drivable area"]
+  T -- "agent queries" --> F["MotionFormer: every agent's future"]
+  M -- "map queries" --> F
+  F --> O["OccFormer: future occupancy"]
+  F -- "ego query" --> P["Planner: waypoints"]
+  O -- "avoid occupied cells" --> P
+```
+
+Figure: UniAD's planning-oriented stack: perception and prediction modules pass learned queries forward, and all are trained for the planner's output (after Hu et al., 2023).
+
+On the nuScenes benchmark UniAD reported planning errors and collision rates 51.2% and 56.3% lower than an earlier end-to-end planner, ST-P3, measured **open loop**, against logged trajectories.[^cite-uniad-res] A later analysis qualified such results: 73.9% of nuScenes is straight-ahead driving, where a model given the ego vehicle's own speed and heading can ignore perception and still score well, and the standard metrics do not check that a trajectory stays on the road.[^cite-egostatus] A survey of the field lists the open problems as multi-modal futures, interpretability, causal confusion, robustness and world models.[^cite-e2esurvey]
+
+[^cite-uniad-res]: Hu et al., 2023 [@hu2023uniad]; the authors' figures, open-loop on nuScenes.
+[^cite-egostatus]: Li et al., 2024 [@li2024egostatus].
+[^cite-e2esurvey]: Chen et al., 2024 [@chen2024e2e].
+
+**In practice.** Planning-oriented designs keep inspectable intermediate outputs (tracks, maps, occupancy), which helps debugging and safety arguments; the trend is toward closed-loop benchmarks. The modules themselves are in the [perception](/autonomous-systems/perception), [prediction](/autonomous-systems/prediction) and [motion planning](/autonomous-systems/motion-planning) chapters.
