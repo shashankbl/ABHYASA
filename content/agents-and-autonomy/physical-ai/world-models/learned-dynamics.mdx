@@ -1,0 +1,682 @@
+---
+title: Learned Dynamics for Control
+description: World models small enough to train and plan with at every control step, from Dreamer on real robots to latent planners
+date: 2027-01-01
+tags: [Physical AI, World Models]
+order: 1
+---
+
+```notes
+Section 7.1: world models tied to control.
+- Dreamer learns behaviour in imagination; DayDreamer ran it on four real robots with no simulator.
+- Planners such as TD-MPC2 search over short action sequences in the model at every step.
+- The design question that runs through it: predict pixels, or predict a learned embedding?
+```
+
+## Model-Based RL and Dreamer
+
+```notes
+Define the world model as two learned functions: next state, and reward.
+- Dreamer: learn a latent model from images, then train actor and critic only on imagined rollouts (the loop in the figure).
+- Numbers: DreamerV3's one configuration for 150+ tasks; DayDreamer's A1 walking after 1 hour of real training.
+- Stress that the quadruped curve is a single run, and that the XArm task tied the object to the gripper.
+```
+
+A **world model** is a learned transition model $\hat p(s_{t+1} \mid s_t, a_t)$, usually with a learned reward $\hat r(s_t, a_t)$ beside it. **Model-based RL** trains the model on the robot's own experience and then plans or learns a policy inside it, so most trial and error happens in the model, not on the hardware. The basics (compounding errors, Dyna, latent models) are in [Model-Based RL](/reinforcement-learning/model-based#section-world-models); here we follow what it has done on robots.
+
+**Dreamer** learns a compact latent state from images and trains an actor and a critic purely on trajectories imagined in that latent space, propagating gradients of the predicted values back through them.[^cite-dreamer] Its imagination horizon is short (15 steps) and the critic accounts for rewards beyond it. On 20 visual control tasks it reached an average score of 823 after $5 \times 10^6$ environment steps, against 786 for the model-free D4PG after $10^8$ (5 seeds).[^dreamer-num] **DreamerV3** (2023) kept one configuration across more than 150 tasks and was the first agent to collect diamonds in Minecraft from scratch, without human data, on one GPU for 9 days.[^cite-dreamerv3]
+
+[^cite-dreamer]: Hafner et al., 2020 [@hafner2020].
+
+[^dreamer-num]: PlaNet, an earlier latent planner, scored 332 in the same comparison.
+
+[^cite-dreamerv3]: Hafner et al., 2023 [@hafner2023]. The comparison it draws: VPT used human demonstrations and 720 GPUs for 9 days.
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  R["Robot acts in the world"] -->|"images, rewards"| B[("Replay buffer")]
+  B --> M["Learn the world model: encoder, latent dynamics, reward"]
+  M --> I["Imagine rollouts of 15 steps in latent space"]
+  I --> A["Train actor and critic on imagined returns"]
+  A -->|"new policy"| R
+```
+
+Figure: Dreamer's loop. Real experience only trains the model; the policy learns from imagined rollouts (after Hafner et al., 2020).
+
+**DayDreamer** (2022) asked whether this works on physical robots, with no simulator at all.[^cite-daydreamer] With one set of hyperparameters it trained four robots online:
+
+Table: DayDreamer on real robots (Wu et al., 2022). Each result is the training curve of one robot learning online; the quadruped curve is a single run.
+
+| Robot | Task and inputs | Real training time | Result |
+| --- | --- | --- | --- |
+| Unitree A1 quadruped | roll over, stand up, walk; joint sensors | 1 hour | walks; adapts to pushes within 10 more minutes |
+| UR5 arm | move 3 balls between bins; camera, sparse reward | 8 hours | 2.5 objects per minute, near a human with a joystick |
+| XArm | move a soft object between bins; RGB-D camera | 10 hours | 3.1 objects per minute, comparable to the human[^xarm] |
+| Sphero | drive to a goal; camera only | 2 hours | reaches the goal and stays near it |
+
+[^cite-daydreamer]: Wu et al., 2022 [@wu2022]. On the UR5, Rainbow DQN and PPO learned only to grasp and drop in the same bin.
+
+[^xarm]: The object was tied to the gripper with a string, so it could not get stuck in corners.
+
+**In practice.** Learning directly on hardware is still rare: an hour of walking is cheap, but eight hours of supervised arm time per task is not. The lasting contribution is the recipe, a model trained on real data with the policy trained in imagination, which later work scales up with video (Section 7.2).
+
+## Planning with Learned Models
+
+```notes
+Instead of a policy network, plan at every step: MPC over the learned model.
+- CEM: sample plans, score them in the model, keep the elites, refit, repeat; act on the first step only.
+- TD-MPC2's trick: a horizon of only 3 steps plus a learned value for everything after.
+- On the figure: run it with value (goes round the wall), then switch to no value (gets stuck). That is the whole argument for the terminal value.
+```
+
+A policy network answers instantly but must have learned every answer in advance. **Model predictive control** (MPC) with a learned model searches instead, at every control step, for the action sequence that the model predicts will earn the most over a horizon $H$, plus a learned value $\hat V$ of where it ends:
+
+$$
+a^\star_{t:t+H} = \arg\max_{a_{t:t+H}} \; \mathbb{E}\Big[\textstyle\sum_{h=0}^{H-1} \gamma^h \hat r(s_{t+h}, a_{t+h}) + \gamma^H \hat V(s_{t+H})\Big].
+$$
+
+It executes only $a^\star_t$, observes, and searches again. The **cross-entropy method** (CEM) does the search: sample sequences from a Gaussian, keep the best few (the **elites**), refit the Gaussian to them, repeat.[^tdmpc-try]
+
+[^tdmpc-try]: **Try it:** Play with the value on, then switch to *no value*: the same 3-step search, scored by straight-line distance, stalls at the wall.
+
+```p5
+// Planning with a learned model: the cross-entropy method (CEM) over short
+// action sequences, as in MPC. A point robot must reach the goal round a wall.
+// Each decision: sample 48 plans of 3 steps from a Gaussian, roll them through
+// the model, score them, keep the 6 best, refit the Gaussian (3 rounds), then
+// take only the first action and plan again. "Value beyond H" scores a plan by
+// a learned value of where it ends (here: the distance round the wall); "no
+// value" scores it by the straight-line distance after 3 steps, and gets stuck.
+// The model is taken to be exact here; the numbers are made up.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232, k = Math.min(1, W / 680);
+const STEPS = ["Sample 48 plans", "Score each plan", "Keep the 6 best", "Refit and sample again", "Take the first action"];
+const MODES = ["value beyond H", "no value"];
+const HOR = 3, N = 48, ELITE = 6, ITERS = 3, MAXA = 0.9, MAXD = 16;
+const WALL = { x: 5, y0: 1.4, y1: 6 }, START = [1.6, 4.2], GOAL = [8.6, 4.2], CORNER = [5, 1.1];
+const S = Math.min((W * 0.6 - 16) / 10, (H - 30) / 6), PX = 6, PY = 22; // the plane
+const BX0 = PX + 10 * S + 30, BX1 = W - 6, BY0 = 40, BY1 = H - 34; // the score bars
+let canvas, mode = 0, t = 0, playing = false, since = 0, shade, shadeKey = "";
+
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let r = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r;
+  return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+};
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const X = (x) => PX + x * S, Y = (y) => PY + (6 - y) * S;
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+// The model: move by the action (at most 0.9), stopped by the wall and the edges.
+const move = (s, a) => {
+  const len = Math.hypot(a[0], a[1]), f = len > MAXA ? MAXA / len : 1;
+  let n = [Math.min(9.8, Math.max(0.2, s[0] + a[0] * f)), Math.min(5.8, Math.max(0.2, s[1] + a[1] * f))];
+  if ((s[0] < WALL.x) !== (n[0] < WALL.x)) {
+    const u = (WALL.x - s[0]) / (n[0] - s[0]), yc = s[1] + u * (n[1] - s[1]);
+    if (yc >= WALL.y0) n = [s[0] < WALL.x ? WALL.x - 0.12 : WALL.x + 0.12, yc];
+  }
+  return n;
+};
+// The learned value: minus the distance to the goal the way round the wall.
+const around = (s) => {
+  if (s[0] >= WALL.x) return dist(s, GOAL);
+  const yc = s[1] + ((WALL.x - s[0]) / (GOAL[0] - s[0])) * (GOAL[1] - s[1]);
+  return yc >= WALL.y0 ? dist(s, CORNER) + dist(CORNER, GOAL) : dist(s, GOAL);
+};
+const score = (end, m) => -(m === 0 ? around(end) : dist(end, GOAL));
+const roll = (s, plan) => {
+  const path = [s];
+  plan.forEach((a) => path.push(move(path[path.length - 1], a)));
+  return path;
+};
+
+// One episode per mode, worked out once: every decision's samples, elites and plan.
+const episode = (m) => {
+  const rand = rng(7 + m * 101), gauss = () => Math.sqrt(-2 * Math.log(rand() + 1e-9)) * Math.cos(2 * Math.PI * rand());
+  let s = START, mean = Array.from({ length: HOR }, () => [0, 0]);
+  const out = [];
+  for (let d = 0; d < MAXD && dist(s, GOAL) > 0.35; d++) {
+    let sd = 0.6, first, last;
+    for (let it = 0; it < ITERS; it++) {
+      const plans = Array.from({ length: N }, () => mean.map((mu) => [mu[0] + sd * gauss(), mu[1] + sd * gauss()]));
+      const rolled = plans.map((plan) => {
+        const path = roll(s, plan);
+        return { plan, path, score: score(path[HOR], m) };
+      }).sort((a, b) => b.score - a.score);
+      const elites = rolled.slice(0, ELITE);
+      mean = mean.map((_, h) => [0, 1].map((c) => elites.reduce((acc, e) => acc + e.plan[h][c], 0) / ELITE));
+      const vr = elites.reduce((acc, e) => acc + e.plan.reduce((q, a, h) => q + (a[0] - mean[h][0]) ** 2 + (a[1] - mean[h][1]) ** 2, 0), 0) / (ELITE * HOR * 2);
+      sd = Math.max(0.05, Math.sqrt(vr));
+      if (it === 0) first = rolled;
+      last = rolled;
+    }
+    const planPath = roll(s, mean), next = move(s, mean[0]);
+    out.push({ s, first, last, sd, plan: mean, planPath, next });
+    s = next;
+    mean = [...mean.slice(1), [0, 0]];
+  }
+  return { decisions: out, reached: dist(s, GOAL) <= 0.35, end: s };
+};
+const EPISODES = [episode(0), episode(1)];
+const span = () => EPISODES[mode].decisions.length * STEPS.length;
+
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PILL + 6);
+const modeAt = (mx, my) => (my < 29 || my > 49 ? -1 : MODES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const TOP = 58;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (t + c.go >= 0 && t + c.go < span()));
+
+// The value as shading, drawn once per mode and theme.
+const drawShade = () => {
+  const key = `${mode}${theme.dark}`;
+  if (shadeKey === key) return;
+  shadeKey = key;
+  shade = p.createGraphics(Math.ceil(10 * S), Math.ceil(6 * S));
+  shade.noStroke();
+  const cell = 6;
+  for (let x = 0; x < 10 * S; x += cell)
+    for (let y = 0; y < 6 * S; y += cell) {
+      const s = [(x + cell / 2) / S, 6 - (y + cell / 2) / S];
+      const v = mode === 0 ? around(s) : dist(s, GOAL);
+      shade.fill(...theme.accent, Math.max(0, 70 - v * 7));
+      shade.rect(x, y, cell, cell);
+    }
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), m = modeAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, TOP);
+  if (m >= 0) {
+    mode = m;
+    t = 0;
+    playing = false;
+  } else if (listed >= 0) {
+    playing = false;
+    t = Math.floor(t / STEPS.length) * STEPS.length + listed;
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      t += c.go;
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && t === span() - 1) t = 0;
+      since = p.millis();
+    }
+  }
+};
+
+const pathLine = (pts, col, alpha, weight, dashed) => {
+  p.noFill();
+  p.stroke(...col, alpha);
+  p.strokeWeight(weight);
+  if (dashed) p.drawingContext.setLineDash([4, 3]);
+  p.beginShape();
+  pts.forEach((q) => p.vertex(X(q[0]), Y(q[1])));
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+
+p.draw = () => {
+  if (playing && p.millis() - since > 900) {
+    since = p.millis();
+    if (t < span() - 1) t++;
+    else playing = false;
+  }
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), overMode = modeAt(mx, my), overStep = stepHit(mx, my, STEPS.length, W, TOP);
+  p.cursor(usable(hit) || overMode >= 0 || overStep >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  drawShade();
+  const ep = EPISODES[mode], d = Math.floor(t / STEPS.length), st = t % STEPS.length, dec = ep.decisions[d];
+
+  // The plane: value shading, the wall, start, goal and the path so far.
+  p.image(shade, X(0), Y(6));
+  p.noFill();
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.rect(X(0), Y(6), 10 * S, 6 * S);
+  p.stroke(...theme.ink);
+  p.strokeWeight(4);
+  p.line(X(WALL.x), Y(WALL.y0), X(WALL.x), Y(WALL.y1));
+  p.noStroke();
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.fill(...theme.soft);
+  p.text(mode === 0 ? "shading: learned value (stronger is better)" : "shading: straight-line distance to the goal", X(0), Y(6) - 4);
+  p.noFill();
+  p.stroke(...green());
+  p.strokeWeight(2.5);
+  p.circle(X(GOAL[0]), Y(GOAL[1]), 18);
+  p.noStroke();
+  p.fill(...green());
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("goal", X(GOAL[0]), Y(GOAL[1]) + 12);
+  p.fill(...theme.soft);
+  p.text("wall", X(WALL.x) + 16, Y(5.7));
+  const visited = [...ep.decisions.slice(0, d + 1).map((q) => q.s), ...(st === 4 ? [dec.next] : [])];
+  pathLine(visited, theme.ink, 255, 2);
+
+  // The plans of this step.
+  const rolled = st >= 3 ? dec.last : dec.first;
+  const best = rolled[0].score, worst = rolled[rolled.length - 1].score;
+  rolled.forEach((r, i) => {
+    const q = (r.score - worst) / (best - worst + 1e-9);
+    if (st === 0) pathLine(r.path, theme.soft, 110, 1);
+    else if (st === 1) pathLine(r.path, theme.accent, 30 + 200 * q, 1 + q);
+    else if (st === 2) pathLine(r.path, i < ELITE ? theme.accent : theme.soft, i < ELITE ? 255 : 45, i < ELITE ? 2 : 1);
+    else if (st === 3) pathLine(r.path, theme.soft, 90, 1);
+  });
+  if (st >= 3) {
+    pathLine(dec.planPath, theme.accent, 255, 2.5, st === 4);
+    p.noStroke();
+    p.fill(...theme.accent);
+    dec.planPath.slice(1).forEach((q) => p.circle(X(q[0]), Y(q[1]), 5));
+  }
+  if (st === 4) {
+    p.stroke(...theme.accent);
+    p.strokeWeight(3);
+    arrow(X(dec.s[0]), Y(dec.s[1]), X(dec.next[0]), Y(dec.next[1]), 7);
+  }
+  const here = st === 4 ? dec.next : dec.s;
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(X(here[0]), Y(here[1]), 11);
+
+  // The scores of the plans, best first.
+  setFont(11 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(st >= 3 ? `scores, round ${ITERS} (best left)` : "scores of the 48 plans (best left)", BX0, BY0 - 8);
+  const bw = (BX1 - BX0) / N;
+  const lo = Math.min(worst, best - 0.5), hi = best;
+  rolled.forEach((r, i) => {
+    const h = 8 + ((r.score - lo) / (hi - lo + 1e-9)) * (BY1 - BY0 - 8);
+    const elite = st >= 2 && i < ELITE;
+    p.fill(...(elite ? theme.accent : theme.soft), st === 0 ? 50 : elite ? 255 : 110);
+    p.rect(BX0 + i * bw + 0.5, BY1 - h, Math.max(1, bw - 1), h);
+  });
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(BX0, BY1, BX1, BY1);
+  p.noStroke();
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`best ${best.toFixed(2)}`, BX0, BY1 + 4);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text(`worst ${worst.toFixed(2)}`, BX1, BY1 + 4);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * k, true);
+  p.fill(...theme.ink);
+  p.text(`decision ${d + 1} of ${ep.decisions.length}`, BX0, BY1 + 18);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  controls.forEach((c) => {
+    const on = c.kind === "play" && playing;
+    p.fill(...theme.accent, !usable(c) ? 12 : on ? 255 : c === hit ? 70 : 28);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent), usable(c) ? 255 : 90);
+    setFont(11.5, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  MODES.forEach((name, i) => {
+    p.fill(...theme.accent, i === mode ? 255 : i === overMode ? 70 : 28);
+    p.rect(pillX(i), 29, PILL, 20, 4);
+    p.fill(...(i === mode ? theme.paper : theme.accent));
+    setFont(11, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, pillX(i) + PILL / 2, 39);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === st);
+    p.fill(...(i === st ? theme.accent : i < st ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, TOP + i * 15);
+  });
+  const ly = TOP + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const stuck = mode === 1 && d >= 5;
+  const say = [
+    `From where the robot is, draw 48 action sequences of ${HOR} steps from a Gaussian around the last plan, and roll each through the model.`,
+    mode === 0
+      ? "Score a plan by the learned value of where it ends. The value knows the way round the wall, far beyond 3 steps."
+      : "Score a plan by how close it ends to the goal, in a straight line. Nothing beyond 3 steps counts.",
+    `Keep the 6 best plans (the elites). The best scores ${best.toFixed(2)}.`,
+    `Refit the Gaussian to the elites and sample again. After ${ITERS} rounds the spread has shrunk from 0.60 to ${dec.sd.toFixed(2)}.`,
+    t === span() - 1 && ep.reached
+      ? `Take the first action only. The goal is reached after ${ep.decisions.length} decisions, each a fresh plan of 3 steps.`
+      : stuck
+        ? "Stuck at the wall: every detour of 3 steps ends farther from the goal in a straight line, so the planner never picks one."
+        : "Take only the first action, observe where the robot really is, and plan again from there.",
+  ][st];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(say, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: CEM planning with a 3-step horizon (made-up world, exact model). Step through one decision, or Play the episode; switch the value off to see the planner stall.
+
+The last term matters: without $\hat V$ the planner sees only $H$ steps. PETS (2018) planned with CEM over an ensemble of probabilistic networks, a model that knows how uncertain it is, summing predicted rewards over the horizon only.[^cite-pets] **TD-MPC** (2022) plans in the latent space of a model that never decodes observations, and bootstraps beyond the horizon from a learned value. **TD-MPC2** (2024) uses a horizon of just 3 steps, 512 sampled sequences, 64 elites and 6 iterations, with some samples drawn from a learned policy to start the search well.[^cite-tdmpc] It used one set of hyperparameters across 104 continuous-control tasks, and a single 317M-parameter agent learned 80 tasks across domains and embodiments, all in simulation.
+
+[^cite-pets]: Chua et al., 2018 [@chua2018].
+
+[^cite-tdmpc]: Hansen et al., 2022 [@hansen2022]; Hansen et al., 2024 [@hansen2024]. TD-MPC2 uses MPPI, which refits the Gaussian with a weighted average of the elites.
+
+**In practice.** MPC over learned models is common in research on manipulation and locomotion and costs compute at every step; its benefit is that a new goal needs a new score, not a new policy. Chapter 9 covers the [locomotion](/physical-ai/locomotion) controllers that plan this way alongside learned policies.
+
+## Latent vs Pixel Prediction
+
+```notes
+What should the model predict? Pixels force it to predict every leaf; an embedding lets it drop what is unpredictable.
+- Walk the figure: the pixel model's loss is 96% leaves when windy.
+- V-JEPA 2: 1M hours of video, then 62 hours of robot video; planning on two Franka arms in labs it never saw.
+- Read the table with its trial counts: 10 trials per cell. And the cost: 16 s per action vs 4 min for a video model.
+```
+
+A model can predict the next observation itself, or only an **embedding** of it. Pixels give a rich training signal, but a pixel model must also predict what cannot be predicted (in the words of the V-JEPA 2 authors, the precise location of each leaf on a tree) and spends its capacity there.[^cite-vjepa-leaf] A **joint-embedding predictive architecture** (JEPA) predicts in a learned representation space instead; the target encoder is an exponential moving average of the online one, which keeps the representation from collapsing to a constant.[^jepa-fig]
+
+[^cite-vjepa-leaf]: Assran et al., 2025 [@assran2025].
+
+[^jepa-fig]: **The figure.** Made-up pixels and embedding. With windy leaves, the pixel model's loss is almost all on leaves; the embedding model's loss is all on the ball.
+
+```p5
+// Why predict in a latent space rather than in pixels. A ball moves to the
+// right over a patch of leaves that flicker at random. A model that predicts
+// pixels must guess every leaf; its best guess under squared error is their
+// average, a grey blur, and almost all of its loss goes on leaves it could never
+// predict. A model that predicts an embedding (here: the ball's position and
+// velocity, four numbers) spends its loss on the ball. Steps: the next frame,
+// pixel prediction, where the pixel loss goes, latent prediction. "Calm" and
+// "windy" change how much the leaves flicker. All numbers are made up.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206, k = Math.min(1, W / 680);
+const STEPS = ["The next frame", "Predict the pixels", "Where the pixel loss goes", "Predict an embedding"];
+const WINDS = [["calm", 0.12], ["windy", 0.5]];
+const GX = 18, GY = 13, R = 1.6, SHIFT = 0.45; // grid, ball radius, prediction error (cells)
+const C = Math.min((W * 0.72 - 40) / (3 * GX), (H - 46) / GY); // cell size
+const P0 = 4, GAP = 14, PTOP = 30, PW = GX * C;
+const LX = P0 + 3 * (PW + GAP) + 6; // the latent bars
+let canvas, step = 0, wind = 1, frame = 0, since = 0, playing = false;
+
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let r = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r;
+  return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+};
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+
+// The world at a frame: the ball's place and velocity, and each leaf's shade.
+const world = (f) => {
+  const rand = rng(1000 + f * 17 + wind * 7);
+  const amp = WINDS[wind][1];
+  const leaves = Array.from({ length: GX * GY }, () => 0.5 + amp * (2 * rand() - 1));
+  const x = 3 + ((f * 1.1) % (GX - 6)), y = 6.5 + Math.sin(f * 0.7) * 1.5;
+  return { leaves, ball: [x, y], vel: [1.1, Math.cos(f * 0.7) * 1.05] };
+};
+const inBall = (i, j, b) => Math.hypot(i + 0.5 - b[0], j + 0.5 - b[1]) < R;
+// Per cell: what is really there, what the pixel model predicts, and the error.
+const cells = () => {
+  const now = world(frame + 1), pred = [now.ball[0] - SHIFT, now.ball[1] + 0.2];
+  let leafLoss = 0, ballLoss = 0;
+  const out = [];
+  for (let j = 0; j < GY; j++)
+    for (let i = 0; i < GX; i++) {
+      const realBall = inBall(i, j, now.ball), predBall = inBall(i, j, pred);
+      const real = realBall ? 1 : now.leaves[j * GX + i], guess = predBall ? 1 : 0.5;
+      const err = (real - guess) ** 2;
+      if (realBall || predBall) ballLoss += err;
+      else leafLoss += err;
+      out.push({ i, j, realBall, predBall, real, guess, err });
+    }
+  return { out, leafLoss, ballLoss, now, pred };
+};
+
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PILL + 6);
+const windAt = (mx, my) => (my < 29 || my > 49 ? -1 : WINDS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const TOP = 58;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), w = windAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, TOP);
+  if (w >= 0) wind = w;
+  else if (listed >= 0) {
+    step = listed;
+    playing = false;
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      step += c.go;
+      playing = false;
+    } else {
+      playing = !playing;
+      since = p.millis();
+    }
+  }
+};
+
+const panel = (n, title, fillOf, shown) => {
+  const x0 = P0 + n * (PW + GAP);
+  setFont(11.5 * k, true);
+  p.noStroke();
+  p.fill(...(shown ? theme.ink : theme.soft));
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(title, x0, PTOP - 5);
+  if (shown) grid.out.forEach((c) => {
+    p.fill(...fillOf(c));
+    p.rect(x0 + c.i * C, PTOP + c.j * C, C + 0.5, C + 0.5);
+  });
+  p.noFill();
+  p.stroke(...theme.soft, shown ? 120 : 70);
+  p.strokeWeight(1);
+  if (!shown) p.drawingContext.setLineDash([3, 3]);
+  p.rect(x0, PTOP, PW, GY * C);
+  p.drawingContext.setLineDash([]);
+};
+let grid;
+
+p.draw = () => {
+  if (playing && p.millis() - since > 700) {
+    since = p.millis();
+    frame++;
+  }
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), overWind = windAt(mx, my), overStep = stepHit(mx, my, STEPS.length, W, TOP);
+  p.cursor(usable(hit) || overWind >= 0 || overStep >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  grid = cells();
+  const maxErr = 0.36;
+  panel(0, "real next frame", (c) => (c.realBall ? amber() : mix(theme.paper, green(), 0.15 + 0.8 * c.real)), true);
+  panel(1, "pixel prediction", (c) => (c.predBall ? amber() : mix(theme.paper, theme.soft, 0.35)), step >= 1);
+  panel(2, "squared error per pixel", (c) => [...theme.accent, Math.min(255, 20 + (c.err / maxErr) * 235)], step >= 2);
+
+  // The pixel loss, split between leaves and ball.
+  const total = grid.leafLoss + grid.ballLoss, leafShare = grid.leafLoss / total;
+  const by = PTOP + GY * C + 8;
+  p.noStroke();
+  setFont(11.5 * k, step === 2);
+  p.textAlign(p.LEFT, p.TOP);
+  if (step >= 2) {
+    const x0 = P0 + 2 * (PW + GAP);
+    p.fill(...green());
+    p.rect(x0, by, PW * leafShare, 8);
+    p.fill(...amber());
+    p.rect(x0 + PW * leafShare, by, PW * (1 - leafShare), 8);
+    p.fill(...theme.ink);
+    p.text(`leaves ${Math.round(leafShare * 100)}% · ball ${Math.round((1 - leafShare) * 100)}%`, x0, by + 11);
+  }
+  if (step >= 1) {
+    p.fill(...theme.soft);
+    setFont(11 * k, false);
+    p.text(`pixel loss ${total.toFixed(1)}`, P0 + PW + GAP, by + 11);
+  }
+
+  // The embedding: position and velocity, real (outline) and predicted (filled).
+  const z = [grid.now.ball[0] / GX, grid.now.ball[1] / GY, grid.now.vel[0] / 2, grid.now.vel[1] / 2 + 0.5];
+  const zh = [grid.pred[0] / GX, grid.pred[1] / GY, grid.now.vel[0] / 2 - 0.03, grid.now.vel[1] / 2 + 0.52];
+  const names = ["x", "y", "vx", "vy"], LW = W - LX - 4, bh = (GY * C - 6) / 4;
+  setFont(11.5 * k, true);
+  p.fill(...(step >= 3 ? theme.ink : theme.soft));
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("embedding", LX, PTOP - 5);
+  names.forEach((n, i) => {
+    const y = PTOP + i * (bh + 2);
+    setFont(11 * k, false);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(n, LX, y + bh / 2);
+    const bx = LX + 20, bw = LW - 22;
+    if (step >= 3) {
+      p.fill(...theme.accent, 200);
+      p.rect(bx, y + 3, bw * zh[i], bh - 6, 2);
+    }
+    p.noFill();
+    p.stroke(...(step >= 3 ? theme.ink : theme.soft), step >= 3 ? 255 : 90);
+    p.strokeWeight(1.2);
+    p.rect(bx, y + 3, bw * z[i], bh - 6, 2);
+  });
+  const latentLoss = z.reduce((a, v, i) => a + (v - zh[i]) ** 2, 0);
+  if (step >= 3) {
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(11.5 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`loss ${latentLoss.toFixed(3)}, all on the ball`, LX, by + 11);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  controls.forEach((c) => {
+    const on = c.kind === "play" && playing;
+    p.fill(...theme.accent, !usable(c) ? 12 : on ? 255 : c === hit ? 70 : 28);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent), usable(c) ? 255 : 90);
+    setFont(11.5, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  WINDS.forEach(([name], i) => {
+    p.fill(...theme.accent, i === wind ? 255 : i === overWind ? 70 : 28);
+    p.rect(pillX(i), 29, PILL, 20, 4);
+    p.fill(...(i === wind ? theme.paper : theme.accent));
+    setFont(11, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${name} leaves`, pillX(i) + PILL / 2, 39);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, TOP + i * 15);
+  });
+  const ly = TOP + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const say = [
+    "The ball moves on; the leaves behind it flicker at random. Play runs the video.",
+    "No model can know each leaf. Under squared error the best guess is their average: a grey blur, with the ball about right.",
+    `${Math.round(leafShare * 100)}% of the pixel loss is on the leaves: capacity spent on noise, not on the ball.`,
+    "An encoder that keeps only what is predictable (the ball's place and speed) lets the model predict 4 numbers, and its whole loss is about the ball.",
+  ][step];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(say, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Pixel prediction spends its loss on unpredictable detail; latent prediction does not (made-up numbers). Step through, and switch between calm and windy leaves.
+
+Dreamer decodes images as a training signal; TD-MPC2 never does. **V-JEPA 2** (Meta, 2025) pretrained a video encoder on over a million hours of internet video without actions, then trained an action-conditioned predictor on its frozen features with under 62 hours of unlabelled robot video from the DROID dataset.[^cite-vjepa2] It plans by minimising the distance between the predicted embedding and that of a goal image, with CEM, executing the first action and replanning.[^cite-dinowm] Deployed with no data from the two test labs:
+
+Table: Zero-shot manipulation from image goals on Franka arms in two labs, success out of 10 trials per cell, averaged over the labs (Assran et al., 2025, Tables 2 and 3; the Cosmos row is lab 2 only).
+
+| Planner or policy | Reach | Grasp cup | Grasp box | Pick-and-place cup | Pick-and-place box | Time per action |
+| --- | --- | --- | --- | --- | --- | --- |
+| Octo, a policy[^cite-octo] | 100% | 15% | 0% | 15% | 10% | one forward pass |
+| V-JEPA 2-AC, latent planning | 100% | 65% | 25% | 80% | 65% | 16 s |
+| Cosmos video model, same planner[^cite-cosmos-vj] | 80% | 0% | 20% | 0% | 0% | 4 min |
+
+[^cite-vjepa2]: Assran et al., 2025 [@assran2025]. The predictor has 300M parameters; the encoder up to 1B.
+
+[^cite-dinowm]: A related idea plans on frozen DINOv2 patch features: Zhou et al., 2025 [@zhou2025]. See [Vision Foundation Models](/computer-vision/vision-foundation-models#section-foundation-models).
+
+[^cite-octo]: Octo Model Team et al., 2024 [@octo2024]. Chapter 6 covers such [policies](/physical-ai/vla-models).
+
+[^cite-cosmos-vj]: NVIDIA, 2025 [@nvidia2025cosmos]; 80 samples and 10 iterations, against 800 samples for V-JEPA 2-AC, on one RTX 4090.
+
+Ten trials per cell is a small sample: 8 of 10 has a 95% interval of roughly 49% to 94%. The authors also report that the model is sensitive to where the camera stands (they tried several positions before settling on one) and that long horizons remain hard, so the pick-and-place runs were given image sub-goals.
+
+**In practice.** Latent planning is a research result as of 2026, not a deployed method. Its appeal is data: video without actions is abundant and robot data is not (Chapter 5, [Robot Data](/physical-ai/robot-data)).

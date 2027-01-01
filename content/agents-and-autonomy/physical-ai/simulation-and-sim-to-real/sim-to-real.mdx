@@ -1,0 +1,811 @@
+---
+title: Crossing the Reality Gap
+description: Why policies trained in simulation fail on robots, and the three ways across the gap, randomising the simulator, identifying the robot, and adapting on the fly
+date: 2027-01-01
+tags: [Physical AI, Simulation]
+order: 2
+---
+
+```notes
+Section 8.2: the reality gap and how to cross it.
+- The optimiser exploits whatever the simulator gets wrong.
+- Three answers: randomise the simulator (domain randomisation, ADR); identify the robot and fix the simulator; let the policy infer the conditions as it acts (RMA).
+- Finally real-to-sim: build the simulator from the real scene, and use it to evaluate.
+```
+
+## The Reality Gap
+
+```notes
+Define the gap; then the uncomfortable point: optimising in simulation seeks out the simulator's errors.
+- Figure: the sweep finds the sharp peak that only exists in simulation; a few real trials reveal the gap; Koos et al. optimise score and transferability together.
+- The table: where gaps come from, and which method of this section answers each.
+```
+
+The **reality gap** is the difference between how a controller behaves in simulation and on the real robot. It is not random noise. Koos et al. (2013) argued that the best controllers in simulation often score highly *because* they exploit phenomena the simulator models badly, and proposed the **transferability approach**: optimise the simulated score and an estimate of the gap together, the estimate learned from about ten tests on the real robot.[^cite-koos]
+
+[^cite-koos]: Koos et al., 2013 [@koos2013]. **The figure:** made-up curves; step through, or Play.
+
+```p5
+// The optimiser finds the simulator's mistakes (after Koos et al., 2013). One
+// parameter of a walking controller, its step frequency, scored in simulation
+// and on the real robot. The two agree at moderate frequencies; at high ones the
+// simulated feet slide without losing grip, so simulation shows a peak the robot
+// never reaches. Steps: optimise in simulation, run the winner on the robot,
+// measure the gap with a few real trials, optimise score and transferability
+// together. The curves and trials are made up.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214, k = Math.min(1, W / 680);
+const STEPS = ["Optimise in simulation", "Run the winner on the robot", "Measure the gap: 8 real trials", "Optimise both: score and gap"];
+const FMIN = 0.5, FMAX = 3, PX0 = 40, PX1 = W - 10, PY0 = 24, PY1 = H - 32;
+const bump = (f, c, w) => Math.exp(-(((f - c) / w) ** 2));
+const sim = (f) => 0.72 * bump(f, 1.55, 0.55) + 0.95 * bump(f, 2.55, 0.16);
+const real = (f) => 0.66 * bump(f, 1.5, 0.55) * (f > 2.1 ? Math.exp(-(f - 2.1) * 2.2) : 1);
+const TRIALS = [0.8, 1.2, 1.6, 1.9, 2.2, 2.45, 2.65, 2.9];
+let canvas, step = 0, since = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const PX = (f) => PX0 + ((f - FMIN) / (FMAX - FMIN)) * (PX1 - PX0), PY = (v) => PY1 - v * (PY1 - PY0);
+// The optimiser: a sweep over all frequencies, keeping the best simulated score so far.
+const climb = (() => {
+  const path = [];
+  let best = FMIN;
+  for (let f = FMIN; f <= FMAX + 1e-9; f += 0.05) {
+    if (sim(f) > sim(best)) best = f;
+    path.push(best);
+  }
+  return path;
+})();
+const simBest = climb[climb.length - 1];
+// The gap, estimated from the real trials and interpolated between them.
+const gapAt = (f) => {
+  const pts = TRIALS.map((t) => [t, Math.abs(sim(t) - real(t))]);
+  if (f <= pts[0][0]) return pts[0][1];
+  for (let i = 1; i < pts.length; i++)
+    if (f <= pts[i][0]) {
+      const u = (f - pts[i - 1][0]) / (pts[i][0] - pts[i - 1][0]);
+      return pts[i - 1][1] + u * (pts[i][1] - pts[i - 1][1]);
+    }
+  return pts[pts.length - 1][1];
+};
+const GAPMAX = 0.12;
+const transferBest = (() => {
+  let best = FMIN;
+  for (let f = FMIN; f <= FMAX; f += 0.01) if (gapAt(f) < GAPMAX && sim(f) > sim(best)) best = f;
+  return best;
+})();
+
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  since = p.millis();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      playing = false;
+      goTo(step + c.go);
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+const label = (s, x, y, col, bold, size, align) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align ?? p.LEFT, p.CENTER);
+  p.text(s, x, y);
+};
+const curve = (fn, col, weight, dashed) => {
+  p.noFill();
+  p.stroke(...col);
+  p.strokeWeight(weight);
+  if (dashed) p.drawingContext.setLineDash([5, 4]);
+  p.beginShape();
+  for (let f = FMIN; f <= FMAX + 1e-9; f += 0.01) p.vertex(PX(f), PY(fn(f)));
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+};
+
+p.draw = () => {
+  if (playing && p.millis() - since > 2200) {
+    if (step < STEPS.length - 1) goTo(step + 1);
+    else playing = false;
+  }
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), over = stepHit(mx, my, STEPS.length, W, 32);
+  p.cursor(usable(hit) || over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const t = Math.min(1, (p.millis() - since) / 1200);
+
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.line(PX0, PY1, PX1, PY1);
+  p.line(PX0, PY0, PX0, PY1);
+  [0.5, 1, 1.5, 2, 2.5, 3].forEach((f) => label(f.toFixed(1), PX(f), PY1 + 11, theme.soft, false, 10, p.CENTER));
+  label("step frequency (Hz)", PX1, PY1 + 23, theme.soft, false, 10.5, p.RIGHT);
+  label("walking speed", PX0 + 4, PY0 - 12, theme.soft, false, 10.5);
+
+  // Where the measured gap is too large, once it has been measured.
+  if (step >= 3) {
+    p.noStroke();
+    p.fill(...amber(), 26);
+    let from = -1;
+    for (let f = FMIN; f <= FMAX + 0.011; f += 0.01) {
+      const bad = f <= FMAX && gapAt(f) >= GAPMAX;
+      if (bad && from < 0) from = f;
+      if (!bad && from >= 0) {
+        p.rect(PX(from), PY0, PX(f) - PX(from), PY1 - PY0);
+        from = -1;
+      }
+    }
+    label("gap too large", PX(FMAX) - 4, PY1 - 10, amber(), true, 10.5, p.RIGHT);
+  }
+  curve(sim, theme.accent, 2);
+  label("simulation", PX(1.0), PY(sim(1.0)) - 12, theme.accent, true, 11, p.CENTER);
+  if (step >= 1) {
+    curve(real, theme.ink, 1.8, true);
+    label("real robot", PX(0.85), PY(real(0.85)) + 14, theme.ink, true, 11, p.CENTER);
+  }
+
+  // Step 1: the sweep, with the best simulated score found so far.
+  const shown = step === 0 ? Math.round(t * (climb.length - 1)) : climb.length - 1;
+  const at = FMIN + shown * 0.05;
+  p.noStroke();
+  for (let i = 0; i <= shown; i++) {
+    p.fill(...theme.accent, 70);
+    p.circle(PX(FMIN + i * 0.05), PY(sim(FMIN + i * 0.05)), 4);
+  }
+  p.fill(...theme.accent);
+  p.circle(PX(climb[shown]), PY(sim(climb[shown])), 11);
+  if (step === 0 && shown < climb.length - 1) {
+    p.stroke(...theme.accent, 110);
+    p.strokeWeight(1);
+    p.line(PX(at), PY0, PX(at), PY1);
+  }
+  if (step >= 1) {
+    const yr = PY(real(simBest));
+    p.stroke(...amber());
+    p.strokeWeight(2);
+    p.line(PX(simBest), PY(sim(simBest)) + 6, PX(simBest), yr - 5);
+    p.noStroke();
+    p.fill(...amber());
+    p.circle(PX(simBest), yr, 10);
+    label(`real ${real(simBest).toFixed(2)} at ${simBest.toFixed(2)} Hz`, PX(simBest) - 10, yr - 10, amber(), true, 11, p.RIGHT);
+  }
+  if (step >= 2) {
+    TRIALS.forEach((f) => {
+      p.stroke(...theme.ink, 120);
+      p.strokeWeight(1);
+      p.line(PX(f), PY(sim(f)), PX(f), PY(real(f)));
+      p.noStroke();
+      p.fill(...theme.ink);
+      p.rect(PX(f) - 3, PY(real(f)) - 3, 6, 6);
+    });
+  }
+  if (step >= 3) {
+    p.noStroke();
+    p.fill(...green());
+    p.circle(PX(transferBest), PY(sim(transferBest)), 11);
+    p.circle(PX(transferBest), PY(real(transferBest)), 8);
+    label(`${transferBest.toFixed(2)} Hz`, PX(transferBest) + 9, PY(sim(transferBest)) - 10, green(), true, 11);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  controls.forEach((c) => {
+    const on = c.kind === "play" && playing;
+    p.fill(...theme.accent, !usable(c) ? 12 : on ? 255 : c === hit ? 70 : 28);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent), usable(c) ? 255 : 90);
+    setFont(11.5, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const say = [
+    `An optimiser that searches the whole range (here, a sweep) passes the broad hill and ends on a sharp peak at ${simBest.toFixed(2)} Hz, where the simulated feet slide without losing grip.`,
+    `On the robot that gait scores ${real(simBest).toFixed(2)}, not ${sim(simBest).toFixed(2)}: the best controller in simulation exploits what the simulator gets wrong.`,
+    "Run a few controllers on the robot and compare: where the two scores differ, the simulator is not to be trusted. Between trials the gap is interpolated.",
+    `Keep only controllers with a small gap and take the best of them: ${transferBest.toFixed(2)} Hz scores ${sim(transferBest).toFixed(2)} in simulation and ${real(transferBest).toFixed(2)} on the robot.`,
+  ][step];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(say, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: An optimiser finds a peak that exists only in simulation; a few real trials expose it, and penalising the gap picks a controller that transfers (made-up curves). Step through, or Play.
+
+Table: Where the gap comes from, with the method of this section that answers each.
+
+| Source | Example | Answer |
+| --- | --- | --- |
+| Actuators | motor dynamics, delays through hardware and software layers, joint compliance[^cite-hwangbo-gap] | identify: actuator models |
+| Timing | the delay between observation and action[^cite-tan-gap] | randomise or simulate the latency |
+| Contact and terrain | friction, deformable ground, foot slip | randomise; adapt online |
+| The robot's own model | masses, link lengths, wear | randomise; identify |
+| Appearance | textures, lighting, camera placement | randomise the rendering |
+
+[^cite-hwangbo-gap]: Hwangbo et al., 2019 [@hwangbo2019], who call them "nearly impossible to model accurately".
+
+[^cite-tan-gap]: Tan et al., 2018 [@tan2018].
+
+**In practice.** A sim-to-real result is a claim about hardware, so it should come with real trials and their failures. Reinforcement learning's view of the same problem is in [RL in the Real World](/reinforcement-learning/rl-in-practice#section-real-world-rl).
+
+## Domain Randomisation
+
+```notes
+If you cannot make the simulator right, make it varied: train on many simulators, and the real robot is one more.
+- Tobin: random textures, 1.5 cm localisation, 38 of 40 real grasps.
+- Peng: 95 randomised dynamics parameters; read the ablation table with its trial counts.
+- ADR: let the curriculum widen the ranges itself (the figure). OpenAI's cube: 60% and 20%, over 10 trials.
+```
+
+**Domain randomisation** trains on many simulators instead of one: with enough variability, in the words of Tobin et al. (2017), "the real world may appear to the model as just another variation".[^cite-tobin] They randomised textures, lighting, camera pose and distractor objects, and trained an object detector on simulated images alone that was accurate to 1.5 cm on real images; a Fetch robot using it picked the target in 38 of 40 trials. Peng et al. (2018) randomised 95 dynamics parameters for pushing a puck with the same arm, and tested on the real robot which of them mattered:[^cite-peng]
+
+[^cite-tobin]: Tobin et al., 2017 [@tobin2017].
+
+[^cite-peng]: Peng et al., 2018 [@peng2018]. A feed-forward policy trained without randomisation succeeded in 0 of 10 real trials.
+
+Table: Real-robot success of the recurrent pushing policy when one group of parameters is not randomised (Peng et al., 2018, Table III; ± as reported).
+
+| Trained with | Success on the real robot | Trials |
+| --- | --- | --- |
+| all 95 parameters randomised | 0.89 ± 0.06 | 28 |
+| fixed link masses | 0.64 ± 0.10 | 22 |
+| fixed puck friction | 0.48 ± 0.10 | 27 |
+| fixed time between actions (latency) | 0.29 ± 0.11 | 17 |
+| no observation noise | 0.25 ± 0.12 | 12 |
+
+Choosing the ranges by hand is its own problem. **Automatic domain randomisation** (ADR, OpenAI, 2019) starts from a single simulator and widens each parameter's range when the policy does well at its boundary, narrowing it when the policy does poorly.[^cite-adr]
+
+[^cite-adr]: OpenAI et al., 2019 [@openai2019]. **The figure:** made-up policy and numbers; ADR's rule is the paper's.
+
+```p5
+// Automatic domain randomisation (after OpenAI et al., 2019), in two of its
+// parameters: the friction of the fingertips and the size of the object, as
+// multiples of their nominal values. Training starts on the nominal simulator
+// only. At each step ADR picks one boundary of the range, tests the policy with
+// that parameter pinned there, and widens the range if the policy succeeds
+// often (above t_H), narrows it if it rarely does (below t_L). The policy gets
+// better as it trains on harder worlds, so the range keeps growing, until it
+// covers the real robot's values (which ADR never sees). Back, Next, Play step
+// through the iterations. The policy and all numbers are made up.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226, k = Math.min(1, W / 680);
+const T = 80, TH = 0.8, TL = 0.4, STEP = 0.05, REAL = [0.58, 1.18];
+const AX0 = 46, AY0 = 10, AS = Math.min(H - 44, W * 0.48) / 1.6; // the parameter plane: 0.2 … 1.8
+const EX0 = AX0 + 1.6 * AS + 46, EX1 = W - 8, EY0 = 30, EY1 = H - 34; // the entropy plot
+const NAMES = ["lower friction", "upper friction", "lower size", "upper size"];
+let canvas, it = 0, since = 0, playing = false;
+
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let r = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r;
+  return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+};
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+
+// The run, worked out once: ranges, the boundary tested, its success rate, the decision.
+const RUN = (() => {
+  const rand = rng(5);
+  let lo = [0.98, 0.98], hi = [1.02, 1.02], skill = 0.3;
+  const out = [{ lo: [...lo], hi: [...hi], test: -1 }];
+  for (let i = 1; i <= T; i++) {
+    const b = Math.floor(rand() * 4), dim = b >> 1, upper = b & 1;
+    const value = upper ? hi[dim] : lo[dim];
+    // Made up: the further from nominal, the harder; skill grows with the range trained on.
+    const hard = Math.abs(Math.log(value)) * (dim === 0 ? 0.7 : 1.2);
+    const rate = Math.max(0, Math.min(1, 0.97 - hard / (0.35 + skill) + (rand() - 0.5) * 0.08));
+    let decision = "keep";
+    if (rate >= TH) {
+      decision = "widen";
+      if (upper) hi[dim] = Math.min(1.8, hi[dim] + STEP);
+      else lo[dim] = Math.max(0.2, lo[dim] - STEP);
+    } else if (rate < TL) {
+      decision = "narrow";
+      if (upper) hi[dim] = Math.max(1, hi[dim] - STEP);
+      else lo[dim] = Math.min(1, lo[dim] + STEP);
+    }
+    skill += 0.015 + 0.03 * Math.log((hi[0] - lo[0]) * (hi[1] - lo[1]) + 1);
+    out.push({ lo: [...lo], hi: [...hi], test: b, value, rate, decision });
+  }
+  return out;
+})();
+const entropy = (r) => (Math.log(r.hi[0] - r.lo[0]) + Math.log(r.hi[1] - r.lo[1])) / 2;
+const covers = (r) => REAL.every((v, d) => v >= r.lo[d] && v <= r.hi[d]);
+const FIRST = RUN.findIndex(covers);
+const AX = (v) => AX0 + (v - 0.2) * AS, AY = (v) => AY0 + (1.8 - v) * AS;
+const EMIN = Math.log(0.04), EMAX = Math.log(1.6);
+const EX = (i) => EX0 + (i / T) * (EX1 - EX0), EY = (e) => EY1 - ((e - EMIN) / (EMAX - EMIN)) * (EY1 - EY0);
+
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.kind !== "go" || (it + c.go >= 0 && it + c.go <= T));
+const inPlot = (mx, my) => mx >= EX0 && mx <= EX1 && my >= EY0 - 6 && my <= EY1 + 6;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my);
+  if (inPlot(mx, my)) {
+    it = Math.round(((mx - EX0) / (EX1 - EX0)) * T);
+    playing = false;
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      it += c.go;
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && it === T) it = 0;
+      since = p.millis();
+    }
+  }
+};
+
+const label = (s, x, y, col, bold, size, align) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align ?? p.LEFT, p.CENTER);
+  p.text(s, x, y);
+};
+
+p.draw = () => {
+  if (playing && p.millis() - since > 160) {
+    since = p.millis();
+    if (it < T) it++;
+    else playing = false;
+  }
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || inPlot(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const r = RUN[it], ok = covers(r);
+
+  // The parameter plane: the range trained on, and the real robot's values.
+  p.noFill();
+  p.stroke(...theme.soft, 130);
+  p.strokeWeight(1);
+  p.rect(AX(0.2), AY(1.8), 1.6 * AS, 1.6 * AS);
+  [0.5, 1, 1.5].forEach((v) => {
+    label(v.toFixed(1), AX(v), AY(0.2) + 10, theme.soft, false, 10, p.CENTER);
+    label(v.toFixed(1), AX(0.2) - 5, AY(v), theme.soft, false, 10, p.RIGHT);
+  });
+  label("fingertip friction (× nominal)", AX(1.8), AY(0.2) + 22, theme.soft, false, 10.5, p.RIGHT);
+  p.push();
+  p.translate(AX(0.2) - 30, AY(1));
+  p.rotate(-Math.PI / 2);
+  label("object size (× nominal)", 0, 0, theme.soft, false, 10.5, p.CENTER);
+  p.pop();
+  p.noStroke();
+  p.fill(...theme.accent, 45);
+  p.rect(AX(r.lo[0]), AY(r.hi[1]), (r.hi[0] - r.lo[0]) * AS, (r.hi[1] - r.lo[1]) * AS);
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.5);
+  p.rect(AX(r.lo[0]), AY(r.hi[1]), (r.hi[0] - r.lo[0]) * AS, (r.hi[1] - r.lo[1]) * AS);
+  // The boundary just tested.
+  if (r.test >= 0) {
+    const dim = r.test >> 1, col = r.decision === "widen" ? green() : r.decision === "narrow" ? amber() : theme.soft;
+    p.stroke(...col);
+    p.strokeWeight(3.5);
+    if (dim === 0) p.line(AX(r.value), AY(r.hi[1]), AX(r.value), AY(r.lo[1]));
+    else p.line(AX(r.lo[0]), AY(r.value), AX(r.hi[0]), AY(r.value));
+  }
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.circle(AX(1), AY(1), 5);
+  label("nominal", AX(1) + 6, AY(1) - 7, theme.soft, false, 10);
+  p.fill(...(ok ? green() : theme.paper));
+  p.stroke(...(ok ? green() : theme.ink));
+  p.strokeWeight(1.6);
+  p.rect(AX(REAL[0]) - 5, AY(REAL[1]) - 5, 10, 10, 2);
+  label("real robot", AX(REAL[0]) - 8, AY(REAL[1]), ok ? green() : theme.ink, true, 10.5, p.RIGHT);
+
+  // ADR entropy over the iterations.
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.line(EX0, EY1, EX1, EY1);
+  p.line(EX0, EY0, EX0, EY1);
+  label("ADR entropy (nats per parameter)", EX0, EY0 - 14, theme.ink, true, 11);
+  [0, 40, 80].forEach((i) => label(String(i), EX(i), EY1 + 10, theme.soft, false, 10, p.CENTER));
+  label("iteration (click to jump)", EX1, EY1 + 22, theme.soft, false, 10.5, p.RIGHT);
+  if (FIRST > 0) {
+    p.stroke(...green(), 140);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(EX(FIRST), EY0, EX(FIRST), EY1);
+    p.drawingContext.setLineDash([]);
+    label("covers the robot", EX(FIRST) + 4, EY1 - 8, green(), false, 10);
+  }
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.beginShape();
+  RUN.slice(0, it + 1).forEach((q, i) => p.vertex(EX(i), EY(entropy(q))));
+  p.endShape();
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(EX(it), EY(entropy(r)), 7);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  controls.forEach((c) => {
+    const on = c.kind === "play" && playing;
+    p.fill(...theme.accent, !usable(c) ? 12 : on ? 255 : c === hit ? 70 : 28);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent), usable(c) ? 255 : 90);
+    setFont(11.5, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(13 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(it === 0 ? "Start: the nominal simulator" : `Iteration ${it} of ${T}`, W + 16, 34, SIDE - 18);
+  const pct = (v) => `${Math.round(v * 100)}%`;
+  const say =
+    it === 0
+      ? `Train on the simulator as designed. ADR will widen a boundary when the policy succeeds ${pct(TH)} of the time there, and narrow it below ${pct(TL)}.`
+      : `Pinned the ${NAMES[r.test]} at ${r.value.toFixed(2)}: success ${pct(r.rate)}, so ${r.decision === "keep" ? "keep the range" : r.decision === "widen" ? "widen it by 0.05" : "narrow it by 0.05"}. ${ok ? "The range now covers the real robot's values, though ADR never measured them." : "The real robot's values are still outside the range."}`;
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(say, W + 16, 56, SIDE - 18);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("The edge just tested: green if widened, grey if kept (amber if narrowed).", W + 16, H - 34, SIDE - 18);
+};
+```
+
+Figure: ADR widens the training ranges as the policy improves, until they cover the real robot's values, which it never measures (made-up numbers). Step, Play, or click the plot.
+
+With ADR, a five-fingered hand solved a Rubik's cube whose solution needed 15 face rotations in 60% of trials, and 26 rotations in 20%, over 10 trials, with a policy trained on about 13,000 years of simulated experience.[^rubik] Manual randomisation, trained with the same compute, failed to transfer.
+
+[^rubik]: The moves came from a standard solver; what was learned was the control and the vision. Training ran for months on 64 V100 GPUs and 920 machines of 32 CPU cores.
+
+**In practice.** Every legged-robot result in this chapter randomised dynamics in training; ADR's automatic ranges are rarer than hand-set ones around values measured on the robot. More in [Locomotion](/physical-ai/locomotion).
+
+## System Identification, Adaptation and Real-to-Sim
+
+```notes
+Three ways to use the real robot's own data.
+- Identify: measure the actuators and put a model of them in the simulator (Tan; Hwangbo's actuator net).
+- Adapt: RMA infers the conditions from half a second of history as it walks. Figure: the estimate catches up 0.5 s after the oily patch.
+- Real-to-sim: build the simulator from the real scene, to train (RialTo) or to evaluate (SIMPLER).
+```
+
+**System identification** measures the real robot and fits the simulator to it. Tan et al. (2018) built an actuator model from measurements of the real motors and simulated the latency, then also randomised the rest.[^cite-tan] Hwangbo et al. (2019) learned an **actuator network** on the real ANYmal, from commanded actions to joint torques, and ran it inside the simulator, which still ran about a thousand times faster than real time.[^cite-hwangbo] **Adaptation** goes further: the policy estimates the conditions as it acts. In **RMA** (2021) a base policy is trained in simulation with the true environment factors, compressed into a vector of **extrinsics**, and an adaptation module learns to estimate that vector from the last 0.5 s of states and actions.[^rma-fig]
+
+[^cite-tan]: Tan et al., 2018 [@tan2018].
+
+[^cite-hwangbo]: Hwangbo et al., 2019 [@hwangbo2019].
+
+[^rma-fig]: Kumar et al., 2021 [@kumar2021]. **The figure:** the timings are the paper's; the signals are made up.
+
+```p5
+// Rapid motor adaptation (after Kumar et al., 2021). A quadruped walks onto an
+// oily patch at 1.5 s, or has a payload dropped on it. Its base policy was
+// trained in simulation with the true environment factors, compressed into an
+// "extrinsics" vector z (one number here). On the robot z is unknown: an
+// adaptation module estimates it from the last 0.5 s of joint states and
+// actions, 10 times a second, and the base policy acts on the latest estimate
+// 100 times a second. Steps: true extrinsics, the estimate, the speed with
+// adaptation, and a robust policy without it. Point at the plot to read values.
+// The timings (0.5 s history, 10 Hz and 100 Hz) are from the paper; the signals are made up.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 224, k = Math.min(1, W / 680);
+const STEPS = ["True extrinsics z", "Estimate from 0.5 s of history", "Speed with adaptation", "Robust policy, no adaptation"];
+const EVENTS = [
+  { name: "oily patch", before: 0.15, after: 0.85, what: "the ground turns slippery" },
+  { name: "payload", before: 0.15, after: 0.6, what: "a 5 kg payload lands on its back" },
+];
+const TEND = 4, T0 = 1.5, HIST = 0.5, PX0 = 40, PX1 = W - 8;
+const A0 = 38, A1 = 108, B0 = 136, B1 = H - 28; // two plots: extrinsics, then speed
+let canvas, step = 0, ev = 0, since = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let r = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r;
+  return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+};
+// The signals, at 100 Hz.
+const SERIES = EVENTS.map((e, n) => {
+  const rand = rng(3 + n), N = TEND * 100;
+  const z = Array.from({ length: N + 1 }, (_, i) => (i / 100 < T0 ? e.before : e.after));
+  const zh = [], v = [], vr = [];
+  let est = e.before, slip = 0;
+  for (let i = 0; i <= N; i++) {
+    const t = i / 100;
+    if (i % 10 === 0) {
+      // Every 0.1 s: the average of the last 0.5 s, as a history encoder would see it, plus noise.
+      const from = Math.max(0, i - HIST * 100);
+      est = z.slice(from, i + 1).reduce((a, b) => a + b, 0) / (i + 1 - from) + (rand() - 0.5) * 0.04;
+    }
+    zh.push(est);
+    const miss = Math.abs(z[i] - est);
+    slip = 0.9 * slip + 0.1 * miss;
+    v.push(Math.max(0, 0.95 - 1.1 * slip - 0.05 * z[i] + (rand() - 0.5) * 0.02));
+    // A robust policy, trained over all conditions without z: cautious everywhere, hit harder by the change.
+    vr.push(Math.max(0, 0.7 - (t >= T0 ? 0.28 * (e.after - e.before) + 0.12 * Math.exp(-(t - T0) * 1.5) : 0) + (rand() - 0.5) * 0.02));
+  }
+  return { z, zh, v, vr };
+});
+
+const PX = (t) => PX0 + (t / TEND) * (PX1 - PX0);
+const AY = (z) => A1 - z * (A1 - A0), BY = (v) => B1 - v * (B1 - B0);
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const PILL = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PILL + 6);
+const eventAt = (mx, my) => (my < 29 || my > 49 ? -1 : EVENTS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const TOP = 58;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), e = eventAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, TOP);
+  if (e >= 0) ev = e;
+  else if (listed >= 0) {
+    step = listed;
+    playing = false;
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      step += c.go;
+      playing = false;
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) step = 0;
+      since = p.millis();
+    }
+  }
+};
+
+const label = (s, x, y, col, bold, size, align) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align ?? p.LEFT, p.CENTER);
+  p.text(s, x, y);
+};
+const line = (arr, map, col, weight, dashed) => {
+  p.noFill();
+  p.stroke(...col);
+  p.strokeWeight(weight);
+  if (dashed) p.drawingContext.setLineDash([5, 4]);
+  p.beginShape();
+  arr.forEach((v, i) => p.vertex(PX(i / 100), map(v)));
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+};
+
+p.draw = () => {
+  if (playing && p.millis() - since > 1800) {
+    since = p.millis();
+    if (step < STEPS.length - 1) step++;
+    else playing = false;
+  }
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), oe = eventAt(mx, my), over = stepHit(mx, my, STEPS.length, W, TOP);
+  const inPlot = mx >= PX0 && mx <= PX1 && my >= A0 && my <= B1;
+  p.cursor(usable(hit) || oe >= 0 || over >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const s = SERIES[ev], e = EVENTS[ev];
+
+  // Axes and the event.
+  [[A0, A1, "extrinsics z"], [B0, B1, "forward speed (m/s)"]].forEach(([y0, y1, name]) => {
+    p.stroke(...theme.soft, 140);
+    p.strokeWeight(1);
+    p.line(PX0, y1, PX1, y1);
+    p.line(PX0, y0, PX0, y1);
+    label(name, PX0 + 4, y0 - 9, theme.soft, false, 10.5);
+  });
+  [0, 1, 2, 3, 4].forEach((t) => label(`${t}`, PX(t), B1 + 10, theme.soft, false, 10, p.CENTER));
+  label("time (s)", PX1, B1 + 21, theme.soft, false, 10.5, p.RIGHT);
+  p.stroke(...amber(), 160);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(PX(T0), A0 - 4, PX(T0), B1);
+  p.drawingContext.setLineDash([]);
+  label(e.name, PX(T0) + 4, A0 - 9, amber(), true, 10.5);
+
+  if (step >= 1) {
+    // The history window behind the pointer (or just after the event).
+    const tw = inPlot ? ((mx - PX0) / (PX1 - PX0)) * TEND : T0 + 0.3;
+    p.noStroke();
+    p.fill(...theme.accent, 30);
+    p.rect(PX(Math.max(0, tw - HIST)), A0, PX(tw) - PX(Math.max(0, tw - HIST)), A1 - A0);
+    label("0.5 s of history", PX(tw) - 3, A1 + 8, theme.accent, false, 10, p.RIGHT);
+  }
+  line(s.z, AY, theme.ink, 1.8, step >= 1);
+  if (step >= 1) {
+    p.noFill();
+    p.stroke(...theme.accent);
+    p.strokeWeight(2);
+    p.beginShape();
+    s.zh.forEach((v, i) => {
+      if (i > 0) p.vertex(PX(i / 100), AY(s.zh[i - 1]));
+      p.vertex(PX(i / 100), AY(v));
+    });
+    p.endShape();
+    label("estimate ẑ, every 0.1 s", PX(TEND) - 2, AY(s.zh[s.zh.length - 1]) + 11, theme.accent, true, 10.5, p.RIGHT);
+  }
+  label(step >= 1 ? "true z (unseen on the robot)" : "true z", PX(0.08), AY(s.z[0]) - 9, theme.ink, false, 10.5);
+  if (step >= 2) {
+    line(s.v, BY, green(), 2);
+    label("RMA", PX(TEND) - 2, BY(s.v[s.v.length - 1]) - 9, green(), true, 10.5, p.RIGHT);
+  }
+  if (step >= 3) {
+    line(s.vr, BY, amber(), 2);
+    label("robust, no z", PX(TEND) - 2, BY(s.vr[s.vr.length - 1]) + 10, amber(), true, 10.5, p.RIGHT);
+  }
+  if (inPlot) {
+    const i = Math.max(0, Math.min(TEND * 100, Math.round(((mx - PX0) / (PX1 - PX0)) * TEND * 100)));
+    p.stroke(...theme.accent, 110);
+    p.strokeWeight(1);
+    p.line(PX(i / 100), A0, PX(i / 100), B1);
+    const bits = [`t = ${(i / 100).toFixed(2)} s`, `z ${s.z[i].toFixed(2)}`];
+    if (step >= 1) bits.push(`ẑ ${s.zh[i].toFixed(2)}`);
+    if (step >= 2) bits.push(`RMA ${s.v[i].toFixed(2)} m/s`);
+    if (step >= 3) bits.push(`robust ${s.vr[i].toFixed(2)} m/s`);
+    label(bits.join(" · "), PX0 + 4, 9, theme.accent, true, 10.5);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  controls.forEach((c) => {
+    const on = c.kind === "play" && playing;
+    p.fill(...theme.accent, !usable(c) ? 12 : on ? 255 : c === hit ? 70 : 28);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent), usable(c) ? 255 : 90);
+    setFont(11.5, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  });
+  EVENTS.forEach((x, i) => {
+    p.fill(...theme.accent, i === ev ? 255 : i === oe ? 70 : 28);
+    p.rect(pillX(i), 29, PILL, 20, 4);
+    p.fill(...(i === ev ? theme.paper : theme.accent));
+    setFont(11, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(x.name, pillX(i) + PILL / 2, 39);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, TOP + i * 15);
+  });
+  const ly = TOP + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lag = (() => {
+    const i0 = T0 * 100;
+    for (let i = i0; i < s.zh.length; i++) if (Math.abs(s.zh[i] - s.z[i]) < 0.08) return (i - i0) / 100;
+    return NaN;
+  })();
+  const say = [
+    `At ${T0} s ${e.what}. In simulation the base policy was told the true extrinsics z, which encode friction, mass and terrain; on the robot nobody knows them.`,
+    `The adaptation module infers z from how the joints have moved in the last 0.5 s. It catches up ${lag.toFixed(1)} s after the change, with no real-world training.`,
+    "The base policy uses the latest estimate at 100 Hz: it stumbles while the estimate lags, then walks on with a gait suited to the new conditions.",
+    "A policy trained to be robust to every condition, without z, is cautious everywhere: slower on good ground, and still hit by the change.",
+  ][step];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(say, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: RMA's adaptation module re-estimates the extrinsics 10 times a second from 0.5 s of history, and the base policy recovers (made-up signals). Step through; switch the event.
+
+RMA was trained entirely in simulation and deployed on a Unitree A1 with no fine-tuning. Indoors it was compared with the manufacturer's controller and learned baselines over 5 trials per method; outdoors it crossed tall vegetation in all its trials, descended hiking-trail stairs in 70% and crossed cement and pebble piles in 80%.[^cite-rma-out]
+
+[^cite-rma-out]: Kumar et al., 2021 [@kumar2021]. The outdoor trial counts are not all given.
+
+**Real-to-sim** builds the simulator from the real scene. RialTo (2024) scanned real scenes into simulated "digital twins", fine-tuned imitation policies in them with RL, and reported an improvement of 67% over its baselines in average success rate across eight manipulation tasks.[^cite-rialto] SIMPLER (2024) built simulated copies of common real set-ups to *evaluate* policies: over about 1,500 evaluation episodes, policies' success rates in simulation correlated strongly with those on the real robots, though its authors stress that a simulator remains an imperfect proxy.[^cite-simpler]
+
+[^cite-rialto]: Torne et al., 2024 [@torne2024].
+
+[^cite-simpler]: Li et al., 2024 [@li2024simpler].
+
+**In practice.** Identification and randomisation are combined, adaptation modules are common in legged robots, and simulated evaluation is becoming a cheap first filter before real trials (Chapter 5, [Robot Data](/physical-ai/robot-data)).
