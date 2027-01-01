@@ -1,0 +1,458 @@
+---
+title: Data for Coding Agents
+description: Trajectories, tasks made by breaking working code, verifiers that judge candidates, and spending compute at inference
+date: 2026-12-31
+tags: [Agentic Software Engineering]
+order: 2
+---
+
+```notes
+Section 10.2: what training and running a coding agent consumes besides compute.
+- Tasks with environments, and trajectories of an agent solving them.
+- Verifiers that say which candidate is right.
+- And the inference side: sample many candidates, let a verifier choose.
+```
+
+## Trajectories and Synthetic Tasks
+
+```notes
+An agent learns from trajectories: the sequence of thoughts, commands and observations that solved a task.
+- Rejection-sampling fine-tuning: run a strong agent many times, keep the runs whose tests pass, fine-tune on them.
+- The bottleneck is tasks with working environments. SWE-Gym's 2,438 took hundreds of human hours.
+- SWE-smith (Yang et al., 2025) makes tasks by breaking working code: four strategies, keep the breaks that fail a passing test, let a model write the issue.
+- Walk the diagram left to right. Result: 50k tasks from 128 repositories, 5,016 trajectories, a 32B model at 40.2% on SWE-bench Verified.
+```
+
+An agent learns to act from **trajectories**: the whole record of one attempt at a task, every thought, command and observation, ending in a patch. The simplest way to use them is **rejection-sampling fine-tuning**, also called filtered behaviour cloning: run a strong agent on many tasks, keep only the trajectories whose final patch passes the tests, and fine-tune a smaller model on those. SWE-Gym's 491 trajectories (Section 10.1) were collected this way from GPT-4o and Claude 3.5 Sonnet.[^cite-swegym-traj]
+
+The bottleneck is not the agent but the tasks: each needs a repository with its dependencies installed and a test that fails before the fix and passes after. Yang and colleagues turned the process around. **SWE-smith** starts from a working repository and *breaks* it, keeping only the breaks that make a passing test fail; a model then writes an issue describing the symptom.[^cite-swesmith]
+
+[^cite-swegym-traj]: Pan et al., 2025 [@pan2025swegym].
+[^cite-swesmith]: Yang et al., 2025 [@yang2025swesmith].
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  R["Python repository<br/>(tests pass)"] --> E["Build its<br/>environment once"]
+  E --> B["Make bug candidates:<br/>LM modify or rewrite,<br/>AST edits, combine,<br/>revert a past PR"]
+  B --> T{"Run the tests:<br/>a passing test<br/>now fails?"}
+  T -- "no" --> X["Discard"]
+  T -- "yes" --> I["LM writes the<br/>issue text"]
+  I --> A["Strong agent attempts it"]
+  A --> F{"Resolved?"}
+  F -- "yes" --> D["Training trajectory"]
+```
+
+Figure: The SWE-smith pipeline, after Yang et al. (2025). Bugs are made in working code, so every task comes with its environment and a failing test.
+
+> **Example** (Measured). From 128 repositories SWE-smith produced about 50,000 tasks, an order of magnitude more than earlier datasets. With 5,016 trajectories of Claude 3.7 Sonnet on them, the authors fine-tuned Qwen 2.5 Coder 32B into SWE-agent-LM-32B, which resolved 40.2% of SWE-bench Verified (2025). Trajectories from reverted pull requests were the most useful; AST edits and model rewrites came close.[^cite-swesmith2]
+
+R2E-Gym takes a third route: it turns commits into tasks by generating tests and back-translating the change into an issue, reaching more than 8,100 tasks and 34.4% on SWE-bench Verified with a 32B model.[^cite-r2e]
+
+[^cite-swesmith2]: Yang et al., 2025 [@yang2025swesmith].
+[^cite-r2e]: Jain et al., 2025 [@jain2025r2egym].
+
+**In practice.** Open-weight coding agents of 2025 were mostly trained this way: trajectories of a frontier model on synthetic or mined tasks, which is distillation of the agent's behaviour. Synthetic tasks exclude the benchmark's repositories (SWE-smith leaves out SWE-bench's twelve), but contamination remains a concern for any score, as [Chapter 5](/agentic-software-engineering/benchmarks) discusses.
+
+## Verifiers and Reward Models for Code
+
+```notes
+A verifier scores a candidate solution; it is what turns many samples into one answer, and it can be the reward in training.
+- Execution-based: run tests, written or generated. Execution-free: a learned model reads the code or the trajectory.
+- CodeT (Chen et al., ICLR 2023): generate tests too, then trust agreement. On the figure, step to the end: x3 passes the most tests, but x1 and x2 agree with each other and win, 6 to 4.
+- On SWE tasks: a learned verifier lifted SWE-Gym's agent to 32.0%; R2E-Gym found test-based and learned verifiers fail differently, and combined them to 51%.
+```
+
+A **verifier** scores a candidate solution. It is the reward during training, and at inference it picks one answer out of many. Verifiers for code come in two kinds: **execution-based**, which run the candidate against tests, and **execution-free**, a learned model that reads the candidate (and sometimes how it behaved) and predicts whether it is right.
+
+When there are no tests, a model can write them. CodeT samples programs and tests from the same model, runs every program on every test, and trusts *agreement*: programs that pass exactly the same tests form a group, scored by the number of programs times the number of tests they pass. The assumption is that wrong programs are wrong in different ways, while right ones agree.[^cite-codet][^fig11-try]
+
+[^cite-codet]: Chen et al., 2023 [@chen2023codet].
+[^fig11-try]: **Try it:** step through. The four programs and five tests are the example in the CodeT paper; the matrix is computed by running them.
+
+```p5
+// CodeT's dual execution agreement on the example from its paper: four
+// programs and five generated tests for "return the square of a number".
+// Each program is run on each test; programs that pass the same tests form a
+// consensus set, scored |programs| x |tests|. Back, Next, Reset; the steps
+// are buttons too.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 204, k = Math.min(1, W / 680);
+const STEPS = ["Sample programs", "Generate tests", "Run every pair", "Group by behaviour", "Score and pick"];
+const SAY = [
+  "The model samples four programs for “return the square of a number”. Two are right.",
+  "The same model writes five tests. Two of them are wrong: num_square(1) == 2 and num_square(3) == 6.",
+  "Every program runs on every test. x3, which doubles, passes four tests, more than any correct program.",
+  "Programs that pass exactly the same tests behave alike: x1 and x2 form one group; x3 and x4 are alone.",
+  "Score = programs × tests: 2 × 3 = 6 for x1 and x2, 4 for x3, 2 for x4. The pick is x1: agreement beats the raw count of passed tests.",
+];
+const PROGS = [["x1", "return a**2", (a) => a ** 2], ["x2", "return a*a", (a) => a * a], ["x3", "return a*2", (a) => a * 2], ["x4", "return a", (a) => a]];
+const TESTS = [[1, 1], [2, 4], [0, 0], [1, 2], [3, 6]]; // num_square(input) == expected
+const AMBER = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const GREEN = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const passes = PROGS.map(([, , f]) => TESTS.map(([x, y]) => f(x) === y));
+// Consensus sets: programs with the same pass pattern.
+const keyOf = (i) => passes[i].map((b) => (b ? 1 : 0)).join("");
+const groups = [];
+PROGS.forEach((_, i) => {
+  const g = groups.find((gr) => gr.key === keyOf(i));
+  if (g) g.rows.push(i);
+  else groups.push({ key: keyOf(i), rows: [i], tests: passes[i].filter(Boolean).length });
+});
+groups.forEach((g) => (g.score = g.rows.length * g.tests));
+const best = groups.reduce((a, b) => (b.score > a.score ? b : a));
+const groupOf = (i) => groups.findIndex((g) => g.rows.includes(i));
+let canvas, step = 0, since = 0;
+
+const setFont = (size, bold) => {
+  p.drawingContext.letterSpacing = "0px";
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// Code in JetBrains Mono, with its ligatures off (a hair of letter spacing).
+const mono = (size) => {
+  p.textFont("JetBrains Mono, monospace");
+  p.textStyle(p.NORMAL);
+  p.textSize(size);
+  p.drawingContext.letterSpacing = "0.1px";
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "reset", x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind === "reset" ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  since = p.millis();
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) goTo(listed);
+  else if (usable(c)) goTo(c.kind === "reset" ? 0 : step + c.go);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const t = ease((p.millis() - since) / 900);
+  const Y0 = 34, RH = 32, MX = W * 0.31, CWD = 30 * k, SX = MX + 5 * CWD + 14, TX = W * 0.64;
+  const tint = [theme.accent, AMBER(), GREEN()];
+
+  setFont(10.5 * k, true);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("PROGRAMS", 2, 6);
+  if (step >= 1) p.text("GENERATED TESTS", TX, 6);
+  if (step >= 4) {
+    p.textAlign(p.CENTER, p.TOP);
+    p.text("SCORE", SX + 22 * k, 6);
+  }
+
+  // The programs, one row each; grouped rows share a tint from step 4.
+  PROGS.forEach(([name, code], i) => {
+    const y = Y0 + i * RH, g = groupOf(i);
+    if (step >= 3) {
+      p.noStroke();
+      p.fill(...tint[g], groups[g] === best && step >= 4 ? 45 : 22);
+      p.rect(0, y - 2, SX - 8, RH - 4, 4);
+    }
+    setFont(12 * k, true);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(name, 6, y + RH / 2 - 3);
+    mono(11 * k);
+    p.text(code, 32 * k, y + RH / 2 - 3);
+  });
+
+  // The tests, listed on the right, and the matrix of results.
+  TESTS.forEach(([x, y], j) => {
+    const cx = MX + j * CWD + CWD / 2;
+    if (step >= 1) {
+      setFont(11 * k, true);
+      p.noStroke();
+      p.fill(...theme.ink);
+      p.textAlign(p.CENTER, p.BOTTOM);
+      p.text(`y${j + 1}`, cx, Y0 - 3);
+      mono(10.5 * k);
+      p.textAlign(p.LEFT, p.TOP);
+      const wrong = y !== x * x;
+      p.fill(...(wrong ? AMBER() : theme.ink));
+      p.text(`y${j + 1}  assert num_square(${x}) == ${y}`, TX, Y0 + j * 22);
+    }
+    PROGS.forEach((_, i) => {
+      const cy = Y0 + i * RH + RH / 2 - 3, shown = step >= 2 && (step > 2 || (i * 5 + j) / 20 < t);
+      p.stroke(...theme.soft, 90);
+      p.strokeWeight(1);
+      p.fill(...theme.paper);
+      if (step >= 1) p.rect(cx - 11 * k, cy - 11 * k, 22 * k, 22 * k, 3);
+      if (shown) {
+        p.noStroke();
+        setFont(13 * k, true);
+        p.fill(...(passes[i][j] ? GREEN() : theme.soft));
+        p.textAlign(p.CENTER, p.CENTER);
+        p.text(passes[i][j] ? "✓" : "·", cx, cy);
+      }
+    });
+  });
+
+  // Scores per consensus set, and the naive alternative.
+  if (step >= 4) {
+    groups.forEach((g) => {
+      const y = Y0 + g.rows[0] * RH + (g.rows.length * RH) / 2 - 3 - 2;
+      setFont(12 * k, g === best);
+      p.noStroke();
+      p.fill(...(g === best ? theme.accent : theme.ink));
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(`${g.rows.length}×${g.tests} = ${g.score}`, SX + 22 * k, y);
+    });
+  }
+  if (step >= 2) {
+    setFont(11 * k, false);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.LEFT, p.TOP);
+    const most = passes.map((r) => r.filter(Boolean).length);
+    p.text(`tests passed: ${most.map((m, i) => `x${i + 1} ${m}`).join(", ")}`, 2, Y0 + 4 * RH + 4);
+  }
+
+  // The explanation column.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, width - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(SAY[step], W + 16, ly, SIDE - 18);
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+};
+```
+
+Figure: CodeT's dual execution agreement on its paper's example: the largest group of programs that agree wins, not the program that passes most tests. Step through.
+
+> **Example** (Measured). With `code-davinci-002`, CodeT raised pass@1 on HumanEval from 47.0% to 65.8%.[^cite-codet2] On repository tasks, SWE-Gym trained a learned verifier on its agent's successful and failed trajectories; choosing the best of several runs with it raised the agent from 20.6% to 32.0% on SWE-bench Verified.[^cite-swegym-ver] R2E-Gym found that the two kinds fail differently: generated tests often cannot tell candidates apart, while learned verifiers lean on style. Each alone saturated around 42–43% on SWE-bench Verified; combined, they reached 51% (2025).[^cite-r2e2]
+
+[^cite-codet2]: Chen et al., 2023 [@chen2023codet]. LEVER instead learns a verifier from the program, its execution result and the question (Ni et al., 2023 [@ni2023lever]).
+[^cite-swegym-ver]: Pan et al., 2025 [@pan2025swegym].
+[^cite-r2e2]: Jain et al., 2025 [@jain2025r2egym].
+
+**In practice.** A learned verifier on a trajectory is an outcome reward model; the distinction from process reward models, which score each step, is covered in [Large Language Models](/large-language-models/preference-and-rlvr#section-rlvr-and-reasoning). Generating tests for an issue before fixing it, so they can judge the fix, is part of [Chapter 6](/agentic-software-engineering/testing-and-repair).
+
+## Scaling Test-Time Compute for Code
+
+```notes
+Code is where sampling more pays off most, because candidates can be checked.
+- AlphaCode (2022): sample a very large number of programs, filter by the problem's example tests (about 99% removed), cluster by behaviour, submit 10. Top 54.3% of competitors.
+- Coverage vs selection: Large Language Monkeys, SWE-bench Lite from 15.9% with one sample to 56% with 250.
+- On the figure: coverage keeps rising; what you actually get depends on the verifier. A weak one plateaus.
+- CodeMonkeys: 69.8% coverage but 57.4% selected on SWE-bench Verified, for about 2,300 USD.
+```
+
+A coding problem can be attempted many times, and the attempts checked. That makes code the clearest case for **test-time compute**: spending more computation at inference, here by sampling many candidates and choosing among them.[^read-ttc] AlphaCode built a system around it in 2022: it sampled a very large number of programs per competitive-programming problem, filtered out those that failed the problem's example tests (about 99% of samples), clustered the rest by their behaviour on generated inputs, and submitted one program from each of the largest ten clusters. In simulated Codeforces contests it ranked, on average, in the top 54.3% of participants, and its solve rate grew roughly log-linearly with the number of samples.[^cite-alphacode]
+
+Two quantities must be kept apart. **Coverage** (pass@k) is the fraction of problems for which *some* sample is correct; the score is what is left after a verifier picks one.
+
+> **Example** (Measured). With repeated sampling, the fraction of SWE-bench Lite issues solved by DeepSeek-Coder-V2-Instruct rose from 15.9% with one sample to 56% with 250; without automatic verifiers, majority voting and reward models plateaued beyond several hundred samples.[^cite-monkeys] CodeMonkeys reached 69.8% coverage on SWE-bench Verified but a score of 57.4% after selection, for about 2,300 USD of inference (2025).[^cite-codemonkeys] SWE-RL's score rose from 33.6% with 20 samples to 40.0% with 160, then only to 41.0% with 500.[^cite-swerl-scale][^fig12-try]
+
+[^read-ttc]: The general methods (best-of-N, voting, thinking budgets) are in [Test-Time Compute Scaling](/large-language-models/decoding-and-test-time-compute#section-test-time-compute).
+[^cite-alphacode]: Li et al., 2022 [@li2022alphacode].
+[^cite-monkeys]: Brown et al., 2024 [@brown2024monkeys].
+[^cite-codemonkeys]: Ehrlich et al., 2025 [@ehrlich2025codemonkeys].
+[^cite-swerl-scale]: Wei et al., 2025 [@wei2025swerl].
+[^fig12-try]: **Try it:** point at the plot to read off $k$; choose a verifier. The problems are simulated (seeded), and the learned verifier accepts 90% of correct and 5% of wrong samples.
+
+```p5
+// Coverage (pass@k) against k, and the score once a verifier picks one sample.
+// 200 simulated problems with seeded per-sample success rates p (a quarter
+// unsolvable). Coverage: mean of 1 - (1 - p)^k. Learned verifier: accepts a
+// correct sample with probability 0.9 and a wrong one with 0.05, then picks
+// among accepted ones at random (exact expected value). Random pick:
+// mean p. Point at the plot to read off k; the pills choose a verifier.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214, k = Math.min(1, W / 680);
+const KMAX = 1000, A = 0.9, F = 0.05;
+const AMBER = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const GREEN = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// A seeded generator, so the problems are the same every time.
+let seed = 7;
+const rand = () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const PROBS = Array.from({ length: 200 }, () => (rand() < 0.25 ? 0 : Math.pow(rand(), 2.6)));
+const mean = (f) => PROBS.reduce((s, q) => s + f(q), 0) / PROBS.length;
+const coverage = (n) => mean((q) => 1 - Math.pow(1 - q, n));
+const learned = (n) =>
+  mean((q) => {
+    if (q === 0) return 0;
+    // Each sample is accepted on its own; among accepted ones a sample is
+    // right with probability Aq / (Aq + F(1 - q)), among rejected ones with
+    // (1 - A)q / (1 - Aq - F(1 - q)). Exact for a uniform pick.
+    const acc = A * q + F * (1 - q), any = 1 - Math.pow(1 - acc, n);
+    return any * ((A * q) / acc) + (1 - any) * (((1 - A) * q) / (1 - acc));
+  });
+const random = () => mean((q) => q);
+const CURVES = [
+  { name: "Tests", f: coverage, col: () => GREEN(), say: "A perfect check, like hidden tests: whenever some sample is right, it is found. The score equals coverage." },
+  { name: "Learned", f: learned, col: () => theme.accent, say: "A learned verifier that sometimes accepts wrong samples. With more samples, more wrong ones get through: the score levels off below coverage." },
+  { name: "Random", f: random, col: () => AMBER(), say: "No verifier: pick a sample at random. More samples don't help at all; the score stays at pass@1." },
+];
+let canvas, chosen = 1;
+
+const setFont = (size, bold) => {
+  p.drawingContext.letterSpacing = "0px";
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : CURVES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const PX = 46 * k, PY = 10, PW = W - PX - 70 * k, PH = H - 44;
+const toX = (n) => PX + (Math.log10(n) / Math.log10(KMAX)) * PW;
+const fromX = (x) => Math.pow(10, ((x - PX) / PW) * Math.log10(KMAX));
+const toY = (v) => PY + PH - v * PH;
+// Each curve sampled once, on a log grid of k.
+const GRID = Array.from({ length: 61 }, (_, i) => Math.pow(10, (i / 60) * Math.log10(KMAX)));
+const TABLE = CURVES.map((c) => GRID.map((n) => c.f(n)));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const hit = pillAt(...mouse());
+  if (hit >= 0) chosen = hit;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = pillAt(mx, my);
+  const inPlot = mx >= PX && mx <= PX + PW && my >= PY && my <= PY + PH;
+  const n = inPlot ? Math.max(1, Math.round(fromX(mx))) : 250;
+  p.cursor(hit >= 0 ? p.HAND : inPlot ? p.CROSS : p.ARROW);
+  p.background(...theme.paper);
+
+  // Axes: k on a log scale, the fraction of problems solved.
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(PX, PY + PH, PX + PW, PY + PH);
+  p.line(PX, PY, PX, PY + PH);
+  setFont(10.5 * k, false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  [1, 10, 100, 1000].forEach((v) => {
+    p.stroke(...theme.soft, 50);
+    p.line(toX(v), PY, toX(v), PY + PH);
+    p.noStroke();
+    p.text(String(v), toX(v), PY + PH + 4);
+  });
+  p.text("samples per problem, k (log scale)", PX + PW / 2, PY + PH + 18);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 0.25, 0.5, 0.75].forEach((v) => {
+    p.stroke(...theme.soft, 50);
+    p.line(PX, toY(v), PX + PW, toY(v));
+    p.noStroke();
+    p.text(`${Math.round(v * 100)}%`, PX - 5, toY(v));
+  });
+
+  // The curves: the chosen one bold. Coverage is the "Tests" curve.
+  CURVES.forEach((c, i) => {
+    p.noFill();
+    p.stroke(...c.col(), i === chosen ? 255 : 110);
+    p.strokeWeight(i === chosen ? 2.6 : 1.4);
+    p.beginShape();
+    GRID.forEach((g, j) => p.vertex(toX(g), toY(TABLE[i][j])));
+    p.endShape();
+    p.noStroke();
+    setFont(11 * k, i === chosen);
+    p.fill(...c.col());
+    p.textAlign(p.LEFT, p.CENTER);
+    const last = TABLE[i][GRID.length - 1];
+    p.text(i === 0 ? "coverage" : c.name.toLowerCase(), toX(KMAX) + 5, toY(last) + (i === 2 ? 0 : i === 1 ? 2 : -2));
+  });
+  // The k being read off, and each curve's value there.
+  p.stroke(...theme.ink, 90);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(toX(n), PY, toX(n), PY + PH);
+  p.drawingContext.setLineDash([]);
+  CURVES.forEach((c, i) => {
+    p.noStroke();
+    p.fill(...c.col());
+    p.circle(toX(n), toY(c.f(n)), i === chosen ? 8 : 6);
+  });
+
+  // The explanation column: the verifier pills, its description, the readout.
+  p.textAlign(p.CENTER, p.CENTER);
+  CURVES.forEach((c, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === chosen ? 255 : i === hit ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === chosen ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.text(c.name, pillX(i) + PILL / 2, 12);
+  });
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(CURVES[chosen].say, W + 16, 32, SIDE - 18);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`At k = ${n}:`, W + 16, H - 52);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`coverage ${Math.round(coverage(n) * 100)}%, learned ${Math.round(learned(n) * 100)}%, random ${Math.round(random() * 100)}%`, W + 16, H - 34, SIDE - 18);
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+};
+```
+
+Figure: Coverage and the selected score against the number of samples, for 200 simulated problems. Point at the plot; choose a verifier.
+
+**In practice.** Agents in products rarely sample hundreds of times per task, but the same logic runs inside them: an agent that writes a reproduction test first, runs it after each edit and retries is spending test-time compute with a verifier it built itself. The gap between coverage and selection is why better verifiers, and tests that cannot be gamed (Section 10.1), are as valuable as better generators.
