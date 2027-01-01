@@ -1,0 +1,789 @@
+---
+title: Sparsity and Compressed Sensing
+description: Signals with few significant coefficients in a good basis, how such signals can be recovered from far fewer linear measurements than samples, and the convex, greedy and iterative algorithms that do the recovery
+date: 2027-01-01
+tags: [Signal Processing]
+order: 2
+---
+
+```notes
+Section 11.2: from "good representations are sparse" to "sparse signals need few measurements".
+- Three parts: sparse and compressible representations; compressed sensing, the theory; and the recovery algorithms.
+- The recurring picture: the ℓ1 norm as a convex stand-in for counting nonzeros.
+```
+
+## Sparse Representations
+
+```notes
+Sparsity: the property denoising used, made precise.
+- K-sparse, and compressible: sorted coefficients decay fast, so the best K-term approximation error is small.
+- In an orthonormal basis the best K terms are the K largest, and the error energy is what is left out (Parseval).
+- Linear (the first K, fixed) versus nonlinear (the largest K, adaptive) approximation, with the numbers from the code.
+- Transform coding, JPEG: keep the few large coefficients.
+```
+
+A vector $\alpha \in \mathbb R^N$ is **$K$-sparse** if at most $K$ of its entries are nonzero, $\lVert\alpha\rVert_0 \le K$. A signal $x$ is sparse **in a basis** $\Psi$ if $x = \Psi\alpha$ with $\alpha$ sparse. Real signals are rarely exactly sparse, but many are **compressible**: their coefficients, sorted by magnitude, decay quickly, so a few terms carry almost all the energy.
+
+> **Proposition** (Best $K$-term approximation). In an orthonormal basis, the $K$-term approximation $x_K = \Psi\alpha_K$ closest to $x$ keeps the $K$ largest $|\alpha_i|$ and zeroes the rest, and its error is $\lVert x - x_K\rVert^2 = \sum_{i \notin \text{kept}} \alpha_i^2$ (Parseval's theorem).
+
+Keeping the **first** $K$ coefficients, say the $K$ lowest frequencies, is **linear approximation**: the same subspace for every signal. Keeping the $K$ **largest** is **nonlinear approximation**: the subspace adapts to the signal, placing coefficients where the signal needs them, at an edge for instance. With made-up numbers (a sine plus a plateau, $N = 256$; the code below), the relative error with $K = 16$ terms is 20% for the 16 lowest DCT frequencies, 17% for the 16 largest DCT coefficients, and 11% for the 16 largest `db4` wavelet coefficients; with $K = 32$, 14%, 12% and 1.7%.
+
+This is the principle of **transform coding**: transform, keep (and quantise) the few large coefficients, discard the rest. JPEG applies it to $8 \times 8$ image blocks with the DCT, where discarding three quarters of the highest-frequency coefficients of a block produces little error ([Chapter 12](/signal-processing/applications)).[^cite-jpeg]
+
+[^cite-jpeg]: Smith, 1997 [@smith1997], Section 27.6 on JPEG.
+
+---
+
+```notes
+Figure 4, the code, and dictionaries.
+- Choose DCT, then Haar, then db4 at K = 8 and 32: the ripples, the staircase, and the near-exact wavelet fit.
+- The sorted magnitudes explain it: the wavelet curve drops fastest after the few large coefficients.
+- The code prints the same comparison, including linear (first K) approximation.
+- Dictionaries: union of bases, non-unique representations; basis pursuit picks least ℓ1, matching pursuit is greedy.
+```
+
+The figure below compares the three bases on the made-up signal.[^fig4-try]
+
+[^fig4-try]: **Try it:** compare the three bases at the same $K$. The bottom plot shows why the errors differ: the wavelet coefficients fall off far faster once the few large ones near the jumps are kept.
+
+```p5
+// Best K-term approximation of a made-up signal (one period of a sine plus a
+// plateau, N = 256) in three orthonormal bases: the DCT, the Haar wavelets and
+// Daubechies' db4 wavelets (five levels, periodic). Top: the signal and its
+// approximation from the K largest coefficients. Bottom: the 64 largest
+// coefficient magnitudes of each basis, sorted, on a log scale.
+const H = 236, N = 256;
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680), ks = Math.max(k, 0.85); // smaller type on narrow screens
+let canvas;
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const inside = (b, mx, my) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22;
+// A row of pills across the explanation column; the filled one is the current choice.
+const pillRow = (labels, y) => {
+  const gap = 5, w = (SIDE - 18 - gap * (labels.length - 1)) / labels.length;
+  return labels.map((label, i) => ({ label, i, x: W + 16 + i * (w + gap), y, w }));
+};
+const drawPill = (b, on, hot) => {
+  p.noStroke();
+  p.fill(...theme.accent, on ? 255 : hot ? 85 : 30);
+  p.rect(b.x, b.y, b.w, 22, 4);
+  p.fill(...(on ? theme.paper : theme.accent));
+  setFont(11.5 * ks, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(b.label, b.x + b.w / 2, b.y + 11.5);
+};
+// Orthogonal periodic DWT: one level a[n] = Σ h[k] x[2n+k−s], d[n] = Σ g[k] x[2n+k−s],
+// with s = L/2 − 1 for L taps (the alignment PyWavelets uses in its periodization mode).
+const FILTERS = {
+  Haar: [Math.SQRT1_2, Math.SQRT1_2],
+  db4: [0.230377813309, 0.714846570553, 0.63088076793, -0.027983769417, -0.187034811719, 0.030841381836, 0.032883011667, -0.010597401785],
+};
+const hiOf = (h) => h.map((_, i) => (i % 2 ? -1 : 1) * h[h.length - 1 - i]);
+const split = (x, h) => {
+  const g = hiOf(h), N = x.length, a = [], d = [], s = h.length / 2 - 1;
+  for (let n = 0; n < N / 2; n++) {
+    let sa = 0, sd = 0;
+    for (let i = 0; i < h.length; i++) {
+      const v = x[(((2 * n + i - s) % N) + N) % N];
+      sa += h[i] * v;
+      sd += g[i] * v;
+    }
+    a.push(sa);
+    d.push(sd);
+  }
+  return [a, d];
+};
+const merge = (a, d, h) => {
+  const g = hiOf(h), N = 2 * a.length, x = new Array(N).fill(0), s = h.length / 2 - 1;
+  for (let n = 0; n < a.length; n++)
+    for (let i = 0; i < h.length; i++) x[(((2 * n + i - s) % N) + N) % N] += h[i] * a[n] + g[i] * d[n];
+  return x;
+};
+// wavedec: returns {a, ds: [d1 (finest), d2, …]}; waverec inverts it.
+const wavedec = (x, h, levels) => {
+  let a = x.slice();
+  const ds = [];
+  for (let j = 0; j < levels; j++) {
+    const [aa, dd] = split(a, h);
+    ds.push(dd);
+    a = aa;
+  }
+  return { a, ds };
+};
+const waverec = (a, ds, h) => {
+  let x = a.slice();
+  for (let j = ds.length - 1; j >= 0; j--) x = merge(x, ds[j], h);
+  return x;
+};
+const x = Array.from({ length: N }, (_, n) => Math.sin((2 * Math.PI * n) / N) + (n / N >= 0.6 && n / N < 0.85 ? 1 : 0));
+const COS = Array.from({ length: N }, (_, kk) => Float64Array.from({ length: N }, (_, n) => Math.cos((Math.PI * kk * (2 * n + 1)) / (2 * N)) * Math.sqrt((kk ? 2 : 1) / N)));
+const BASES = {
+  DCT: {
+    fwd: (v) => COS.map((row) => row.reduce((s, c, n) => s + c * v[n], 0)),
+    inv: (c) => Array.from({ length: N }, (_, n) => c.reduce((s, ck, kk) => s + ck * COS[kk][n], 0)),
+    note: "Cosines fit the smooth wave with a few terms, but the plateau's jumps need many: keeping few terms leaves ripples (Gibbs) along the whole signal.",
+  },
+  Haar: { note: "Haar steps fit the plateau exactly with a few terms, but the smooth wave needs many small steps: the approximation is a staircase." },
+  db4: { note: "Smooth wavelets with four vanishing moments: near-zero coefficients on the sine, large ones only near the two jumps. The fewest terms for a given error." },
+};
+["Haar", "db4"].forEach((name) => {
+  const h = FILTERS[name], L = 5;
+  BASES[name].fwd = (v) => {
+    const c = wavedec(v, h, L);
+    return [...c.a, ...c.ds.flat()];
+  };
+});
+// Flattened as [a5 (8), d1 (128), d2 (64), …, d5 (8)].
+["Haar", "db4"].forEach((name) => {
+  const h = FILTERS[name], L = 5;
+  BASES[name].inv = (flat) => {
+    let i = N / 2 ** L;
+    const a = flat.slice(0, i), ds = [];
+    for (let j = 1; j <= L; j++) { const len = N / 2 ** j; ds.push(flat.slice(i, i + len)); i += len; }
+    return waverec(a, ds, h);
+  };
+});
+const norm = (v) => Math.sqrt(v.reduce((s, q) => s + q * q, 0)), NX = norm(x);
+const KS = [4, 8, 16, 32], NAMES = Object.keys(BASES);
+const coef = {}, sorted = {}, approx = {}, err = {};
+NAMES.forEach((b) => {
+  coef[b] = BASES[b].fwd(x);
+  const order = coef[b].map((c, i) => i).sort((i, j) => Math.abs(coef[b][j]) - Math.abs(coef[b][i]));
+  sorted[b] = order.map((i) => Math.abs(coef[b][i]));
+  KS.forEach((K) => {
+    const keep = new Array(N).fill(0);
+    order.slice(0, K).forEach((i) => (keep[i] = coef[b][i]));
+    const r = BASES[b].inv(keep);
+    approx[b + K] = r;
+    err[b + K] = norm(r.map((v, i) => v - x[i])) / NX;
+  });
+});
+let basis = "db4", ki = 1;
+const XL = 40, XR = () => W - 8, X = (n) => XL + ((XR() - XL) * n) / N;
+const TY = 66, TS = 30, T = (v) => TY - TS * v;
+const BY0 = 136, BY1 = H - 18, LOGMIN = -4, LOGMAX = 1.5;
+const BYv = (m) => BY1 - ((BY1 - BY0) * (Math.log10(Math.max(m, 1e-4)) - LOGMIN)) / (LOGMAX - LOGMIN);
+const BX = (i) => XL + ((XR() - XL) * i) / 63;
+const basisPills = pillRow(NAMES, 1), kPills = pillRow(KS.map((K) => `K = ${K}`), 28);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = basisPills.find((q) => inside(q, mx, my)), kk = kPills.find((q) => inside(q, mx, my));
+  if (b) basis = b.label;
+  if (kk) ki = kk.i;
+};
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hot = [...basisPills, ...kPills].find((q) => inside(q, mx, my));
+  p.cursor(hot ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const K = KS[ki];
+  // Top: the signal and its K-term approximation.
+  p.noFill();
+  p.stroke(...theme.soft, 130);
+  p.strokeWeight(3);
+  p.beginShape();
+  x.forEach((v, n) => p.vertex(X(n + 0.5), T(v)));
+  p.endShape();
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.6);
+  p.beginShape();
+  approx[basis + K].forEach((v, n) => p.vertex(X(n + 0.5), T(v)));
+  p.endShape();
+  // Bottom: sorted magnitudes, all three bases, the current one in the accent.
+  p.stroke(...theme.soft, 100);
+  p.strokeWeight(1);
+  p.line(XL, BY1, XR(), BY1);
+  p.line(XL, BY0, XL, BY1);
+  NAMES.forEach((b) => {
+    p.stroke(...(b === basis ? theme.accent : theme.soft), b === basis ? 255 : 150);
+    p.strokeWeight(b === basis ? 2 : 1.2);
+    p.noFill();
+    p.beginShape();
+    for (let i = 0; i < 64; i++) p.vertex(BX(i), BYv(sorted[b][i]));
+    p.endShape();
+  });
+  const kx = BX(K - 0.5);
+  p.stroke(...theme.ink, 150);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(kx, BY0, kx, BY1);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * ks, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`signal (grey) and its ${K}-term ${basis} approximation`, XL, 0);
+  p.text("64 largest |coefficients|, sorted (log scale)", XL + 6, BY0 - 4);
+  const tags = NAMES.map((b) => ({ b, y: BYv(sorted[b][63]) - 14 })).sort((u, v) => u.y - v.y);
+  tags.forEach((t, i) => { if (i && t.y < tags[i - 1].y + 12) t.y = tags[i - 1].y + 12; });
+  tags.forEach(({ b, y }) => {
+    p.fill(...(b === basis ? theme.accent : theme.soft));
+    p.text(b, BX(63) - 30, y);
+  });
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [1, 0.01, 0.0001].forEach((m) => p.text(m >= 0.01 ? String(m) : "1e-4", XL - 4, BYv(m)));
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(`keep ${K}`, kx, BY1 + 2);
+  // The column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  basisPills.forEach((q) => drawPill(q, q.label === basis, q === hot));
+  kPills.forEach((q) => drawPill(q, q.i === ki, q === hot));
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.accent);
+  setFont(13 * ks, true);
+  p.text(`${K} of 256 coefficients: error ${(100 * err[basis + K]).toFixed(1)}%`, W + 16, 58, SIDE - 18);
+  setFont(11.5 * ks, false);
+  p.fill(...theme.ink);
+  p.text(NAMES.map((b) => `${b} ${(100 * err[b + K]).toFixed(1)}%`).join("   "), W + 16, 78, SIDE - 18);
+  setFont(12.5 * ks, false);
+  p.text(BASES[basis].note, W + 16, 100, SIDE - 18);
+};
+```
+
+Figure: Best $K$-term approximations of a made-up signal (a sine plus a plateau) in the DCT, Haar and `db4` bases, and the sorted coefficient magnitudes of each. Choose a basis and $K$.
+
+```python
+import numpy as np, pywt
+from scipy.fft import dct, idct
+n = 256; t = np.arange(n) / n
+x = np.sin(2*np.pi*t) + ((t >= 0.6) & (t < 0.85))       # made up: a smooth wave plus a plateau
+def best_k(c, K):                                        # keep the K largest coefficients
+    out = np.zeros_like(c); i = np.argsort(-np.abs(c))[:K]; out[i] = c[i]; return out
+rel = lambda e: round(float(np.linalg.norm(x - e) / np.linalg.norm(x)), 3)
+cd = dct(x, norm='ortho'); cw, sl = pywt.coeffs_to_array(pywt.wavedec(x, 'db4', mode='periodization'))
+for K in [8, 16, 32]:                                    # DCT first K, DCT best K, db4 best K
+    wav = pywt.waverec(pywt.array_to_coeffs(best_k(cw, K), sl, output_format='wavedec'), 'db4', mode='periodization')
+    print(K, rel(idct(np.r_[cd[:K], np.zeros(n - K)], norm='ortho')), rel(idct(best_k(cd, K), norm='ortho')), rel(wav))
+# 8 0.297 0.248 0.199     16 0.203 0.169 0.106     32 0.143 0.115 0.017
+```
+
+**Dictionaries.** A few sinusoids plus a few spikes are sparse in neither the Fourier nor the standard basis, but sparse in their union, an **overcomplete dictionary** of $2N$ atoms, where representations are no longer unique. **Basis pursuit** picks the one of least $\ell_1$ norm; in Chen, Donoho and Saunders's examples it was sparser than earlier methods.[^cite-bp] **Matching pursuit** builds one greedily, atom by best-matching atom.[^cite-mp]
+
+**In practice.** Transform coding is sparse approximation plus quantisation and entropy coding ([source coding](/information-theory/coding-and-compression#section-source-coding)); a low-rank matrix is the same idea for singular values ([the SVD](/linear-algebra/decompositions#section-svd)).
+
+[^cite-bp]: Chen et al., 1998 [@chen1998], abstract.
+
+[^cite-mp]: Mallat and Zhang, 1993 [@mallat1993], abstract: with a dictionary of Gabor atoms, matching pursuit is an adaptive time–frequency transform.
+
+## Compressed Sensing
+
+```notes
+Compressed sensing: measure a sparse signal with few random projections, recover it by ℓ1 minimisation.
+- The problem: M < N linear measurements, infinitely many solutions. Minimum energy spreads energy everywhere; ℓ0 is combinatorial; ℓ1 is convex and, under conditions, gives the same answer as ℓ0.
+- Why ℓ1: the ℓ1 ball is pointed, its corners on the axes, so the first point where it touches a subspace is usually sparse.
+- Candès–Romberg–Tao: spikes from random Fourier samples, recovered by ℓ1 with high probability.
+```
+
+Sampling theory asks for $N$ samples to determine a signal of $N$ samples' worth of bandwidth. **Compressed sensing** asks instead: if $x \in \mathbb R^N$ is $K$-sparse, how few linear measurements $y = \Phi x$, with $\Phi$ an $M \times N$ matrix and $M \ll N$, determine it?
+
+The system is underdetermined, so infinitely many $x$ fit $y$. The **minimum-energy** solution $\Phi^\top(\Phi\Phi^\top)^{-1}y$ is easy but spreads energy over every entry. The sparsest solution, $\min\lVert x\rVert_0$ subject to $\Phi x = y$, is what we want, but finding it means searching over supports. **Basis pursuit** replaces the count by the $\ell_1$ norm,
+$$
+\min_x \; \lVert x \rVert_1 \quad \text{subject to} \quad \Phi x = y,
+$$
+a linear program. Geometrically, the $\ell_1$ ball is a cross-polytope with its corners on the coordinate axes; inflating it until it touches the affine set $\{x : \Phi x = y\}$ usually makes first contact at a corner or low-dimensional face, a sparse point, whereas the round $\ell_2$ ball touches at a generic, dense point. Whether $\ell_1$ and $\ell_0$ agree depends on $\Phi$.[^cite-cs-intro]
+
+> **Theorem** (Candès, Romberg and Tao, 2006). Let $f \in \mathbb C^N$ be a superposition of $|T|$ spikes, and observe its DFT on a random set $\Omega$ of frequencies. If $|T| \le C_M (\log N)^{-1} |\Omega|$, then with probability at least $1 - O(N^{-M})$, $f$ is the unique solution of the $\ell_1$ problem.[^cite-crt]
+
+[^cite-cs-intro]: Candès and Wakin, 2008 [@candes2008], a survey of the field.
+
+[^cite-crt]: Candès et al., 2006 [@candes2006], abstract, and Theorem 1.3 of the arXiv version.
+
+---
+
+```notes
+The evidence, and what Φ must satisfy.
+- Experiments: better than the bound; the phantom recovered exactly from 22 radial lines.
+- Donoho: about K log N random measurements match knowing the K largest coefficients.
+- RIP: every small set of columns nearly orthonormal. δ2S below 1 gives uniqueness; a slightly stronger condition gives ℓ1 recovery; Gaussian matrices qualify.
+- Our numbers: at M = 64 ℓ1 is exact; the success rate jumps between 40 and 60.
+```
+
+Their experiments were more encouraging than the bound: recovery succeeded more than half the time when $|T| \le |\Omega|/4$, and more than 90% of the time when $|T| \le |\Omega|/8$. A Logan–Shepp phantom image was reconstructed exactly from its Fourier samples along 22 radial lines (512 samples per line), where the usual minimum-energy reconstruction shows severe artefacts.[^cite-crt-exp] Donoho, independently, showed that for signals compressible in an orthonormal basis, about $K\log N$ nonadaptive, random measurements allow reconstruction, by basis pursuit, with accuracy comparable to knowing the $K$ most important coefficients.[^cite-donoho]
+
+What must $\Phi$ satisfy? Candès and Tao's answer is that every small set of its columns must behave almost like an orthonormal system.
+
+> **Definition** (Restricted isometry property). The $S$-restricted isometry constant $\delta_S$ of $\Phi$ is the smallest $\delta$ such that $(1 - \delta)\lVert c\rVert^2 \le \lVert \Phi_T c\rVert^2 \le (1 + \delta)\lVert c\rVert^2$ for every set $T$ of at most $S$ columns and all coefficients $c$.
+
+If $\delta_{2S} \lt 1$, no two distinct $S$-sparse vectors give the same measurements, since their difference is $2S$-sparse and $\Phi$ cannot map it to zero; under a slightly stronger condition on these constants, $\ell_1$ minimisation recovers every $S$-sparse vector exactly, and matrices with independent Gaussian entries satisfy it with overwhelming probability.[^cite-rip] Intuitively, random matrices work because they are **incoherent** with any fixed sparsity basis: no small group of their columns looks alike.
+
+With made-up numbers ($N = 256$, $K = 10$ random spikes, Gaussian $\Phi$; the code is in the next sub-section): from $M = 64$ measurements the minimum-energy solution has a relative error of 85%, while basis pursuit recovers $x$ to machine precision. Over 50 random trials per $M$, basis pursuit succeeded in none at $M = 30$, 44% at $M = 40$, 90% at $M = 50$ and all at $M = 60$: a sharp transition, between one and two times $K \ln(N/K) \approx 32$.
+
+[^cite-crt-exp]: Candès et al., 2006 [@candes2006], Sections 1.2 and 1.3, on the arXiv version.
+
+[^cite-donoho]: Donoho, 2006 [@donoho2006], abstract: $n = O(N\log m)$ measurements for $N$ important coefficients out of $m$.
+
+[^cite-rip]: Candès and Tao, 2005 [@candes2005], Definition 1.1, Lemma 1.3, Theorem 1.4 ($\delta_S + \theta_S + \theta_{S,2S} \lt 1$) and Theorem 1.6.
+
+---
+
+```notes
+Figure 5, and MRI.
+- Click M = 16, then 20: the ℓ1 solution jumps from wrong to exact; the minimum-energy one stays dense and wrong.
+- Point out that both fit the measurements exactly; only the ℓ1 one is sparse.
+- MRI: fewer k-space samples, shorter scans; Lustig, Donoho and Pauly.
+```
+
+The figure below repeats the experiment at a size that can be drawn.[^fig5-try]
+
+[^fig5-try]: **Try it:** the same experiment with $N = 64$ and $K = 5$. Between $M = 16$ and $M = 20$ the ℓ1 solution jumps from wrong to exact; the minimum-energy one never gets close.
+
+```p5
+// Compressed sensing with made-up numbers: a signal of N = 64 samples with K = 5
+// nonzeros, measured by M random Gaussian projections y = Φx (seeded). Top: the
+// minimum-energy solution Φᵀ(ΦΦᵀ)⁻¹y; bottom: the minimum-ℓ1 solution (basis
+// pursuit, solved by 1500 ADMM iterations). Hollow circles are the true signal.
+const H = 216, N = 64, K = 5, MS = [8, 12, 16, 20, 24, 32];
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680), ks = Math.max(k, 0.85); // smaller type on narrow screens
+let canvas;
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const inside = (b, mx, my) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22;
+// A row of pills across the explanation column; the filled one is the current choice.
+const pillRow = (labels, y) => {
+  const gap = 5, w = (SIDE - 18 - gap * (labels.length - 1)) / labels.length;
+  return labels.map((label, i) => ({ label, i, x: W + 16 + i * (w + gap), y, w }));
+};
+const drawPill = (b, on, hot) => {
+  p.noStroke();
+  p.fill(...theme.accent, on ? 255 : hot ? 85 : 30);
+  p.rect(b.x, b.y, b.w, 22, 4);
+  p.fill(...(on ? theme.paper : theme.accent));
+  setFont(11.5 * ks, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(b.label, b.x + b.w / 2, b.y + 11.5);
+};
+// Seeded random numbers, and basis pursuit (min ‖x‖₁ subject to Φx = y) by ADMM.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gaussOf = (r) => () => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+const matvec = (A, v) => A.map((row) => row.reduce((s, a, j) => s + a * v[j], 0));
+const tmatvec = (A, v, n) => { const out = new Array(n).fill(0); A.forEach((row, i) => row.forEach((a, j) => (out[j] += a * v[i]))); return out; };
+const solve = (G, b) => { // Gaussian elimination with partial pivoting
+  const n = b.length, M = G.map((row, i) => [...row, b[i]]);
+  for (let c = 0; c < n; c++) {
+    let piv = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[piv][c])) piv = r;
+    [M[c], M[piv]] = [M[piv], M[c]];
+    for (let r = c + 1; r < n; r++) { const f = M[r][c] / M[c][c]; for (let q = c; q <= n; q++) M[r][q] -= f * M[c][q]; }
+  }
+  const x = new Array(n).fill(0);
+  for (let r = n - 1; r >= 0; r--) { let s = M[r][n]; for (let q = r + 1; q < n; q++) s -= M[r][q] * x[q]; x[r] = s / M[r][r]; }
+  return x;
+};
+// The minimum-norm solution Φᵀ(ΦΦᵀ)⁻¹y and the projection onto {x : Φx = y}.
+const minNorm = (A, y, n) => tmatvec(A, solve(A.map((r) => A.map((q) => r.reduce((s, a, j) => s + a * q[j], 0))), y), n);
+const basisPursuit = (A, y, n, iters) => {
+  const proj = (v) => { const r = y.map((yi, i) => yi - A[i].reduce((s, a, j) => s + a * v[j], 0)); const c = minNorm(A, r, n); return v.map((vi, j) => vi + c[j]); };
+  let z = new Array(n).fill(0), u = new Array(n).fill(0), x = z;
+  const soft = (v, t) => Math.sign(v) * Math.max(Math.abs(v) - t, 0);
+  for (let it = 0; it < iters; it++) {
+    x = proj(z.map((zj, j) => zj - u[j]));
+    z = x.map((xj, j) => soft(xj + u[j], 0.2));
+    u = u.map((uj, j) => uj + x[j] - z[j]);
+  }
+  return z;
+};
+const r = rng(1), g = gaussOf(r);
+const x = new Array(N).fill(0), support = [];
+while (support.length < K) { const i = Math.floor(r() * N); if (!support.includes(i)) support.push(i); }
+support.forEach((i) => (x[i] = (r() < 0.5 ? -1 : 1) * (0.6 + r())));
+const PHI = Array.from({ length: 32 }, () => Array.from({ length: N }, () => g()));
+const rel = (v) => Math.sqrt(v.reduce((s, q, i) => s + (q - x[i]) ** 2, 0) / x.reduce((s, q) => s + q * q, 0));
+const sols = MS.map((M) => {
+  const A = PHI.slice(0, M).map((row) => row.map((a) => a / Math.sqrt(M))), y = matvec(A, x);
+  const l2 = minNorm(A, y, N), l1 = basisPursuit(A, y, N, 1500);
+  return { M, l2, l1, e2: rel(l2), e1: rel(l1) };
+});
+let mi = 3;
+const XL = 34, XR = () => W - 8, X = (i) => XL + ((XR() - XL) * (i + 0.5)) / N;
+const ROWS = [{ y: 62, key: "l2", name: "minimum energy (ℓ2)" }, { y: 162, key: "l1", name: "minimum ℓ1 (basis pursuit)" }], S = 27;
+const mPills = pillRow(MS.map(String), 1);
+const NOTE = (s) =>
+  s.e1 < 1e-3
+    ? `ℓ1 recovers the 5 spikes exactly from ${s.M} numbers. The minimum-energy solution fits the same ${s.M} measurements but spreads its energy over all 64 entries.`
+    : `Too few measurements: another vector that also fits the ${s.M} numbers has a smaller ℓ1 norm than the true one, so basis pursuit picks it. The minimum-energy solution is never sparse.`;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = mPills.find((q) => inside(q, mx, my));
+  if (b) mi = b.i;
+};
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hot = mPills.find((q) => inside(q, mx, my));
+  p.cursor(hot ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const s = sols[mi];
+  ROWS.forEach((row) => {
+    p.stroke(...theme.soft, 110);
+    p.strokeWeight(1);
+    p.line(XL, row.y, XR(), row.y);
+    const est = s[row.key], col = row.key === "l1" ? theme.accent : theme.ink;
+    p.strokeWeight(2);
+    est.forEach((v, i) => {
+      if (Math.abs(v) < 1e-4) return;
+      p.stroke(...col, row.key === "l1" ? 255 : 170);
+      p.line(X(i), row.y, X(i), row.y - S * Math.max(-1.7, Math.min(1.7, v)));
+    });
+    p.noFill();
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.2);
+    support.forEach((i) => p.circle(X(i), row.y - S * x[i], 7));
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10.5 * ks, false);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`${row.name}: error ${(100 * s[row.key === "l1" ? "e1" : "e2"]).toFixed(1)}%`, XL, row.y - 56);
+  });
+  p.fill(...theme.soft);
+  setFont(10 * ks, false);
+  p.textAlign(p.CENTER, p.TOP);
+  [0, 16, 32, 48, 63].forEach((i) => p.text(i, X(i), H - 13));
+  // The column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  mPills.forEach((b) => drawPill(b, b.i === mi, b === hot));
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * ks, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("measurements M (of N = 64; K = 5 nonzeros)", W + 16, 27, SIDE - 18);
+  p.fill(...theme.accent);
+  setFont(13 * ks, true);
+  p.text(`M = ${s.M}: ℓ1 error ${(100 * s.e1).toFixed(1)}%, ℓ2 error ${(100 * s.e2).toFixed(0)}%`, W + 16, 46, SIDE - 18);
+  p.fill(...theme.ink);
+  setFont(12.5 * ks, false);
+  p.text(NOTE(s), W + 16, 84, SIDE - 18);
+};
+```
+
+Figure: A made-up 5-sparse signal of length 64 recovered from $M$ random measurements, by minimum energy (top) and by basis pursuit (bottom); circles mark the truth. Choose $M$.
+
+**In practice.** MRI samples an image's Fourier transform (k-space); fewer samples mean a shorter scan. Lustig, Donoho and Pauly undersampled k-space pseudo-randomly and reconstructed by minimising the $\ell_1$ norm of a wavelet or finite-difference transform, speeding up brain and angiography scans.[^cite-mri] Basis pursuit is a [convex programme](/optimization/foundations#section-convexity).
+
+[^cite-mri]: Lustig et al., 2007 [@lustig2007], abstract.
+
+## Recovery Algorithms
+
+```notes
+How to actually solve it: three families.
+- Convex: basis pursuit as a linear programme; with noise, the penalised form (the lasso).
+- Greedy: OMP, pick the column most correlated with the residual, refit by least squares, repeat. Tropp and Gilbert: O(K ln N) measurements.
+- The four steps of OMP on the slide; the residual stays orthogonal to the chosen columns.
+- ISTA: a gradient step, then soft thresholding; slow but simple; FISTA is the accelerated version.
+```
+
+**Convex programming.** Basis pursuit is a linear programme (split $x = u - v$, $u, v \ge 0$, as in the code below), solvable by interior-point methods even at size $8192 \times 212{,}992$.[^cite-bp-lp] With noisy data it becomes $\min_x \tfrac12\lVert y - \Phi x\rVert^2 + \lambda\lVert x\rVert_1$, the **lasso** ([linear regression](/machine-learning/linear-models#section-linear-regression)).
+
+**Greedy pursuit.** **Orthogonal matching pursuit** (OMP) builds the support one index at a time:
+
+1. Set the residual $r = y$ and the support $S = \emptyset$.
+2. Add to $S$ the column of $\Phi$ most correlated with the residual, $\arg\max_j |\phi_j^\top r|$.
+3. Refit all coefficients on $S$ by least squares, $c = \arg\min \lVert y - \Phi_S c\rVert$, and set $r = y - \Phi_S c$; the residual is then orthogonal to every chosen column.
+4. Repeat from step 2 until $|S| = K$ or $r$ is small.
+
+Tropp and Gilbert proved that OMP recovers a signal with $m$ nonzeros in dimension $d$ from $O(m \ln d)$ random measurements, comparable to basis pursuit, and noted that it is often faster and easier to implement.[^cite-omp] Its weakness is that a wrong pick is never undone.
+
+**Iterative shrinkage.** The **iterative shrinkage-thresholding algorithm** (ISTA) alternates a gradient step on the data fit with the soft threshold of Section 11.1:
+$$
+x^{(k+1)} = \eta_S\!\left(x^{(k)} + \tfrac{1}{L}\Phi^\top\big(y - \Phi x^{(k)}\big);\; \tfrac{\lambda}{L}\right),
+$$
+with step $1/L$, $L$ the largest eigenvalue of $\Phi^\top\Phi$: a Landweber iteration with thresholding, proved to converge by Daubechies, Defrise and De Mol.[^cite-ista] Each step costs two matrix–vector products, but convergence is slow; Beck and Teboulle's FISTA keeps that simplicity with a provably faster rate.[^cite-fista]
+
+[^cite-bp-lp]: Chen et al., 1998 [@chen1998], abstract: a wavelet-packet dictionary for signals of length 8192.
+
+[^cite-omp]: Tropp and Gilbert, 2007 [@tropp2007], abstract.
+
+---
+
+```notes
+Figure 6, ISTA, and the code.
+- At M = 20, step through: iteration 3 picks column 57, outside the support, and OMP ends with a residual. Basis pursuit got this case right.
+- Switch to M = 28: five correct picks, zero residual.
+- The code runs all four on the N = 256 example: minimum energy fails, BP and OMP are exact, ISTA is within 2% after 1,000 iterations.
+```
+
+The figure below runs OMP on the signal of the previous figure.[^fig6-try]
+
+[^fig6-try]: **Try it:** at $M = 20$, iteration 3 picks column 57, outside the true support, and OMP ends with a residual; basis pursuit recovered this case exactly (previous figure). Switch to $M = 28$.
+
+```p5
+// Orthogonal matching pursuit on the signal of the previous figure (same seeded
+// Φ and x: N = 64, K = 5), with M = 20 or 28 measurements. Each iteration
+// correlates the residual with every column of Φ (top), adds the best column to
+// the support, and refits on the support by least squares (bottom; circles: x).
+const H = 212, N = 64, K = 5, MS = [20, 28];
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680), ks = Math.max(k, 0.85); // smaller type on narrow screens
+let canvas;
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const inside = (b, mx, my) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22;
+// A row of pills across the explanation column; the filled one is the current choice.
+const pillRow = (labels, y) => {
+  const gap = 5, w = (SIDE - 18 - gap * (labels.length - 1)) / labels.length;
+  return labels.map((label, i) => ({ label, i, x: W + 16 + i * (w + gap), y, w }));
+};
+const drawPill = (b, on, hot) => {
+  p.noStroke();
+  p.fill(...theme.accent, on ? 255 : hot ? 85 : 30);
+  p.rect(b.x, b.y, b.w, 22, 4);
+  p.fill(...(on ? theme.paper : theme.accent));
+  setFont(11.5 * ks, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(b.label, b.x + b.w / 2, b.y + 11.5);
+};
+// Seeded random numbers, and basis pursuit (min ‖x‖₁ subject to Φx = y) by ADMM.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const gaussOf = (r) => () => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+const matvec = (A, v) => A.map((row) => row.reduce((s, a, j) => s + a * v[j], 0));
+const tmatvec = (A, v, n) => { const out = new Array(n).fill(0); A.forEach((row, i) => row.forEach((a, j) => (out[j] += a * v[i]))); return out; };
+const solve = (G, b) => { // Gaussian elimination with partial pivoting
+  const n = b.length, M = G.map((row, i) => [...row, b[i]]);
+  for (let c = 0; c < n; c++) {
+    let piv = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[piv][c])) piv = r;
+    [M[c], M[piv]] = [M[piv], M[c]];
+    for (let r = c + 1; r < n; r++) { const f = M[r][c] / M[c][c]; for (let q = c; q <= n; q++) M[r][q] -= f * M[c][q]; }
+  }
+  const x = new Array(n).fill(0);
+  for (let r = n - 1; r >= 0; r--) { let s = M[r][n]; for (let q = r + 1; q < n; q++) s -= M[r][q] * x[q]; x[r] = s / M[r][r]; }
+  return x;
+};
+// The minimum-norm solution Φᵀ(ΦΦᵀ)⁻¹y and the projection onto {x : Φx = y}.
+const minNorm = (A, y, n) => tmatvec(A, solve(A.map((r) => A.map((q) => r.reduce((s, a, j) => s + a * q[j], 0))), y), n);
+const basisPursuit = (A, y, n, iters) => {
+  const proj = (v) => { const r = y.map((yi, i) => yi - A[i].reduce((s, a, j) => s + a * v[j], 0)); const c = minNorm(A, r, n); return v.map((vi, j) => vi + c[j]); };
+  let z = new Array(n).fill(0), u = new Array(n).fill(0), x = z;
+  const soft = (v, t) => Math.sign(v) * Math.max(Math.abs(v) - t, 0);
+  for (let it = 0; it < iters; it++) {
+    x = proj(z.map((zj, j) => zj - u[j]));
+    z = x.map((xj, j) => soft(xj + u[j], 0.2));
+    u = u.map((uj, j) => uj + x[j] - z[j]);
+  }
+  return z;
+};
+const r = rng(1), g = gaussOf(r);
+const x = new Array(N).fill(0), support = [];
+while (support.length < K) { const i = Math.floor(r() * N); if (!support.includes(i)) support.push(i); }
+support.forEach((i) => (x[i] = (r() < 0.5 ? -1 : 1) * (0.6 + r())));
+const PHI = Array.from({ length: 32 }, () => Array.from({ length: N }, () => g()));
+const norm = (v) => Math.sqrt(v.reduce((s, q) => s + q * q, 0));
+// Run OMP once for each M, keeping every iteration.
+const RUNS = MS.map((M) => {
+const A = PHI.slice(0, M).map((row) => row.map((a) => a / Math.sqrt(M))), y = matvec(A, x);
+const iters = [{ S: [], est: new Array(N).fill(0), res: y.slice() }];
+for (let t = 1; t <= K; t++) {
+  const prev = iters[t - 1], corr = tmatvec(A, prev.res, N).map(Math.abs);
+  const pick = corr.indexOf(Math.max(...corr)), S = [...prev.S, pick];
+  const AS = A.map((row) => S.map((j) => row[j]));
+  const G = S.map((_, a) => S.map((_, b) => AS.reduce((s, row) => s + row[a] * row[b], 0)));
+  const c = solve(G, S.map((_, a) => AS.reduce((s, row, i) => s + row[a] * y[i], 0)));
+  const est = new Array(N).fill(0);
+  S.forEach((j, a) => (est[j] = c[a]));
+  const res = y.map((yi, i) => yi - AS[i].reduce((s, v, a) => s + v * c[a], 0));
+  iters.push({ S, est, res, pick, corr });
+}
+iters.forEach((it) => (it.corrNext = tmatvec(A, it.res, N).map(Math.abs)));
+return iters;
+});
+const STEPS = ["Start", ...Array.from({ length: K }, (_, i) => `Iteration ${i + 1}`)];
+let step = 1, playing = false, since = 0, mi = 0;
+const XL = 34, XR = () => W - 8, X = (i) => XL + ((XR() - XL) * (i + 0.5)) / N;
+const CY = 86, CS = 72, EY = 166, ES = 22;
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (step + c.go >= 0 && step + c.go < STEPS.length));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const perCol = Math.ceil(STEPS.length / 2), LY = 32 + perCol * 15 + 8;
+const mPills = pillRow(MS.map((M) => `M = ${M}`), LY);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32), mp = mPills.find((b) => inside(b, mx, my));
+  if (mp) mi = mp.i;
+  else if (listed >= 0) { playing = false; step = listed; }
+  else if (usable(c)) {
+    if (c.go === 0) {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) step = 0;
+      since = p.millis();
+    } else { playing = false; step += c.go; }
+  }
+};
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), mp = mPills.find((b) => inside(b, mx, my));
+  p.cursor(usable(hit) || mp || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 2200) {
+    if (step === STEPS.length - 1) playing = false;
+    else step++;
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  const iters = RUNS[mi], it = iters[step], corr = step ? it.corr : iters[0].corrNext, cmax = Math.max(...iters[0].corrNext) * 1.05;
+  // Top: |Φᵀr| for the residual this iteration starts from; the pick in the accent.
+  p.stroke(...theme.soft, 110);
+  p.strokeWeight(1);
+  p.line(XL, CY, XR(), CY);
+  p.strokeWeight(3);
+  corr.forEach((c, i) => {
+    const picked = step && i === it.pick, chosen = it.S.includes(i) && !picked;
+    p.stroke(...(picked ? theme.accent : theme.ink), picked ? 255 : chosen ? 60 : 150);
+    p.line(X(i), CY, X(i), CY - (CS * c) / cmax);
+  });
+  // Bottom: the estimate after the refit, and the truth.
+  p.stroke(...theme.soft, 110);
+  p.strokeWeight(1);
+  p.line(XL, EY, XR(), EY);
+  p.strokeWeight(2);
+  it.est.forEach((v, i) => {
+    if (!v) return;
+    p.stroke(...theme.accent);
+    p.line(X(i), EY, X(i), EY - ES * v);
+  });
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.2);
+  support.forEach((i) => p.circle(X(i), EY - ES * x[i], 7));
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * ks, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(step ? "|Φᵀr|: correlation of each column with the residual this iteration starts from" : "|Φᵀy|: correlation of each column with the measurements", XL, 0);
+  p.text(`estimate after least squares on the support (circles: the true signal)`, XL, EY - 52);
+  // The buttons, the steps, and what the iteration did.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.go === 0 && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * ks, true);
+    p.text(c.go === 0 && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  const colW = (SIDE - 18) / 2;
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * ks, i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 16, LY - 5, W + SIDE - 2, LY - 5);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  mPills.forEach((b) => drawPill(b, b.i === mi, b === mp));
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.accent);
+  setFont(12.5 * ks, true);
+  p.text(`residual norm ${norm(it.res).toFixed(3)}; support {${it.S.join(", ")}}`, W + 16, LY + 28, SIDE - 18);
+  p.fill(...theme.ink);
+  setFont(12.5 * ks, false);
+  const right = step && support.includes(it.pick), allRight = iters[K].S.every((j) => support.includes(j));
+  const text = !step
+    ? "The residual r starts as the measurements y. Columns in the true support tend to correlate most with it, but not reliably."
+    : step < K
+      ? right
+        ? `Column ${it.pick} correlates best, and it is in the true support. Least squares on the chosen columns refits them all; the new residual is orthogonal to them.`
+        : `Column ${it.pick} correlates best, but it is not in the true support: a greedy mistake that OMP never undoes.`
+      : allRight
+        ? `The fifth pick completes the true support: the fit matches y exactly, the residual is zero and the estimate is the signal.`
+        : `After ${K} picks, one wrong, a residual remains and the estimate is off. Basis pursuit recovered this case; OMP needs more measurements here: try M = 28.`;
+  p.text(text, W + 16, LY + 62, SIDE - 18);
+};
+```
+
+Figure: Orthogonal matching pursuit on the made-up signal of the previous figure: the correlations of the columns with the residual (top, the pick in the accent) and the least-squares estimate (bottom). Step through; choose $M$.
+
+```python
+import numpy as np
+from scipy.optimize import linprog
+rng = np.random.default_rng(1); N, K, M = 256, 10, 64    # made-up sizes
+x = np.zeros(N); x[rng.choice(N, K, replace=False)] = rng.standard_normal(K)
+A = rng.standard_normal((M, N)) / np.sqrt(M); y = A @ x  # random Gaussian measurements
+err = lambda z: np.linalg.norm(z - x) / np.linalg.norm(x)
+bp = linprog(np.ones(2*N), A_eq=np.hstack([A, -A]), b_eq=y, bounds=(0, None)).x   # x = u - v
+S, r = [], y.copy()
+for _ in range(K):                                       # OMP: the best column, then least squares
+    S.append(int(np.argmax(np.abs(A.T @ r))))
+    c = np.linalg.lstsq(A[:, S], y, rcond=None)[0]; r = y - A[:, S] @ c
+z, L = np.zeros(N), np.linalg.norm(A, 2) ** 2
+for _ in range(1000):                                    # ISTA with lambda = 0.01
+    g = z + A.T @ (y - A @ z) / L; z = np.sign(g) * np.maximum(np.abs(g) - 0.01 / L, 0)
+omp = np.zeros(N); omp[S] = c
+print(f"min-energy {err(np.linalg.pinv(A) @ y):.3f}  BP {err(bp[:N] - bp[N:]):.1e}  OMP {err(omp):.1e}  ISTA {err(z):.3f}")
+# min-energy 0.848  BP 1.3e-14  OMP 8.2e-16  ISTA 0.021
+```
+
+**In practice.** Here basis pursuit and OMP are exact, and ISTA is within 2% after 1,000 iterations (67% after 100). Greedy methods suit small, very sparse problems, convex solvers give guarantees, and iterative shrinkage scales to large images; with orthonormal $\Phi$, one ISTA step is the wavelet denoiser of Section 11.1.
+
+[^cite-ista]: Daubechies et al., 2004 [@daubechies2004], abstract.
+
+[^cite-fista]: Beck and Teboulle, 2009 [@beck2009], abstract.
