@@ -1,0 +1,433 @@
+---
+title: Designing for FPGAs
+description: From RTL to bitstream with an open flow, closing timing by pipelining with measured numbers, and FPGAs as accelerators in datacenters
+date: 2027-01-01
+tags: [Digital Design]
+order: 2
+---
+
+```notes
+Section 10.2: using the fabric of Section 10.1.
+- The flow: synthesis to LUTs, packing, placement, routing, bitstream, run with Yosys and nextpnr.
+- Timing closure: what the timing report says, and pipelining, with numbers from real runs.
+- FPGAs as accelerators: Microsoft's Catapult, from a rack-scale fabric to every server.
+```
+
+## Synthesis, Mapping, Place and Route
+
+```notes
+The open flow, step by step.
+- Yosys: elaborate, turn always blocks into muxes and registers, infer memories, map arithmetic to carry cells, then ABC maps the logic into 4-input LUTs.
+- nextpnr: pack each LUT with its flip-flop, place (analytic, then annealing), route (rip-up and re-route), analyse timing.
+- IceStorm's icepack writes the bitstream.
+- The numbers in the diagram are from the adder tree we use for timing later.
+```
+
+An FPGA flow turns RTL into a **bitstream**, the configuration bits of every LUT and routing multiplexer. **Synthesis** comes first; Yosys's iCE40 script elaborates the hierarchy, turns each `always` block into multiplexers and registers, infers memories and maps them to block RAM (or to flip-flops when none fits), maps arithmetic to carry cells and flip-flops to the kinds the device has, and finally maps the remaining logic into four-input LUTs with the ABC toolbox.[^cite-yosys] Then **packing** groups each LUT with the flip-flop it feeds into one logic cell, **placement** assigns every cell a site, and **routing** connects them through the routing multiplexers. nextpnr, the open place-and-route tool, does all three timing-driven: it offers a simulated-annealing placer and an analytic one, and routes by iterative rip-up and re-route with A* search; Project IceStorm supplies the iCE40's device data and bitstream writer.[^cite-nextpnr]
+
+[^cite-yosys]: YosysHQ, 2026 [@yosysstarter].
+[^cite-nextpnr]: Shah et al., 2019 [@shah2019].
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  A["RTL: 8-input adder tree"] --> B["Yosys synth_ice40: elaborate, proc, memories"]
+  B --> C["techmap and abc9: 116 LUT4, 116 carry cells, 251 flip-flops"]
+  C --> D["netlist (JSON)"]
+  D --> E["nextpnr: pack LUT + flip-flop into 260 logic cells"]
+  E --> F["place: analytic, then annealing"]
+  F --> G["route and time: 162 MHz"]
+  G --> H["icepack: bitstream"]
+```
+
+Figure: The open iCE40 flow, with the numbers from one run of the adder tree used later in this section (Yosys 0.33, nextpnr 0.6, HX8K device, seed 1).
+
+Research tools follow the same stages. VPR, a packing, placement and routing tool for FPGA research,[^cite-vpr] is at the heart of the open Verilog-to-Routing (VTR) project, whose version 8 cut the minimum routable channel width by 15%, wirelength by 41% and critical-path delay by 12% against its predecessor, while running 5.3 times faster.[^cite-vtr]
+
+[^cite-vpr]: Betz and Rose, 1997 [@betz1997].
+[^cite-vtr]: Murray et al., 2020 [@murray2020].
+
+---
+
+```notes
+Placement by simulated annealing.
+- Cost: wirelength, estimated by each net's bounding box (half-perimeter).
+- Move: swap two cells. Always accept a better placement; accept a worse one with probability exp(-delta/T).
+- Hot: almost everything is accepted, the placement shuffles; cooling: only small worsenings; cold: frozen.
+- Play the figure; Reset starts from another random placement; the cost curve drops in steps.
+```
+
+Placement is an optimisation: put connected cells close, so that wires are short and fast. A common cost is the **wirelength**, estimated net by net.
+
+> **Definition** (Half-perimeter wirelength). For a net whose pins lie at $(x_i, y_i)$, $\text{HPWL} = (\max x_i - \min x_i) + (\max y_i - \min y_i)$, the half-perimeter of its bounding box. A placement's cost is the sum over its nets.
+
+**Simulated annealing** borrows from the annealing of solids:[^cite-sa] propose a random move (swap two cells), always accept it if the cost falls, and accept a rise $\Delta$ with probability $e^{-\Delta/T}$. The "temperature" $T$ starts high, so the placement can climb out of poor arrangements, and is lowered until nothing changes.
+
+[^cite-sa]: Kirkpatrick, Gelatt and Vecchi, 1983 [@kirkpatrick1983].
+
+```p5
+// Simulated-annealing placement of a small datapath (14 cells, 4 fixed pads)
+// on an 8 × 5 grid. Cost: total half-perimeter wirelength. Each temperature
+// step tries 150 random swaps; T falls by 10% per step. Seeded, so each
+// Reset gives the same sequence of starting placements.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 230;
+const k = Math.min(1, W / 680);
+const COLS = 8, ROWS = 5, CELLS = 14;
+const NETS = [[14, 0], [15, 1], [0, 2], [1, 2], [2, 3], [3, 4], [3, 5], [4, 6], [5, 6], [6, 7], [7, 8], [7, 9],
+  [8, 10], [9, 10], [10, 11], [11, 12], [11, 13], [12, 16], [13, 17], [2, 9], [4, 11]];
+// Pads 14..17 are fixed outside the grid, left and right.
+const PADS = [[-1, 1], [-1, 3], [COLS, 1], [COLS, 3]];
+let canvas, pos, T, history, seed = 1, rng, playing = false, last = 0, accepted = 0, tried = 0, moved = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const mulberry = (a) => () => {
+  a |= 0; a = (a + 0x6d2b79f5) | 0;
+  let t = Math.imul(a ^ (a >>> 15), 1 | a);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const at = (c) => (c >= CELLS ? PADS[c - CELLS] : pos[c]);
+const hpwl = (n) => {
+  const [a, b] = NETS[n].map(at);
+  return Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]);
+};
+const cost = () => NETS.reduce((s, _, n) => s + hpwl(n), 0);
+const reset = () => {
+  rng = mulberry(seed++);
+  const sites = [];
+  for (let x = 0; x < COLS; x++) for (let y = 0; y < ROWS; y++) sites.push([x, y]);
+  for (let i = sites.length - 1; i > 0; i--) { const j = Math.floor(rng() * (i + 1)); [sites[i], sites[j]] = [sites[j], sites[i]]; }
+  pos = sites.slice(0, CELLS);
+  T = 6; history = [cost()]; accepted = 0; tried = 0; moved = -1; playing = false;
+};
+// One temperature step: 150 moves, each moving a cell to a random site,
+// swapping with its occupant if there is one.
+const anneal = () => {
+  if (T < 0.03) { playing = false; return; }
+  accepted = 0; tried = 150;
+  for (let m = 0; m < tried; m++) {
+    const c = Math.floor(rng() * CELLS), site = [Math.floor(rng() * COLS), Math.floor(rng() * ROWS)];
+    const other = pos.findIndex((q) => q[0] === site[0] && q[1] === site[1]);
+    const before = cost(), old = pos[c];
+    pos[c] = site; if (other >= 0) pos[other] = old;
+    const d = cost() - before;
+    if (d <= 0 || rng() < Math.exp(-d / T)) { accepted++; moved = c; }
+    else { pos[c] = old; if (other >= 0) pos[other] = site; }
+  }
+  T *= 0.9;
+  history.push(cost());
+};
+const controls = [
+  { id: "step", x: W + 16, w: 56, label: "Step" },
+  { id: "play", x: W + 78, w: 62, label: "Play" },
+  { id: "reset", x: W + 146, w: 64, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+  reset();
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my);
+  if (!c) return;
+  if (c.id === "step") { playing = false; anneal(); }
+  else if (c.id === "play") { playing = !playing; if (T < 0.03) { seed--; reset(); playing = true; } }
+  else reset();
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  if (playing && p.millis() - last > 110) { anneal(); last = p.millis(); }
+  p.background(...theme.paper);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+
+  // The grid, with a column on each side for the pads.
+  const GW = W * 0.62, cs = Math.min((GW - 20) / (COLS + 2), (H - 20) / ROWS), gx = 10, gy = (H - ROWS * cs) / 2;
+  const cx = (x) => gx + (x + 1.5) * cs, cy = (y) => gy + (y + 0.5) * cs;
+  p.noStroke(); p.fill(...theme.soft, 30);
+  for (let x = 0; x < COLS; x++) for (let y = 0; y < ROWS; y++) p.rect(cx(x) - cs * 0.42, cy(y) - cs * 0.42, cs * 0.84, cs * 0.84, 3);
+  // Nets: longer ones stand out.
+  NETS.forEach(([a, b], n) => {
+    const [pa, pb] = [at(a), at(b)], len = hpwl(n);
+    p.stroke(...(len > 3 ? amber : theme.ink), len > 3 ? 200 : 110); p.strokeWeight(len > 3 ? 1.6 : 1.1);
+    p.line(cx(pa[0]), cy(pa[1]), cx(pb[0]), cy(pb[1]));
+  });
+  // Cells and pads.
+  for (let c = 0; c < CELLS + PADS.length; c++) {
+    const [x, y] = at(c), pad = c >= CELLS;
+    p.stroke(...(c === moved ? theme.accent : theme.ink)); p.strokeWeight(c === moved ? 2 : 1);
+    p.fill(...(pad ? green : theme.accent), pad ? 90 : 60);
+    if (pad) p.rect(cx(x) - cs * 0.28, cy(y) - cs * 0.28, cs * 0.56, cs * 0.56, 2);
+    else p.circle(cx(x), cy(y), cs * 0.62);
+    p.noStroke(); p.fill(...theme.ink); setFont(10 * k + 1, true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(pad ? (c < CELLS + 2 ? "in" : "out") : c, cx(x), cy(y));
+  }
+
+  // The cost history.
+  const hx = GW + 24 * k + 10, hw = W - hx - 8, hy0 = 30, hy1 = H - 30, cmax = Math.max(...history, 1);
+  p.stroke(...theme.soft); p.strokeWeight(1); p.line(hx, hy1, hx + hw, hy1); p.line(hx, hy0, hx, hy1);
+  p.noFill(); p.stroke(...theme.accent); p.strokeWeight(2); p.beginShape();
+  history.forEach((c, i) => p.vertex(hx + (i / 60) * hw, hy1 - (c / cmax) * (hy1 - hy0)));
+  p.endShape();
+  p.noStroke(); p.fill(...theme.ink); setFont(11.5 * k + 1, true); p.textAlign(p.LEFT, p.TOP);
+  p.text(`wirelength ${cost()}`, hx, 4);
+  setFont(10.5 * k + 1, false); p.fill(...theme.soft);
+  p.text(`start ${history[0]}`, hx + 4, hy0 - 2);
+  p.textAlign(p.CENTER, p.TOP); p.text("temperature steps", hx + hw / 2, hy1 + 4);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  for (const c of controls) {
+    const on = c.id === "play" && playing;
+    p.noStroke(); p.fill(...theme.accent, on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...theme.paper); setFont(12 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.id === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  const rate = tried ? Math.round((100 * accepted) / tried) : 0;
+  const phase = history.length === 1 ? "A random start: nets cross the chip. Press Play or Step." :
+    T < 0.03 ? `Frozen: no move is accepted any more. Wirelength went from ${history[0]} to ${cost()}; the cells now run from the inputs to the outputs.` :
+    rate > 40 ? `Hot (T = ${T.toFixed(2)}): ${rate}% of moves accepted, even many that lengthen wires, so the placement can leave a poor arrangement.` :
+    `Cooling (T = ${T.toFixed(2)}): ${rate}% accepted, now mostly moves that shorten wires. Long nets (amber) disappear.`;
+  p.noStroke(); p.fill(...theme.ink); setFont(12.5 * Math.max(k, 0.85), false); p.textAlign(p.LEFT, p.TOP);
+  p.text(phase, W + 16, 34, SIDE - 18);
+};
+```
+
+Figure: Simulated-annealing placement of a made-up 14-cell datapath between fixed input and output pads. Press Play, or Step one temperature at a time; Reset starts from another random placement.
+
+**In practice.** Routing a large, dense design can take hours,[^cite-hours] and the result varies with the starting point: the adder tree below reached 153 to 164 MHz across three placer seeds.
+
+[^cite-hours]: Chandrakasan, 2006 [@chandrakasan2006fpga].
+
+## Timing Closure on FPGAs
+
+```notes
+Timing closure: making every path fit the clock.
+- The report: worst negative slack above zero and total negative slack zero for setup; the same for hold.
+- Path delay is LUTs plus routing; the number of LUTs on the path matters most. AMD's rule: if cell delay is over half, cut logic levels; if routing is over half, look at placement, congestion, fan-out.
+- Pipelining: cut the path, add registers, balance the stages.
+- The experiment: an 8-input adder tree, 0 to 3 pipeline registers, three seeds each.
+```
+
+A design **closes timing** when every path between registers fits in its clock period. AMD's methodology states the criterion from the timing report: the worst negative slack (WNS) above 0 and the total negative slack (TNS) at 0 for setup, and the worst hold slack above 0 with no total hold violation.[^cite-criteria]
+
+> **Definition** (Slack). For a path between two flip-flops clocked with period $T$, $\text{slack} = T - (t_{cq} + t_{\text{logic}} + t_{\text{route}} + t_{\text{setup}})$, adjusted for clock skew. WNS is the smallest slack over all paths; TNS the sum of the negative ones.
+
+On an FPGA the number of LUTs and other primitives on a path, its **logic levels**, is the most important factor in its delay. If cell delay is more than half of a failing path on UltraScale, the path needs fewer logic levels; if routing is more than half, the causes are placement, congestion or high fan-out. The remedies follow: **pipelining** (cut a long path with a register and balance the stages), retiming, replicating the drivers of high-fan-out nets, and lower utilisation, since placement gets hard when resources are more than about 75% used.[^cite-remedies]
+
+[^cite-criteria]: AMD, 2026 [@amdug949].
+[^cite-remedies]: AMD, 2026 [@amdug949].
+
+---
+
+```notes
+The experiment, measured.
+- P = 0: the whole tree in one cycle, about 100 MHz, half logic, half routing.
+- Each register level cuts the path: 124, then about 160 MHz. The third level adds little: the path is now set by one adder plus routing.
+- Latency rises from 2 to 5 cycles and flip-flops from 147 to 270; LUTs fall, because synthesis no longer builds the whole tree as one block.
+- Example: at a 150 MHz target, P = 1 misses by 1.42 ns; P = 2 meets with 0.49 ns to spare.
+```
+
+The experiment: a module adding eight 16-bit numbers, with a register after the first $P$ levels of its adder tree ($P = 0$ to 3), each run through Yosys and nextpnr on an iCE40 HX8K with three placer seeds.[^sim-tree]
+
+> **Example** (Slack from the measurement). At a 150 MHz target ($T = 6.67$ ns), the $P = 1$ tree's critical path is $1000 / 123.69 = 8.08$ ns, a slack of $-1.42$ ns: it fails. With $P = 2$ it is $1000 / 161.97 = 6.17$ ns, a slack of $+0.49$ ns.
+
+[^sim-tree]: All four variants were checked in Icarus Verilog against a reference sum on 20,000 random inputs (no mismatch; latencies $P + 2$ cycles). Maximum frequencies are nextpnr 0.6's estimates for the routed design, seeds 1 to 3; the logic and routing split is seed 1's critical path.
+
+```p5
+// Measured results for the 8-input adder tree with P pipeline levels:
+// nextpnr 0.6's maximum frequency for three placer seeds (dots; the bar is
+// the median), and seed 1's critical path split into logic and routing.
+// Pills pick P and the target clock.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220;
+const k = Math.min(1, W / 680);
+const RUNS = [
+  { f: [101.75, 99.55, 101.1], lut: 207, ff: 147, logic: 5.0, route: 4.9 },
+  { f: [123.69, 125.09, 123.69], lut: 148, ff: 215, logic: 4.4, route: 3.7 },
+  { f: [161.97, 153.28, 164.39], lut: 116, ff: 251, logic: 3.4, route: 2.7 },
+  { f: [159.62, 171.29, 163.64], lut: 116, ff: 270, logic: 3.7, route: 2.6 },
+];
+const TARGETS = [100, 150];
+let canvas, pi = 2, ti = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const P4 = (SIDE - 36) / 4, p4X = (i) => W + 16 + i * (P4 + 6);
+const P2 = (SIDE - 24) / 2, p2X = (i) => W + 16 + i * (P2 + 6);
+const pAt = (mx, my) => (my < 1 || my > 23 ? -1 : RUNS.findIndex((_, i) => mx >= p4X(i) && mx <= p4X(i) + P4));
+const tAt = (mx, my) => (my < 30 || my > 52 ? -1 : TARGETS.findIndex((_, i) => mx >= p2X(i) && mx <= p2X(i) + P2));
+const median = (a) => [...a].sort((x, y) => x - y)[1];
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const a = pAt(mx, my), b = tAt(mx, my);
+  if (a >= 0) pi = a;
+  else if (b >= 0) ti = b;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(pAt(mx, my) >= 0 || tAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const target = TARGETS[ti];
+
+  // Left: maximum frequency by P.
+  const x0 = 50 * k + 10, x1 = W * 0.5, y0 = 16, y1 = H - 34, fmax = 200;
+  const Y = (f) => y1 - (f / fmax) * (y1 - y0), gw = (x1 - x0) / RUNS.length;
+  p.stroke(...theme.soft); p.strokeWeight(1); p.line(x0, y1, x1, y1); p.line(x0, y0, x0, y1);
+  p.noStroke(); p.fill(...theme.soft); setFont(10.5 * k + 1, false); p.textAlign(p.RIGHT, p.CENTER);
+  for (const f of [0, 50, 100, 150, 200]) p.text(f, x0 - 4, Y(f));
+  p.fill(...theme.ink); setFont(11.5 * k + 1, true); p.textAlign(p.LEFT, p.TOP); p.text("MHz", 4, 2);
+  RUNS.forEach((r, i) => {
+    const cx = x0 + gw * (i + 0.5), on = i === pi, m = median(r.f);
+    p.noStroke(); p.fill(...theme.accent, on ? 200 : 60);
+    p.rect(cx - gw * 0.28, Y(m), gw * 0.56, y1 - Y(m), 2);
+    p.fill(...theme.ink);
+    r.f.forEach((f, s) => p.circle(cx - gw * 0.16 + s * gw * 0.16, Y(f), 5));
+    setFont(11 * k + 1, on); p.fill(...(on ? theme.accent : theme.ink)); p.textAlign(p.CENTER, p.TOP);
+    p.text(`P = ${i}`, cx, y1 + 4);
+    p.fill(...theme.ink); setFont(10.5 * k + 1, false); p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(m.toFixed(0), cx, Y(Math.max(...r.f)) - 4);
+  });
+  p.stroke(...amber); p.strokeWeight(1.4); p.drawingContext.setLineDash([4, 3]);
+  p.line(x0, Y(target), x1, Y(target)); p.drawingContext.setLineDash([]);
+  p.noStroke(); p.fill(...amber); setFont(10.5 * k + 1, true); p.textAlign(p.CENTER, p.TOP);
+  p.text(`dashed: target ${target} MHz`, (x0 + x1) / 2, 0);
+
+  // Right: the critical path of the chosen P against the clock period.
+  const r = RUNS[pi], rx = x1 + 30 * k + 14, rw = W - rx - 10, ns = 11, X = (t) => rx + (t / ns) * rw;
+  const path = 1000 / r.f[0], period = 1000 / target, slack = period - path;
+  p.fill(...theme.ink); setFont(11.5 * k + 1, true); p.textAlign(p.LEFT, p.TOP);
+  p.text(`Critical path, P = ${pi} (seed 1)`, rx, 4);
+  const by = 44;
+  const share = r.logic / (r.logic + r.route);
+  p.noStroke(); p.fill(...theme.accent); p.rect(X(0), by, X(path * share) - X(0), 22, 2);
+  p.fill(...theme.soft); p.rect(X(path * share), by, X(path) - X(path * share), 22, 2);
+  p.fill(...theme.paper); setFont(10.5 * k + 1, true); p.textAlign(p.CENTER, p.CENTER);
+  p.text("logic", (X(0) + X(path * share)) / 2, by + 11);
+  p.text("routing", (X(path * share) + X(path)) / 2, by + 11);
+  p.stroke(...amber); p.strokeWeight(2); p.line(X(period), by - 10, X(period), by + 32);
+  p.noStroke(); p.fill(...amber); setFont(10.5 * k + 1, true); p.textAlign(p.CENTER, p.TOP);
+  p.text(`clock ${period.toFixed(2)} ns`, X(period), by + 34);
+  p.fill(...theme.soft); setFont(10 * k + 1, false);
+  for (const t of [0, 5, 10]) p.text(`${t} ns`, X(t), by + 50);
+  p.fill(...(slack >= 0 ? green : amber)); setFont(14 * k + 2, true); p.textAlign(p.LEFT, p.TOP);
+  p.text(`slack ${slack >= 0 ? "+" : ""}${slack.toFixed(2)} ns`, rx, by + 72);
+  p.fill(...theme.ink); setFont(11.5 * k + 1, false);
+  p.text(`path ${path.toFixed(2)} ns: ${r.logic.toFixed(1)} logic, ${r.route.toFixed(1)} routing`, rx, by + 96);
+  p.text(`${r.lut} LUT4s, ${r.ff} flip-flops, latency ${pi + 2} cycles`, rx, by + 114);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  const pill = (x, y, w, text, on, over) => {
+    p.noStroke(); p.fill(...theme.accent, on ? 255 : over ? 110 : 40);
+    p.rect(x, y, w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent)); setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER); p.text(text, x + w / 2, y + 11);
+  };
+  RUNS.forEach((_, i) => pill(p4X(i), 1, P4, `P ${i}`, i === pi, pAt(mx, my) === i));
+  TARGETS.forEach((t, i) => pill(p2X(i), 30, P2, `${t} MHz`, i === ti, tAt(mx, my) === i));
+  const TXT = [
+    "The whole tree between two registers: three adders deep, with the path split evenly between LUTs and routing.",
+    "A register after the first adders: the path now holds two adders, and the clock rises by about a fifth.",
+    "Registers after two levels: one adder per stage plus routing. The clock is 60% higher than P = 0.",
+    "A third register level adds latency and flip-flops but little speed: each stage was already one adder, and the seeds differ more than the variants.",
+  ];
+  p.noStroke(); p.fill(...theme.ink); setFont(12.5 * Math.max(k, 0.85), false); p.textAlign(p.LEFT, p.TOP);
+  p.text(TXT[pi], W + 16, 62, SIDE - 18);
+};
+```
+
+Figure: Measured maximum frequency of the adder tree against pipeline depth, and the critical path of each variant. Pick P and the target clock; the dots are the three placer seeds.
+
+**In practice.** Pipelining trades latency and flip-flops for clock rate, which suits streaming designs, where throughput matters, and hurts loops, where a result is needed the next cycle. The same analysis, with more corners and without the FPGA's fixed routing, closes timing on an ASIC ([Chapter 11](/digital-design/asic-flow)); the basics of setup and hold are in [Chapter 7](/digital-design/timing-and-clocking).
+
+## FPGAs for Acceleration
+
+```notes
+FPGAs in the datacenter: Microsoft's Catapult, three generations.
+- 2014: one Stratix V FPGA per server, a 6 by 8 torus per half-rack of 48 servers, 1,632 servers accelerating Bing ranking: 95% more throughput at the same latency.
+- 2016: the FPGA moves between the server and the network; FPGAs talk to each other through the datacenter network, round trips under 3, 9, 20 microseconds at 24, 1,000, 250,000 machines.
+- 2018: Brainwave, a neural processing unit on Stratix 10, for batch-1 inference.
+- Why FPGAs: specialise without new silicon, and change the design as the service changes.
+```
+
+FPGAs became accelerators at datacenter scale with Microsoft's **Catapult**. Its first version put one Stratix V FPGA in each server, reachable over PCIe and cabled to its neighbours in a 6 × 8 two-dimensional torus spanning a half-rack of 48 servers. On 1,632 servers, it raised the ranking throughput of the Bing search engine by 95% per server at the same latency, or cut tail latency by 29% at the same throughput.[^cite-catapult] The second version placed the FPGA between the server and the network switches, so it could transform network traffic at line rate, accelerate the local server, and reach remote FPGAs directly over the datacenter network; it was deployed at hyperscale in Microsoft's production datacenters.[^cite-cloud]
+
+[^cite-catapult]: Putnam et al., 2014 [@putnam2014].
+[^cite-cloud]: Caulfield et al., 2016 [@caulfield2016].
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  S["Server CPU"] <-- "PCIe" --> F["FPGA"]
+  F <-- "network traffic, at line rate" --> T["Top-of-rack switch"]
+  T <--> N["Datacenter network"]
+  N <-- "FPGA-to-FPGA messages" --> R["Remote FPGAs"]
+```
+
+Figure: Where the FPGA sits in Catapult's second version, the Configurable Cloud: between each server and the network, so that FPGAs can talk to each other without a separate network.
+
+---
+
+```notes
+The numbers, and the lesson.
+- Table: three generations, each from its paper's abstract.
+- Brainwave: 96,000 multiply-accumulate units, parameters such as precision specialised at synthesis time, 10 to more than 35 teraflops on large RNNs with no batching.
+- The lesson: an FPGA is worth its gap to an ASIC when the workload changes faster than chips can be made.
+- Link: Hardware for ML for the ASIC accelerators that followed.
+```
+
+Table: Microsoft's FPGA accelerators, from the papers' abstracts.
+
+| System | Where the FPGA sits | Reported result |
+| :-- | :-- | :-- |
+| Catapult (2014) | one per server, on PCIe, in a 6 × 8 torus per 48 servers | Bing ranking: +95% throughput per server at fixed latency, on 1,632 servers[^t-cat] |
+| Configurable Cloud (2016) | between the server and the network switches | FPGA-to-FPGA round trips under 3, 9 and 20 µs among 24, 1,000 and 250,000 machines[^t-cloud] |
+| Brainwave (2018) | a neural processing unit on an Intel Stratix 10 280 | 10 to over 35 teraflops on large RNNs with no batching; more than ten times a GPU's latency and throughput at batch 1[^t-bw] |
+
+Brainwave shows the FPGA's particular advantage: its spatially distributed design scaled to 96,000 multiply-accumulate units, and parameters such as datapath width and numerical precision were fixed at synthesis time for each model, which the authors call "synthesis specialization".[^cite-bw2]
+
+**In practice.** FPGAs suit workloads that change faster than chips can be made, since custom chips pay off only in the largest markets; FPGA architects, in turn, now add blocks for deep learning to the fabric.[^cite-dl] The hardened accelerators that serve the largest markets are in [Hardware for ML](/hardware-for-ml).
+
+[^t-cat]: Putnam et al., 2014 [@putnam2014].
+[^t-cloud]: Caulfield et al., 2016 [@caulfield2016].
+[^t-bw]: Fowers et al., 2018 [@fowers2018].
+[^cite-bw2]: Fowers et al., 2018 [@fowers2018].
+[^cite-dl]: Boutros, Arora and Betz, 2024 [@boutros2024].
