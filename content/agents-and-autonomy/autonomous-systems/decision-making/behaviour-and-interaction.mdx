@@ -1,0 +1,743 @@
+---
+title: Behaviour Planning and Interaction
+description: How vehicles choose manoeuvres in practice, with state machines and behaviour trees, planners that treat other drivers as players who respond, and traffic rules written as an ordered specification
+date: 2027-01-01
+tags: [Autonomous Systems]
+order: 2
+---
+
+```notes
+Section 7.2: the behaviour layer as engineers build it.
+- State machines and behaviour trees: the structures that switch between manoeuvres.
+- Interaction: planning with a model of how the other driver will respond.
+- Rules of the road: an ordered set of violation metrics that says what to do when not every rule can be kept.
+```
+
+## Finite-State Machines and Behaviour Trees
+
+```notes
+Where the manoeuvre is chosen, and the two structures used to write it.
+- Boss (DARPA Urban Challenge winner): mission, behavioural and motion layers; the behavioural layer decides lane changes, intersection precedence, error recovery.
+- FSM: states are manoeuvres, transitions are conditions. Easy to read, but every new state adds transitions: one-way control transfers, like goto.
+- BT: a tree ticked from the root; Sequence and Fallback nodes; children return Success, Failure or Running. Two-way control transfer makes subtrees reusable.
+- Figures: an illustrative FSM, then the same behaviour as a BT.
+```
+
+Vehicles split the driving decision into layers. Boss, winner of the 2007 DARPA Urban Challenge (85 km final event), had three: a **mission** layer chose the streets, a **behavioural** layer decided lane changes, precedence at intersections and error recovery, and a **motion** layer chose trajectories.[^cite-boss] Most DARPA teams wrote the middle layer as a **finite-state machine** (FSM), some as a hierarchical one.[^cite-bt-darpa]
+
+> **Definition** (Finite-state machine). A set of **states**, each running one behaviour (follow lane, change lane, handle intersection), and **transitions** between them, each guarded by a condition on the world (a gap appears, the light turns green). Exactly one state is active.
+
+An FSM is easy to read while small, and scales badly: each transition is a **one-way** transfer of control, like a `goto`. To be reactive, a state needs transitions to every state it may hand over to, and removing a state means revising every transition into it.[^cite-bt-goto]
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  L["Follow lane"] -->|"slow leader, gap"| C["Change lane"]
+  C -->|"done"| L
+  C -->|"gap closes"| A["Abort"]
+  A --> L
+  L -->|"stop line"| I["Intersection"]
+  I -->|"cleared"| L
+  L -->|"blocked"| R["Recovery"]
+  I -->|"blocked"| R
+  R --> L
+```
+
+Figure: An illustrative behavioural FSM for urban driving (not any team's actual machine): each arrow is a guarded one-way transition, and each new state needs its own set of them.
+
+> **Definition** (Behaviour tree).[^cite-bt] A **behaviour tree** (BT) is a rooted tree ticked from the root at a fixed rate. Leaves are **actions** and **conditions**; each returns **Success**, **Failure** or **Running**. A **Sequence** node ($\rightarrow$) ticks its children from the left until one returns Failure or Running, and returns that; it succeeds only if all succeed. A **Fallback** node ($?$) ticks its children from the left until one returns Success or Running; it fails only if all fail.
+
+Control returns to the parent after every tick (a **two-way** transfer, like a function call), so a subtree is a module that can be moved, reused or tested alone, and the tree re-checks its conditions on every tick, which makes it reactive.
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart TD
+  F["? Fallback"] --> S1["→ Sequence"]
+  F --> S2["→ Sequence"]
+  F --> K["Follow lane"]
+  S1 --> C1(["Blocked too long?"])
+  S1 --> R["Error recovery"]
+  S2 --> C2(["Slow leader and gap?"])
+  S2 --> LC["Change lane"]
+```
+
+Figure: Part of the same behaviour as a behaviour tree (illustrative; conditions rounded): the Fallback tries recovery, then a lane change, then lane following, re-checking the conditions on every tick.
+
+**In practice.** Behaviour trees spread from computer games to robotics, and Scania's iQmatic autonomous-truck project chose them for readability and maintainability.[^cite-bt-truck] A hierarchical FSM can be made to work like a BT and back, so the choice is about how the behaviour grows, not what it can express.[^cite-bt-equiv] Either structure only switches between manoeuvres; the manoeuvre itself comes from the motion planner ([Chapter 6](/autonomous-systems/motion-planning)).
+
+[^cite-boss]: Urmson et al., 2008 [@urmson2008].
+
+[^cite-bt-darpa]: Colledanchise and Ögren, 2018 [@colledanchise2018], §1.6.1.
+
+[^cite-bt-goto]: Colledanchise and Ögren, 2018 [@colledanchise2018], §1.2, after Dijkstra's "Go to statement considered harmful".
+
+[^cite-bt]: Colledanchise and Ögren, 2018 [@colledanchise2018], §1.3.
+
+[^cite-bt-truck]: Colledanchise and Ögren, 2018 [@colledanchise2018], §1.6.1.
+
+[^cite-bt-equiv]: Colledanchise and Ögren, 2018 [@colledanchise2018], §2.2.
+
+## Game-Theoretic and Interactive Planning
+
+```notes
+Other drivers respond to us; planning as if they will not makes a car defensive.
+- The usual model: predict the human, then plan around the prediction (constant velocity, or a learned forecast).
+- Sadigh et al.: model the human as optimizing a learned reward; the robot plans knowing the human will best-respond. A Stackelberg leader-follower game.
+- Gradient through the human's optimum: implicit function theorem. 0.3 s per step for a 5-step horizon.
+- Figure: step 2 the constant-velocity model cannot merge; steps 3-4 with the response it can; step 5: if the real driver is stubborn, the gap is short. That is the risk.
+```
+
+A planner that predicts the other cars first and then plans around the prediction treats them as moving obstacles. If the prediction ignores the planner, as a constant-velocity forecast does, the car cannot expect anyone to make room, and it behaves defensively: it waits behind a driver who would have let it in. Other drivers do respond. Planning with that response makes the problem a **game**.
+
+> **Definition** (Leader-follower planning).[^cite-sadigh] Over a horizon of $N$ steps the robot chooses controls $\mathbf u_R$ to maximize its reward, given that the human will choose the best response to them:
+> $$
+> \mathbf u_R^* = \arg\max_{\mathbf u_R} R_R\big(x_0, \mathbf u_R, \mathbf u_H^*(x_0, \mathbf u_R)\big), \qquad \mathbf u_H^*(x_0, \mathbf u_R) = \arg\max_{\mathbf u_H} R_H(x_0, \mathbf u_R, \mathbf u_H).
+> $$
+> The human's reward $R_H$ is a weighted sum of features (stay in the lane, keep clear of other cars, keep speed) learned from demonstrations by **inverse reinforcement learning**. The robot moves first and the human responds: a **Stackelberg** game, which avoids the infinite regress of each modelling the other.
+
+The gradient of the robot's objective passes through the human's optimum. Since $\partial R_H / \partial \mathbf u_H = 0$ there, the implicit function theorem gives $\partial \mathbf u_H^* / \partial \mathbf u_R = -\big[\partial^2 R_H / \partial \mathbf u_H^2\big]^{-1} \partial^2 R_H / \partial \mathbf u_H \partial \mathbf u_R$, and the problem is solved with L-BFGS, about 0.3 s per step for $N = 5$ in the original study.[^cite-sadigh-impl] Planning this way, the robot merged in front of a human to make them slow down, and backed up at an intersection so the human would go first; in a study with 10 drivers in a driving simulator, all three intended effects were statistically significant.[^cite-sadigh-study]
+
+> **Example** (A merge, numbers made up). The robot is 2 m ahead of a human in the next lane, both at 25 m/s, and needs a 10 m gap after 3 s to merge in front, with at most 1.5 m/s² of acceleration. With a human who keeps speed the gap is $2 + 4.5\,u_R$, so it needs $u_R = 1.78$: too much, and it merges behind. A human who brakes to keep a comfortable gap lets it in at $u_R \approx 1.33$.[^fig-merge-plot][^fig-merge-try]
+
+[^cite-sadigh]: Sadigh et al., 2016 [@sadigh2016].
+
+[^cite-sadigh-impl]: Sadigh et al., 2016 [@sadigh2016], §III.C–D.
+
+[^cite-sadigh-study]: Sadigh et al., 2016 [@sadigh2016], §V: 10 participants, within-subjects design.
+
+[^fig-merge-plot]: **The plot.** Gap after 3 s against the robot's acceleration, for a human who keeps speed (dashed) and for three humans who best-respond (less or more willing to brake). The human minimizes $u_H^2 + \lambda\,(12 - d)^2$.
+
+[^fig-merge-try]: **Try it:** the choice is the real driver; the robot always plans with "average". Step 5 shows the gap it gets.
+
+```p5
+// Leader-follower planning in a merge (after Sadigh et al., 2016), with a
+// made-up one-dimensional model: after T = 3 s the gap is d = 2 + 4.5 (uR - uH).
+// The human best-responds by braking: uH minimizes uH^2 + λ (12 - d)^2.
+// The robot needs d ≥ 10 m with uR ≤ 1.5 m/s². Left: the cars in a frame
+// moving at 25 m/s. Right: d against uR for each human model.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 232, STEPS = ["The merge", "Constant speed", "Best response", "Plan with it", "Driver differs"], CHOICES = ["yielding", "average", "stubborn"], STEP_MS = 2600;
+const LAMBDAS = [0.2, 0.05, 0.01], PLAN = 1, UMAX = 1.5, NEED = 10, T2 = 4.5, D0 = 2;
+const respond = (uR, lam) => {
+  const e = 12 - (D0 + T2 * uR);
+  return e <= 0 ? 0 : Math.max(-3, (-T2 * lam * e) / (1 + T2 * T2 * lam));
+};
+const gap = (uR, lam) => D0 + T2 * (uR - (lam === null ? 0 : respond(uR, lam)));
+const minU = (lam) => {
+  for (let u = 0; u <= 2.5; u += 0.005) if (gap(u, lam) >= NEED) return u;
+  return Infinity;
+};
+const U_CV = minU(null), U_PLAN = minU(LAMBDAS[PLAN]);
+const RX0 = 8, RX1 = W * 0.44, GX0 = W * 0.55, GX1 = W - 12, GY0 = 22, GY1 = H - 34;
+const GX = (u) => GX0 + (u / 2.2) * (GX1 - GX0), GY = (d) => GY1 - (d / 16) * (GY1 - GY0);
+const car = (x, y, col, name, ppm) => {
+  p.stroke(...col);
+  p.strokeWeight(1.5);
+  p.fill(...col, 60);
+  p.rect(x - 4.5 * ppm, y - 0.9 * ppm, 4.5 * ppm, 1.8 * ppm, 3);
+  label(name, x - 2.25 * ppm, y, col, true, 11, p.CENTER);
+};
+
+const drawFigure = () => {
+  const t = progress(1100), lam = LAMBDAS[choice];
+  // The road, in a frame moving at 25 m/s; the robot's lane on top.
+  const ppm = (RX1 - RX0) / 30, X = (m) => RX0 + (m + 12) * ppm, yTop = H * 0.36, yBot = H * 0.62;
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(RX0, yTop - 1.6 * ppm, RX1, yTop - 1.6 * ppm);
+  p.line(RX0, yBot + 1.6 * ppm, RX1, yBot + 1.6 * ppm);
+  p.drawingContext.setLineDash([6, 6]);
+  p.line(RX0, (yTop + yBot) / 2, RX1, (yTop + yBot) / 2);
+  p.drawingContext.setLineDash([]);
+  label(step === 0 ? "now (t = 0)" : "after 3 s", RX0, 12, theme.soft, false, 11.5);
+  let uR = 0, uH = 0, merge = null;
+  if (step === 1) [uR, merge] = [UMAX, U_CV <= UMAX];
+  if (step === 2) [uR, uH] = [UMAX, respond(UMAX, LAMBDAS[PLAN])];
+  if (step >= 3) [uR, uH, merge] = [U_PLAN, respond(U_PLAN, step === 4 ? lam : LAMBDAS[PLAN]), true];
+  const hx = X(lerp(0, T2 * uH, step ? t : 0)), rx = X(lerp(D0, D0 + T2 * uR, step ? t : 0));
+  car(hx, yBot, theme.ink, "H", ppm);
+  car(rx, yTop, theme.accent, "R", ppm);
+  const d = (rx - hx) / ppm;
+  if (step >= 1) {
+    const ok = d >= NEED - 1e-6;
+    p.stroke(...(ok ? green() : amber()));
+    p.strokeWeight(1.2);
+    p.line(hx, yBot + 1.2 * ppm, rx, yBot + 1.2 * ppm);
+    label(`gap ${fmt(d, 1)} m`, (hx + rx) / 2, yBot + 1.2 * ppm + 11, ok ? green() : amber(), true, 11, p.CENTER);
+    if (step === 1) label("needs 1.78 m/s²: over the limit", RX0, H - 10, amber(), true, 11);
+    if (step >= 3) label(ok ? "merges in front" : "too close to merge", RX0, H - 10, ok ? green() : amber(), true, 11);
+    if (step === 2) label(`average human brakes ${fmt(-uH, 2)} m/s²`, RX0, H - 10, theme.ink, false, 11);
+  }
+  // Gap after 3 s against the robot's acceleration.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(GX0, GY0, GX0, GY1);
+  p.line(GX0, GY1, GX1, GY1);
+  [0, 5, 10, 15].forEach((v) => label(String(v), GX0 - 5, GY(v), theme.soft, false, 10, p.RIGHT));
+  [0, 0.5, 1, 1.5, 2].forEach((u) => label(String(u), GX(u), GY1 + 11, theme.soft, false, 10, p.CENTER));
+  label("robot acceleration uR (m/s²)", GX1, GY1 + 24, theme.soft, false, 11, p.RIGHT);
+  label("gap after 3 s (m)", GX0 - 4, 10, theme.soft, false, 11.5);
+  p.noStroke();
+  p.fill(...theme.soft, 40);
+  p.rect(GX(UMAX), GY0, GX(2.2) - GX(UMAX), GY1 - GY0);
+  label("over limit", GX(1.85), GY0 + 8, theme.soft, false, 10, p.CENTER);
+  p.stroke(...green(), 170);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(GX0, GY(NEED), GX1, GY(NEED));
+  p.drawingContext.setLineDash([]);
+  label("needed: 10 m", GX0 + 4, GY(NEED) + 9, green(), false, 10);
+  const curve = (lam, col, wgt, alpha, dash) => {
+    p.noFill();
+    p.stroke(...col, alpha);
+    p.strokeWeight(wgt);
+    if (dash) p.drawingContext.setLineDash([5, 4]);
+    p.beginShape();
+    for (let u = 0; u <= 2.2; u += 0.02) p.vertex(GX(u), GY(gap(u, lam)));
+    p.endShape();
+    p.drawingContext.setLineDash([]);
+  };
+  if (step >= 1) curve(null, theme.ink, 1.6, 200, true);
+  if (step >= 2) {
+    LAMBDAS.forEach((l, i) => {
+      if (step === 4 && i === choice && i !== PLAN) curve(l, amber(), 2.2, 255, false);
+      else curve(l, i === PLAN ? theme.accent : theme.soft, i === PLAN ? 2.2 : 1.2, i === PLAN ? 255 : 150, false);
+    });
+    label("average", GX(0.05), GY(gap(0.05, LAMBDAS[PLAN])) - 9, theme.accent, true, 10);
+    label("yielding", GX(0.55), GY(gap(0.55, LAMBDAS[0])) - 9, theme.soft, false, 10);
+    label("stubborn", GX(0.62), GY(gap(0.62, LAMBDAS[2])) - 9, step === 4 && choice === 2 ? amber() : theme.soft, false, 10);
+  }
+  if (step >= 3) {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.line(GX(U_PLAN), GY0, GX(U_PLAN), GY1);
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.circle(GX(U_PLAN), GY(gap(U_PLAN, step === 4 ? lam : LAMBDAS[PLAN])), 8);
+    label(`plan: uR = ${fmt(U_PLAN, 2)}`, GX(U_PLAN) - 5, GY1 - 10, theme.accent, true, 10.5, p.RIGHT);
+  }
+};
+
+const lesson = () => {
+  const lam = LAMBDAS[choice], dReal = gap(U_PLAN, lam);
+  return [
+    "The robot (R, top lane) is 2 m ahead of the human (H). Both drive at 25 m/s. To merge in front it needs a 10 m gap after 3 s, and it can accelerate at most 1.5 m/s².",
+    "If the human keeps speed, the gap is 2 + 4.5 uR: the robot would need 1.78 m/s². It cannot, so a planner with this model merges behind. This is the defensive car.",
+    `A human who best-responds brakes when the gap ahead shrinks below a comfortable 12 m. The curves show the gap with that response, for three humans.`,
+    `Planning with the average human's response, the robot needs only ${fmt(U_PLAN, 2)} m/s²: it accelerates, the human brakes a little, and it merges in front.`,
+    `The real driver is ${CHOICES[choice]}. With the same plan the gap is ${fmt(dReal, 1)} m: ${dReal >= NEED ? "enough." : "too short. A plan that relies on influence is only as safe as the model of the human."}`,
+  ][step];
+};
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A merge planned as a leader-follower game (model and numbers made up): a human assumed to keep speed forces the robot to wait; one assumed to respond lets it merge, if the real driver responds as modelled. Step through, then change the real driver.
+
+**In practice.** The leader-follower simplification is cheap but short-sighted; Fisac et al. split the game into a long-horizon **strategic** game with simplified dynamics and a short-horizon **tactical** game with full dynamics, the first guiding the second in real time.[^cite-fisac] The risk the last step shows is why influence-seeking plans are usually bounded by a safety envelope that holds whatever the other driver does ([Chapter 11](/autonomous-systems/safety-and-verification)).
+
+[^cite-fisac]: Fisac et al., 2019 [@fisac2019].
+
+## Rules of the Road as Specifications
+
+```notes
+Traffic rules conflict, and a car must know which to break when it cannot keep all of them.
+- Rulebooks (Censi et al., nuTonomy): a rule is a violation metric on whole trajectories; a rulebook is a preorder on rules.
+- Compare trajectories rule by rule from the top; with a total order this is lexicographic, minimum-violation planning.
+- Figure: one blocked lane, four candidate trajectories, three rulebooks: stop and wait, cross the line, squeeze past.
+- Temporal logic is the other way: Maierhofer et al. formalized German interstate rules and checked them on recorded traffic.
+```
+
+Traffic law, local custom and ethics give a car many rules, and they conflict: a parked truck in the lane can be passed only by crossing a solid line. Hard constraints make such a scene infeasible; a weighted sum of penalties hides which rule gave way and why. A **rulebook** instead orders the rules by priority and says how badly each trajectory breaks each one.[^cite-rulebook]
+
+> **Definition** (Rule and rulebook).[^cite-rulebook-def] A **realization** $x$ is a whole world trajectory, of the car and everyone around it. A **rule** is a violation metric $r: \Xi \to \mathbb R_{\ge 0}$, with $r(x) = 0$ when $x$ complies fully. A **rulebook** $\langle R, \le \rangle$ is a finite set of rules with a **preorder**: some rules rank above others, some share a rank, some are incomparable.
+
+> **Definition** (Induced order on realizations). $x$ is **at least as good as** $y$ if, for every rule that $x$ violates more than $y$, some higher-ranked rule is violated less by $x$ than by $y$. When the rulebook is a total order this is the **lexicographic** order of minimum-violation planning: compare on the top rule, and only on ties go down.
+
+Rules are written to say what to do **when** they must be broken. A speed rule that scores 1 for any violation gives no guidance; one that scores the time spent over the limit makes the car minimize it.[^cite-rulebook-speed] Here is one blocked lane, four candidate trajectories and three rulebooks.[^fig-rules-table][^fig-rules-try]
+
+[^cite-rulebook]: Censi et al., 2019 [@censi2019], used on nuTonomy's cars.
+
+[^cite-rulebook-def]: Censi et al., 2019 [@censi2019], Definitions 1–5 and Remark 8.
+
+[^cite-rulebook-speed]: Censi et al., 2019 [@censi2019], Example 2.
+
+[^fig-rules-table]: **The table.** Each candidate's violation of each rule (made up): collision energy, seconds over the double line, metres short of 1 m clearance, seconds of delay. Rows follow the chosen rulebook, top rule first.
+
+[^fig-rules-try]: **Try it:** step down the rules; a candidate fades when another does strictly better on the current rule.
+
+```p5
+// Minimum-violation choice with a rulebook (after Censi et al., 2019). A
+// parked car blocks the ego lane; four candidate trajectories: a stop and
+// wait, b pass over the double line, c squeeze past in the lane, d keep going.
+// Each rule scores violations (made up). The choices are three orderings of
+// the rules below "no collision"; the steps compare candidates rule by rule.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 226, STEPS = ["Candidates", "Rule 1", "Rule 2", "Rule 3", "Rule 4"], CHOICES = ["line first", "clearance first", "progress first"], STEP_MS = 2200;
+const RULES = [
+  { name: "No collision", unit: "", v: [0, 0, 0, 1] },
+  { name: "No crossing the double line", unit: " s", v: [0, 1.2, 0, 0] },
+  { name: "Clearance ≥ 1 m", unit: " m", v: [0, 0, 0.6, 0] },
+  { name: "Progress", unit: " s", v: [8, 0.5, 0.2, 0] },
+];
+const ORDERS = [[0, 1, 2, 3], [0, 2, 3, 1], [0, 3, 2, 1]];
+const NAMES = ["a", "b", "c", "d"], WHAT = ["stop and wait", "cross the line", "squeeze past", "keep going"];
+const survivors = (order, upTo) => {
+  let alive = [0, 1, 2, 3];
+  for (let i = 0; i < upTo; i++) {
+    const r = RULES[order[i]], m = Math.min(...alive.map((c) => r.v[c]));
+    alive = alive.filter((c) => r.v[c] === m);
+  }
+  return alive;
+};
+const SX0 = 8, SX1 = W * 0.42, TX0 = W * 0.47, TX1 = W - 6;
+
+const drawFigure = () => {
+  const order = ORDERS[choice], alive = survivors(order, step), t = progress(800);
+  const prev = survivors(order, Math.max(0, step - 1));
+  const alpha = (c) => (alive.includes(c) ? 255 : prev.includes(c) ? lerp(255, 50, t) : 50);
+  // The scene: two lanes, a double line, a parked car in the ego lane.
+  const yL = H * 0.34, yE = H * 0.66, lw = H * 0.3, xs = (f) => lerp(SX0, SX1, f);
+  p.noStroke();
+  p.fill(...theme.soft, 30);
+  p.rect(SX0, yL - lw / 2, SX1 - SX0, 2 * lw);
+  p.stroke(...amber(), 200);
+  p.strokeWeight(1.2);
+  p.line(SX0, H / 2 - 2, SX1, H / 2 - 2);
+  p.line(SX0, H / 2 + 2, SX1, H / 2 + 2);
+  label("oncoming lane", SX0 + 4, yL - lw / 2 + 10, theme.soft, false, 10);
+  label("double line", SX1 - 4, H / 2 - 10, amber(), false, 10, p.RIGHT);
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.4);
+  p.fill(...theme.ink, 90);
+  const ox = xs(0.62), ow = (SX1 - SX0) * 0.16;
+  p.rect(ox, yE - lw * 0.1, ow, lw * 0.48, 3);
+  label("parked", ox + ow / 2, yE + lw * 0.14, theme.paper, true, 10, p.CENTER);
+  p.fill(...theme.accent, 80);
+  p.stroke(...theme.accent);
+  p.rect(xs(0.02), yE - lw * 0.2, (SX1 - SX0) * 0.13, lw * 0.4, 3);
+  // The four candidates.
+  const paths = [
+    [[0.15, 0.1], [0.5, 0.1]],
+    [[0.15, 0], [0.4, 0], [0.55, -1], [0.85, -1], [0.98, 0]],
+    [[0.15, 0], [0.45, 0], [0.6, -0.36], [0.8, -0.36], [0.98, 0]],
+    [[0.15, -0.08], [0.62, -0.08]],
+  ];
+  paths.forEach((path, c) => {
+    const col = c === 3 ? amber() : alive.length === 1 && alive[0] === c && step > 0 ? theme.accent : theme.ink;
+    p.noFill();
+    p.stroke(...col, alpha(c));
+    p.strokeWeight(alive.includes(c) ? 2 : 1.2);
+    if (!alive.includes(c)) p.drawingContext.setLineDash([3, 3]);
+    p.beginShape();
+    path.forEach(([f, dy]) => p.vertex(xs(f), yE + dy * (yE - yL)));
+    p.endShape();
+    p.drawingContext.setLineDash([]);
+    const [f, dy] = path[path.length - 1];
+    label(NAMES[c], xs(f) + 4, yE + dy * (yE - yL) + (c === 0 ? 9 : -8), col, true, 12);
+  });
+  // The table: rows in the rulebook's order, columns a–d.
+  const cw = (TX1 - TX0 - 150 * k) / 4, rx = TX0 + 150 * k, ry0 = 40, rh = (H - 74) / 4;
+  NAMES.forEach((n, c) => label(n, rx + (c + 0.5) * cw, 20, theme.ink, true, 12, p.CENTER));
+  label("a stop and wait · b cross the line", SX0, H - 22, theme.soft, false, 10);
+  label("c squeeze past · d keep going", SX0, H - 9, theme.soft, false, 10);
+  order.forEach((ri, row) => {
+    const r = RULES[ri], y = ry0 + row * rh, cur = row === step - 1;
+    if (cur) {
+      p.noStroke();
+      p.fill(...theme.accent, 30);
+      p.rect(TX0, y, TX1 - TX0, rh - 2, 3);
+    }
+    p.noStroke();
+    p.fill(...(cur ? theme.accent : theme.ink));
+    setFont(10.5 * k, cur);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${row + 1}. ${r.name}`, TX0 + 4, y + rh / 2 - 7, 146 * k, rh);
+    const here = survivors(order, row), m = Math.min(...here.map((c) => r.v[c]));
+    NAMES.forEach((_, c) => {
+      const inPlay = here.includes(c), win = row < step && inPlay && r.v[c] === m;
+      const txt = r.v[c] === 0 ? "0" : `${r.v[c]}${r.unit}`;
+      label(txt, rx + (c + 0.5) * cw, y + rh / 2, win ? theme.accent : theme.ink, win, 11, p.CENTER);
+      if (!inPlay || row >= step) {
+        p.noStroke();
+        p.fill(...theme.paper, inPlay ? 110 : 170);
+        p.rect(rx + c * cw + 2, y + 2, cw - 4, rh - 6);
+      }
+    });
+  });
+  if (step > 0 && alive.length === 1) label(`chosen: ${NAMES[alive[0]]}, ${WHAT[alive[0]]}`, TX0 + 4, H - 12, theme.accent, true, 12);
+};
+
+const lesson = () => {
+  const order = ORDERS[choice], alive = survivors(order, step), r = RULES[order[step - 1]] || null;
+  if (step === 0) return "A parked car blocks the lane. The candidates: a stops and waits, b passes over the double line, c squeezes past with too little clearance, d keeps going and hits it.";
+  const names = alive.map((c) => NAMES[c]).join(", ");
+  if (step === 1) return `No collision is the top rule of every rulebook here: d is out. Still in play: ${names}.`;
+  return `${r.name}: only the candidates with the least violation stay. Still in play: ${names}.${alive.length === 1 ? ` The rulebook picks ${NAMES[alive[0]]} (${WHAT[alive[0]]}); lower rules no longer matter.` : ""}`;
+};
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Choosing among four trajectories with a rulebook (violations made up): the same scene gives stop and wait, pass over the line, or squeeze past, depending on how the rules below "no collision" are ordered. Change the rulebook and step down the rules.
+
+A preorder can leave rules **incomparable**, and then the rulebook allows several behaviours; developers refine it toward a total order, and regional rulebooks can add local rules to a shared one.[^cite-rulebook-refine] Rules can also separate a collision the car would cause from one caused by others, which captures the responsibility-based view of safety of Shalev-Shwartz et al.[^cite-rss] The other main way to write rules is **temporal logic**: Maierhofer et al. formalized interstate rules from the German road traffic regulation, the Vienna Convention and court decisions, so compliance can be checked automatically, and evaluated them on recorded data of more than 2,500 vehicles.[^cite-tl]
+
+**In practice.** Rules as metrics are what a motion planner can optimize (minimum-violation planning, [Chapter 6](/autonomous-systems/motion-planning)), and what a test suite can measure on logged drives ([Chapter 11](/autonomous-systems/safety-and-verification)). Which ordering is right is not a technical question; Censi et al. propose that priorities come from regulation based on public discussion.[^cite-rulebook-who]
+
+[^cite-rulebook-refine]: Censi et al., 2019 [@censi2019], §I and Example 11.
+
+[^cite-rss]: Censi et al., 2019 [@censi2019], Example 10; Shalev-Shwartz et al., 2017 [@shalevshwartz2017].
+
+[^cite-tl]: Maierhofer et al., 2020 [@maierhofer2020].
+
+[^cite-rulebook-who]: Censi et al., 2019 [@censi2019], §I.

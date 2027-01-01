@@ -1,0 +1,432 @@
+---
+title: MDPs and POMDPs for Autonomy
+description: Planning over beliefs when the state is hidden, the online solvers that make it fast enough for a vehicle, and what belief-space planning has shown in driving studies
+date: 2027-01-01
+tags: [Autonomous Systems]
+order: 1
+---
+
+```notes
+Section 7.1: the principled model of deciding under uncertainty.
+- From MDPs to POMDPs: the belief is the state we plan over.
+- Online solvers: POMCP and DESPOT plan only from the belief we are in, by sampling.
+- Driving: what published studies measured when they planned over intentions and occlusions.
+```
+
+## From MDPs to POMDPs
+
+```notes
+Start from the MDP the audience knows, then take away the state.
+- An MDP assumes we see the state; a driving decision depends on intentions and occluded objects we cannot see.
+- POMDP = MDP + observations + observation model. The agent keeps a belief, updated by Bayes' rule: predict, then correct.
+- The belief is a sufficient statistic, so a POMDP is an MDP over beliefs; its value is piecewise linear and convex.
+- Figure: a pedestrian's hidden intention. Step through the observations; watch the belief bar and the best action change. Try the three priors.
+```
+
+A **Markov decision process** (MDP) models an agent that sees the state $s$, acts, and moves to a random next state; a policy maps states to actions ([Reinforcement Learning, Chapter 1](/reinforcement-learning/foundations#section-markov-decision-processes)). A vehicle does not see the state that matters for its decisions. It sees a pedestrian at the kerb, not whether she means to cross; a lane of traffic, not whether the driver behind will let it in; a parked van, not what is behind it. The state it would plan over is **hidden**, and it must act on what it has inferred.
+
+> **Definition** (POMDP).[^cite-pomdp] A **partially observable Markov decision process** is a tuple $(\mathcal S, \mathcal A, T, R, \mathcal Z, O, \gamma)$: states, actions, transition probabilities $T(s, a, s') = \Pr(s' \mid s, a)$, rewards $R(s, a)$, observations $\mathcal Z$, an **observation model** $O(s', a, z) = \Pr(z \mid s', a)$ and a discount $\gamma \in [0, 1)$. The agent never sees $s$; after each action it receives an observation $z$.
+
+> **Definition** (Belief and its update).[^cite-belief] The **belief** $b(s) = \Pr(s_t = s \mid \text{history})$ is the posterior over states given every action and observation so far. After action $a$ and observation $z$ it is updated by Bayes' rule:
+> $$
+> b'(s') = \frac{O(s', a, z) \sum_{s} T(s, a, s')\, b(s)}{\Pr(z \mid b, a)},
+> $$
+> a prediction through $T$ followed by a correction by $O$: the Bayes filter of [Chapter 2](/autonomous-systems/state-estimation).
+
+The belief is a **sufficient statistic** for the history, so a POMDP is an MDP whose states are beliefs (the **belief MDP**), with reward $R_B(b, a) = \sum_s b(s) R(s, a)$. For a finite horizon its optimal value is the maximum of finitely many linear functions of $b$ (**α-vectors**), so it is **piecewise linear and convex**.[^cite-pwlc] Solving a POMDP exactly is hard: the finite-horizon problem is PSPACE-complete and the infinite-horizon one undecidable.[^cite-hard]
+
+> **Example** (A pedestrian, made up). She intends to **cross** (C) or **wait** (W), and keeps her intention each step with probability $0.95$. The car sees her **step out** with probability $0.7$ if C, $0.2$ if W. Rewards (C, W): **Go** $(-100, 10)$, **Slow** $(-5, 2)$, **Stop** $(0, -7)$. From $b(C) = 0.3$, seeing her stay: predict $0.95 \times 0.3 + 0.05 \times 0.7 = 0.32$, correct $\frac{0.3 \times 0.32}{0.3 \times 0.32 + 0.8 \times 0.68} = 0.15$.
+
+Each action's expected reward is a line in $b(C)$; the best one-step action is the highest line, and the upper envelope is piecewise linear and convex, the shape the definition promised.[^fig-ped-plot][^fig-ped-try]
+
+[^cite-pomdp]: Kaelbling et al., 1998 [@kaelbling1998]; notation of Ross et al., 2008 [@ross2008].
+
+[^cite-belief]: Ross et al., 2008 [@ross2008], Eq. 3.
+
+[^cite-pwlc]: Ross et al., 2008 [@ross2008], after Smallwood and Sondik (1973).
+
+[^cite-hard]: Ross et al., 2008 [@ross2008], citing Papadimitriou and Tsitsiklis (1987) and Madani et al. (1999).
+
+[^fig-ped-plot]: **The plot.** Left: $b(C)$ after each observation, prediction then correction. Right: expected one-step reward of each action against $b(C)$; Go's line falls off the bottom. This is the one-step choice, not a full POMDP policy.
+
+[^fig-ped-try]: **Try it:** step through the four observations, then change the prior: the same evidence leads to Go, Slow or Stop.
+
+```p5
+// A POMDP belief update: a pedestrian's hidden intention (cross or wait),
+// seen through noisy observations (stays / steps out), with the made-up
+// numbers of the example. Left: b(C) after each step. Right: the expected
+// one-step reward of Go, Slow and Stop as lines in b(C); the best action is
+// the upper envelope. Steps add observations; the choices set the prior.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 206, STEPS = ["Prior", "Sees: stays", "Sees: steps out", "Sees: steps out", "Sees: stays"], CHOICES = ["prior 0.1", "prior 0.3", "prior 0.6"], STEP_MS = 2200;
+const PRIORS = [0.1, 0.3, 0.6], OBS = [null, "S", "T", "T", "S"], KEEP = 0.95;
+const LIK = { T: [0.7, 0.2], S: [0.3, 0.8] }; // Pr(z | cross), Pr(z | wait)
+const ACTS = [
+  { name: "Go", c: -100, w: 10, col: () => amber() },
+  { name: "Slow", c: -5, w: 2, col: () => green() },
+  { name: "Stop", c: 0, w: -7, col: () => theme.ink },
+];
+const value = (a, b) => a.c * b + a.w * (1 - b);
+const best = (b) => ACTS.reduce((m, a) => (value(a, b) > value(m, b) ? a : m), ACTS[0]);
+const trace = (prior) => {
+  const out = [{ pred: prior, post: prior }];
+  let b = prior;
+  for (let i = 1; i < OBS.length; i++) {
+    const pred = KEEP * b + (1 - KEEP) * (1 - b), [lc, lw] = LIK[OBS[i]];
+    b = (lc * pred) / (lc * pred + lw * (1 - pred));
+    out.push({ pred, post: b });
+  }
+  return out;
+};
+const TRACES = PRIORS.map(trace);
+const PX0 = 10, PX1 = W * 0.44, QX0 = W * 0.55, QX1 = W - 12, QY0 = 22, QY1 = H - 34, YLO = -20, YHI = 12;
+const QX = (b) => QX0 + b * (QX1 - QX0), QY = (v) => QY1 - ((v - YLO) / (YHI - YLO)) * (QY1 - QY0);
+
+const drawFigure = () => {
+  const tr = TRACES[choice], t = progress(900);
+  // Belief timeline: one column per step, the bar is b(C).
+  label("belief that she will cross, b(C)", PX0, 10, theme.soft, false, 11.5);
+  const colW = (PX1 - PX0) / STEPS.length, BY0 = 40, BY1 = H - 40;
+  tr.forEach((s, i) => {
+    const x = PX0 + i * colW + colW * 0.22, w = colW * 0.56;
+    const shown = i < step ? s.post : i === step ? lerp(i ? tr[i - 1].post : s.post, s.post, t) : null;
+    p.noFill();
+    p.stroke(...theme.soft, 110);
+    p.strokeWeight(1);
+    p.rect(x, BY0, w, BY1 - BY0, 2);
+    label(i === 0 ? "prior" : OBS[i] === "T" ? "steps out" : "stays", x + w / 2, BY1 + 12, i === step ? theme.accent : theme.soft, i === step, 10.5, p.CENTER);
+    if (shown === null) return;
+    const h = (BY1 - BY0) * shown;
+    p.noStroke();
+    p.fill(...(i === step ? theme.accent : theme.soft), i === step ? 230 : 140);
+    p.rect(x, BY1 - h, w, h, 2);
+    label(fmt(shown), x + w / 2, BY1 - h - 9, i === step ? theme.accent : theme.ink, i === step, 11, p.CENTER);
+    if (i === step && i > 0) {
+      const py = BY1 - (BY1 - BY0) * s.pred;
+      p.stroke(...theme.ink, 160);
+      p.drawingContext.setLineDash([3, 3]);
+      p.line(x - 3, py, x + w + 3, py);
+      p.drawingContext.setLineDash([]);
+    }
+  });
+  label("dashed: after the prediction step", PX0, H - 8, theme.soft, false, 10);
+  // Expected reward of each action against b(C).
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(QX0, QY0, QX0, QY1);
+  p.line(QX0, QY1, QX1, QY1);
+  p.line(QX0, QY(0), QX1, QY(0));
+  [-20, -10, 0, 10].forEach((v) => label(String(v).replace("-", "−"), QX0 - 5, QY(v), theme.soft, false, 10, p.RIGHT));
+  [0, 0.5, 1].forEach((b) => label(String(b), QX(b), QY1 + 11, theme.soft, false, 10, p.CENTER));
+  label("b(C)", QX1, QY1 + 24, theme.soft, false, 11, p.RIGHT);
+  label("expected reward", QX0 - 4, 10, theme.soft, false, 11.5);
+  p.drawingContext.save();
+  p.drawingContext.beginPath();
+  p.drawingContext.rect(QX0, QY0 - 2, QX1 - QX0, QY1 - QY0 + 2);
+  p.drawingContext.clip();
+  ACTS.forEach((a) => {
+    p.stroke(...a.col(), 120);
+    p.strokeWeight(1.2);
+    p.line(QX(0), QY(value(a, 0)), QX(1), QY(value(a, 1)));
+  });
+  // The upper envelope: the value of the one-step choice.
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(2.4);
+  p.beginShape();
+  for (let i = 0; i <= 100; i++) p.vertex(QX(i / 100), QY(value(best(i / 100), i / 100)));
+  p.endShape();
+  p.drawingContext.restore();
+  ACTS.forEach((a, i) => {
+    const b = [0.03, 0.35, 0.9][i];
+    label(a.name, QX(b) + 4, QY(value(a, b)) - 10, a.col(), true, 11);
+  });
+  const b = lerp(step ? tr[step - 1].post : tr[0].post, tr[step].post, t), a = best(b);
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.4);
+  p.line(QX(b), QY0, QX(b), QY1);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(QX(b), QY(value(a, b)), 8);
+  label(`best: ${a.name}`, Math.min(QX(b) + 6, QX1 - 60), QY0 + 4, theme.accent, true, 11.5);
+};
+
+const lesson = () => {
+  const tr = TRACES[choice], s = tr[step], a = best(s.post).name;
+  if (step === 0) return `Before any observation the car believes she will cross with probability ${fmt(s.post)}. The best one-step action there is ${a}.`;
+  const z = OBS[step] === "T" ? "steps out" : "stays";
+  return `She ${z}. Predict: intentions persist with 0.95, so b(C) moves to ${fmt(s.pred)}. Correct: "${z}" is ${OBS[step] === "T" ? "3.5 times likelier if she will cross" : "2.7 times likelier if she will wait"}, so b(C) = ${fmt(s.post)}. Best now: ${a}.`;
+};
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A belief update at a crosswalk: each observation moves the belief that the pedestrian will cross, and the best action is the highest of three lines in that belief (numbers made up). Step through the observations; change the prior.
+
+**In practice.** Few vehicles solve a POMDP over their whole world model. The pattern that is used is the one in the figure: a small set of hidden variables that decide the manoeuvre (an intention, a route, whether an occluded lane is occupied), a belief over them fed by the tracker, and a planner that weighs actions by their expected outcome under that belief. The rest of this section is about planners that can do this online.
+
+## Online POMDP Solvers
+
+```notes
+Offline solvers plan for every belief; online solvers plan only for the one we are in, then act and replan.
+- Two curses: dimensionality (the belief has as many numbers as states) and history (the tree grows as (|A||Z|)^D).
+- POMCP: MCTS over histories with UCB1, a black-box simulator, and particles for the belief. Numbers from its rocksample table.
+- DESPOT: fix K sampled scenarios, search the sparse tree, regularize by policy size. Used on a golf cart among pedestrians.
+- Diagram: the online loop every such planner runs at each decision.
+```
+
+An **offline** solver computes a policy for every belief before the vehicle moves; an **online** solver plans only for the belief it is in, executes one action, updates the belief and plans again.[^cite-online] Online planning escapes two problems that make exact solution hopeless: the **curse of dimensionality** (a belief over $n$ states is an $n$-dimensional object) and the **curse of history** (a lookahead tree of depth $D$ has $O(|\mathcal A|^D |\mathcal Z|^D)$ nodes).[^cite-curses]
+
+> **Definition** (POMCP).[^cite-pomcp] **Partially Observable Monte-Carlo Planning** runs Monte Carlo tree search over **histories** of actions and observations. Each simulation draws a start state from the current belief, samples transitions, observations and rewards from a **black-box simulator** $(s', z, r) \sim G(s, a)$, selects actions in the tree by UCB1, $\arg\max_a V(ha) + c\sqrt{\ln N(h) / N(ha)}$, and adds one new node. The belief is a set of **particles** (sampled states); after the real action and observation, the particles stored in the matching child node become the new belief, and the rest of the tree is pruned.
+
+> **Definition** (DESPOT).[^cite-despot] A **Determinized Sparse Partially Observable Tree** fixes $K$ sampled **scenarios** (a start state plus a sequence of random numbers that decides every simulated transition and observation) and keeps only the belief nodes reachable under them: $O(|\mathcal A|^D K)$ nodes instead of $O(|\mathcal A|^D |\mathcal Z|^D)$. Because the policy is chosen on few scenarios it can **overfit** them, so DESPOT maximizes a **regularized** value $\hat V_\pi(b_0) - \lambda |\pi|$, trading estimated value against the size of the policy tree.
+
+POMCP needs only a simulator, not explicit probabilities, which suits driving, where a traffic simulator is easier to write than $T$ and $O$. Its measured results are on benchmarks, not vehicles:
+
+Table: POMCP against full-width planners on rocksample, as reported by Silver and Veness (2010). Mean discounted return ± standard error; online planners had 1 s per action, SARSOP about 1000 s offline.[^cite-pomcp-table]
+
+| Rocksample $(n, k)$ | States | SARSOP (offline) | POMCP (online) |
+| --- | --- | --- | --- |
+| (7, 8) | 12,544 | 21.39 ± 0.01 | 20.71 ± 0.21 |
+| (11, 11) | 247,808 | 21.56 ± 0.11 | 20.01 ± 0.23 |
+| (15, 15) | 7,372,800 | not run | 15.32 ± 0.28 |
+
+Both planners run the same loop at every decision; only the search in the middle differs.
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  B["Belief: K particles"] --> S["Search: sample, simulate, back up"]
+  S --> A["Act"]
+  A --> Z["Observe z"]
+  Z --> U["Keep particles that match z"]
+  U --> B
+```
+
+Figure: The online planning loop of POMCP and DESPOT: search from the particle belief, act, observe, keep the particles consistent with the observation (adding noise against depletion), and search again.
+
+**In practice.** DESPOT has been used to drive: it ran in real time on an autonomous golf cart among many pedestrians, the system of Bai et al. described below.[^cite-despot-cart] Continuous states, actions and observations need more care: with double progressive widening alone, beliefs in the tree collapse to a single particle, which POMCPOW and PFT-DPW fix with weighted particle filtering.[^cite-pomcpow] The same tree search is covered for fully observed games in [Reinforcement Learning, Chapter 8](/reinforcement-learning/model-based#section-planning).
+
+[^cite-online]: Ross et al., 2008 [@ross2008], a survey and comparison of online POMDP methods.
+
+[^cite-curses]: Somani et al., 2013 [@somani2013].
+
+[^cite-pomcp]: Silver and Veness, 2010 [@silver2010].
+
+[^cite-despot]: Somani et al., 2013 [@somani2013]; journal version Ye et al., 2017 [@ye2017].
+
+[^cite-pomcp-table]: Silver and Veness, 2010 [@silver2010], Table 1. POMCP used domain knowledge in its rollouts; the full-width planners were given a factored model.
+
+[^cite-despot-cart]: Ye et al., 2017 [@ye2017], Fig. 2.
+
+[^cite-pomcpow]: Sunberg and Kochenderfer, 2018 [@sunberg2018].
+
+## Belief-Space Behaviour Planning in Driving
+
+```notes
+What has been measured when cars planned over hidden intentions and occlusions.
+- The hidden variables are few and decisive: pedestrian goals, other cars' routes, driver aggressiveness, occluded space.
+- Walk the table: setup and the measured result of each study, with its year and platform.
+- Be honest about the evidence: golf cart, simulation, and recorded scenes; no peer-reviewed fleet-scale result.
+- The common lesson: planning over the belief buys information-gathering behaviour (slow down, creep, wait) that a planner on the most likely state lacks.
+```
+
+The studies that planned over beliefs in driving chose a few hidden variables that decide the manoeuvre, and left the rest to the tracker. Their platforms and results differ, so read them by setup:
+
+Table: Belief-space planning for driving in published studies (setups and results as reported by the authors).
+
+| Study | Hidden state | Solver and setup | Reported result |
+| --- | --- | --- | --- |
+| Bai et al., 2015[^t-bai] | Each pedestrian's intention | Online POMDP planner (DESPOT) on a robot golf cart among many pedestrians | Ran in near real time, at 3 Hz |
+| Brechtel et al., 2014[^t-brechtel] | Other road users' goals and plans; what sensors cannot see | Continuous POMDP, with a solver that learns a state representation for each situation | A generic formulation, optimized automatically for different scenarios |
+| Sunberg et al., 2017[^t-sunberg] | Drivers' internal states (intention, aggressiveness) | MCTS variants on a freeway lane-change POMDP, against an omniscient upper bound and a one-model baseline | POMDP planning came close to closing the gap between baseline and upper bound (simulation) |
+| Hubmann et al., 2018[^t-hubmann] | The routes other vehicles intend | Point-based online solver choosing acceleration along a preplanned path | Nearly as good as with the intentions known; clearly better than reactive planning at unsignalized intersections (simulation) |
+
+Two things carry across. First, a belief planner can value what it will **learn**: Hubmann et al. let the policy account for how future measurements will sharpen the prediction, and each added source of uncertainty made the plans more conservative. Second, the evidence is modest: a golf cart at campus speeds and simulated scenes, not a fleet. Peer-reviewed results for deployed vehicles are not in this literature.[^cite-dmu]
+
+**In practice.** The belief variables in these studies are what a prediction module outputs ([Chapter 5](/autonomous-systems/prediction)): a distribution over each agent's goal or route. Planning over them, rather than over the most likely one, is what the next section's interactive planners do with a cheaper model, and what learned planners try to absorb ([Chapter 9](/autonomous-systems/learned-autonomy)).
+
+[^t-bai]: Bai et al., 2015 [@bai2015]; the planner is DESPOT, per Ye et al., 2017 [@ye2017].
+
+[^t-brechtel]: Brechtel et al., 2014 [@brechtel2014].
+
+[^t-sunberg]: Sunberg et al., 2017 [@sunberg2017].
+
+[^t-hubmann]: Hubmann et al., 2018 [@hubmann2018].
+
+[^cite-dmu]: Further reading: decision making under uncertainty from a computational view, with aircraft collision avoidance as a worked application, Kochenderfer, 2015 [@kochenderfer2015].

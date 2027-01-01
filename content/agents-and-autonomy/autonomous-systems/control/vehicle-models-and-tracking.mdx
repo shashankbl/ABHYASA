@@ -1,0 +1,1010 @@
+---
+title: Vehicle Models and Path Tracking
+description: The kinematic and dynamic bicycle models and when each holds, the two geometric steering laws used on most research vehicles, pure pursuit and Stanley, and PID as it is really implemented
+date: 2027-01-01
+tags: [Autonomous Systems]
+order: 1
+---
+
+```notes
+Section 8.1: the models a controller is designed on, and the simplest controllers that work.
+- Bicycle models: kinematic (no tyre slip) and dynamic (linear tyres); when each is good enough.
+- Pure pursuit and Stanley: geometric steering laws, with their failure modes.
+- PID: the speed loop, and the three things textbook PID leaves out (windup, derivative noise, feedforward).
+```
+
+## Kinematic and Dynamic Bicycle Models
+
+```notes
+A car has four wheels; for control we lump each axle into one wheel.
+- Kinematic model: wheels roll without slipping; three states, steering sets curvature. Good at low speed.
+- Dynamic model: tyres slip and make force in proportion to slip angle; lateral velocity and yaw rate become states.
+- Steady state: yaw rate = v delta / (L + K v^2). K is the understeer gradient; the kinematic model is K = 0.
+- Figure: the same 3 m/s^2 request at 5, 15, 25 m/s. At 5 they agree; at 25 the dynamic car turns 37 percent less.
+```
+
+For control, a car is lumped into a **bicycle** (single-track) model: each axle becomes one wheel on the centre line. Two versions are in use, and they differ in one assumption: whether the tyres slip.
+
+> **Definition** (Kinematic bicycle model).[^cite-kin] With position $(x, y)$ of the rear axle, heading $\theta$, speed $v$, wheelbase $l$ and front steering angle $\delta$, and wheels that roll without slipping sideways,
+> $$
+> \dot x = v \cos\theta, \qquad \dot y = v \sin\theta, \qquad \dot\theta = \frac{v}{l} \tan\delta .
+> $$
+> The steering angle sets the **curvature** $\kappa = \tan\delta / l$ directly.
+
+No-slip is a constraint on velocity (a **nonholonomic** constraint): the car cannot move sideways. It holds when inertial forces are small against the tyres' grip, at parking and urban speeds.[^cite-kin-use] At speed, a tyre makes sideways force only by **slipping**: its velocity points away from the way the wheel points by a **slip angle** $\alpha$, and for small angles the force is $F_y = C_\alpha \alpha$, with **cornering stiffness** $C_\alpha$.
+
+> **Definition** (Linear dynamic bicycle model).[^cite-dyn] At longitudinal speed $v_x$, with lateral velocity $v_y$ and yaw rate $r$ at the centre of mass, axle distances $l_f, l_r$ from it, mass $m$ and yaw inertia $I_z$, the slip angles are $\alpha_f = \delta - (v_y + l_f r)/v_x$ and $\alpha_r = -(v_y - l_r r)/v_x$, and
+> $$
+> m(\dot v_y + v_x r) = C_f \alpha_f + C_r \alpha_r, \qquad I_z \dot r = l_f C_f \alpha_f - l_r C_r \alpha_r .
+> $$
+
+> **Proposition** (Steady-state yaw rate). Setting $\dot v_y = \dot r = 0$ gives $r = v_x \delta / (L + K v_x^2)$, with $L = l_f + l_r$ and **understeer gradient** $K = m (l_r C_r - l_f C_f) / (L C_f C_r)$. The kinematic model is the case $K = 0$; a car with $K > 0$ **understeers**, turning less than its steering angle asks, more so the faster it goes.
+
+Note the $1/v_x$ in the slip angles: the dynamic model is singular as the car stops, one reason a kinematic model is used for low-speed control.[^cite-kong] The figure puts both models through the same steering step.[^fig-bike-plot][^fig-bike-try]
+
+[^cite-kin]: Paden et al., 2016 [@paden2016], Eq. III.3.
+
+[^cite-kin-use]: Paden et al., 2016 [@paden2016], §III.
+
+[^cite-dyn]: Rajamani, 2012 [@rajamani2012], Ch. 2.
+
+[^cite-kong]: Kong et al., 2015 [@kong2015]: a kinematic-model MPC, tested on a car at various speeds.
+
+[^fig-bike-plot]: **The plot.** Made-up sedan: $m = 1500$ kg, $I_z = 2250$ kg m², $l_f = 1.2$ m, $l_r = 1.6$ m, $C_f = C_r = 80$ kN/rad, so $K = 0.0027$ s²/m. The steering step is sized so the kinematic model turns at 3 m/s². Left: paths over 4 s; right: yaw rate.
+
+[^fig-bike-try]: **Try it:** step to the dynamic model at each speed; at 25 m/s the yaw rate settles at $2.8 / (2.8 + 0.0027 \times 625) = 0.63$ of the kinematic one.
+
+```p5
+// Kinematic vs linear dynamic bicycle model after a steering step sized for
+// 3 m/s² of lateral acceleration in the kinematic model, at 5, 15 or 25 m/s.
+// Made-up sedan parameters (see the note). Left: paths over 4 s (axes equal).
+// Right: yaw rate over time. Integrated with small Euler steps.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 196, STEPS = ["Steering step", "Kinematic model", "Dynamic model", "Slip and understeer"], CHOICES = ["5 m/s", "15 m/s", "25 m/s"], STEP_MS = 2400;
+const SPEEDS = [5, 15, 25], M = 1500, IZ = 2250, LF = 1.2, LR = 1.6, CA = 80000, L = LF + LR, TEND = 4;
+const KUS = (M * (LR * CA - LF * CA)) / (L * CA * CA);
+const simulate = (v) => {
+  const delta = (3 * L) / (v * v), dt = 0.0005, every = 40;
+  let k = { x: 0, y: 0, th: 0 }, d = { x: 0, y: 0, th: 0, vy: 0, r: 0 };
+  const out = [];
+  for (let i = 0; i <= TEND / dt; i++) {
+    const af = delta - (d.vy + LF * d.r) / v, ar = -(d.vy - LR * d.r) / v;
+    if (i % every === 0) out.push({ t: i * dt, k: { ...k }, d: { ...d }, rk: (v / L) * Math.tan(delta), af, ar });
+    k = { x: k.x + dt * v * Math.cos(k.th), y: k.y + dt * v * Math.sin(k.th), th: k.th + (dt * v * Math.tan(delta)) / L };
+    const vyDot = (CA * af + CA * ar) / M - v * d.r, rDot = (LF * CA * af - LR * CA * ar) / IZ;
+    // The centre of mass moves with v along the heading plus vy across it.
+    d = {
+      x: d.x + dt * (v * Math.cos(d.th) - d.vy * Math.sin(d.th)),
+      y: d.y + dt * (v * Math.sin(d.th) + d.vy * Math.cos(d.th)),
+      th: d.th + dt * d.r, vy: d.vy + dt * vyDot, r: d.r + dt * rDot,
+    };
+  }
+  return { delta, out };
+};
+const RUNS = SPEEDS.map(simulate);
+const PX0 = 8, PX1 = W * 0.5, PY0 = 24, PY1 = H - 20, QX0 = W * 0.6, QX1 = W - 10, QY0 = 24, QY1 = H - 34;
+
+const drawFigure = () => {
+  const run = RUNS[choice], v = SPEEDS[choice], t = progress(1400), out = run.out;
+  const last = out[out.length - 1];
+  // Paths, axes equal, scaled to the kinematic path's extent.
+  const ex = Math.max(1, ...out.map((o) => Math.max(o.k.x, o.d.x))), ey = Math.max(1, ...out.map((o) => Math.max(o.k.y, o.d.y)));
+  const s = Math.min((PX1 - PX0 - 20) / ex, (PY1 - PY0) / ey), X = (x) => PX0 + 10 + x * s, Y = (y) => PY1 - y * s;
+  label(`paths over 4 s at ${v} m/s (axes equal)`, PX0, 10, theme.soft, false, 11.5);
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(X(0), PY1, PX1, PY1);
+  const upto = (show) => Math.round((out.length - 1) * (show ? 1 : t));
+  const drawPath = (key, col, n) => {
+    p.noFill();
+    p.stroke(...col);
+    p.strokeWeight(2.2);
+    p.beginShape();
+    for (let i = 0; i <= n; i++) p.vertex(X(out[i][key].x), Y(out[i][key].y));
+    p.endShape();
+  };
+  if (step >= 1) drawPath("k", theme.soft, step === 1 ? upto(false) : out.length - 1);
+  if (step >= 2) drawPath("d", theme.accent, step === 2 ? upto(false) : out.length - 1);
+  if (step >= 1) label("kinematic", X(last.k.x) - 4, Y(last.k.y) - 10, theme.soft, true, 11, p.RIGHT);
+  if (step >= 2) label("dynamic", X(last.d.x) + 2, Y(last.d.y) + 12, theme.accent, true, 11, p.RIGHT);
+  // The car at the start, its front wheel turned by δ.
+  const cx = X(0), cy = PY1 - 6;
+  p.stroke(...theme.ink);
+  p.strokeWeight(3);
+  p.line(cx, cy, cx + 24, cy);
+  p.strokeWeight(2.5);
+  const a = run.delta * (v === 5 ? 1 : 6); // drawn larger than life at speed
+  p.line(cx + 24 - 5 * Math.cos(a), cy + 5 * Math.sin(a), cx + 24 + 5 * Math.cos(a), cy - 5 * Math.sin(a));
+  label(`δ = ${fmt((run.delta * 180) / Math.PI, 2)}°`, cx + 34, cy - 12, theme.ink, true, 11);
+  // Yaw rate against time.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(QX0, QY0, QX0, QY1);
+  p.line(QX0, QY1, QX1, QY1);
+  const rmax = out[0].rk * 1.15, QX = (tt) => QX0 + (tt / TEND) * (QX1 - QX0), QY = (r) => QY1 - (r / rmax) * (QY1 - QY0);
+  [0, 1, 2, 3, 4].forEach((tt) => label(String(tt), QX(tt), QY1 + 11, theme.soft, false, 10, p.CENTER));
+  label("time (s)", QX1, QY1 + 24, theme.soft, false, 11, p.RIGHT);
+  label("yaw rate (rad/s)", QX0 - 4, 10, theme.soft, false, 11.5);
+  [0, out[0].rk].forEach((r) => label(fmt(r, 2), QX0 - 5, QY(r), theme.soft, false, 10, p.RIGHT));
+  const curve = (f, col, n) => {
+    p.noFill();
+    p.stroke(...col);
+    p.strokeWeight(2);
+    p.beginShape();
+    for (let i = 0; i <= n; i++) p.vertex(QX(out[i].t), QY(f(out[i])));
+    p.endShape();
+  };
+  if (step >= 1) curve((o) => (o.t > 0 ? o.rk : 0), theme.soft, step === 1 ? upto(false) : out.length - 1);
+  if (step >= 2) curve((o) => o.d.r, theme.accent, step === 2 ? upto(false) : out.length - 1);
+  if (step === 3) {
+    const ss = v / (L + KUS * v * v) * run.delta;
+    p.stroke(...amber());
+    p.drawingContext.setLineDash([4, 3]);
+    p.line(QX0, QY(ss), QX1, QY(ss));
+    p.drawingContext.setLineDash([]);
+    label("v δ / (L + K v²)", QX1, QY(ss) + 10, amber(), true, 10.5, p.RIGHT);
+  }
+};
+
+const lesson = () => {
+  const run = RUNS[choice], v = SPEEDS[choice], last = run.out[run.out.length - 1];
+  const ratio = last.d.r / last.rk, deg = (x) => fmt((x * 180) / Math.PI, 2);
+  return [
+    `At ${v} m/s the front wheel is turned by ${deg(run.delta)}° at t = 0 and held. The kinematic model would then turn at v²δ/L ≈ 3 m/s².`,
+    `Kinematic: the car follows a circle of radius L / tan δ = ${fmt(L / Math.tan(run.delta), 0)} m at once, with yaw rate ${fmt(last.rk, 3)} rad/s. There is no delay and no slip.`,
+    `Dynamic: the tyres must slip before they push, so the yaw rate rises over ${v < 10 ? "a fraction of a second" : "about a second"} and settles at ${fmt(last.d.r, 3)} rad/s, ${fmt(100 * ratio, 0)}% of the kinematic value.`,
+    `Slip angles at 4 s: front ${deg(last.af)}°, rear ${deg(last.ar)}°. The front slips more (K = ${fmt(KUS, 4)} s²/m > 0): the car understeers, by a factor L / (L + K v²) = ${fmt(L / (L + KUS * v * v), 2)}.`,
+  ][step];
+};
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The kinematic and the linear dynamic bicycle model after the same steering step (made-up sedan): at 5 m/s they agree; at 25 m/s the dynamic car turns about a third less, because its tyres slip. Choose a speed and step through.
+
+**In practice.** Kong et al. compared the forecast errors of both models on experimental data, and used the result to base a model predictive controller on the kinematic model: cheaper than tyre models, and usable at low speeds where those become singular.[^cite-kong-practice] At the limits of grip the linear tyre fails; nonlinear tyre curves such as Pacejka's, and the friction circle that bounds a tyre's total force, are then needed.[^cite-pacejka]
+
+[^cite-kong-practice]: Kong et al., 2015 [@kong2015].
+
+[^cite-pacejka]: Paden et al., 2016 [@paden2016], §III-B.
+
+## Pure Pursuit and Stanley
+
+```notes
+Two geometric steering laws that have steered most research cars.
+- Pure pursuit: aim at a point one lookahead distance ahead on the path; steer onto the circle through it. One parameter, L_d.
+- Its failure modes: cuts corners when the path curves; twitchy at speed unless L_d grows with speed.
+- Stanley: from the front axle, correct heading error plus arctan of cross-track error over speed. Won the 2005 Grand Challenge.
+- Figure: the same S-curve with both laws. Drag the slider: short lookahead oscillates, long lookahead cuts the curve.
+```
+
+A motion planner hands the controller a path. The simplest controllers steer by geometry alone, on the kinematic model.
+
+> **Definition** (Pure pursuit).[^cite-pp] Pick the **goal point** on the path at **lookahead distance** $L_d$ from the rear axle, and let $\alpha$ be its bearing from the car's heading. The circle through the rear axle, tangent to the heading and through the goal point, has curvature $\kappa = 2\sin\alpha / L_d$; steer onto it:
+> $$
+> \delta = \arctan\frac{2 l \sin\alpha}{L_d}.
+> $$
+
+The chord of that circle has length $L_d$ and subtends $2\alpha$, which gives the radius $L_d / (2 \sin\alpha)$. Pure pursuit is among the earliest path-tracking laws, first described in 1985 work on robot road following, and two vehicles in the DARPA Grand Challenge and three in the Urban Challenge reported using it.[^cite-pp-history] Its weaknesses follow from the geometry: on a curving path it **cuts the corner**, because it aims at a point inside the curve; with a short $L_d$ the steering reacts sharply to small bearing errors, increasingly so with speed; a common fix is to scale $L_d$ with speed.[^cite-pp-weak]
+
+> **Definition** (Stanley controller).[^cite-stanley] Measure the **cross-track error** $e$ at the **front** axle (positive to the left of the path) and the heading error $\theta_e$ (path direction minus heading). Steer
+> $$
+> \delta = \theta_e - \arctan\frac{k\, e}{v},
+> $$
+> so that the front wheel points along the path, turned toward it more the further off it is. For small errors $\dot e \approx -k e$: the error decays exponentially, at a rate set by the gain $k$ and independent of speed.
+
+On Stanley, the Stanford car that won the 2005 DARPA Grand Challenge, this law (augmented for tyre and steering-servo dynamics) tracked off-road trajectories with a typical RMS cross-track error under 0.1 m.[^cite-stanley-result] It is not stable in reverse, which rules it out for parking.[^cite-stanley-reverse] The figure drives both laws along the same made-up S-curve.[^fig-track-plot][^fig-track-try]
+
+[^cite-pp]: Paden et al., 2016 [@paden2016], §V-A1, Eqs. V.2–V.4.
+
+[^cite-pp-history]: Paden et al., 2016 [@paden2016], §V-A1, citing Wallace et al. (1985) and the later write-up by Coulter (1992).
+
+[^cite-pp-weak]: Paden et al., 2016 [@paden2016], §V-A1.
+
+[^cite-stanley]: Hoffmann et al., 2007 [@hoffmann2007]; in the form of Paden et al., 2016 [@paden2016], Eq. V.15, with our sign for $e$.
+
+[^cite-stanley-result]: Hoffmann et al., 2007 [@hoffmann2007]; the car: Thrun et al., 2006 [@thrun2006].
+
+[^cite-stanley-reverse]: Paden et al., 2016 [@paden2016], §V-A3.
+
+[^fig-track-plot]: **The plot.** A kinematic car (wheelbase 2.8 m, 8 m/s, steering limited to ±0.6 rad) starts 3 m right of an S-curve that shifts 10 m sideways. Lateral scale stretched. Bottom: cross-track error over 11 s.
+
+[^fig-track-try]: **Try it:** drag the slider along the bottom; switch laws. Step 1 shows the geometry at $t = 3$ s.
+
+```p5
+// Pure pursuit and Stanley on the same path: a kinematic bicycle (l = 2.8 m,
+// v = 8 m/s, |δ| ≤ 0.6 rad) starts 3 m off an S-curve y = 5 (1 + tanh((x − 30)/5)).
+// The slider sets the lookahead L_d (pure pursuit) or the gain k (Stanley).
+// Top: the path (lateral scale stretched) and the car's trace. Bottom: cross-track error.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 246, STEPS = ["Geometry at t = 3 s", "Drive", "Cross-track error"], CHOICES = ["Pure pursuit", "Stanley"], STEP_MS = 3200;
+const WB = 2.8, V = 8, DMAX = 0.6, DT = 0.02, TEND = 11, XMAX = 95;
+const PATH = [];
+for (let x = -5; x <= 110; x += 0.25) PATH.push([x, 5 * (1 + Math.tanh((x - 30) / 5))]);
+const PARAMS = [{ name: "lookahead L_d", lo: 2, hi: 20, val: 6, unit: " m" }, { name: "gain k", lo: 0.2, hi: 6, val: 1.5, unit: "" }];
+const nearest = (x, y, from = 0) => {
+  let best = from, bd = Infinity;
+  for (let i = Math.max(0, from - 40); i < Math.min(PATH.length, from + 200); i++) {
+    const d = (PATH[i][0] - x) ** 2 + (PATH[i][1] - y) ** 2;
+    if (d < bd) [bd, best] = [d, i];
+  }
+  return best;
+};
+const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+const simulate = (law, par) => {
+  let x = 0, y = -3, th = 0, idx = nearest(x, y, 20);
+  const out = [];
+  for (let i = 0; i <= TEND / DT; i++) {
+    let delta, extra;
+    if (law === 0) {
+      idx = nearest(x, y, idx);
+      let g = idx;
+      while (g < PATH.length - 1 && Math.hypot(PATH[g][0] - x, PATH[g][1] - y) < par) g++;
+      const alpha = wrap(Math.atan2(PATH[g][1] - y, PATH[g][0] - x) - th);
+      delta = Math.atan((2 * WB * Math.sin(alpha)) / par);
+      extra = { gx: PATH[g][0], gy: PATH[g][1], alpha };
+    } else {
+      const fx = x + WB * Math.cos(th), fy = y + WB * Math.sin(th);
+      idx = nearest(fx, fy, idx);
+      const j = Math.min(idx + 1, PATH.length - 1), tx = PATH[j][0] - PATH[idx][0], ty = PATH[j][1] - PATH[idx][1], tl = Math.hypot(tx, ty);
+      const e = (-(fx - PATH[idx][0]) * ty + (fy - PATH[idx][1]) * tx) / tl, the = wrap(Math.atan2(ty, tx) - th);
+      delta = the - Math.atan((par * e) / V);
+      extra = { fx, fy, nx: PATH[idx][0], ny: PATH[idx][1], e, the };
+    }
+    delta = Math.max(-DMAX, Math.min(DMAX, delta));
+    const k0 = nearest(x, y, idx), j0 = Math.min(k0 + 1, PATH.length - 1);
+    const tx0 = PATH[j0][0] - PATH[k0][0], ty0 = PATH[j0][1] - PATH[k0][1], tl0 = Math.hypot(tx0, ty0);
+    const err = (-(x - PATH[k0][0]) * ty0 + (y - PATH[k0][1]) * tx0) / tl0;
+    out.push({ t: i * DT, x, y, th, delta, err, ...extra });
+    x += DT * V * Math.cos(th);
+    y += DT * V * Math.sin(th);
+    th += (DT * V * Math.tan(delta)) / WB;
+  }
+  return out;
+};
+let runs = [null, null];
+const rerun = () => {
+  runs = [simulate(0, PARAMS[0].val), simulate(1, PARAMS[1].val)];
+};
+rerun();
+const SX0 = 30, SX1 = W - 8, SY0 = 8, SY1 = 128, EY0 = 146, EY1 = 204, SLY = H - 14;
+const SX = (x) => SX0 + (x / XMAX) * (SX1 - SX0), MPP = (SX1 - SX0) / XMAX, YS = (SY1 - SY0 - 12) / 15, SY = (y) => SY1 - 6 - (y + 4) * YS;
+const ET = (t) => SX0 + (t / TEND) * (SX1 - SX0), EMAX = 4, EY = (e) => (EY0 + EY1) / 2 - (e / EMAX) * ((EY1 - EY0) / 2);
+const SL0 = SX0 + 120 * k, SL1 = SX1 - 60;
+const slX = () => { const q = PARAMS[choice]; return SL0 + ((q.val - q.lo) / (q.hi - q.lo)) * (SL1 - SL0); };
+handles = () => [[slX(), SLY]];
+dragTo = (i, mx) => {
+  const q = PARAMS[choice];
+  q.val = Math.round((q.lo + Math.max(0, Math.min(1, (mx - SL0) / (SL1 - SL0))) * (q.hi - q.lo)) * 10) / 10;
+  rerun();
+};
+
+const drawFigure = () => {
+  const run = runs[choice], n = run.length - 1;
+  const upto = step === 0 ? Math.round(3 / DT) : step === 1 ? Math.round(n * progress(2800)) : n;
+  // The path and the trace.
+  p.noFill();
+  p.stroke(...theme.soft, 170);
+  p.strokeWeight(5);
+  p.beginShape();
+  PATH.forEach(([x, y]) => x >= 0 && x <= XMAX && p.vertex(SX(x), SY(y)));
+  p.endShape();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.beginShape();
+  for (let i = 0; i <= upto; i++) if (run[i].x <= XMAX) p.vertex(SX(run[i].x), SY(run[i].y));
+  p.endShape();
+  label("path", SX(80), SY(10) - 12, theme.soft, false, 10.5);
+  label(`lateral scale ×${fmt(YS / MPP, 1)}`, SX1, SY0 + 4, theme.soft, false, 10, p.RIGHT);
+  const c = run[upto], cx = SX(c.x), cy = SY(c.y);
+  const hx = Math.cos(c.th), hy = (-YS / MPP) * Math.sin(c.th), hl = Math.hypot(hx, hy);
+  p.stroke(...theme.ink);
+  p.strokeWeight(4);
+  p.line(cx, cy, cx + (WB * MPP * hx) / hl, cy + (WB * MPP * hy) / hl);
+  if (step === 0) {
+    p.strokeWeight(1.2);
+    if (choice === 0) {
+      p.stroke(...amber());
+      p.drawingContext.setLineDash([3, 3]);
+      p.line(cx, cy, SX(c.gx), SY(c.gy));
+      p.drawingContext.setLineDash([]);
+      p.noStroke();
+      p.fill(...amber());
+      p.circle(SX(c.gx), SY(c.gy), 7);
+      label("goal point", SX(c.gx) + 6, SY(c.gy) - 9, amber(), true, 10.5);
+    } else {
+      p.stroke(...amber());
+      p.line(SX(c.fx), SY(c.fy), SX(c.nx), SY(c.ny));
+      p.noStroke();
+      p.fill(...amber());
+      p.circle(SX(c.nx), SY(c.ny), 6);
+      label(`e = ${fmt(c.e, 2)} m`, SX(c.nx) + 6, SY(c.ny) + 10, amber(), true, 10.5);
+    }
+  }
+  // Cross-track error against time.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(SX0, EY0, SX0, EY1);
+  p.line(SX0, EY(0), SX1, EY(0));
+  label("cross-track error", SX0 + 4, EY0 - 4, theme.soft, false, 10.5);
+  [-3, 3].forEach((e) => label(`${e > 0 ? "+" : "−"}3 m`, SX0 - 4, EY(e), theme.soft, false, 10, p.RIGHT));
+  p.noFill();
+  p.stroke(...(step === 2 ? theme.accent : theme.ink), step === 0 ? 90 : 255);
+  p.strokeWeight(1.6);
+  p.beginShape();
+  for (let i = 0; i <= upto; i++) p.vertex(ET(run[i].t), EY(Math.max(-EMAX, Math.min(EMAX, run[i].err))));
+  p.endShape();
+  // The slider.
+  const q = PARAMS[choice];
+  label(`${q.name}: ${fmt(q.val, 1)}${q.unit}`, SX0, SLY, theme.ink, true, 11.5);
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(SL0, SLY, SL1, SLY);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(slX(), SLY, 13);
+};
+
+const lesson = () => {
+  const run = runs[choice], q = PARAMS[choice];
+  const after = run.filter((o) => o.t > 3), rms = Math.sqrt(after.reduce((s, o) => s + o.err * o.err, 0) / after.length);
+  const worst = Math.max(...after.map((o) => Math.abs(o.err)));
+  if (step === 0) return choice === 0
+    ? `Pure pursuit aims at the path point ${fmt(q.val, 1)} m ahead of the rear axle and steers onto the circle through it. A short lookahead turns hard for small errors; a long one looks past the curve.`
+    : `Stanley looks at the front axle: it turns the wheel along the path (heading error) and toward it by arctan(k e / v). The error e shrinks exponentially at rate k.`;
+  if (step === 1) return `Drag the slider and watch the trace. ${choice === 0 ? "Short lookahead: it converges fast but overshoots; long: it is smooth but cuts the S-curve." : "Low gain: it drifts back slowly; high gain: it snaps onto the path and hits the steering limit."}`;
+  return `After the first 3 s the RMS cross-track error is ${fmt(rms, 2)} m and the worst is ${fmt(worst, 2)} m, with ${q.name} = ${fmt(q.val, 1)}${q.unit}. Try both ends of the slider.`;
+};
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Pure pursuit and Stanley steering a kinematic car onto a made-up S-curve: a short lookahead overshoots and a long one cuts the curve; Stanley's gain trades convergence against steering effort. Switch laws and drag the slider.
+
+**In practice.** Both laws ignore dynamics, so they are tuned for a speed range and often scheduled with speed. Their comparison in simulation matches the theory: pure pursuit departs from the path where the curvature changes, while controllers that feed back the path's heading, such as Stanley, track through the curve.[^cite-compare] For higher speeds and tighter tracking, the model-based controllers of [Section 8.2](#section-optimal-and-predictive) take over.
+
+[^cite-compare]: Paden et al., 2016 [@paden2016], Fig. V.5, a simulated lane change.
+
+## PID in Practice
+
+```notes
+The speed loop is a PID, and the interesting part is what the textbook formula leaves out.
+- P alone leaves a steady error against drag and hills; I removes it; D adds damping but amplifies noise.
+- Saturation: throttle and brake are limited, the integrator keeps integrating, and the car overshoots (windup). Clamp the integrator.
+- Also: derivative on the measurement with a filter, feedforward of the known load, gains scheduled with speed.
+- Figure: one set-point step and one hill, three controllers. Step 2 shows the windup overshoot, step 3 the fix.
+```
+
+**Longitudinal** control (throttle and brake to track a speed) is usually a **PID** loop; Stanley's speed controller was a switching PI controller between throttle and brake.[^cite-stanley-pi]
+
+> **Definition** (PID control). With error $e(t) = r(t) - y(t)$ between set-point and measurement,
+> $$
+> u(t) = k_p\, e(t) + k_i \int_0^t e(\tau)\, d\tau + k_d\, \frac{de}{dt}.
+> $$
+> The **proportional** term reacts to the present error, the **integral** to its accumulated past, the **derivative** to its trend.
+
+A constant load such as drag or a hill needs a constant input, and $k_p e$ supplies one only if $e \ne 0$: P control leaves a **steady-state error** $e_{ss}$ with $k_p e_{ss}$ equal to the load. The integral removes it, since it keeps growing while any error remains. The formula leaves out what makes the integral and derivative terms work on real hardware:[^cite-pid-remedies]
+a. **Integrator windup.** The actuator saturates (full throttle, maximum brake), the error stays large, and the integral grows far past what is needed; when the error changes sign it must unwind first, causing overshoot. **Anti-windup** stops integrating while the output is saturated (clamping) or feeds the saturation back into the integrator.
+b. **Derivative noise.** Differentiating a noisy measurement amplifies the noise; the derivative acts on the measurement rather than the error (so set-point steps give no kick) and is low-pass filtered.
+c. **Feedforward and scheduling.** A model of the known load (drag, grade from the map) is added to the output, leaving the feedback only the error; gains are scheduled with speed.
+
+> **Example** (Made-up numbers). A car at 20 m/s, drag $0.01\,v$ m/s², is asked for 28 m/s, with throttle limited to 2 m/s². With $k_p = 0.6$ it settles at 27.5 m/s: the error 0.46 m/s times 0.6 just balances the drag of 0.28 m/s². On a 4% grade the load grows by $0.04 \times 9.81 = 0.39$ m/s² and the error to 1.1 m/s.[^fig-pid-plot]
+
+[^cite-stanley-pi]: Hoffmann et al., 2007 [@hoffmann2007].
+
+[^cite-pid-remedies]: The problems of the integral and derivative terms and their remedies are surveyed by Li et al., 2006 [@li2006]; a textbook treatment: Åström and Murray, 2008 [@astrom2008].
+
+[^fig-pid-plot]: **The plot.** The example's car and set-point, with a 4% hill from 22 to 40 s; $k_i = 0.15$. Top: speed; bottom: commanded acceleration, with the limits shaded.
+
+```p5
+// A speed loop: dv/dt = u − 0.01 v − grade, with u limited to [−3, 2] m/s².
+// Set-point 20 → 28 m/s at t = 1 s; a 4% hill from 22 to 40 s. Three
+// controllers: P (kp = 0.6), PI (ki = 0.15), and PI with clamping anti-windup.
+// Top: speed; bottom: the commanded acceleration. Made-up numbers.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 216, STEPS = ["P only", "PI", "PI with anti-windup"], CHOICES = [], STEP_MS = 2600;
+const DT = 0.05, TEND = 45, CD = 0.01, GRADE = 9.81 * 0.04, UMAX = 2, UMIN = -3;
+const simulate = (kp, ki, aw) => {
+  let v = 20, I = 0;
+  const out = [];
+  for (let i = 0; i <= TEND / DT; i++) {
+    const t = i * DT, r = t >= 1 ? 28 : 20, g = t >= 22 && t < 40 ? GRADE : 0, e = r - v;
+    const raw = kp * e + ki * I, u = Math.max(UMIN, Math.min(UMAX, raw));
+    if (!aw || u === raw || Math.sign(e) !== Math.sign(raw)) I += e * DT;
+    out.push({ t, v, u, r });
+    v += DT * (u - CD * v - g);
+  }
+  return out;
+};
+const RUNS = [simulate(0.6, 0, false), simulate(0.6, 0.15, false), simulate(0.6, 0.15, true)];
+const X0 = 44, X1 = W - 10, VY0 = 14, VY1 = 118, UY0 = 140, UY1 = H - 24;
+const TX = (t) => X0 + (t / TEND) * (X1 - X0), VY = (v) => VY1 - ((v - 19) / 13) * (VY1 - VY0), UY = (u) => UY1 - ((u + 3.2) / 5.4) * (UY1 - UY0);
+
+const drawFigure = () => {
+  const n = Math.round((RUNS[0].length - 1) * progress(1600));
+  p.noStroke();
+  p.fill(...amber(), 28);
+  p.rect(TX(22), VY0, TX(40) - TX(22), VY1 - VY0);
+  label("4% hill", TX(31), VY0 + 6, amber(), false, 10, p.CENTER);
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(X0, VY0, X0, VY1);
+  p.line(X0, VY1, X1, VY1);
+  p.line(X0, UY0, X0, UY1);
+  p.line(X0, UY(0), X1, UY(0));
+  [20, 24, 28, 32].forEach((v) => label(String(v), X0 - 5, VY(v), theme.soft, false, 10, p.RIGHT));
+  label("speed (m/s)", X0 + 4, VY0 - 7, theme.soft, false, 10);
+  [-3, 0, 2].forEach((u) => label(String(u).replace("-", "−"), X0 - 5, UY(u), theme.soft, false, 10, p.RIGHT));
+  label("u (m/s²)", X0 + 4, UY0 - 4, theme.soft, false, 10.5);
+  [0, 10, 20, 30, 40].forEach((t) => label(String(t), TX(t), UY1 + 11, theme.soft, false, 10, p.CENTER));
+  label("time (s)", X1, UY1 + 11, theme.soft, false, 10.5, p.RIGHT);
+  p.stroke(...amber(), 160);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(X0, UY(UMAX), X1, UY(UMAX));
+  p.line(X0, UY(UMIN), X1, UY(UMIN));
+  p.drawingContext.setLineDash([]);
+  // Set-point.
+  p.stroke(...theme.ink, 160);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([5, 4]);
+  p.line(X0, VY(20), TX(1), VY(20));
+  p.line(TX(1), VY(28), X1, VY(28));
+  p.drawingContext.setLineDash([]);
+  RUNS.forEach((run, i) => {
+    if (i > step) return;
+    const cur = i === step, m = cur ? n : run.length - 1;
+    p.noFill();
+    p.stroke(...(cur ? theme.accent : theme.soft), cur ? 255 : 150);
+    p.strokeWeight(cur ? 2.2 : 1.2);
+    p.beginShape();
+    for (let j = 0; j <= m; j++) p.vertex(TX(run[j].t), VY(run[j].v));
+    p.endShape();
+    if (!cur) return;
+    p.beginShape();
+    for (let j = 0; j <= m; j++) p.vertex(TX(run[j].t), UY(run[j].u));
+    p.endShape();
+  });
+};
+
+const lesson = () => {
+  const run = RUNS[step], vmax = Math.max(...run.map((o) => o.v)), at = (t) => run[Math.round(t / DT)].v;
+  return [
+    `P alone: full throttle until the error shrinks, then it settles at ${fmt(at(20), 1)} m/s, not 28. On the hill the error grows: ${fmt(at(38), 1)} m/s.`,
+    `PI: the integral removes both errors (${fmt(at(20), 1)} and ${fmt(at(38), 1)} m/s), but it kept growing while the throttle was saturated: the car overshoots to ${fmt(vmax, 1)} m/s. This is windup.`,
+    `Clamping: the integral stops while the output is saturated and the error pushes further. Overshoot falls to ${fmt(vmax, 1)} m/s, with no steady error on flat road or hill.`,
+  ][step];
+};
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Three speed controllers on the same set-point step and hill (made-up car): P leaves a steady error, PI removes it but overshoots after saturating, and PI with anti-windup does neither. Step through the three.
+
+**In practice.** On Stanley, one switching PI controller drove both throttle and brake, and the whole control system, steering included, used a negligible fraction of a computer's resources.[^cite-stanley-pi2] A single PID loop per input works when the inputs barely interact; when lateral and heading errors are coupled, or constraints bind, the LQR and MPC of [Section 8.2](#section-optimal-and-predictive) design all gains together.
+
+[^cite-stanley-pi2]: Hoffmann et al., 2007 [@hoffmann2007].
