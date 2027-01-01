@@ -1,0 +1,1011 @@
+---
+title: Particle Filters and Sensor Fusion
+description: Representing a belief by samples; the bootstrap particle filter, Monte Carlo localization of a robot in a known map, and the fusion of inertial, satellite and wheel measurements that keeps a vehicle's estimate from drifting
+date: 2027-01-01
+tags: [Autonomous Systems]
+order: 2
+---
+
+```notes
+Section 2.2: when the belief is not Gaussian.
+- Particle filters carry a cloud of samples through the Bayes filter: predict by sampling, correct by weighting, resample.
+- Monte Carlo localization: the same filter for a robot in a known map, able to start from nowhere.
+- Sensor fusion: IMU, GNSS and wheel odometry, each wrong in its own way, combined in an error-state Kalman filter.
+```
+
+## Sequential Monte Carlo
+
+```notes
+Samples instead of formulas: any shape of belief, any model.
+- The bootstrap filter: propagate each particle through the motion model, weight by the measurement likelihood, resample.
+- Why the weight is the likelihood: importance sampling with the prediction as proposal.
+- Degeneracy and the effective sample size; resampling as the cure, at the price of diversity.
+```
+
+A Gaussian has one peak. A robot that measures only its range to a beacon, say, is equally likely to be on either side of it, and no Gaussian says that. **Sequential Monte Carlo** methods represent the belief by a set of **particles** $x^{[1]}, \dots, x^{[N]}$, samples that are propagated and updated by the filter; they assume neither linear models nor Gaussian noise.[^cite-gordon]
+
+> **Definition** (Bootstrap particle filter). Given particles for $\mathrm{bel}(x_{t-1})$: (a) **predict**: for each $i$, sample $x_t^{[i]} \sim p(x_t \mid x_{t-1}^{[i]}, u_t)$; (b) **weight**: $w^{[i]} \propto p(z_t \mid x_t^{[i]})$, normalized to sum to one; (c) **resample**: draw $N$ particles from $\{x_t^{[i]}\}$ with probabilities $w^{[i]}$, giving an unweighted set for $\mathrm{bel}(x_t)$.
+
+> **Proposition** (Why the weight is the likelihood). The predicted particles are samples from $\overline{\mathrm{bel}}(x_t)$, while the target is $\mathrm{bel}(x_t) = \eta\, p(z_t \mid x_t)\, \overline{\mathrm{bel}}(x_t)$. By importance sampling, samples from a proposal $q$ represent a target $\pi$ when weighted by $\pi / q$; here $\pi / q = \eta\, p(z_t \mid x_t)$.
+
+> **Definition** (Effective sample size). For normalized weights, $N_{\text{eff}} = 1 / \sum_i (w^{[i]})^2$: $N$ when all weights are equal, 1 when one particle holds all the weight.
+
+> **Example** (Degeneracy). Made up: five particles with weights 0.6, 0.1, 0.1, 0.1, 0.1 have $N_{\text{eff}} = 1 / (0.36 + 4 \times 0.01) = 2.5$: half the particles are doing the work. Resampling copies the heavy one and drops light ones; the motion noise of the next prediction spreads the copies apart again.
+
+[^cite-gordon]: Gordon et al., 1993 [@gordon1993], who called it the bootstrap filter and showed it far outperforming the EKF on bearings-only tracking; a tutorial on the variants: Arulampalam et al., 2002 [@arulampalam2002].
+
+---
+
+```notes
+A range to one beacon: two possible places.
+- Step 2: the particles near 2.9 m and 7.1 m carry the weight; read N_eff.
+- Step 3: resampling leaves two clusters.
+- Step 5: the second reading fits only the left cluster.
+- Switch to 300 particles: the same story, smoother.
+```
+
+Watch the filter resolve the two-sided ambiguity.[^fig-pf-how][^fig-pf-try]
+
+[^fig-pf-how]: **The setup.** A robot on a line from 0 to 10 m measures its distance to a beacon at 5 m with noise 0.4 m; it starts at 3 m (the triangle) and moves 1.5 m with noise 0.3 m. Dots are particles; after a reading each stands as tall as its weight. Amber is the likelihood of the reading. All made up.
+
+[^fig-pf-try]: **Try it:** step through with 30 particles and then 300, and compare $N_{\text{eff}}$ after each weighting.
+
+```p5
+// A bootstrap particle filter on a line: a range z = |x − 5| + noise (0.4 m)
+// to a beacon at 5 m; the robot starts at 3 m and moves 1.5 m (noise 0.3 m).
+// Readings are made up: z1 = 2.1, z2 = 0.6. Systematic resampling.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 214, STEPS = ["Sample the prior", "Weight by z₁ = 2.1 m", "Resample", "Predict: move 1.5 m", "Weight by z₂ = 0.6 m", "Resample"], CHOICES = ["N = 30", "N = 300"], STEP_MS = 2200;
+const SZ = 0.4, SM = 0.3, Z = [2.1, 0.6], TRUTH = [3, 3, 3, 4.5, 4.5, 4.5], BEACON = 5;
+const lik = (x, z) => Math.exp(-((Math.abs(x - BEACON) - z) ** 2) / (2 * SZ * SZ));
+const resample = (xs, ws, r) => {
+  const n = xs.length, out = [], u0 = r() / n;
+  let c = ws[0], i = 0;
+  for (let j = 0; j < n; j++) {
+    const u = u0 + j / n;
+    while (u > c && i < n - 1) c += ws[++i];
+    out.push(xs[i]);
+  }
+  return out;
+};
+const weigh = (xs, z) => {
+  const w = xs.map((x) => lik(x, z)), s = w.reduce((a, b) => a + b, 0);
+  return w.map((v) => v / s);
+};
+const RUNS = [30, 300].map((n, ci) => {
+  const r = rng(5 + ci), S = [];
+  let xs = Array.from({ length: n }, () => r() * 10), ws = xs.map(() => 1 / n);
+  S.push({ xs, ws });
+  ws = weigh(xs, Z[0]);
+  S.push({ xs, ws, z: Z[0] });
+  xs = resample(xs, ws, r);
+  ws = xs.map(() => 1 / n);
+  S.push({ xs, ws });
+  xs = xs.map((x) => x + 1.5 + SM * normal(r));
+  S.push({ xs, ws });
+  ws = weigh(xs, Z[1]);
+  S.push({ xs, ws, z: Z[1] });
+  xs = resample(xs, ws, r);
+  S.push({ xs, ws: xs.map(() => 1 / n) });
+  return S;
+});
+const neff = (ws) => 1 / ws.reduce((a, w) => a + w * w, 0);
+const AX = H - 30, sx = (x) => 12 + (x / 10) * (W - 24);
+
+const drawFigure = () => {
+  const S = RUNS[choice][step], n = S.xs.length, t = progress(800);
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(12, AX, W - 12, AX);
+  for (let x = 0; x <= 10; x++) {
+    p.line(sx(x), AX, sx(x), AX + 4);
+    label(`${x}${x === 10 ? " m" : ""}`, sx(x), AX + 22, theme.soft, false, 10.5, p.CENTER);
+  }
+  // The beacon (a dashed line) and the robot (a triangle on the axis).
+  p.stroke(...theme.ink, 150);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(sx(BEACON), AX, sx(BEACON), 16);
+  p.drawingContext.setLineDash([]);
+  label("beacon", sx(BEACON), 8, theme.ink, false, 10.5, p.CENTER);
+  const rx = sx(step === 3 ? lerp(3, 4.5, t) : TRUTH[step]);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.triangle(rx - 6, AX + 11, rx + 6, AX + 11, rx, AX + 1);
+  // The likelihood of the reading.
+  if (S.z !== undefined) {
+    p.noFill();
+    p.stroke(...amber(), 230 * t);
+    p.strokeWeight(2);
+    p.beginShape();
+    for (let i = 0; i <= 200; i++) {
+      const x = (10 * i) / 200;
+      p.vertex(sx(x), AX - 6 - lik(x, S.z) * 110);
+    }
+    p.endShape();
+  }
+  // Particles: weighted ones as stems as tall as their weight; unweighted
+  // ones as dots stacked in bins of 0.1 m, so copies show.
+  const bins = {};
+  S.xs.forEach((x, i) => {
+    if (x < 0 || x > 10) return;
+    if (S.z !== undefined) {
+      const h = Math.min(135, S.ws[i] * n * 26 * t + 5 * (1 - t));
+      p.stroke(...theme.accent, n > 100 ? 110 : 200);
+      p.strokeWeight(n > 100 ? 1 : 1.6);
+      p.line(sx(x), AX - 2, sx(x), AX - 2 - h);
+      p.noStroke();
+      p.fill(...theme.accent);
+      p.circle(sx(x), AX - 2 - h, n > 100 ? 3 : 5);
+      return;
+    }
+    const b = Math.round(x * 10), k2 = (bins[b] = (bins[b] || 0) + 1) - 1;
+    p.fill(...theme.accent, n > 100 ? 170 : 220);
+    p.noStroke();
+    p.circle(sx(x), AX - 5 - k2 * (n > 100 ? 3.2 : 5.5), n > 100 ? 4 : 6);
+  });
+};
+
+const lesson = () => {
+  const S = RUNS[choice][step], n = S.xs.length, ne = neff(S.ws);
+  const left = S.xs.filter((x) => x < BEACON).length;
+  return [
+    `${n} particles drawn uniformly over the line: the robot could be anywhere.`,
+    `The reading says 2.1 m from the beacon: near 2.9 m or 7.1 m. Particles there get the weight; N_eff = ${fmt(ne, 1)} of ${n}.`,
+    `Resampling copies heavy particles and drops light ones: two clusters, ${left} particles left of the beacon and ${n - left} right.`,
+    "Each particle moves 1.5 m plus its own noise, which spreads the copies apart again.",
+    `Now 0.6 m from the beacon. The left cluster, moved to about 4.4 m, fits; the right one, near 8.6 m, does not. N_eff = ${fmt(ne, 1)}.`,
+    `One cluster remains, around ${fmt(S.xs.reduce((a, b) => a + b, 0) / n, 1)} m; the robot is at 4.5 m.`,
+  ][step];
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A bootstrap particle filter on a line with a range to one beacon: the first reading leaves two places, the second picks one; numbers made up. Step through; switch the number of particles.
+
+**In practice.** Covering a state space with samples takes more particles the more dimensions it has, so particle filters are used where the state is small and the belief may have several peaks, above all a robot's pose in a map (next), while large states, such as a vehicle's full motion or a map ([Chapter 3](/autonomous-systems/localization-and-mapping)), stay with Kalman filters and optimization.
+
+## Monte Carlo Localisation
+
+```notes
+The particle filter's best-known job: where am I in a map I already have?
+- Particles are poses; the motion model comes from odometry; the measurement model compares each beam with the range the map predicts from that pose.
+- Global localization: start with particles everywhere; symmetric places keep several clusters alive until a distinctive feature breaks the tie.
+- Dellaert et al.: faster, more accurate and lighter than grid-based methods. KLD-sampling adapts N.
+```
+
+**Monte Carlo localization** (MCL) applies the particle filter to a robot's pose in a known map.[^cite-mcl] Each particle is a pose $(x, y, \theta)$; the motion model samples where odometry says the robot went, with noise; the measurement model scores each particle by how well the ranges the map predicts from that pose match the ranges measured, for a laser or sonar typically as a product over beams:
+
+$$
+p(z_t \mid x_t, m) = \prod_{k} p\big(z_t^k \mid \hat z^k(x_t, m)\big),
+$$
+
+where $\hat z^k(x_t, m)$ is the range of beam $k$ cast from pose $x_t$ in map $m$.
+
+Because samples can represent any distribution, MCL can start with particles spread over the whole map and localize a robot that does not know where it started, which a single Gaussian cannot. Dellaert and colleagues found it faster, more accurate and less memory-hungry than the grid-based methods before it.
+
+> **Remark** (How many particles). A cloud spread over a building needs many particles; one focused on a metre needs few. **KLD-sampling** chooses $N$ at each step so that the error of the sample approximation, measured by the Kullback–Leibler divergence, stays below a bound: many particles while uncertain, few once localized.[^cite-kld]
+
+[^cite-mcl]: Dellaert et al., 1999 [@dellaert1999].
+
+[^cite-kld]: Fox, 2003 [@fox2003].
+
+---
+
+```notes
+Global localization in a corridor of repeating pillars.
+- First scan: three clusters, 20 m apart, where the scan looks the same.
+- Cycle 1: the cluster nearest the missing pillar dies.
+- Cycle 4: the twin ahead sees the gap; one cluster remains.
+- Then: cars do the same against maps of markings and curbs.
+```
+
+Here is global localization in a made-up corridor whose pillars repeat.[^fig-mcl-how][^fig-mcl-try]
+
+[^fig-mcl-how]: **The map.** A 100 m corridor with pillars every 20 m, one missing from the top row at 70 m. The robot (triangle) drives east 6 m per cycle, casting 8 range beams (amber, up to 14 m). 1000 particles start anywhere in free space; the heading is taken as known from a compass. All made up.
+
+[^fig-mcl-try]: **Try it:** step through the cycles and count the clusters; each is a place where the scan looks the same.
+
+```p5
+// Monte Carlo localization in a made-up 100 × 32 m corridor with pillars
+// every 20 m, except one missing from the top row at 70 m. 1000 particles
+// (heading known); each cycle: move 6 m (noise 0.5 m along, 0.3 m across),
+// 8 beams (max 14 m, noise 0.5 m, scored with σ = 1.5 m), systematic
+// resampling.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 226, STEPS = ["Start: anywhere", "First scan", "Cycle 1", "Cycle 2", "Cycle 3", "Cycle 4", "Cycle 5", "Cycle 6"], CHOICES = [], STEP_MS = 1800;
+const MW = 100, MH = 32, NP = 1000, MAXR = 14;
+const RECTS = [[10, 0, 6, 10], [30, 0, 6, 10], [50, 0, 6, 10], [70, 0, 6, 10], [90, 0, 6, 10], [10, 22, 6, 10], [30, 22, 6, 10], [50, 22, 6, 10], [90, 22, 6, 10]];
+const inside = (x, y) => x <= 0.5 || x >= MW - 0.5 || y <= 0.5 || y >= MH - 0.5 || RECTS.some(([rx, ry, rw, rh]) => x >= rx && x <= rx + rw && y >= ry && y <= ry + rh);
+// Distance along a ray to the first wall (slab test against each box).
+const cast = (x, y, a) => {
+  const dx = Math.cos(a), dy = Math.sin(a);
+  let best = MAXR;
+  const slab = (x0, y0, x1, y1, fromInside) => {
+    let tmin = -Infinity, tmax = Infinity;
+    for (const [o, d, lo, hi] of [[x, dx, x0, x1], [y, dy, y0, y1]]) {
+      if (Math.abs(d) < 1e-9) {
+        if (o < lo || o > hi) return;
+      } else {
+        const t1 = (lo - o) / d, t2 = (hi - o) / d;
+        tmin = Math.max(tmin, Math.min(t1, t2));
+        tmax = Math.min(tmax, Math.max(t1, t2));
+      }
+    }
+    const tt = fromInside ? tmax : tmin;
+    if (tmax >= tmin && tt > 0) best = Math.min(best, tt);
+  };
+  slab(0, 0, MW, MH, true);
+  RECTS.forEach(([rx, ry, rw, rh]) => slab(rx, ry, rx + rw, ry + rh, false));
+  return best;
+};
+const BEAMS = Array.from({ length: 8 }, (_, i) => (i * Math.PI) / 4);
+const PATH = Array.from({ length: 7 }, (_, i) => [22 + 6 * i, 16]);
+const where = (s) => PATH[Math.max(0, s - 1)];
+const SEQ = (() => {
+  const r = rng(21), out = [];
+  let ps = [];
+  while (ps.length < NP) {
+    const x = r() * MW, y = r() * MH;
+    if (!inside(x, y)) ps.push([x, y]);
+  }
+  out.push({ ps, z: BEAMS.map((b) => Math.min(MAXR, cast(PATH[0][0], PATH[0][1], b) + 0.5 * normal(r))) });
+  for (let c = 0; c < 7; c++) {
+    if (c > 0) ps = ps.map(([x, y]) => [x + 6 + 0.5 * normal(r), y + 0.3 * normal(r)]);
+    const [tx, ty] = PATH[c], z = c === 0 ? out[0].z : BEAMS.map((b) => Math.min(MAXR, cast(tx, ty, b) + 0.5 * normal(r)));
+    const lw = ps.map(([x, y]) => (inside(x, y) ? -1e9 : BEAMS.reduce((s, b, k) => s - ((z[k] - cast(x, y, b)) ** 2) / (2 * 2.25), 0)));
+    const mx = Math.max(...lw), w = lw.map((v) => Math.exp(v - mx)), sw = w.reduce((a, b) => a + b, 0);
+    const out2 = [], u0 = r() / NP;
+    let cum = w[0] / sw, i = 0;
+    for (let j = 0; j < NP; j++) {
+      const u = u0 + j / NP;
+      while (u > cum && i < NP - 1) cum += w[++i] / sw;
+      out2.push([ps[i][0] + 0.3 * normal(r), ps[i][1] + 0.3 * normal(r)]);
+    }
+    ps = out2;
+    out.push({ ps, z });
+  }
+  return out;
+})();
+const SC = Math.min((W - 8) / MW, (H - 14) / MH), MX = 4, MY = 4;
+const mx_ = (x) => MX + x * SC, my_ = (y) => MY + (MH - y) * SC;
+// Clusters: 4 m bins holding at least 3% of the particles, merged when adjacent.
+const clusters = (ps) => {
+  const bins = Array(26).fill(0);
+  ps.forEach(([x]) => bins[Math.max(0, Math.min(25, Math.floor(x / 4)))]++);
+  const out = [];
+  bins.forEach((c, i) => {
+    if (c < 0.03 * ps.length) return;
+    const last = out[out.length - 1];
+    if (last && last.hi === i - 1) {
+      last.hi = i;
+      last.n += c;
+    } else out.push({ lo: i, hi: i, n: c });
+  });
+  return out.map((c) => {
+    const xs = ps.filter(([x]) => x >= c.lo * 4 && x < (c.hi + 1) * 4).map(([x]) => x);
+    return { x: xs.reduce((a, b) => a + b, 0) / xs.length, share: c.n / ps.length };
+  });
+};
+const drawFigure = () => {
+  const S = SEQ[step], [tx, ty] = where(step), t = progress(700);
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(2);
+  p.rect(mx_(0), my_(MH), MW * SC, MH * SC);
+  p.noStroke();
+  p.fill(...theme.ink, 200);
+  RECTS.forEach(([rx, ry, rw, rh]) => p.rect(mx_(rx), my_(ry + rh), rw * SC, rh * SC));
+  // Beams from the robot's true pose.
+  p.stroke(...amber(), 170);
+  p.strokeWeight(1.2);
+  BEAMS.forEach((b, k) => {
+    const d = Math.min(S.z[k], MAXR) * t;
+    p.line(mx_(tx), my_(ty), mx_(tx + d * Math.cos(b)), my_(ty + d * Math.sin(b)));
+  });
+  p.noStroke();
+  p.fill(...theme.accent, 150);
+  S.ps.forEach(([x, y]) => p.circle(mx_(x), my_(y), 3.2));
+  p.fill(...theme.ink);
+  p.stroke(...theme.paper);
+  p.strokeWeight(1);
+  p.triangle(mx_(tx) + 8, my_(ty), mx_(tx) - 5, my_(ty) - 6, mx_(tx) - 5, my_(ty) + 6);
+};
+
+const lesson = () => {
+  const cs = clusters(SEQ[step].ps), [tx] = where(step);
+  const list = cs.map((c) => `${Math.round(c.x)} m (${Math.round(c.share * 100)}%)`).join(", ");
+  const now = step === 0 ? "" : ` ${cs.length === 1 ? "One cluster" : `${cs.length} clusters`}: ${list}; the robot is at ${tx} m.`;
+  return [
+    "1000 particles anywhere in free space: the robot has no idea where it is. The amber beams, up to 14 m, are its first scan.",
+    "Weighting by the scan and resampling keeps only places whose surroundings look like the robot's. Pillars repeat every 20 m, so several places fit." + now,
+    "The robot moves 6 m and scans again; every particle moves with it. The candidate that was at 62 m now has the gap in the top row at 70 m in view, which the robot does not see: it is gone." + now,
+    "Two candidates 20 m apart see the same pillars; the scans cannot tell them apart." + now,
+    "Still two. No single Gaussian could hold this belief." + now,
+    "The candidate 20 m ahead now has the gap in view and loses its weight." + now,
+    "Localized from nothing." + now,
+    "The cloud tracks the robot." + now,
+  ][step];
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Monte Carlo localization in a made-up corridor of repeating pillars: particles gather wherever the scan fits, until the missing pillar breaks the tie. Step through the cycles.
+
+**In practice.** Cars localize the same way against prior maps: one system matched road markings and curbs detected by lidar to a 3-D map with MCL, another matched road markings seen by a single camera to a map of markers with a particle filter.[^cite-mcl-car] Building such maps, and localizing without one, is the subject of [Chapter 3](/autonomous-systems/localization-and-mapping).
+
+[^cite-mcl-car]: Both as surveyed by Yurtsever et al., 2020 [@yurtsever2020].
+
+## Fusing IMU, GNSS and Wheel Odometry
+
+```notes
+Three sensors, three kinds of error.
+- IMU: fast and self-contained, but integrating a biased accelerometer twice grows the error with t squared.
+- Wheel odometry: measures speed, with systematic errors (wheel diameter, wheelbase) that calibration reduces.
+- GNSS: absolute but noisy, and lost in tunnels and urban canyons.
+- The error-state Kalman filter: integrate the IMU at high rate, estimate its error with the others, inject and reset.
+```
+
+A vehicle's motion is sensed three ways, each wrong in its own way. An **inertial measurement unit** (IMU) measures acceleration and rotation rate at high rate without any outside signal, but integrating its readings is **dead reckoning**, which drifts with time.[^cite-sola] **Wheel odometry** measures speed; its dominant errors are systematic, such as unequal wheel diameters and an uncertain wheelbase, and stay almost constant, so calibration reduces them by an order of magnitude or more.[^cite-odo] **GNSS** gives absolute position but is noisy, and degrades or stops between tall buildings and in tunnels.[^cite-gnss]
+
+> **Proposition** (Why inertial drift is quadratic). If the accelerometer has a constant bias $b$, the velocity error after integrating for a time $t$ is $b t$ and the position error is $\tfrac12 b t^2$.
+
+> **Example** (A small bias). Made up: $b = 0.01$ m/s². After 10 s the position is off by $\tfrac12 \times 0.01 \times 100 = 0.5$ m; after 60 s, by 18 m; after 10 minutes, by 1.8 km. The IMU alone is good for seconds, not minutes.
+
+[^cite-sola]: Solà, 2017 [@sola2017].
+
+[^cite-odo]: Borenstein and Feng, 1996 [@borenstein1996], for differential-drive robots.
+
+[^cite-gnss]: Yurtsever et al., 2020 [@yurtsever2020], who note that a GPS error put one team out of the 2004 Grand Challenge.
+
+> **Definition** (Error-state Kalman filter). Integrate the high-rate IMU readings into a **nominal state**, ignoring noise; estimate the small **error state** (position, velocity, attitude and sensor-bias errors) with a Kalman filter that models the noise; when a slower measurement arrives (GNSS, odometry, vision), correct the error state, **inject** it into the nominal state, and **reset** it to zero.[^cite-eskf]
+
+Keeping the filtered quantity small keeps its linearization accurate, and lets corrections come at a lower rate than predictions.
+
+---
+
+```notes
+The same idea in one dimension: a car's position along its road.
+- IMU only: a parabola, as one half b t squared predicts.
+- Add odometry: linear growth from its unknown offset.
+- Add GNSS: bounded, and the offset is learned.
+- The tunnel: the learned offset keeps the drift small until the fixes return.
+```
+
+Here is the same idea in one dimension, a car's position along its road.[^fig-fuse-how][^fig-fuse-try]
+
+[^cite-eskf]: Solà, 2017 [@sola2017]. With a camera in place of GNSS, the MSCKF is an EKF for vision-aided inertial navigation whose cost is linear in the number of features: Mourikis and Roumeliotis, 2007 [@mourikis2007].
+
+[^fig-fuse-how]: **The plot.** Position error over 60 s (line) and the filter's 2-sigma band (shaded). Accelerometer bias 0.03 m/s², odometry 1% high, GNSS noise 1.5 m at 1 Hz; both sensor errors are filter states. Scales change. Made up.
+
+[^fig-fuse-try]: **Try it:** add the sensors one at a time; in the last step, watch the band widen in the tunnel and shrink after it.
+
+```p5
+// A 1-D Kalman filter with state (position, velocity, accelerometer bias,
+// odometry speed offset), the IMU as its input at 10 Hz. Made-up car: speed
+// 10 m/s with gentle accelerations; IMU noise 0.05 m/s², bias 0.03 m/s²;
+// odometry speed at 10 Hz reading 1% high, noise 0.1 m/s; GNSS position at
+// 1 Hz with noise 1.5 m; a tunnel from 25 to 45 s.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 192, STEPS = ["IMU only", "+ wheel odometry", "+ GNSS at 1 Hz", "GNSS lost in a tunnel"], CHOICES = [], STEP_MS = 3200;
+const DT = 0.1, T = 60, NSTEP = T / DT;
+const mul = (A, B) => A.map((row) => B[0].map((_, j) => row.reduce((s, v, k) => s + v * B[k][j], 0)));
+const tr = (A) => A[0].map((_, j) => A.map((row) => row[j]));
+const simulate = (useOdo, useGnss, tunnel) => {
+  const r = rng(31);
+  let p0 = 0, v0 = 10;
+  let x = [0, 10, 0, 0], P = [[1, 0, 0, 0], [0, 0.1, 0, 0], [0, 0, 0.03 ** 2, 0], [0, 0, 0, 0.15 ** 2]];
+  const out = [];
+  const update = (h, z, R) => {
+    const PH = P.map((row) => row.reduce((s, v, j) => s + v * h[j], 0));
+    const S = h.reduce((s, v, i) => s + v * PH[i], 0) + R;
+    const K = PH.map((v) => v / S), innov = z - h.reduce((s, v, i) => s + v * x[i], 0);
+    x = x.map((v, i) => v + K[i] * innov);
+    P = P.map((row, i) => row.map((v, j) => v - K[i] * PH[j]));
+  };
+  const F = [[1, DT, -0.5 * DT * DT, 0], [0, 1, -DT, 0], [0, 0, 1, 0], [0, 0, 0, 1]];
+  for (let n = 0; n <= NSTEP; n++) {
+    const t = n * DT, a = 0.6 * Math.sin(0.15 * t);
+    if (n > 0) {
+      const acc = a + 0.03 + 0.05 * normal(r) - x[2];
+      x = [x[0] + x[1] * DT + 0.5 * acc * DT * DT, x[1] + acc * DT, x[2], x[3]];
+      P = mul(mul(F, P), tr(F));
+      const g = [0.5 * DT * DT, DT], q = 0.05 ** 2;
+      P[0][0] += g[0] * g[0] * q;
+      P[0][1] += g[0] * g[1] * q;
+      P[1][0] += g[0] * g[1] * q;
+      P[1][1] += g[1] * g[1] * q;
+      P[2][2] += 1e-7;
+      P[3][3] += 1e-6;
+      p0 += v0 * DT + 0.5 * a * DT * DT;
+      v0 += a * DT;
+      if (useOdo) update([0, 1, 0, 1], v0 * 1.01 + 0.1 * normal(r), 0.01);
+      if (useGnss && n % 10 === 0 && !(tunnel && t > 25 && t < 45)) update([1, 0, 0, 0], p0 + 1.5 * normal(r), 2.25);
+    }
+    out.push([x[0] - p0, 2 * Math.sqrt(Math.max(0, P[0][0])), x[3]]);
+  }
+  return out;
+};
+const RUNS = [simulate(false, false, false), simulate(true, false, false), simulate(true, true, false), simulate(true, true, true)];
+const YMAX = [80, 20, 5, 5], PX0 = 44, PX1 = W - 8, PY0 = 14, PY1 = H - 24;
+const px = (t) => PX0 + (t / T) * (PX1 - PX0);
+
+const drawFigure = () => {
+  const R = RUNS[step], ym = YMAX[step], upTo = Math.floor(progress(1800) * NSTEP);
+  const py = (e) => (PY0 + PY1) / 2 - (Math.max(-ym, Math.min(ym, e)) / ym) * ((PY1 - PY0) / 2);
+  if (step === 3) {
+    p.noStroke();
+    p.fill(...theme.soft, 40);
+    p.rect(px(25), PY0, px(45) - px(25), PY1 - PY0);
+    label("tunnel: no GNSS", (px(25) + px(45)) / 2, PY0 + 8, theme.soft, false, 10.5, p.CENTER);
+  }
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(PX0, PY0, PX0, PY1);
+  p.line(PX0, py(0), PX1, py(0));
+  [-ym, -ym / 2, 0, ym / 2, ym].forEach((v) => label(`${v > 0 ? "+" : ""}${v} m`, PX0 - 5, py(v), theme.soft, false, 10, p.RIGHT));
+  [0, 10, 20, 30, 40, 50, 60].forEach((t) => label(`${t} s`, px(t), PY1 + 11, theme.soft, false, 10, p.CENTER));
+  // The 2-sigma band, then the error.
+  p.noStroke();
+  p.fill(...theme.accent, 45);
+  p.beginShape();
+  for (let n = 0; n <= upTo; n++) p.vertex(px(n * DT), py(R[n][1]));
+  for (let n = upTo; n >= 0; n--) p.vertex(px(n * DT), py(-R[n][1]));
+  p.endShape(p.CLOSE);
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.beginShape();
+  for (let n = 0; n <= upTo; n++) p.vertex(px(n * DT), py(R[n][0]));
+  p.endShape();
+  label("position error", PX0 + 6, PY0 + 2, theme.soft, false, 11);
+};
+
+const at = (s, t, i = 0) => RUNS[s][Math.round(t / DT)][i];
+const lesson = () =>
+  [
+    `Integrating the biased accelerometer alone: the error is ${fmt(at(0, 20), 1)} m after 20 s and ${fmt(at(0, 60), 0)} m after 60 s, a parabola near the ½bt² = 54 m that the bias alone would give (the noise adds its own drift). The filter's band grows as fast.`,
+    `Odometry measures speed, so the error now grows only linearly, from the odometry reading 1% high, which nothing can yet reveal: ${fmt(at(1, 60), 1)} m after 60 s. The band grows linearly too.`,
+    `GNSS fixes pin the position, and the drift between fixes and odometry reveals the odometry's offset: estimated ${fmt(at(2, 60, 2), 2)} m/s (true about 0.10). The error stays within about a metre.`,
+    `In the tunnel the fixes stop, but the offset was learned before it, so the error stays small (${fmt(at(3, 44.9), 1)} m at the exit). The band widens while the fixes are missing and shrinks with the first one after it.`,
+  ][step];
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A one-dimensional Kalman filter fusing an IMU, wheel odometry and GNSS; each sensor removes one kind of error growth, and GNSS lets the filter learn the others' errors; numbers made up. Step through the four cases.
+
+**In practice.** No one of these sensors is enough for a car: GPS–IMU fusion alone does not meet the accuracy urban automated driving needs, and in state-of-the-art systems it gives the initial pose for matching lidar and other sensors to a prior map.[^cite-gps-map] Many visual–inertial odometry systems estimate by nonlinear optimization over selected keyframes instead of filtering, with the IMU readings between keyframes **preintegrated** into single relative-motion constraints.[^cite-preint]
+
+[^cite-gps-map]: Yurtsever et al., 2020 [@yurtsever2020].
+
+[^cite-preint]: Forster et al., 2017 [@forster2017].
