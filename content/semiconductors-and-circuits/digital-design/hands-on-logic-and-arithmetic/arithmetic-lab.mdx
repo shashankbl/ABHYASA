@@ -1,0 +1,759 @@
+---
+title: Arithmetic on the Fabric
+description: Adders on the carry chain and in plain LUTs, multipliers in LUTs and in DSP48E1 slices with their pipeline registers, and a fixed-point FIR filter in the PL checked bit for bit against NumPy on the ARM cores
+date: 2027-01-01
+tags: [Digital Design]
+order: 2
+---
+
+```notes
+Section 14.2: arithmetic, where the FPGA's hard blocks matter most.
+- Adders: the dedicated carry chain against a ripple built from LUTs. Yosys counts both; Vivado times the real one.
+- Multipliers: hundreds of LUTs against one DSP48E1, and how its pipeline registers set the clock.
+- A fixed-point FIR filter in the PL, equal to a NumPy integer model bit for bit, and what coefficient width costs.
+```
+
+## Adders: Carry Chain versus LUT Ripple
+
+```notes
+Why every FPGA has a carry chain.
+- An N-bit add is N LUTs for the propagate signals plus a carry that ripples; the 7-series slice has dedicated carry logic, four bits per slice, running up a column.
+- Yosys can map with the chain (default) or without it (-nocarry). Pick N in the figure and switch the mapping.
+- 32 bits: 32 LUTs and 9 CARRY4, 10 cells on the path, against 80 LUTs and a 23-cell path without it.
+- Vivado's timing report shows the delay of each CARRY4 hop; the data sheet does not list it, so the owner reads it.
+```
+
+Each 7-series slice has dedicated fast carry logic, four bits per slice, cascading upward through a column of slices; an adder's delay grows linearly with its width, and the CARRY4 primitive is meant to be inferred from ordinary `+`.[^cite-ug474-carry] Yosys can map an adder onto that chain or, with `-nocarry`, onto LUTs alone.[^cite-yosys-nocarry] **Predict:** on the chain an $N$-bit adder needs $N$ LUTs (one propagate signal per bit) and about $N/4$ CARRY4s, with one LUT and a column of CARRY4s between its flip-flops; in LUTs alone it needs more LUTs and a longer path over general routing, and the gap grows with $N$.
+
+[^cite-ug474-carry]: AMD, 2025 [@ug474] (UG474 v1.9, Carry Logic). Further reading: CARRY4, inference recommended [@ug953].
+
+[^cite-yosys-nocarry]: YosysHQ, 2026 [@yosys-xilinx] (`-nocarry`, `-nodsp`).
+
+```p5
+// The longest path of an N-bit registered adder, as Yosys 0.33 mapped it with
+// the carry chain (default) and without it (-nocarry): the cells on the path
+// from ltp, and the totals from stat. Pick N with the steps, the mapping with
+// the pills.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232, k = Math.min(1, W / 680);
+const STEPS = ["8 bits", "16 bits", "32 bits", "64 bits"];
+const NS = [8, 16, 32, 64];
+// Yosys counts per N: [LUTs, CARRY4, MUXF7, MUXF8, path cells by type {L, C, F7, F8}]
+const CARRY = [[8, 3, 0, 0, [1, 3, 0, 0]], [16, 5, 0, 0, [1, 5, 0, 0]], [32, 9, 0, 0, [1, 9, 0, 0]], [64, 17, 0, 0, [1, 17, 0, 0]]];
+const RIPPLE = [[14, 0, 2, 1, [3, 0, 1, 1]], [36, 0, 8, 4, [4, 0, 4, 4]], [80, 0, 19, 9, [5, 0, 9, 9]], [195, 0, 28, 14, [9, 0, 13, 13]]];
+const LESSONS = [
+  "8 bits: with the carry chain, one LUT per bit makes the propagate signals and three CARRY4s (four bits each, plus the carry out) do the rest: 4 cells on the path. Without it, 14 LUTs and 5 cells.",
+  "16 bits: the chain grows by one CARRY4 per four bits, on dedicated wires inside a column of slices. The LUT-only version needs 36 LUTs and 12 cells, each hop on general routing.",
+  "32 bits: 10 cells on the carry path, all but one of them CARRY4 hops; 23 cells for the LUT-only ripple, in a chain of MUXF7 and MUXF8 across slices. Vivado's report will show the time of each hop.",
+  "64 bits: 17 CARRY4s in a column (18 cells) against 35 cells and 195 LUTs. The carry chain wins on area at every width, and on delay by more as N grows (prediction).",
+];
+let canvas, step = 2, mode = 0;
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const pills = [{ i: 0, x: W + 16, w: 90, label: "carry chain" }, { i: 1, x: W + 112, w: 90, label: "-nocarry" }];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (my < 28 || my > 48 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step !== 2 : step + c.go >= 0 && step + c.go < STEPS.length);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, 56), c = controlAt(mx, my), pl = pillAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 2 : step + c.go;
+  else if (pl) mode = pl.i;
+};
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my), hp = pillAt(mx, my);
+  p.cursor(usable(hit) || hp || stepHit(mx, my, STEPS.length, W, 56) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const data = (mode === 0 ? CARRY : RIPPLE)[step], path = data[4];
+  // The path as a row of cells, launched by a flip-flop and captured by one.
+  const cells = [];
+  for (let i = 0; i < path[0]; i++) cells.push(["LUT", theme.ink]);
+  if (mode === 0) for (let i = 0; i < path[1]; i++) cells.push(["C4", GREEN]);
+  else for (let i = 0; i < path[2]; i++) { cells.push(["F7", AMBER]); cells.push(["F8", AMBER]); }
+  const total = cells.length + 2, cw = Math.min(34 * k, (W - 20) / Math.min(total, 20)), perRow = Math.max(1, Math.floor((W - 20) / (cw + 4)));
+  const y0 = 22;
+  setFont(10.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`longest path, ${NS[step]}-bit adder, ${mode === 0 ? "carry chain" : "LUTs only"}: ${cells.length} cells between the flip-flops`, 4, 2);
+  const all = [["FF", theme.accent], ...cells, ["FF", theme.accent]];
+  all.forEach(([t, c], i) => {
+    const r = Math.floor(i / perRow), x = 6 + (i % perRow) * (cw + 4), y = y0 + r * 25;
+    p.stroke(...c);
+    p.strokeWeight(1.3);
+    p.fill(...c, 40);
+    p.rect(x, y, cw, 18, 3);
+    p.noStroke();
+    p.fill(...c);
+    setFont(9 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(t, x + cw / 2, y + 9);
+  });
+  // Totals as bars, for both mappings at this N.
+  const by = 98, bh = 15, scale = (W - 150 * k) / 200;
+  const rows = [
+    ["LUTs, carry chain", CARRY[step][0], theme.ink], ["LUTs, -nocarry", RIPPLE[step][0], theme.ink],
+    ["CARRY4, carry chain", CARRY[step][1], GREEN], ["MUXF7 + F8, -nocarry", RIPPLE[step][2] + RIPPLE[step][3], AMBER],
+    ["path cells, carry", CARRY[step][4].reduce((a, b) => a + b, 0), theme.accent], ["path cells, -nocarry", RIPPLE[step][4].reduce((a, b) => a + b, 0), theme.accent],
+  ];
+  rows.forEach(([name, v, c], i) => {
+    const y = by + i * (bh + 2);
+    const on = (mode === 0) === (i % 2 === 0);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(10 * Math.max(k, 0.85), on);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, 140 * k, y + bh / 2);
+    p.fill(...c, on ? 200 : 70);
+    p.rect(146 * k, y + 2, Math.max(2, v * scale), bh - 4, 2);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(v, 150 * k + v * scale, y + bh / 2);
+  });
+  p.fill(...theme.soft);
+  setFont(9.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Yosys 0.33, synth_xilinx -family xc7 (my runs); plus N + N + N + 1 flip-flops in both", 4, H - 12);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  for (const c of pills) {
+    const on = c.i === mode;
+    p.fill(...theme.accent, on ? 220 : c === hp ? 70 : 30);
+    p.rect(c.x, 28, c.w, 20, 10);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), on);
+    p.text(c.label, c.x + c.w / 2, 38);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 56 + i * 15);
+  });
+  const ly = 56 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 90);
+  p.line(W + 16, ly - 5, width - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The longest path of a registered N-bit adder as Yosys mapped it, with the carry chain and without it (`-nocarry`), and the totals (my Yosys runs). Pick N with the steps and the mapping with the pills.
+
+---
+
+```notes
+Build, simulate, and the numbers.
+- The adder sits between two rows of flip-flops so the report times exactly one path.
+- My runs: 10,000 random sums plus carry runs, PASS; a planted +1 fails every one.
+- Table 1: LUTs and path cells for both mappings.
+- On the board: read the data path delay for N = 16, 32, 64 and check it grows linearly, about one CARRY4 hop per 4 bits.
+```
+
+**Build.** The adder between flip-flops, so that Vivado's report times one clean path:
+
+```verilog
+// add_reg: an N-bit adder between two rows of flip-flops, so the timing
+// path is FF -> adder -> FF, the path Vivado's report will time.
+module add_reg #(parameter integer N = 32) (
+  input  wire         clk,
+  input  wire [N-1:0] a, b,
+  output reg  [N:0]   s
+);
+  reg [N-1:0] ra, rb;
+  always @(posedge clk) begin
+    ra <= a;
+    rb <= b;
+    s  <= ra + rb;
+  end
+endmodule
+```
+
+**Simulate** (my runs): 9,998 random 32-bit sums, with all-ones plus one mixed in for full-length carries, all correct; a planted `+ 1` fails every one. Yosys (`chparam -set N 32 add_reg; synth_xilinx -family xc7 [-nocarry]`) gives Table 1.
+
+Table: Yosys 0.33 counts for a registered N-bit adder with and without the carry chain (my runs); both also use 3N + 1 flip-flops.
+
+| N | LUTs, chain | CARRY4 | Path cells, chain | LUTs, `-nocarry` | MUXF7 + MUXF8 | Path cells, `-nocarry` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 8 | 8 | 3 | 4 | 14 | 3 | 5 |
+| 16 | 16 | 5 | 6 | 36 | 12 | 12 |
+| 32 | 32 | 9 | 10 | 80 | 28 | 23 |
+| 64 | 64 | 17 | 18 | 195 | 42 | 35 |
+
+**On the board.** Build `add_reg` for N = 16, 32 and 64 and open `report_timing` from `ra` to `s`. **Predicted:** a path of one LUT then the CARRY4 column, placed in one column of slices, with the data path delay rising by roughly the same amount per CARRY4 (UG474's linear growth); the launching flip-flop's clock-to-out (0.53 ns) and the LUT (0.13 ns) at speed grade -1 are small fixed parts of it.[^cite-ds187-clb] Plot delay against N and read the cost of one CARRY4 hop off the slope. **Explain:** a carry is the slowest signal in an adder, so the fabric gives it a private road. **Try next:** `add_reg` on its own clock from FCLK1; raise it from Python with `Clocks.fclk1_mhz` past the reported maximum and count wrong sums against NumPy.[^cite-pynq-clk]
+
+[^cite-ds187-clb]: AMD, 2020 [@ds187] (DS187 v1.21, CLB switching characteristics).
+
+[^cite-pynq-clk]: AMD, 2022 [@pynq-ps] (the `Clocks` class sets the PL clocks).
+
+**In practice.** Wide counters, comparators and accumulators all ride the carry chain; the chapter on [arithmetic and datapaths](/digital-design/arithmetic-and-datapaths) covers the faster adder structures an ASIC would use instead.
+
+## Multipliers: LUTs versus DSP48E1
+
+```notes
+The DSP slice: a multiplier the fabric could not afford.
+- DSP48E1: a 25 by 18 two's-complement multiplier, a 48-bit adder, a 25-bit pre-adder, and optional registers at every stage. The XC7Z020 has 220 of them.
+- Table 2: 25 by 18 is one DSP, or 1021 LUTs without it.
+- The figure: which registers are on sets the frequency. 257 MHz without MREG, 464 MHz with all of them, 191 MHz with the pre-adder in the path unregistered. All from DS187 for speed grade -1.
+```
+
+A **DSP48E1** slice holds a 25 × 18 two's-complement multiplier, a 48-bit adder and logic unit, a 25-bit pre-adder and optional pipeline registers at each stage;[^cite-ug479] the XC7Z020 has 220 of them.[^cite-ds190-dsp] Vivado infers multipliers into DSP blocks and pulls up to two levels of registers into them, on the operands and after the product; `USE_DSP = "no"` forces slice logic.[^cite-ug901-dsp] **Predict:** a 25 × 18 multiply fits one DSP48E1 and needs about a thousand LUTs without it; its speed depends on which internal registers are used, from 191 to 464 MHz at speed grade -1.
+
+[^cite-ug479]: AMD, 2018 [@ug479] (UG479 v1.10).
+
+[^cite-ds190-dsp]: AMD, 2018 [@ds190] (DS190 v1.11.1).
+
+[^cite-ug901-dsp]: AMD, 2026 [@ug901] (UG901 2026.2, Multipliers and USE_DSP).
+
+```p5
+// A DSP48E1 slice drawn as its pipeline: which registers are on decides the
+// maximum frequency. Fmax values are DS187 v1.21 for the -1 speed grade (the
+// PYNQ-Z1's XC7Z020-1); the LUT counts are my Yosys runs with -nodsp.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 228, k = Math.min(1, W / 680);
+const STEPS = ["No MREG", "All registers", "Pre-adder, no ADREG/MREG", "What Yosys packed"];
+const REGS = [
+  { A: 1, AD: 0, M: 0, P: 1, pre: 0, f: 257.47, tag: "FMAX_MULT_NOMREG" },
+  { A: 1, AD: 0, M: 1, P: 1, pre: 0, f: 464.25, tag: "FMAX (all registers)" },
+  { A: 1, AD: 0, M: 0, P: 1, pre: 1, f: 190.69, tag: "FMAX_NOPIPELINEREG" },
+  { A: 1, AD: 0, M: 1, P: 1, pre: 0, f: 464.25, tag: "P = 2: A, B, M, P" },
+];
+const LESSONS = [
+  "Registers on A, B and P but none after the multiplier: the 25 × 18 multiply and the 48-bit adder share one clock period. DS187 gives 257.47 MHz for this two-register multiply at speed grade -1.",
+  "Add MREG and the multiply and the add each get a period: 464.25 MHz, with the BUFG clock tree itself rated 464 MHz at -1. One more clock of latency buys 1.8× the clock.",
+  "Put the pre-adder (D + A, for symmetric FIR taps) in the path without its register and the path gets longer still: 190.69 MHz. Each register you leave out costs frequency.",
+  "With two product registers in the RTL (P = 2) Yosys packed AREG, BREG, MREG and PREG into the one DSP48E1, and kept no flip-flop outside. With one, it filled MREG and left PREG off.",
+];
+let canvas, step = 0;
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, 32), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const R = REGS[step];
+  // The datapath, left to right: inputs, A/B registers, (pre-adder), multiplier, MREG, adder, PREG.
+  const y = 70, u = (W - 20) / 9.5;
+  const stage = (x, w, label, kind, on) => {
+    if (kind === "reg") {
+      p.stroke(...(on ? theme.accent : theme.soft));
+      p.strokeWeight(on ? 1.8 : 1);
+      if (!on) p.drawingContext.setLineDash([3, 3]);
+      p.fill(...(on ? theme.accent : theme.paper), on ? 60 : 255);
+      p.rect(x, y - 26, w, 52, 3);
+      p.drawingContext.setLineDash([]);
+    } else {
+      p.stroke(...(kind === "faded" ? theme.soft : theme.ink));
+      p.strokeWeight(1.3);
+      p.fill(...theme.soft, kind === "faded" ? 8 : 25);
+      p.rect(x, y - 30, w, 60, 8);
+    }
+    p.noStroke();
+    p.fill(...(kind === "reg" ? (on ? theme.accent : theme.soft) : kind === "faded" ? theme.soft : theme.ink));
+    setFont(10.5 * Math.max(k, 0.85), kind !== "faded");
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(label, x + w / 2, y);
+  };
+  const xs = [4, u * 1.1, u * 2.0, u * 3.3, u * 4.9, u * 6.1, u * 7.5, u * 8.7];
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("A, B (D)", xs[0], y);
+  stage(xs[1], u * 0.6, "AREG\nBREG", "reg", R.A);
+  stage(xs[2], u * 1.0, "pre-add\nD + A", R.pre ? "logic" : "faded", true);
+  stage(xs[3], u * 1.3, "25 × 18\nmultiply", "logic", true);
+  stage(xs[4], u * 0.6, "MREG", "reg", R.M);
+  stage(xs[5], u * 1.1, "48-bit\nadd / ALU", "logic", true);
+  stage(xs[6], u * 0.6, "PREG", "reg", R.P);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("P", xs[6] + u * 0.75, y);
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  [[xs[0] + u * 0.9, xs[1]], [xs[1] + u * 0.6, xs[2]], [xs[2] + u * 1.0, xs[3]], [xs[3] + u * 1.3, xs[4]], [xs[4] + u * 0.6, xs[5]], [xs[5] + u * 1.1, xs[6]]].forEach(([a, b]) => p.line(a, y, b, y));
+  // The register-to-register path that sets the clock: the longest stretch of logic between "on" registers.
+  const segs = [];
+  let from = xs[1] + u * 0.6;
+  const logic = [[xs[2], xs[2] + u, R.pre], [xs[3], xs[3] + u * 1.3, 1], [xs[5], xs[5] + u * 1.1, 1]];
+  const regsAt = [[xs[4], R.M], [xs[6], R.P]];
+  regsAt.forEach(([x, on]) => { if (on) { segs.push([from, x]); from = x + u * 0.6; } });
+  const longest = segs.reduce((a, s) => (s[1] - s[0] > a[1] - a[0] ? s : a), [0, 0]);
+  p.stroke(...AMBER);
+  p.strokeWeight(3);
+  p.line(longest[0], y + 40, longest[1], y + 40);
+  p.noStroke();
+  p.fill(...AMBER);
+  setFont(10.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("the path that sets the clock", (longest[0] + longest[1]) / 2, y + 45);
+  // Frequency bar against 500 MHz.
+  const fy = 150, fw = W - 24;
+  p.noStroke();
+  p.fill(...theme.soft, 40);
+  p.rect(12, fy, fw, 16, 3);
+  p.fill(...theme.accent, 200);
+  p.rect(12, fy, (fw * R.f) / 500, 16, 3);
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.5);
+  p.line(12 + (fw * 464) / 500, fy - 4, 12 + (fw * 464) / 500, fy + 20);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`Fmax ${R.f.toFixed(2)} MHz (${R.tag}, DS187, speed grade -1)`, 12, fy + 22);
+  setFont(10 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("BUFG 464 MHz", 12 + (fw * 464) / 500, fy + 38);
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...GREEN);
+  p.text("The same 25 × 18 in LUTs (-nodsp): 1021 LUTs, 11 CARRY4, 175 MUXF7, 49 MUXF8", 12, fy + 56, W - 24);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 90);
+  p.line(W + 16, ly - 5, width - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The DSP48E1's pipeline and what each set of registers allows, with the maximum frequencies from DS187 for speed grade -1 (the PYNQ-Z1's XC7Z020-1). Step through; the amber bar is the path that sets the clock.
+
+---
+
+```notes
+Build, simulate, and Table 2.
+- The multiplier has P product registers after the input registers; P = 2 gives the DSP its MREG and PREG.
+- My runs: 9,997 random signed products including the most negative operands, PASS; a planted +1 fails all.
+- Table 2: DSP mapping against LUTs for four sizes. 32 by 32 needs four DSPs plus some LUTs for the partial products.
+- On the board: read the DSP count and WNS; to find the real Fmax, tighten the clock constraint until WNS goes negative.
+```
+
+**Build.** A signed multiplier with a chosen number of product registers:
+
+```verilog
+// mul_reg: signed A x B with P pipeline stages after the input registers
+// (P = 1: product registered once; P = 2: a middle register for the DSP's MREG).
+module mul_reg #(parameter integer NA = 16, NB = 16, P = 1) (
+  input  wire                    clk,
+  input  wire signed [NA-1:0]    a,
+  input  wire signed [NB-1:0]    b,
+  output wire signed [NA+NB-1:0] p
+);
+  reg signed [NA-1:0]    ra;
+  reg signed [NB-1:0]    rb;
+  reg signed [NA+NB-1:0] pipe [0:P-1];
+  integer i;
+  always @(posedge clk) begin
+    ra <= a;
+    rb <= b;
+    pipe[0] <= ra * rb;
+    for (i = 1; i < P; i = i + 1) pipe[i] <= pipe[i-1];
+  end
+  assign p = pipe[P-1];
+endmodule
+```
+
+**Simulate** (my runs): 9,997 random signed 25 × 18 products with $P = 2$, including the most negative operands, all correct; a planted `+ 1` fails every one. Yosys packs $P = 2$ into one DSP48E1 with AREG, BREG, MREG and PREG set and no flip-flop outside; with $P = 1$ it sets MREG and leaves PREG off.
+
+Table: Yosys 0.33 counts for `mul_reg` with $P = 1$, mapped to DSP48E1 and with `-nodsp` (my runs).
+
+| A × B | DSP48E1 | LUTs beside it | LUTs with `-nodsp` | CARRY4, `-nodsp` | MUXF7 + MUXF8, `-nodsp` |
+| --- | --- | --- | --- | --- | --- |
+| 8 × 8 | 1 | 0 | 155 | 4 | 47 |
+| 16 × 16 | 1 | 0 | 617 | 8 | 133 |
+| 25 × 18 | 1 | 0 | 1021 | 11 | 224 |
+| 32 × 32 | 4 | 47 | 2556 | 16 | 686 |
+
+**On the board.** **Predicted** for Vivado: one DSP48E1 for 25 × 18 and several for 32 × 32 (Yosys used four; Vivado may split it differently), and a large positive WNS at 100 MHz. Select the DSP cell after synthesis and note which of AREG, BREG, MREG and PREG Vivado set for $P = 1$ and for $P = 2$; DS187's figure for that combination is the ceiling (464.25 MHz with all four, 257.47 MHz without MREG). To see how close the routed design gets, build the multiplier alone, tighten `create_clock` step by step (2.5 ns, 2.3 ns, 2.2 ns) and note where WNS turns negative. Then set `(* USE_DSP = "no" *)` on the module and compare LUT count and WNS with Table 2. **Explain:** a hard block is fast only when its registers are used; the cost is latency, one clock per register. **Try next:** a multiply-accumulate (`acc <= acc + a * b`) and check it stays inside one DSP48E1, using its 48-bit adder.
+
+**In practice.** DSP slices are why FPGAs run filters and neural-network layers well; frameworks for FPGA inference are built around keeping every DSP's pipeline full.
+
+## Fixed Point in Hardware against NumPy
+
+```notes
+A real filter, exact to the last bit.
+- Q1.15: a 16-bit integer read as value over 2^15. Samples and coefficients both.
+- The sum never overflows: 17-bit pre-added pairs times 16-bit coefficients, four of them: 35 bits.
+- Round half up at bit 15, then saturate to 16 bits. The NumPy model does the same with int64 and an arithmetic shift.
+- The figure: how the response changes as the coefficients are rounded to fewer bits. 16 bits matches the design; 8 bits keeps the passband but lifts the sidelobe from -53 to -40 dB; 4 bits is a different filter.
+```
+
+In **Q1.15** a 16-bit integer $q$ stands for $q/2^{15}$, from −1 to just under 1. Our 8-tap low-pass filter, $y[n] = \sum_{k=0}^{7} h_k\, x[n-k]$, keeps both samples and coefficients in Q1.15, adds symmetric pairs first ($h_k = h_{7-k}$, the case the DSP48E1's pre-adder was made for),[^cite-ug479-pre] sums at full precision, then **rounds** half up at bit 15 and **saturates** to 16 bits. **Predict:** a pair sum needs 17 bits, a product 33, a sum of four 35, so the accumulator cannot overflow; an integer NumPy model doing the same steps agrees bit for bit, and against floating point the error stays near the rounding step, about one LSB.
+
+[^cite-ug479-pre]: AMD, 2018 [@ug479] (UG479 v1.10: the pre-adder for symmetric filters). Further reading: Vivado infers FIR filters from RTL [@ug901].
+
+```p5
+// The 8-tap FIR's frequency response with its coefficients rounded to B bits
+// (Q1.(B-1)), against the floating-point design: a Hamming-windowed sinc,
+// cutoff 0.15 cycles/sample, the same design as fir_model.py. Computed here;
+// the numbers match my NumPy run.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226, k = Math.min(1, W / 680);
+const STEPS = ["Floating point", "Q1.15 (16 bits)", "Q1.7 (8 bits)", "Q1.3 (4 bits)"];
+const BITS = [0, 16, 8, 4];
+const LESSONS = [
+  "The design: eight taps, symmetric, gain 1 at DC. The tone at 0.03 cycles/sample passes (−0.18 dB); the one at 0.31 is cut by 24 dB, and past the first null (0.40) nothing rises above −53 dB.",
+  "Rounded to 16 bits, the coefficients are the integers in the RTL: −43, 864, 5104, 10458. The curve cannot be told from the design; they sum to 32766, a DC gain of 0.99994.",
+  "At 8 bits (0, 3, 20, 41) the passband and the 0.31 tone barely move (0.24 dB), but the null shifts to 0.37 and the sidelobe rises from −53 to −40 dB: the fine detail lives in the low bits.",
+  "At 4 bits the taps become 0, 0, 1, 3: a different, shorter filter with no null before 0.5, and the 0.31 tone is cut by only 15 dB. Coefficient width is a design parameter, not a detail.",
+];
+const N = 8, FC = 0.15;
+const H0 = (() => {
+  const h = [];
+  for (let i = 0; i < N; i++) {
+    const n = i - (N - 1) / 2, x = 2 * FC * n;
+    const sinc = x === 0 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
+    h.push(2 * FC * sinc * (0.54 - 0.46 * Math.cos((2 * Math.PI * i) / (N - 1))));
+  }
+  const s = h.reduce((a, b) => a + b, 0);
+  return h.map((v) => v / s);
+})();
+const quant = (B) => (B === 0 ? H0 : H0.map((v) => Math.round(v * 2 ** (B - 1)) / 2 ** (B - 1)));
+const ints = (B) => H0.map((v) => Math.round(v * 2 ** (B - 1)));
+const resp = (h, f) => {
+  let re = 0, im = 0;
+  h.forEach((c, i) => { re += c * Math.cos(2 * Math.PI * f * i); im -= c * Math.sin(2 * Math.PI * f * i); });
+  return 20 * Math.log10(Math.max(1e-6, Math.hypot(re, im)));
+};
+let canvas, step = 1;
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step !== 1 : step + c.go >= 0 && step + c.go < STEPS.length);
+const PX = 40 * k, PY = 8, PW = W * 0.66 - PX, PH = H - 40, DB = 60;
+const fx = (f) => PX + (f / 0.5) * PW, dy = (d) => PY + (-Math.max(d, -DB) / DB) * PH;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, 32), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 1 : step + c.go;
+};
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  // Axes.
+  p.stroke(...theme.soft, 70);
+  p.strokeWeight(1);
+  for (let d = 0; d <= DB; d += 10) p.line(PX, dy(-d), PX + PW, dy(-d));
+  for (let f = 0; f <= 0.5001; f += 0.1) p.line(fx(f), PY, fx(f), PY + PH);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * Math.max(k, 0.85), false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let d = 0; d <= DB; d += 20) p.text(`${-d} dB`, PX - 3, dy(-d));
+  p.textAlign(p.CENTER, p.TOP);
+  for (let f = 0; f <= 0.5001; f += 0.1) p.text(f.toFixed(1), fx(f), PY + PH + 3);
+  p.text("frequency, cycles per sample", PX + PW / 2, PY + PH + 16);
+  // The two test tones.
+  [[0.03, GREEN, "passes"], [0.31, AMBER, "cut"]].forEach(([f, c, t]) => {
+    p.stroke(...c, 160);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(fx(f), PY, fx(f), PY + PH);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...c);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`${f} ${t}`, fx(f) + 3, PY + PH - 14);
+  });
+  // Responses: the design faint, the current step in the accent.
+  const curve = (h, c, w) => {
+    p.noFill();
+    p.stroke(...c);
+    p.strokeWeight(w);
+    p.beginShape();
+    for (let i = 0; i <= 300; i++) { const f = (0.5 * i) / 300; p.vertex(fx(f), dy(resp(h, f))); }
+    p.endShape();
+  };
+  curve(H0, [...theme.soft, 160], 3);
+  const hq = quant(BITS[step]);
+  curve(hq, theme.accent, 1.6);
+  // The coefficients.
+  const TX = PX + PW + 18 * k;
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11 * Math.max(k, 0.85), true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(BITS[step] ? `taps as Q1.${BITS[step] - 1} integers` : "taps (floating point)", TX, PY);
+  setFont(10.5 * Math.max(k, 0.85), false);
+  const vals = BITS[step] ? ints(BITS[step]) : H0.map((v) => v.toFixed(4));
+  vals.forEach((v, i) => p.text(`h[${i}] = ${v}`, TX, PY + 18 + i * 15));
+  p.fill(...theme.accent);
+  p.text(`0.31: ${resp(hq, 0.31).toFixed(1)} dB`, TX, PY + 18 + 8 * 15 + 6);
+  p.fill(...theme.soft);
+  p.text("grey: the design", TX, PY + 18 + 9 * 15 + 6);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 90);
+  p.line(W + 16, ly - 5, width - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The 8-tap FIR's frequency response with coefficients rounded to 16, 8 and 4 bits, against the floating-point design (the same design as my NumPy model). Step through the widths.
+
+---
+
+```notes
+Build: the RTL.
+- fir8: a delay line, four pre-adds, four multiplies, a 35-bit sum, rounding, saturation. Three clocks of latency.
+- The valid bit travels down a three-stage shift beside the data.
+```
+
+**Build.** The filter (three clocks of latency):
+
+```verilog
+// fir8: 8-tap FIR, Q1.15 samples and coefficients, full-precision sum,
+// round half up at bit 15, saturate to 16 bits. One sample per in_valid.
+/* verilator lint_off UNUSEDSIGNAL */  // the 15 bits dropped by the rounding
+module fir8 (
+  input  wire clk, in_valid, input wire signed [15:0] x_in,
+  output reg  out_valid = 1'b0, output reg signed [15:0] y_out = 16'sd0);
+  localparam signed [15:0] H0 = -16'sd43, H1 = 16'sd864, H2 = 16'sd5104, H3 = 16'sd10458;
+  reg  signed [15:0] x [0:7];               // the delay line
+  reg  v1 = 1'b0, v2 = 1'b0;                // valid, delayed with the data
+  reg  signed [34:0] acc;                   // 16 + 16 + 3 bits: no overflow
+  wire signed [34:0] rounded = acc + 35'sd16384;   // + 2^14, then drop 15 bits
+  wire signed [19:0] q = rounded[34:15];
+  // symmetric taps, h[k] = h[7-k]: pre-add the pairs, then four multiplies
+  wire signed [16:0] s0 = {x[0][15], x[0]} + {x[7][15], x[7]}, s1 = {x[1][15], x[1]} + {x[6][15], x[6]};
+  wire signed [16:0] s2 = {x[2][15], x[2]} + {x[5][15], x[5]}, s3 = {x[3][15], x[3]} + {x[4][15], x[4]};
+  wire signed [34:0] p0 = H0 * s0, p1 = H1 * s1, p2 = H2 * s2, p3 = H3 * s3;
+  integer k;
+  initial for (k = 0; k < 8; k = k + 1) x[k] = 16'sd0;
+  always @(posedge clk) begin
+    if (in_valid) begin x[0] <= x_in; for (k = 1; k < 8; k = k + 1) x[k] <= x[k-1]; end
+    acc <= p0 + p1 + p2 + p3;
+    y_out <= (q > 20'sd32767) ? 16'sd32767 : (q < -20'sd32768) ? -16'sd32768 : q[15:0];
+    {v1, v2, out_valid} <= {in_valid, v1, v2};
+  end
+endmodule
+```
+
+
+---
+
+```notes
+The model and the simulation.
+- The NumPy model: np.convolve in int64 is exact; add 2^14, arithmetic shift by 15, clip.
+- My runs: 512 samples with two tones, noise and full-scale steps, gaps in the input: 512 of 512 bit-exact on Icarus and Verilator. Truncating instead of rounding: 252 of 512 off by one LSB.
+- Against floating point: max 1.30 LSB, rms 0.59 LSB away from the saturated steps.
+- Yosys built the pre-adds in carry chains beside four DSP48E1s.
+```
+
+The NumPy model that defines "correct", in integers:
+
+```python
+def quantize(h, frac=15):
+    return np.round(h * 2**frac).astype(np.int64)
+
+def fir_fixed(x, hq, frac=15):
+    acc = np.convolve(x.astype(np.int64), hq)[:len(x)]   # exact in int64
+    y = (acc + (1 << (frac - 1))) >> frac                 # round, floor shift
+    return np.clip(y, -32768, 32767)
+```
+
+**Simulate** (my runs): 512 samples (two tones, seeded noise and full-scale steps, with gaps in the input stream) give 512 of 512 outputs bit-exact with `fir_fixed` on Icarus and on Verilator; truncating instead of rounding makes 252 of 512 outputs differ, each by one LSB. Against a floating-point filter the error is at most 1.30 LSB, rms 0.59 LSB, away from the 4 saturated outputs. Yosys: 4 DSP48E1, 16 CARRY4 (the pre-adds and the sum), 88 LUTs, 148 flip-flops, 1 SRL16E.
+
+---
+
+```notes
+On the board: the wrapper and the notebook cell.
+- fir_gpio detects a change of the toggle bit (after one flip-flop) and starts a sample; Python reads y long after the 3 clocks it needs.
+- The notebook compares the whole run with fir_fixed: one True or False.
+- Predicted: bit-exact. Vivado may use the DSP pre-adders (a prediction from UG479 and UG901).
+```
+
+**On the board.** A wrapper, `fir_gpio`, takes `{toggle, x}` from an AXI GPIO output channel and starts a sample on each change of the toggle bit; `y` returns on the input channel (my run of the wrapper also gave 512 of 512):
+
+```verilog
+// fir_gpio: feeds fir8 from an AXI GPIO output channel. Python writes
+// {toggle, x}; each change of the toggle bit is one new sample.
+module fir_gpio (
+  input  wire        clk,
+  input  wire [16:0] gpio_out,     // [16] toggle, [15:0] sample x
+  output wire [15:0] gpio_in       // y, read back by Python
+);
+  reg t1 = 1'b0, t2 = 1'b0;
+  always @(posedge clk) begin t1 <= gpio_out[16]; t2 <= t1; end
+  // y_out settles 3 clocks after each sample; Python reads it much later.
+  fir8 f (.clk(clk), .in_valid(t1 ^ t2), .x_in(gpio_out[15:0]), .out_valid(), .y_out(gpio_in));
+endmodule
+```
+
+In Jupyter, with the model's functions and the test signal `x` loaded:
+
+```python
+g = AxiGPIO(Overlay("/home/xilinx/overlays/fir.bit").ip_dict["axi_gpio_0"])
+y_hw, t = np.zeros(len(x), dtype=np.int64), 0
+for n, s in enumerate(x):
+    t ^= 1 << 16
+    g.channel1.write(t | (int(s) & 0xFFFF), 0x1FFFF)
+    v = g.channel2.read() & 0xFFFF
+    y_hw[n] = (v ^ 0x8000) - 0x8000                   # back to a signed 16-bit value
+print((y_hw == fir_fixed(x, quantize(design()))).all())
+```
+
+**Predicted:** `True`, the same 512 of 512. Vivado's utilization: four DSP48E1s, possibly with their pre-adders absorbing the pair sums (a prediction from UG479 and UG901; Yosys did not use them). **Explain:** fixed point is exact integer arithmetic with a scale you keep in your head; write the model in integers and the hardware can match it to the bit. **Try next:** a 4-bit coefficient version, predicted with the figure, then measured in NumPy and in hardware; Chapter 16 streams the samples with DMA instead of one MMIO pair each.
+
+**In practice.** Every radio, audio codec and sensor front end built on an FPGA does this, and the golden model in integers is how their outputs are signed off; the [signal processing notes](/signal-processing) cover the filter design.
+
+---
+
+```notes
+The checklist for Section 14.2 and the chapter.
+```
+
+**Checklist for Section 14.2.**
+
+- `add_reg` passes; Table 1 reproduced; Vivado's data path delay read for three widths and the CARRY4 slope found.
+- `mul_reg` passes; DSP count and WNS read; Fmax found by tightening the clock, for $P = 1$ and $P = 2$.
+- `fir8` bit-exact in simulation and from Jupyter; the 4-bit version's response predicted before it is measured.
