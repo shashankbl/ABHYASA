@@ -1,0 +1,653 @@
+---
+title: Trajectory Optimization
+description: Planning as the minimisation of a cost over trajectories, in the Frenet frame of the road; direct transcription, shooting and collocation; and the kinematic and dynamic limits a planned trajectory must respect
+date: 2027-01-01
+tags: [Autonomous Systems, Motion Planning]
+order: 2
+---
+
+```notes
+Section 6.2: from a path that avoids obstacles to a trajectory the car can drive comfortably.
+- Pose planning as optimisation: a cost on comfort and progress, constraints on dynamics and obstacles.
+- Solve it by turning the continuous problem into a finite one: shooting, transcription, collocation.
+- And respect what the car and the tyres can do.
+```
+
+## Planning as Optimisation
+
+```notes
+- Path vs trajectory: a trajectory has timing, so it can dodge moving obstacles and respect dynamics.
+- The optimal control problem: running cost, dynamics, free space that moves with the predictions.
+- Frenet frame: s along the lane, d across it. Lane keeping is d = 0, and lateral and longitudinal can be planned apart.
+- Minimum-jerk proposition: the quintic, cost 720 D²/T⁵. Worked numbers: a 3.5 m lane change costs 276 in 2 s, 36 in 3 s.
+- On the figure: drag the stopped car; switch Comfort and Quick.
+```
+
+A search returns a **path** $\sigma(\alpha)$, a curve with no timing. A vehicle needs a **trajectory** $\pi(t)$, $t \in [0, T]$, which also fixes when it is where, so it can avoid moving obstacles and respect the dynamics.[^cite-paden-traj] Optimisation-based planning chooses it by solving an optimal control problem:
+
+$$
+\min_{x(\cdot),\,u(\cdot)} \int_0^T \ell\big(x(t), u(t)\big)\,dt + \ell_f\big(x(T)\big) \quad \text{s.t.} \quad \dot{x} = f(x, u),\ \ x(0) = x_0,\ \ x(t) \in \mathcal{X}_\text{free}(t),\ \ u(t) \in \mathcal{U}.
+$$
+
+The running cost $\ell$ trades comfort (acceleration, jerk) against progress (error from a desired speed) and lane keeping, and the free space $\mathcal{X}_\text{free}(t)$ shrinks around the predicted agents of [Chapter 5](/autonomous-systems/prediction). On a road the natural coordinates are the **Frenet frame** of a reference line: $s$, the distance along it, and $d$, the lateral offset from it. Lane keeping becomes $d = 0$ however the road curves, and lateral and longitudinal motion can be planned separately.[^cite-werling] Baidu's Apollo planner, for example, alternates path optimisation in $(s, d)$ and speed optimisation in $(s, t)$, each by dynamic programming followed by a spline quadratic program.[^cite-apollo]
+
+> **Proposition** (Minimum-jerk lateral move). Among lateral motions from $(d, \dot{d}, \ddot{d}) = (0, 0, 0)$ at $t = 0$ to $(D, 0, 0)$ at $t = T$, the one minimising $\int_0^T \dddot{d}^{\,2}\,dt$ is the quintic $d(t) = D\,(10u^3 - 15u^4 + 6u^5)$ with $u = t/T$, and its cost is $720\,D^2/T^5$.
+
+> **Proof.** The Euler–Lagrange equation of $\int \dddot{d}^{\,2}\,dt$ is $d^{(6)} = 0$, so $d$ is a polynomial of degree five; the six boundary conditions fix its six coefficients. Then $\dddot{d} = (D/T^3)(60 - 360u + 360u^2)$, and $\int_0^1 (60 - 360u + 360u^2)^2\,du = 720$.
+
+> **Example** (A lane change). For $D = 3.5$ m the jerk cost is $720 \times 12.25 / T^5$: 276 for $T = 2$ s, 36 for 3 s, 8.6 for 4 s. A planner adds a price on time, $k_t T$, and on the offset, $k_d D^2$, and keeps the cheapest candidate that avoids every obstacle (weights made up).[^cite-lookout-sample][^fig10-try]
+
+[^cite-paden-traj]: Paden et al., 2016 [@paden2016], Section IV.
+[^cite-werling]: Werling et al., 2010 [@werling2010].
+[^cite-apollo]: Fan et al., 2018 [@fan2018].
+[^cite-lookout-sample]: Sampling of this kind, quintic lateral profiles in the Frenet frame after Werling et al., is described by Cui et al., 2021 [@cui2021], appendix.
+[^fig10-try]: **Try it:** drag the stopped car along the lane, and switch between Comfort and Quick.
+
+```p5
+// Frenet-frame candidates on a gently curving three-lane road (made up).
+// The ego car at 15 m/s (held constant) starts in the middle lane; a stopped
+// car blocks its lane (drag it), another is parked in the right lane at
+// s = 40 m. Candidates: quintic lane changes to d = −3.5 … 3.5 m in T = 2, 3,
+// 4, 5 s. Cost J = k_j · 720 D²/T⁵ + k_t · T + k_d · D². A candidate that
+// comes within 4.5 m along and 2 m across of a car in the next 5 s is dropped.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196, k = Math.min(1, W / 680);
+const V = 15, HOR = 5, RC = 400, DS = [-3.5, -1.75, 0, 1.75, 3.5], TS = [2, 3, 4, 5];
+const PRESETS = [{ name: "Comfort", kj: 1, kt: 5, kd: 1 }, { name: "Quick", kj: 0.05, kt: 30, kd: 1 }];
+const PARKED = { s: 40, d: -3.5 };
+let canvas, preset = 0, so = 30, dragging = false;
+// Road geometry: the reference line curves gently left; (s, d) → world (x, y).
+const toXY = (s, d) => [RC * Math.sin(s / RC) - d * Math.sin(s / RC), RC * (1 - Math.cos(s / RC)) + d * Math.cos(s / RC)];
+const sc = (W - 24) / 80, X = (x) => 12 + (x + 2) * sc, Y = (y) => H - 22 - (y + 6.5) * sc;
+const lat = (D, T, t) => {
+  const u = Math.min(1, t / T);
+  return D * (10 * u ** 3 - 15 * u ** 4 + 6 * u ** 5);
+};
+const candidates = () => {
+  const P = PRESETS[preset], out = [];
+  DS.forEach((D) =>
+    TS.forEach((T) => {
+      if (D === 0 && T !== 2) return; // staying in lane: one candidate
+      let ok = true;
+      for (let t = 0; t <= HOR + 1e-9; t += 0.1) {
+        const s = V * t, d = lat(D, T, t);
+        for (const o of [{ s: so, d: 0 }, PARKED]) if (Math.abs(s - o.s) < 4.5 && Math.abs(d - o.d) < 2) ok = false;
+      }
+      const J = P.kj * (720 * D * D) / T ** 5 + P.kt * (D === 0 ? 0 : T) + P.kd * D * D;
+      out.push({ D, T, ok, J });
+    }),
+  );
+  return out;
+};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PW + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : PRESETS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PW));
+const carAt = (mx, my) => {
+  const [x, y] = toXY(so, 0);
+  return Math.hypot(mx - X(x), my - Y(y)) < 16;
+};
+// A car footprint (4.5 m × 1.9 m) at (s, d), turned with the road.
+const car = (s, d, col) => {
+  const h = s / RC, [x, y] = toXY(s, d);
+  p.push();
+  p.translate(X(x), Y(y));
+  p.rotate(-h);
+  p.noStroke();
+  p.fill(...col);
+  p.rect(-2.25 * sc, -0.95 * sc, 4.5 * sc, 1.9 * sc, 2);
+  p.pop();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) preset = i;
+  else if (carAt(mx, my)) dragging = true;
+};
+p.mouseDragged = () => {
+  if (!dragging) return;
+  const mx = mouse()[0];
+  so = Math.max(18, Math.min(70, (mx - 12) / sc - 2));
+};
+p.mouseReleased = () => {
+  dragging = false;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), overPill = pillAt(mx, my), overCar = carAt(mx, my);
+  p.cursor(dragging ? "grabbing" : overCar ? "grab" : overPill >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  // The road: edges at d = ±5.25, lane lines at ±1.75, the reference line.
+  const road = (d) => {
+    p.beginShape();
+    for (let s = 0; s <= 78; s += 2) {
+      const [x, y] = toXY(s, d);
+      p.vertex(X(x), Y(y));
+    }
+    p.endShape();
+  };
+  p.noFill();
+  p.stroke(...theme.soft, 160);
+  p.strokeWeight(1.4);
+  road(5.25);
+  road(-5.25);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([6, 6]);
+  road(1.75);
+  road(-1.75);
+  p.drawingContext.setLineDash([]);
+  p.stroke(...theme.accent, 60);
+  road(0);
+  // Candidates.
+  const C = candidates(), feasible = C.filter((c) => c.ok), best = feasible.reduce((b, c) => (!b || c.J < b.J ? c : b), null);
+  C.forEach((c) => {
+    const isBest = c === best;
+    p.noFill();
+    p.stroke(...(isBest ? theme.accent : c.ok ? theme.ink : theme.soft), isBest ? 255 : c.ok ? 150 : 90);
+    p.strokeWeight(isBest ? 3 : 1.1);
+    if (!c.ok) p.drawingContext.setLineDash([3, 4]);
+    p.beginShape();
+    for (let t = 0; t <= HOR + 1e-9; t += 0.1) {
+      const [x, y] = toXY(V * t, lat(c.D, c.T, t));
+      p.vertex(X(x), Y(y));
+    }
+    p.endShape();
+    p.drawingContext.setLineDash([]);
+  });
+  car(0, 0, theme.accent);
+  car(PARKED.s, PARKED.d, AMBER);
+  car(so, 0, AMBER);
+  const [cx, cy] = toXY(so, 0);
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(dragging || overCar ? 2 : 1.2);
+  p.circle(X(cx), Y(cy), 30);
+  setFont(10.5 * k, false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`stopped car at s = ${so.toFixed(0)} m (drag)   ·   parked car at s = 40 m   ·   5 s at 15 m/s`, X(0), H - 14);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  PRESETS.forEach((q, i) => {
+    const on = i === preset;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === overPill ? 70 : 28);
+    p.rect(pillX(i), 1, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(q.name, pillX(i) + PW / 2, 12);
+  });
+  const P = PRESETS[preset];
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text(`k_j = ${P.kj}, k_t = ${P.kt}, k_d = ${P.kd}`, W + 16, 31);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`Collision-free: ${feasible.length} of ${C.length}`, W + 16, 49);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(best ? `Best: ${best.D > 0 ? "left" : "right"} ${Math.abs(best.D)} m in ${best.T} s, J = ${best.J.toFixed(1)}` : "No safe candidate: brake", W + 16, 66, SIDE - 18);
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 90, W + SIDE - 4, 90);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    !best
+      ? "Every lane change comes too close to a car: the longitudinal plan must slow down instead."
+      : preset === 0
+        ? "Comfort prices jerk highly, so it takes the slowest lane change that still clears the stopped car. Drag the car closer and only quicker ones survive."
+        : "Quick prices time highly, so it changes lanes in 2 s, accepting a jerk cost several times larger.",
+    W + 16,
+    97,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: Frenet-frame lane-change candidates around a stopped car (scene and weights made up): dashed ones collide, the accent one has the lowest cost; drag the stopped car and switch the weights.
+
+**In practice.** Obstacle avoidance makes the problem non-convex (pass left or pass right), which is why Apollo first makes such decisions by dynamic programming and then smooths within the convex region they leave by a quadratic program.[^cite-apollo-nc] The longitudinal side, keeping a safe gap while tracking a speed, continues in [Chapter 8](/autonomous-systems/control) with model predictive control.
+
+[^cite-apollo-nc]: Fan et al., 2018 [@fan2018]; Tedrake, 2024 [@tedrake2024], on left-or-right as a non-convex constraint.
+
+## Direct Methods and Collocation
+
+```notes
+- Direct methods: discretise first, then optimise. Three transcriptions.
+- Shooting: only the controls are variables; simulate to get the states. Fewest variables, states implicit.
+- Transcription: states and controls both variables, dynamics as constraints; sparse.
+- Collocation: piecewise polynomials, dynamics enforced at collocation points. Trapezoidal rule as the simplest.
+- Worked problem: move a mass 1 m in 1 s from rest to rest with least ∫u². Exact: x = 3t² − 2t³, u = 6 − 12t, cost 12. On the figure: N = 2 gives 32, N = 4 gives 15.06, N = 16 gives 12.18, N = 32 gives 12.05.
+```
+
+A **direct method** discretises the continuous problem into a finite nonlinear program (NLP) and hands it to a solver; Tedrake's examples use the SQP solver SNOPT or the interior-point solver IPOPT.[^cite-ted-solvers] The discretisation, or **transcription**, comes in three main forms (Table 2).
+
+Table: Three ways to transcribe a trajectory optimisation problem.[^read-table5]
+
+| Transcription | Decision variables | Dynamics | Trade-off |
+| :-- | :-- | :-- | :-- |
+| Direct shooting | controls $u_0, \dots, u_{N-1}$ | by forward simulation from $x_0$ | fewest variables; states are implicit |
+| Direct transcription | states and controls at every step | as equality constraints $x_{n+1} = f_d(x_n, u_n)$ | more variables, but sparse; with linear dynamics and a quadratic cost, a QP |
+| Direct collocation | states and controls at knot points | polynomial pieces that satisfy $\dot{x} = f$ at collocation points | few knots, accurate; cubic states and linear controls are the classic choice |
+
+[^cite-ted-solvers]: Tedrake, 2024 [@tedrake2024], Chapter 10.
+[^read-table5]: Tedrake, 2024 [@tedrake2024], Chapter 10; Kelly, 2017 [@kelly2017], a tutorial built around trapezoidal and Hermite–Simpson collocation.
+
+**Trapezoidal collocation**, the simplest, joins knots $t_k = kh$ with the trapezoidal rule: $x_{k+1} - x_k = \tfrac{h}{2}\big(f(x_k, u_k) + f(x_{k+1}, u_{k+1})\big)$, and the cost integral becomes $\sum_k \tfrac{h}{2}(\ell_k + \ell_{k+1})$.
+
+> **Example** (Moving a mass). Move a unit mass ($\ddot{x} = u$) from rest at $x = 0$ to rest at $x = 1$ in 1 s with least effort $\int_0^1 u^2\,dt$. The Euler–Lagrange equation of $\int \ddot{x}^2\,dt$ is $x^{(4)} = 0$, so $x$ is a cubic, and the four boundary conditions give $x^*(t) = 3t^2 - 2t^3$, $u^*(t) = 6 - 12t$ and a cost of 12. With states $(x, v)$ and $N$ intervals, trapezoidal collocation is a quadratic program: its optimality (KKT) conditions are one linear system, solved live in the figure.[^cite-kkt][^fig11-try]
+
+[^cite-kkt]: KKT conditions: [Lagrange and KKT](/optimization/constrained-and-second-order#section-lagrange-and-kkt).
+[^fig11-try]: **Try it:** pick the number of intervals $N$; soft curves are the exact solution.
+
+```p5
+// Trapezoidal collocation of the least-effort move of a unit mass from rest
+// at 0 to rest at 1 in 1 s (ẍ = u, minimise ∫u²). Variables: x, v, u at
+// N + 1 knots. Constraints: x₀ = v₀ = 0, x_N = 1, v_N = 0, and the trapezoidal
+// rule for ẋ = v and v̇ = u on every interval. The KKT system of this
+// quadratic program is solved here by Gaussian elimination whenever N changes.
+// Exact answer (soft): x = 3t² − 2t³, u = 6 − 12t, cost 12.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200, k = Math.min(1, W / 680);
+const NS = [2, 4, 8, 16, 32];
+const gauss = (A, b) => {
+  const n = b.length, M = A.map((r, i) => [...r, b[i]]);
+  for (let c = 0; c < n; c++) {
+    let piv = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[piv][c])) piv = r;
+    [M[c], M[piv]] = [M[piv], M[c]];
+    for (let r = 0; r < n; r++) {
+      if (r === c) continue;
+      const f = M[r][c] / M[c][c];
+      if (f) for (let j = c; j <= n; j++) M[r][j] -= f * M[c][j];
+    }
+  }
+  return M.map((r, i) => r[n] / r[i]);
+};
+const collocate = (N) => {
+  const h = 1 / N, nv = 3 * (N + 1), Xi = (i) => 3 * i, Vi = (i) => 3 * i + 1, Ui = (i) => 3 * i + 2;
+  const rows = [], rhs = [], row = () => new Array(nv).fill(0);
+  const fix = (j, v) => {
+    const r = row();
+    r[j] = 1;
+    rows.push(r);
+    rhs.push(v);
+  };
+  fix(Xi(0), 0);
+  fix(Vi(0), 0);
+  fix(Xi(N), 1);
+  fix(Vi(N), 0);
+  for (let i = 0; i < N; i++) {
+    let r = row();
+    r[Xi(i + 1)] = 1;
+    r[Xi(i)] = -1;
+    r[Vi(i)] -= h / 2;
+    r[Vi(i + 1)] -= h / 2;
+    rows.push(r);
+    rhs.push(0);
+    r = row();
+    r[Vi(i + 1)] = 1;
+    r[Vi(i)] = -1;
+    r[Ui(i)] -= h / 2;
+    r[Ui(i + 1)] -= h / 2;
+    rows.push(r);
+    rhs.push(0);
+  }
+  const n = nv + rows.length, K = Array.from({ length: n }, () => new Array(n).fill(0)), bb = new Array(n).fill(0);
+  for (let i = 0; i <= N; i++) K[Ui(i)][Ui(i)] = 2 * (i === 0 || i === N ? h / 2 : h);
+  rows.forEach((r, i) => {
+    r.forEach((a, j) => {
+      K[nv + i][j] = a;
+      K[j][nv + i] = a;
+    });
+    bb[nv + i] = rhs[i];
+  });
+  const z = gauss(K, bb), x = [], u = [];
+  for (let i = 0; i <= N; i++) {
+    x.push(z[Xi(i)]);
+    u.push(z[Ui(i)]);
+  }
+  let J = 0;
+  for (let i = 0; i < N; i++) J += (h / 2) * (u[i] ** 2 + u[i + 1] ** 2);
+  const err = Math.max(...x.map((v, i) => Math.abs(v - (3 * (i / N) ** 2 - 2 * (i / N) ** 3))));
+  return { x, u, J, err };
+};
+const SOL = NS.map(collocate);
+let canvas, ni = 1;
+const PW = (SIDE - 16 - 4 * 5) / 5, pillX = (i) => W + 16 + i * (PW + 5);
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : NS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PW));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) ni = i;
+};
+
+// One panel: axes, the exact curve (soft) and the knots joined (accent).
+const panel = (x0, w, title, lo, hi, exact, knots, ticks) => {
+  const y0 = 22, h = H - 48, px = (t) => x0 + t * w, py = (v) => y0 + h - ((v - lo) / (hi - lo)) * h;
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(x0, py(0), x0 + w, py(0));
+  p.line(x0, y0, x0, y0 + h);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  ticks.forEach((v) => p.text(v, x0 - 4, py(v)));
+  p.textAlign(p.CENTER, p.TOP);
+  [0, 0.5, 1].forEach((t) => p.text(`${t} s`, px(t), y0 + h + 4));
+  setFont(11.5 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(title, x0, y0 - 6);
+  p.noFill();
+  p.stroke(...theme.soft, 200);
+  p.strokeWeight(5);
+  p.beginShape();
+  for (let t = 0; t <= 1.0001; t += 0.02) p.vertex(px(t), py(exact(t)));
+  p.endShape();
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.6);
+  p.beginShape();
+  knots.forEach((v, i) => p.vertex(px(i / (knots.length - 1)), py(v)));
+  p.endShape();
+  p.noStroke();
+  p.fill(...theme.accent);
+  knots.forEach((v, i) => p.circle(px(i / (knots.length - 1)), py(v), knots.length > 20 ? 3.5 : 6));
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), overPill = pillAt(mx, my);
+  p.cursor(overPill >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const S = SOL[ni], gap = 40 * k, pw = (W - 30 - gap) / 2;
+  panel(26, pw, "position x (m)", -0.05, 1.05, (t) => 3 * t * t - 2 * t ** 3, S.x, [0, 0.5, 1]);
+  panel(26 + pw + gap, pw, "control u = acceleration (m/s²)", -9, 9, (t) => 6 - 12 * t, S.u, [-8, 0, 8]);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  NS.forEach((v, i) => {
+    const on = i === ni;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === overPill ? 70 : 28);
+    p.rect(pillX(i), 1, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`N=${v}`, pillX(i) + PW / 2, 12);
+  });
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`Cost: ${S.J.toFixed(2)} (exact 12)`, W + 16, 33);
+  p.text(`Largest error in x: ${S.err < 5e-4 ? "< 0.001" : S.err.toFixed(3)} m`, W + 16, 51);
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 73, W + SIDE - 4, 73);
+  p.noStroke();
+  p.text(
+    NS[ni] === 2
+      ? "With two intervals u is a ramp from 8 to −8 m/s², steeper than the exact 6 to −6: the trapezoidal rule sees only the knots, and the effort comes out at 32 instead of 12."
+      : `With ${NS[ni]} intervals u approaches the exact ramp 6 − 12t, least closely at the two ends, and the cost falls toward 12.`,
+    W + 16,
+    80,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: Trapezoidal collocation of a least-effort move, solved live as a quadratic program: position and acceleration at the knots (accent) against the exact cubic and ramp (soft); pick the number of intervals.
+
+**In practice.** Tedrake's and Kelly's texts apply collocation from a pendulum's swing-up to a biped's walking gait.[^cite-examples] On a vehicle the same transcription is solved again every cycle over a receding horizon: that is model predictive control, the subject of [Chapter 8](/autonomous-systems/control).
+
+[^cite-examples]: Tedrake, 2024 [@tedrake2024]; Kelly, 2017 [@kelly2017].
+
+## Planning Under Kinodynamic Constraints
+
+```notes
+- Kinodynamic: bounds on velocity and acceleration, second-order constraints (Canny, Donald, Reif and Xavier, via LaValle). A car with dynamics is both kinodynamic and nonholonomic.
+- Two limits on a turn: the steering lock gives a minimum radius L / tan δmax; the tyres give lateral acceleration v²/R ≤ μg, the friction circle.
+- Worked numbers: L = 2.8 m, δmax = 35° gives 4.0 m; at 20 m/s on μ = 0.8 the radius must be at least 51 m.
+- The kinematic model is fine at parking speeds, not at highway speeds. Planners check curvature against speed.
+- On the figure: drag the speed and pick the surface; the dot leaves the friction circle when the bend is too fast.
+```
+
+**Kinodynamic planning** is planning under bounds on velocity and acceleration, that is, second-order constraints on the configuration; a car with dynamics is both kinodynamic and nonholonomic.[^cite-lav-kino] Two limits bound how sharply a car can turn. The steering lock gives the kinematic limit: from the single-track model, the path curvature is $\kappa = \tan\delta / L$, so the tightest radius is $R_\text{min} = L / \tan\delta_\text{max}$.[^cite-paden-kin2] The tyres give the dynamic limit: each can exert a force of bounded magnitude in any direction, the **friction circle**,[^cite-paden-fc] so with a friction coefficient $\mu$ the lateral acceleration of a turn must satisfy
+
+$$
+a_\text{lat} = v^2 \kappa \le \mu g \quad \Longrightarrow \quad \kappa_\text{max}(v) = \min\!\Big(\frac{\tan\delta_\text{max}}{L},\ \frac{\mu g}{v^2}\Big).
+$$
+
+> **Example** (Two limits on a turn). With $L = 2.8$ m and $\delta_\text{max} = 35°$, $R_\text{min} = 2.8 / \tan 35° \approx 4.0$ m. At 20 m/s on a dry road with $\mu = 0.8$, the friction limit requires $R \ge v^2/(\mu g) = 400 / 7.85 \approx 51$ m, so at speed the tyres, not the steering, set the limit (values illustrative).
+
+The kinematic model suits low speeds, such as parking, where inertia matters little beside the no-slip condition; it also lets the steering angle jump, which a planner must prevent, for example by integrating a commanded steering rate or by building paths from clothoids, whose curvature changes continuously.[^cite-paden-lim] Sampling planners extend to such constraints through the extension step, and RRT\*'s asymptotic optimality has been shown for the Dubins vehicle and the double integrator.[^cite-paden-rrtstar][^fig12-try]
+
+[^cite-lav-kino]: LaValle, 2006 [@lavalle2006], Section 14.1, where the term is traced to Canny, Donald, Reif and Xavier.
+[^cite-paden-kin2]: From equation III.3 of Paden et al., 2016 [@paden2016].
+[^cite-paden-fc]: Paden et al., 2016 [@paden2016], Section III.
+[^cite-paden-lim]: Paden et al., 2016 [@paden2016], Sections III and IV.
+[^cite-paden-rrtstar]: Paden et al., 2016 [@paden2016], citing Karaman and Frazzoli.
+[^fig12-try]: **Try it:** drag the speed and pick the surface. The friction coefficients are illustrative.
+
+```p5
+// The two limits on a turn for a car with wheelbase 2.8 m and 35° of steering
+// lock: the steering limit R ≥ L / tan δ = 4.0 m, and the tyre limit
+// v²/R ≤ μg (friction circle). Left: a 40 m-radius bend, the tightest arc the
+// car could follow at this speed (accent), and the steering-lock arc (dashed).
+// Right: the friction circle (radius μg) and the lateral acceleration v²/40.
+// Drag the speed; pick the surface (μ illustrative: dry 0.8, wet 0.5, snow 0.2).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 196, k = Math.min(1, W / 680);
+const L = 2.8, DMAX = (35 * Math.PI) / 180, G = 9.81, RB = 40, RLOCK = L / Math.tan(DMAX);
+const SURF = [{ name: "dry", mu: 0.8 }, { name: "wet", mu: 0.5 }, { name: "snow", mu: 0.2 }];
+let canvas, surf = 0, e = 0.55, dragging = false; // speed = 30 e m/s
+const TX0 = W + 22, TX1 = W + SIDE - 12, TY = 60;
+const speed = () => 30 * e;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PW + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : SURF.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PW));
+const onTrack = (mx, my) => Math.abs(my - TY) < 10 && mx > TX0 - 10 && mx < TX1 + 10;
+const setE = (mx) => {
+  e = Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0)));
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) surf = i;
+  else if (onTrack(mx, my)) {
+    dragging = true;
+    setE(mx);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setE(mouse()[0]);
+};
+p.mouseReleased = () => {
+  dragging = false;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), overPill = pillAt(mx, my), overT = onTrack(mx, my);
+  p.cursor(dragging ? "grabbing" : overT ? "grab" : overPill >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const RED = theme.dark ? [240, 110, 100] : [196, 60, 50];
+  const v = speed(), mu = SURF[surf].mu, rFric = v > 0.1 ? (v * v) / (mu * G) : 0, rMin = Math.max(RLOCK, rFric);
+  const alat = (v * v) / RB, ok = alat <= mu * G, vmax = Math.sqrt(mu * G * RB);
+  // Left panel: the bend and the car, top-down. The car drives up along x = 0,
+  // the bend turns right around the centre (RB, 0) and ends heading right at (RB, RB).
+  const DWp = W * 0.6, sc = Math.min((DWp - 20) / 70, (H - 16) / 52), ox = 10 + 6 * sc, oy = H - 8 - 7 * sc;
+  const X = (x) => ox + x * sc, Y = (y) => oy - y * sc;
+  p.noFill();
+  p.stroke(...theme.soft, 60);
+  p.strokeWeight(7 * sc);
+  p.strokeCap(p.SQUARE);
+  p.line(X(0), Y(-7), X(0), Y(0));
+  p.arc(X(RB), Y(0), 2 * RB * sc, 2 * RB * sc, Math.PI, Math.PI * 1.5);
+  p.line(X(RB), Y(RB), X(RB + 22), Y(RB));
+  p.strokeCap(p.ROUND);
+  // Arcs the car could follow from (0, 0) heading up: the tightest at this speed, the steering lock.
+  const drawArc = (r, col, dash, wgt) => {
+    const rr = Math.min(r, 400), sweep = Math.min(Math.PI / 2, 60 / rr);
+    p.stroke(...col);
+    p.strokeWeight(wgt);
+    if (dash) p.drawingContext.setLineDash([4, 4]);
+    p.beginShape();
+    for (let i = 0; i <= 40; i++) {
+      const a = Math.PI - sweep * (i / 40);
+      p.vertex(X(rr + rr * Math.cos(a)), Y(rr * Math.sin(a)));
+    }
+    p.endShape();
+    p.drawingContext.setLineDash([]);
+  };
+  drawArc(RLOCK, theme.soft, true, 1.2);
+  drawArc(rMin, ok ? theme.accent : RED, false, 2.4);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.rect(X(0) - 0.95 * sc, Y(0), 1.9 * sc, 4.5 * sc, 2);
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("bend, radius 40 m", X(RB + 2), Y(RB) - 6);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`steering lock: ${RLOCK.toFixed(1)} m`, X(2 * RLOCK) + 6, Y(2));
+  p.fill(...(ok ? theme.accent : RED));
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`tightest arc at ${v.toFixed(1)} m/s: ${rMin >= 400 ? "over 400" : rMin.toFixed(0)} m`, X(24), Y(14));
+  // Right panel: the friction circle.
+  const FX = DWp + (W - DWp) / 2, FY = H / 2 + 8, FR = Math.min((W - DWp) / 2 - 12, H / 2 - 24), ga = FR / (0.8 * G);
+  p.noFill();
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.circle(FX, FY, 2 * 0.8 * G * ga);
+  p.line(FX - FR - 6, FY, FX + FR + 6, FY);
+  p.line(FX, FY - FR - 6, FX, FY + FR + 6);
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.circle(FX, FY, 2 * mu * G * ga);
+  p.noStroke();
+  p.fill(...(ok ? theme.accent : RED));
+  p.circle(FX + Math.min(alat, 1.3 * 0.8 * G) * ga, FY, 10);
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text(`friction circle, μg = ${(mu * G).toFixed(1)} m/s²`, FX, FY - FR - 8);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("lateral →", FX + FR * 0.55, FY + 4);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  SURF.forEach((s, i) => {
+    const on = i === surf;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === overPill ? 70 : 28);
+    p.rect(pillX(i), 1, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(s.name, pillX(i) + PW / 2, 12);
+  });
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("Speed", W + 16, TY - 7);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(`${v.toFixed(1)} m/s (${(v * 3.6).toFixed(0)} km/h)`, TX1, TY - 7);
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(TX0, TY, TX1, TY);
+  const kx = TX0 + e * (TX1 - TX0);
+  p.stroke(...theme.accent);
+  p.line(TX0, TY, kx, TY);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(kx, TY, dragging || overT ? 14 : 12);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`On the 40 m bend: ${alat.toFixed(1)} m/s² sideways; the limit here is ${(mu * G).toFixed(1)}. Fastest safe speed: ${vmax.toFixed(1)} m/s.`, W + 16, 76, SIDE - 18);
+  p.fill(...(ok ? theme.ink : RED));
+  p.text(
+    ok
+      ? rFric < RLOCK
+        ? "At this speed the steering lock is the binding limit."
+        : "The tyres, not the steering, set the tightest turn."
+      : "Too fast: the car would slide. The planner must slow down before the bend.",
+    W + 16,
+    140,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: The steering and tyre limits on a turn (car and friction coefficients illustrative): the tightest arc at the current speed, and the bend's lateral acceleration on the friction circle; drag the speed and pick the surface.
+
+**In practice.** A planner checks curvature against speed along every candidate, or plans the path first and then a speed profile that keeps $v^2\kappa$ within bounds; LaValle calls this second step time scaling.[^cite-lav-ts] How closely the car then follows the plan, and how a controller keeps the tyres inside their circle, is the subject of [Chapter 8](/autonomous-systems/control).
+
+[^cite-lav-ts]: LaValle, 2006 [@lavalle2006], Section 14.1.

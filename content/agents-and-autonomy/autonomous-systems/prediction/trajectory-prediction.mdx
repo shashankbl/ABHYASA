@@ -1,0 +1,745 @@
+---
+title: Trajectory Prediction
+description: From constant-velocity and social-force models to learned predictors that output several weighted futures, and the vectorised, attention-based models used on today's driving benchmarks
+date: 2027-01-01
+tags: [Autonomous Systems, Prediction]
+order: 1
+---
+
+```notes
+Section 5.1: how a vehicle guesses where everyone else will be in the next few seconds.
+- Three generations: physics and intent models, learned multimodal models, vectorised transformers.
+- The thread: the future is multimodal, and the map and the other agents shape it.
+```
+
+## Physics and Intent Models
+
+```notes
+- Define the task: the past and the map in, a distribution over future positions out. Benchmarks fix the horizon: 4.8 s on ETH/UCY, 3 s on Argoverse, 8 s on WOMD.
+- Constant velocity: repeat the last step. On ETH/UCY it beat every single-guess neural model Schöller et al. tried (0.39 m ADE).
+- But on WOMD vehicles at 8 s it misses 95% of the time, because that dataset was picked for agents that do not drive straight.
+- The lesson: a baseline's strength depends on horizon and on how the agents were chosen.
+- Social force: a pull toward the goal speed plus repulsion from others; Helbing and Molnár's values (1.34 m/s, τ = 0.5 s).
+- On the figure: drag the right-hand walker; the dashed constant-velocity paths walk through each other, the solid social-force paths step aside. Exactly head-on they stall.
+```
+
+Prediction turns the agents that [perception](/autonomous-systems/perception) reports into their likely futures.
+
+> **Definition** (Trajectory prediction). Given the observed states $x^{a}_{-H:0}$ of every agent $a$ over the last $H$ steps and a map $\mathcal{M}$, predict a distribution $p(y^{a}_{1:T} \mid x_{-H:0}, \mathcal{M})$ over each agent's positions for the next $T$ steps.
+
+Benchmarks fix $H$ and $T$. Pedestrian studies on the ETH and UCY datasets observe 3.2 s and predict 4.8 s;[^cite-sch-setup] Argoverse observes 2 s and predicts 3 s;[^cite-argo-setup] the Waymo Open Motion Dataset (WOMD) observes 1 s and predicts 8 s.[^cite-womd-setup] The simplest predictor, the **constant velocity model** (CVM), repeats the last displacement: $\hat{y}_t = p_0 + t\,(p_0 - p_{-1})$. On pedestrians it is hard to beat (Table 1).[^cite-sch-table]
+
+Table: Displacement errors averaged over the five ETH and UCY scenes (train on four, test on the fifth), from Schöller et al.; not shown: constant acceleration 0.84 and 2.11, SR-LSTM 0.45 and 0.94.
+
+| Model | Guesses | ADE (m) | FDE (m) |
+| :-- | :-- | --: | --: |
+| LSTM | 1 | 0.99 | 2.08 |
+| RNN encoder with MLP (RED) | 1 | 0.44 | 0.91 |
+| **Constant velocity** | 1 | **0.39** | **0.83** |
+| Social GAN | best of 20 | 0.32 | 0.60 |
+| **Constant velocity, noisy heading** | best of 20 | **0.28** | **0.56** |
+
+On WOMD the picture reverses. Its agents were chosen because they do *not* follow a constant velocity or a straight path, and there the CVM has a vehicle minADE of 11.0 m at 8 s and misses 95% of the time, against 1.34 m and 24% for the dataset's LSTM baseline with six guesses.[^cite-womd-cv] A baseline's strength depends on the horizon and on how the agents were picked.
+
+[^cite-sch-setup]: Schöller et al., 2020 [@scholler2020].
+[^cite-argo-setup]: Chang et al., 2019 [@chang2019].
+[^cite-womd-setup]: Ettinger et al., 2021 [@ettinger2021].
+[^cite-sch-table]: Schöller et al., 2020 [@scholler2020]. ADE: mean distance over all predicted steps; FDE: distance at the last step (Section 5.2).
+[^cite-womd-cv]: Ettinger et al., 2021 [@ettinger2021], Table 2, standard test set.
+
+The **social force model** adds intent and interaction. A pedestrian $\alpha$ moves as if pushed by forces: a pull toward its desired velocity $v^0_\alpha \mathbf{e}_\alpha$ and repulsion from other people $\beta$ and from walls $B$:[^cite-hm-model]
+
+$$
+\frac{d\mathbf{v}_\alpha}{dt} = \frac{1}{\tau_\alpha}\big(v^0_\alpha \mathbf{e}_\alpha - \mathbf{v}_\alpha\big) + \sum_{\beta} \mathbf{f}_{\alpha\beta} + \sum_B \mathbf{F}_{\alpha B}, \qquad \mathbf{f}_{\alpha\beta} = -\nabla_{\mathbf{r}_{\alpha\beta}}\, V^0 e^{-b/\sigma},
+$$
+
+where $b$ is the semi-minor axis of an ellipse stretched along $\beta$'s next step, so people give way to where others are going. Helbing and Molnár simulated crowds with a mean desired speed of 1.34 m/s, $\tau = 0.5$ s, $V^0 = 2.1\ \text{m}^2/\text{s}^2$ and $\sigma = 0.3$ m.[^cite-hm-params]
+
+[^cite-hm-model]: Helbing and Molnár, 1995 [@helbing1995].
+[^cite-hm-params]: Helbing and Molnár, 1995 [@helbing1995], Section IV. The figure uses these values, the 2 s step in the ellipse and half weight outside a 200° field of view.
+
+```p5
+// Two pedestrians walking toward each other on a 12 m × 3 m walkway, predicted
+// 4.8 s ahead in steps of 0.1 s by the constant velocity model (dashed) and
+// by the social force model of Helbing and Molnár (1995), with their values:
+// desired speed 1.34 m/s, relaxation time 0.5 s, V0 = 2.1 m²/s², σ = 0.3 m,
+// 2 s step in the elliptical potential, half weight for someone behind.
+// Drag the right-hand walker's start up or down; Play animates the rollout.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 166, k = Math.min(1, W / 680);
+const V0 = 2.1, SIG = 0.3, TAU = 0.5, DTE = 2, VD = 1.34, N = 48, DT = 0.1, WX = 12, WY = 3;
+const sc = Math.min((W - 20) / WX, (H - 40) / WY), X0 = 10, Y0 = 24;
+const X = (x) => X0 + x * sc, Y = (y) => Y0 + (WY - y) * sc;
+let canvas, off = 0.2, dragging = false, playing = false, t0 = 0, shown = N, cache = null;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Helbing and Molnár's ellipse: 2b = sqrt((|r| + |r − s e|)² − s²), s = v Δt.
+const semiMinor = (r, vb, eb) => {
+  const s = vb * DTE, n1 = Math.hypot(r[0], r[1]), n2 = Math.hypot(r[0] - s * eb[0], r[1] - s * eb[1]);
+  return 0.5 * Math.sqrt(Math.max(0, (n1 + n2) ** 2 - s * s));
+};
+const pot = (r, vb, eb) => V0 * Math.exp(-semiMinor(r, vb, eb) / SIG);
+const simulate = (social) => {
+  const P = [
+    { p: [1, 1.5], v: [VD, 0], g: [1, 0] },
+    { p: [11, 1.5 + off], v: [-VD, 0], g: [-1, 0] },
+  ];
+  const path = P.map((a) => [[...a.p]]);
+  for (let t = 0; t < N; t++) {
+    const acc = P.map((a, i) => {
+      if (!social) return [0, 0];
+      const B = P[1 - i], r = [a.p[0] - B.p[0], a.p[1] - B.p[1]];
+      const vb = Math.hypot(B.v[0], B.v[1]), eb = [B.v[0] / vb, B.v[1] / vb], e = 1e-4;
+      const gx = (pot([r[0] + e, r[1]], vb, eb) - pot([r[0] - e, r[1]], vb, eb)) / (2 * e);
+      const gy = (pot([r[0], r[1] + e], vb, eb) - pot([r[0], r[1] - e], vb, eb)) / (2 * e);
+      const ahead = (-r[0] * a.g[0] - r[1] * a.g[1]) / Math.hypot(r[0], r[1]) >= Math.cos((100 * Math.PI) / 180);
+      const w = ahead ? 1 : 0.5;
+      return [(VD * a.g[0] - a.v[0]) / TAU - w * gx, (VD * a.g[1] - a.v[1]) / TAU - w * gy];
+    });
+    P.forEach((a, i) => {
+      a.v[0] += acc[i][0] * DT;
+      a.v[1] += acc[i][1] * DT;
+      const sp = Math.hypot(a.v[0], a.v[1]);
+      if (sp > 1.3 * VD) a.v = a.v.map((c) => (c * 1.3 * VD) / sp);
+      a.p[0] += a.v[0] * DT;
+      a.p[1] += a.v[1] * DT;
+      path[i].push([...a.p]);
+    });
+  }
+  return path;
+};
+const paths = () => {
+  if (!cache || cache.off !== off) cache = { off, cv: simulate(false), sf: simulate(true) };
+  return cache;
+};
+const closest = (pp) => Math.min(...pp[0].map((q, t) => Math.hypot(q[0] - pp[1][t][0], q[1] - pp[1][t][1])));
+const handle = () => [X(11), Y(1.5 + off)];
+const onHandle = (mx, my) => Math.hypot(mx - handle()[0], my - handle()[1]) < 14;
+const PLAY = { x: W + 16, w: 64 };
+const onPlay = (mx, my) => my >= 1 && my <= 23 && mx >= PLAY.x && mx <= PLAY.x + PLAY.w;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  if (onPlay(mx, my)) {
+    playing = !playing;
+    t0 = p.millis();
+  } else if (onHandle(mx, my)) {
+    dragging = true;
+    playing = false;
+    shown = N;
+  }
+};
+p.mouseDragged = () => {
+  if (!dragging) return;
+  const y = WY - (mouse()[1] - Y0) / sc;
+  off = Math.max(-1.2, Math.min(1.2, y - 1.5));
+};
+p.mouseReleased = () => {
+  dragging = false;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), overH = onHandle(mx, my), overP = onPlay(mx, my);
+  p.cursor(dragging ? "grabbing" : overH ? "grab" : overP ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const cols = [AMBER, GREEN], { cv, sf } = paths();
+  if (playing) shown = Math.min(N, Math.floor((p.millis() - t0) / 100));
+  if (playing && shown >= N) playing = false;
+  // The walkway.
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1.5);
+  p.line(X(0), Y(0), X(WX), Y(0));
+  p.line(X(0), Y(WY), X(WX), Y(WY));
+  setFont(10.5 * k, false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("walkway, 12 m × 3 m", X(0), Y(WY) - 3);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text("dots every 1 s", X(WX), Y(WY) - 3);
+  // Paths: constant velocity dashed, social force solid.
+  [0, 1].forEach((i) => {
+    p.noFill();
+    p.stroke(...cols[i], 120);
+    p.strokeWeight(1.5);
+    p.drawingContext.setLineDash([5, 4]);
+    p.line(X(cv[i][0][0]), Y(cv[i][0][1]), X(cv[i][N][0]), Y(cv[i][N][1]));
+    p.drawingContext.setLineDash([]);
+    p.stroke(...cols[i]);
+    p.strokeWeight(2.2);
+    p.beginShape();
+    sf[i].forEach((q) => p.vertex(X(q[0]), Y(q[1])));
+    p.endShape();
+    p.noStroke();
+    p.fill(...cols[i]);
+    for (let t = 10; t <= N; t += 10) p.circle(X(sf[i][t][0]), Y(sf[i][t][1]), 4);
+    // Where each walker is at the time shown: solid for social force, ring for constant velocity.
+    const r = 0.25 * sc * 2;
+    p.noFill();
+    p.stroke(...cols[i], 150);
+    p.strokeWeight(1.2);
+    p.circle(X(cv[i][shown][0]), Y(cv[i][shown][1]), r);
+    p.noStroke();
+    p.fill(...cols[i]);
+    p.circle(X(sf[i][shown][0]), Y(sf[i][shown][1]), r);
+  });
+  // The drag handle: where the right-hand walker starts.
+  const [hx, hy] = handle();
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(dragging || overH ? 2.2 : 1.4);
+  p.circle(hx, hy, 20);
+  p.noStroke();
+  p.fill(...theme.accent);
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("↕ drag", hx, Math.min(H - 14, hy + 11));
+  setFont(10.5 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`t = ${(shown * DT).toFixed(1)} s`, X(0), Y(0) + 4);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.fill(...theme.accent, overP ? 255 : 200);
+  p.rect(PLAY.x, 1, PLAY.w, 22, 4);
+  p.fill(...theme.paper);
+  setFont(12 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(playing ? "Pause" : "Play", PLAY.x + PLAY.w / 2, 12);
+  const dcv = closest(cv), dsf = closest(sf);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.ink);
+  p.text("Closest approach", W + 16, 32);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.text(`constant velocity (dashed): ${dcv.toFixed(2)} m`, W + 16, 48);
+  p.text(`social force (solid): ${dsf.toFixed(2)} m`, W + 16, 63);
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 80, W + SIDE - 4, 80);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const msg =
+    Math.abs(off) < 0.04
+      ? "Exactly head-on, the forces are symmetric: both slow down and stall face to face, a weakness of deterministic force models."
+      : dcv < 0.5
+        ? "Constant velocity walks them into each other; the social force bends both paths apart, each giving way to where the other is heading."
+        : "Far enough apart, the forces are weak and both models agree: straight lines.";
+  p.text(msg, W + 16, 86, SIDE - 18);
+};
+```
+
+Figure: Two walkers predicted 4.8 s ahead by the constant velocity model (dashed) and the social force model (solid, Helbing and Molnár's parameters; the scene is made up); drag the right-hand walker's start, and press Play.
+
+**In practice.** Constant velocity is the yardstick a learned predictor must beat on the same split and horizon.[^cite-sch-practice] Social forces serve crowd simulation for the design of walkways and stations, as Helbing and Molnár proposed.[^cite-hm-practice]
+
+[^cite-sch-practice]: Schöller et al., 2020 [@scholler2020], who read a model that cannot beat it as one not using its extra inputs.
+[^cite-hm-practice]: Helbing and Molnár, 1995 [@helbing1995].
+
+## Learned Multimodal Prediction
+
+```notes
+- The future is multimodal: at a junction a car may turn left, go straight or turn right.
+- The proposition: a squared-error regressor predicts the mean of the modes, a path nobody drives. Show it on the figure with the Regression pill.
+- Four answers: Social LSTM (social pooling), Social GAN (variety loss), MultiPath (anchors and a Gaussian mixture), Trajectron++ (CVAE latent plus dynamics).
+- Switch to Mixture: three weighted paths with growing uncertainty; point at one to make it the real future and see how far the mean ends from it.
+```
+
+A driver approaching a junction may turn left, go straight or turn right: the future is **multimodal**. A network trained to minimise squared error cannot say so.
+
+> **Proposition** (Regression averages the modes). The prediction minimising $\mathbb{E}\lVert Y - \hat{y}\rVert^2$ is $\hat{y} = \mathbb{E}[Y]$. If $Y$ is one of the paths $y_1, \dots, y_K$ with probabilities $\pi_1, \dots, \pi_K$, then $\hat{y} = \sum_k \pi_k y_k$, in general a path that no one drives.
+
+> **Proof.** The gradient of $\mathbb{E}\lVert Y - \hat{y}\rVert^2$ in $\hat{y}$ is $2(\hat{y} - \mathbb{E}[Y])$, which is zero only at the mean.
+
+Learned predictors answered in four ways. **Social LSTM** runs one LSTM per pedestrian and shares neighbours' hidden states through a grid-based social pooling layer.[^cite-alahi][^cite-gupta-pool] **Social GAN** draws $k$ samples and trains only the best one, $\mathcal{L}_\text{variety} = \min_k \lVert Y - \hat{Y}^{(k)}\rVert_2$, so the samples spread over the modes.[^cite-gupta-var] **MultiPath** fixes $K$ anchor trajectories by k-means on training data, predicts a probability for each and, per anchor, offsets with Gaussian uncertainty: a Gaussian mixture at every step, in one forward pass.[^cite-multipath] **Trajectron++** draws a discrete latent behaviour in a conditional VAE and integrates predicted controls through a dynamics model (single integrators for pedestrians, unicycles for vehicles), so every forecast is dynamically feasible; it can also condition on the ego vehicle's plan.[^cite-tpp][^fig2-try]
+
+[^cite-alahi]: Alahi et al., 2016 [@alahi2016].
+[^cite-gupta-pool]: Gupta et al., 2018 [@gupta2018], who describe its pooling grid and its output, one bivariate Gaussian per step, and replace the grid with max-pooling over all pairs.
+[^cite-gupta-var]: Gupta et al., 2018 [@gupta2018].
+[^cite-multipath]: Chai et al., 2019 [@chai2019]. Trained by negative log-likelihood, each recorded path assigned to its closest anchor.
+[^cite-tpp]: Salzmann et al., 2020 [@salzmann2020].
+[^fig2-try]: **Try it:** switch between Regression and Mixture; point at a path to make it the real future.
+
+```p5
+// A car approaching a junction, with three possible futures over 4 s (made
+// up: turn left 0.40, go straight 0.25, turn right 0.35). "Regression" draws
+// what a squared-error model predicts, the probability-weighted mean of the
+// three paths, step by step. "Mixture" draws each mode with its weight (line
+// width) and a Gaussian uncertainty that grows with time (circles at 1 s).
+// Point at a mode to make it the real future: the column shows how far the
+// mean ends from it. Road: two lanes of 3.5 m each way, right-hand traffic.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, k = Math.min(1, W / 680);
+const SPEED = 8, T = 4, NT = 40; // m/s, s, steps of 0.1 s
+const MODES = [
+  { name: "turn left", p: 0.4, arc: { cx: -7, cy: -7, r: 8.75, dir: 1 } },
+  { name: "go straight", p: 0.25, arc: null },
+  { name: "turn right", p: 0.35, arc: { cx: 7, cy: -7, r: 5.25, dir: -1 } },
+];
+// A path: up the lane x = 1.75 from y = −22 to −7, then the arc, then straight on.
+const pathAt = (m, s) => {
+  const s0 = 15;
+  if (s <= s0 || !m.arc) return [1.75, -22 + s];
+  const { cx, cy, r, dir } = m.arc, len = (Math.PI / 2) * r, u = Math.min(s - s0, len) / r;
+  const a0 = dir > 0 ? 0 : Math.PI, a = a0 + dir * u;
+  const q = [cx + r * Math.cos(a), cy + r * Math.sin(a)];
+  if (s - s0 <= len) return q;
+  const rest = s - s0 - len;
+  return dir > 0 ? [q[0] - rest, q[1]] : [q[0] + rest, q[1]];
+};
+const traj = MODES.map((m) => Array.from({ length: NT + 1 }, (_, i) => pathAt(m, (SPEED * T * i) / NT)));
+const mean = traj[0].map((_, i) => [0, 1].map((d) => MODES.reduce((s, m, k2) => s + m.p * traj[k2][i][d], 0)));
+const WXMIN = -16, WXMAX = 18, WYMIN = -23, WYMAX = 11;
+const sc = (H - 6) / (WYMAX - WYMIN), X0 = 8;
+const X = (x) => X0 + (x - WXMIN) * sc, Y = (y) => 3 + (WYMAX - y) * sc;
+let canvas, mode = 1, hover = -1;
+const PILLS = ["Regression", "Mixture"];
+const PW = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PW + 6);
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : PILLS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PW));
+// The mode whose path passes nearest the pointer (within 12 px).
+const modeAt = (mx, my) => {
+  let best = -1, bd = 12;
+  traj.forEach((tr, m) => tr.forEach((q) => {
+    const d = Math.hypot(X(q[0]) - mx, Y(q[1]) - my);
+    if (d < bd) [best, bd] = [m, d];
+  }));
+  return best;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) mode = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), overPill = pillAt(mx, my);
+  hover = mx >= 0 && mx <= W ? modeAt(mx, my) : -1;
+  p.cursor(overPill >= 0 || hover >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const modeCol = [AMBER, theme.accent, GREEN];
+  // The roads: a vertical and a horizontal road, 14 m wide, with centre lines.
+  p.noStroke();
+  p.fill(...theme.soft, 38);
+  p.rect(X(-7), Y(WYMAX), 14 * sc, (WYMAX - WYMIN) * sc);
+  p.rect(X(WXMIN), Y(7), (WXMAX - WXMIN) * sc, 14 * sc);
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([6, 5]);
+  p.line(X(0), Y(WYMIN), X(0), Y(-7));
+  p.line(X(0), Y(7), X(0), Y(WYMAX));
+  p.line(X(WXMIN), Y(0), X(-7), Y(0));
+  p.line(X(7), Y(0), X(WXMAX), Y(0));
+  p.drawingContext.setLineDash([]);
+  // The car (4.5 m × 1.9 m), heading up.
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.rect(X(1.75 - 0.95), Y(-22 + 2.25), 1.9 * sc, 4.5 * sc, 2);
+
+  if (mode === 1) {
+    traj.forEach((tr, m) => {
+      const on = hover === m, c = modeCol[m];
+      // Uncertainty: 1σ circles at 1, 2, 3 and 4 s, growing 0.5 m per second.
+      for (let s = 1; s <= 4; s++) {
+        const q = tr[s * 10];
+        p.noStroke();
+        p.fill(...c, on ? 50 : 26);
+        p.circle(X(q[0]), Y(q[1]), 2 * 0.5 * s * sc);
+      }
+      p.noFill();
+      p.stroke(...c, hover >= 0 && !on ? 110 : 255);
+      p.strokeWeight(1 + 9 * MODES[m].p * (on ? 1.3 : 1));
+      p.beginShape();
+      tr.forEach((q) => p.vertex(X(q[0]), Y(q[1])));
+      p.endShape();
+    });
+  } else {
+    traj.forEach((tr) => {
+      p.noFill();
+      p.stroke(...theme.soft, 90);
+      p.strokeWeight(1);
+      p.beginShape();
+      tr.forEach((q) => p.vertex(X(q[0]), Y(q[1])));
+      p.endShape();
+    });
+    p.noFill();
+    p.stroke(...theme.accent);
+    p.strokeWeight(3);
+    p.beginShape();
+    mean.forEach((q) => p.vertex(X(q[0]), Y(q[1])));
+    p.endShape();
+    const e = mean[NT];
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.circle(X(e[0]), Y(e[1]), 7);
+  }
+  // The legend, to the right of the junction.
+  const LX = X(WXMAX) + 28 * k;
+  setFont(10.5 * k, true);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("futures over 4 s at 8 m/s", LX, 8);
+  MODES.forEach((m, i) => {
+    const y = 30 + i * 22, on = hover === i;
+    p.fill(...(mode === 1 ? modeCol[i] : theme.soft));
+    p.rect(LX, y + 4, 18, Math.max(2, 9 * m.p), 1);
+    setFont(12 * k, on);
+    p.fill(...(on ? modeCol[i] : theme.ink));
+    p.text(`${m.name}: ${m.p.toFixed(2)}`, LX + 26, y);
+  });
+  if (mode === 0) {
+    p.fill(...theme.accent);
+    p.rect(LX, 30 + 3 * 22 + 4, 18, 3, 1);
+    setFont(12 * k, true);
+    p.text("mean: stops in the junction", LX + 26, 30 + 3 * 22);
+  }
+  // The real future, when pointed at: a dot at its end, and the gap to the mean.
+  if (hover >= 0) {
+    const e = traj[hover][NT], m0 = mean[NT];
+    p.stroke(...theme.ink, 160);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(X(e[0]), Y(e[1]), X(m0[0]), Y(m0[1]));
+    p.drawingContext.setLineDash([]);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  PILLS.forEach((name, i) => {
+    const on = i === mode;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === overPill ? 70 : 28);
+    p.rect(pillX(i), 1, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, pillX(i) + PW / 2, 12);
+  });
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  const fde = hover >= 0 ? Math.hypot(traj[hover][NT][0] - mean[NT][0], traj[hover][NT][1] - mean[NT][1]) : 0;
+  if (hover >= 0) {
+    setFont(12.5 * Math.max(k, 0.85), true);
+    p.fill(...modeCol[hover]);
+    p.text(`If the car will ${MODES[hover].name}`, W + 16, 32, SIDE - 18);
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.text(`The mean prediction ends ${fde.toFixed(1)} m from where the car really is after 4 s. The mixture has a mode on this path, with probability ${MODES[hover].p.toFixed(2)}.`, W + 16, 50, SIDE - 18);
+  } else {
+    setFont(12.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.text(
+      mode === 0
+        ? "A squared-error regressor predicts the weighted mean of the three futures: it drifts between them and ends inside the junction, where no driver stops."
+        : "The mixture keeps the three futures apart, each with its probability (line width) and an uncertainty that grows with time (circles at 1 s intervals).",
+      W + 16,
+      32,
+      SIDE - 18,
+    );
+    setFont(11.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.soft);
+    p.text("Point at a path to make it the real future.", W + 16, 150, SIDE - 18);
+  }
+};
+```
+
+Figure: Three possible futures of a car at a junction (made-up probabilities): a squared-error regressor predicts their mean, which ends in the junction, while a mixture keeps them apart; switch between the two, and point at a path.
+
+**In practice.** Weighted sets of trajectories became the standard output: the benchmarks in [Section 5.2](#section-evaluating-prediction) ask for six trajectories with confidences. The mixture itself is the Gaussian mixture model of [probabilistic models](/machine-learning/probabilistic-models), predicted afresh for every agent.
+
+## Vectorised and Transformer Predictors
+
+```notes
+- Rasters vs vectors: MultiPath drew the scene as a 400 × 400 top-down image for a CNN; VectorNet keeps the map as polylines.
+- Step through the figure: map, vectors, one feature per polyline (MLP + max-pool), attention between polylines, decode.
+- VectorNet's numbers: 72K parameters and 0.041 GFLOPs per predicted agent vs 246K and 10.56 GFLOPs for the raster ResNet, and lower error at 3 s.
+- Then transformers: Wayformer (early fusion, everything as tokens) and MTR (64 intention queries). Both topped WOMD leaderboards in 2022: leaderboard claims, dated.
+```
+
+Early driving predictors drew the scene as a top-down image, MultiPath at 400 × 400 pixels, and read it with a CNN.[^cite-mp-raster] **VectorNet** keeps the map as geometry. Every lane, crosswalk and past trajectory becomes a **polyline** of vectors $\mathbf{v}_i = [\mathbf{d}^s_i, \mathbf{d}^e_i, \mathbf{a}_i, j]$: start and end points, attributes (type, time stamp, speed limit) and the polyline's id, centred on the agent being predicted.[^cite-vn-vec] A **polyline subgraph** (an MLP, then max-pooling over the polyline's vectors) gives one feature per polyline, and a **global interaction graph**, self-attention over all polylines, lets lanes and agents exchange information:[^cite-vn-graph] a [graph neural network](/graph-neural-networks) with [attention](/large-language-models/introduction#section-attention) as its global layer.[^fig3-try]
+
+[^cite-mp-raster]: Chai et al., 2019 [@chai2019].
+[^cite-vn-vec]: Gao et al., 2020 [@gao2020]. Trajectory vectors are sampled every 0.1 s.
+[^cite-vn-graph]: Gao et al., 2020 [@gao2020]: three subgraph layers and one global layer by default.
+[^fig3-try]: **Try it:** press Next to build the representation step by step, or click a step.
+
+```p5
+// How VectorNet reads a scene (a made-up junction, right-hand traffic):
+// 1 lane centre lines, a crosswalk and the agents' last second as curves;
+// 2 each curve sampled into vectors [start, end, attributes, polyline id];
+// 3 each polyline's vectors pooled into one node (MLP, then max-pool),
+// drawn on the right as a graph; 4 self-attention between the nodes, shown
+// from the target car (line width: made-up attention weights); 5 a decoder
+// turns the target's node into weighted futures, drawn back on the map.
+// Back, Next, Reset, or click a step.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 228, k = Math.min(1, W / 680);
+const STEPS = ["Map", "Vectors", "Polylines", "Attention", "Decode"];
+const curve = (f, n) => Array.from({ length: n + 1 }, (_, i) => f(i / n));
+const arc = (u) => [44 + 13 * Math.sin((u * Math.PI) / 2), 33 - 13 * Math.cos((u * Math.PI) / 2)];
+// Polylines in a 0…100 × 0…60 frame; att: the target's made-up attention weight.
+const POLY = [
+  { name: "eastbound lane", kind: "lane", att: 0.3, pts: curve((u) => [4 + 92 * u, 20], 10) },
+  { name: "westbound lane", kind: "lane", att: 0.05, pts: curve((u) => [96 - 92 * u, 30], 10) },
+  { name: "southbound lane", kind: "lane", att: 0.04, pts: curve((u) => [47, 58 - 56 * u], 7) },
+  { name: "northbound lane", kind: "lane", att: 0.1, pts: curve((u) => [57, 2 + 56 * u], 7) },
+  { name: "left-turn lane", kind: "lane", att: 0.14, pts: curve(arc, 5) },
+  { name: "crosswalk", kind: "crosswalk", att: 0.15, pts: curve((u) => [72, 14 + 22 * u], 3) },
+  { name: "target car", kind: "agent", target: true, att: 0, pts: curve((u) => [14 + 22 * u, 20], 5) },
+  { name: "oncoming car", kind: "agent", att: 0.08, pts: curve((u) => [90 - 14 * u, 30], 4) },
+  { name: "car from the south", kind: "agent", att: 0.14, pts: curve((u) => [57, 2 + 12 * u], 4) },
+];
+const FUT = [
+  { p: 0.62, pts: curve((u) => [36 + 28 * u, 20], 6), below: false },
+  { p: 0.28, pts: [[36, 20], ...curve(arc, 6), [57, 42]] },
+  { p: 0.1, pts: curve((u) => [36 + 6 * u, 20], 4), below: true },
+];
+const sc = Math.min((W * 0.58 - 12) / 100, (H - 24) / 60), X = (x) => 8 + x * sc, Y = (y) => 4 + (60 - y) * sc;
+// The graph panel: the target's node in the middle, the others on a ring.
+const GCX = X(100) + (W - X(100)) / 2, GCY = H / 2 - 4, GR = Math.min((W - X(100)) / 2 - 34 * k, H / 2 - 32);
+const ring = POLY.map((pl, j) => j).filter((j) => !POLY[j].target);
+const nodeXY = (j) => {
+  if (POLY[j].target) return [GCX, GCY];
+  const i = ring.indexOf(j), a = -Math.PI / 2 + (2 * Math.PI * i) / ring.length;
+  return [GCX + GR * Math.cos(a), GCY + GR * Math.sin(a)];
+};
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Reset at the top of the explanation column; the steps under
+// them, in two columns, are step buttons too.
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2, STEPY = 32;
+const stepHit = (mx, my) => {
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < STEPY - 2 || my > STEPY + perCol * 15) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * perCol + Math.floor((my - STEPY + 2) / 15);
+  return i < STEPS.length ? i : -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse(), listed = stepHit(mx, my), c = controlAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+};
+const arrow = (a, b) => {
+  p.line(X(a[0]), Y(a[1]), X(b[0]), Y(b[1]));
+  const ang = Math.atan2(Y(b[1]) - Y(a[1]), X(b[0]) - X(a[0])), L = 5;
+  p.line(X(b[0]), Y(b[1]), X(b[0]) - L * Math.cos(ang - 0.45), Y(b[1]) - L * Math.sin(ang - 0.45));
+  p.line(X(b[0]), Y(b[1]), X(b[0]) - L * Math.cos(ang + 0.45), Y(b[1]) - L * Math.sin(ang + 0.45));
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const colOf = (pl) => (pl.kind === "agent" ? (pl.target ? theme.accent : AMBER) : pl.kind === "crosswalk" ? GREEN : theme.soft);
+  // The map: curves, then vectors; numbered once they are polylines.
+  POLY.forEach((pl, j) => {
+    const c = colOf(pl), faded = step >= 3;
+    if (step === 0) {
+      p.noFill();
+      p.stroke(...c);
+      p.strokeWeight(pl.kind === "lane" ? 2 : 3);
+      p.beginShape();
+      pl.pts.forEach((q) => p.vertex(X(q[0]), Y(q[1])));
+      p.endShape();
+    } else {
+      p.stroke(...c, faded ? 90 : 255);
+      p.strokeWeight(1.4);
+      for (let i = 0; i + 1 < pl.pts.length; i++) arrow(pl.pts[i], pl.pts[i + 1]);
+      if (step === 1) {
+        p.noStroke();
+        p.fill(...c);
+        pl.pts.forEach((q) => p.circle(X(q[0]), Y(q[1]), 3.5));
+      }
+    }
+    if (step >= 2) {
+      const q = pl.pts[pl.kind === "agent" ? pl.pts.length - 1 : 1];
+      p.noStroke();
+      p.fill(...c);
+      p.circle(X(q[0]), Y(q[1]), 12);
+      p.fill(...theme.paper);
+      setFont(8.5 * Math.max(k, 0.85), true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(j + 1, X(q[0]), Y(q[1]) + 0.5);
+    }
+  });
+  if (step >= 4) {
+    FUT.forEach((f) => {
+      p.noFill();
+      p.stroke(...theme.accent);
+      p.strokeWeight(1 + 6 * f.p);
+      p.beginShape();
+      f.pts.forEach((q) => p.vertex(X(q[0]), Y(q[1])));
+      p.endShape();
+      const e = f.pts[f.pts.length - 1];
+      p.noStroke();
+      p.fill(...theme.accent);
+      setFont(10 * k, true);
+      p.textAlign(p.LEFT, f.below ? p.TOP : p.BOTTOM);
+      p.text(f.p.toFixed(2), X(e[0]) + (f.below ? -4 : 3), Y(e[1]) + (f.below ? 5 : -2));
+    });
+  }
+  // The graph: one node per polyline, attention from the target.
+  if (step >= 2) {
+    const [tx, ty] = nodeXY(6);
+    POLY.forEach((pl, j) => {
+      if (pl.target || step < 3) return;
+      const [x, y] = nodeXY(j);
+      p.stroke(...theme.accent, 60 + 195 * Math.min(1, pl.att / 0.3));
+      p.strokeWeight(0.8 + 10 * pl.att);
+      p.line(tx, ty, x, y);
+    });
+    POLY.forEach((pl, j) => {
+      const [x, y] = nodeXY(j), c = colOf(pl);
+      p.noStroke();
+      p.fill(...c);
+      p.circle(x, y, pl.target ? 18 : 14);
+      p.fill(...theme.paper);
+      setFont(9 * Math.max(k, 0.85), true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(j + 1, x, y + 0.5);
+      if (step >= 3 && !pl.target) {
+        setFont(9.5 * k, false);
+        p.fill(...theme.ink);
+        const right = x >= GCX + 1, left = x <= GCX - 1;
+        p.textAlign(right ? p.LEFT : left ? p.RIGHT : p.CENTER, p.CENTER);
+        p.text(pl.att.toFixed(2), x + (right ? 10 : left ? -10 : 0), y + (right || left ? 0 : y < GCY ? -12 : 12));
+      }
+    });
+    setFont(10.5 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text(step >= 3 ? "attention from node 7, the target" : "one node per polyline", GCX, H - 3);
+  }
+  // A legend along the bottom of the map.
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  [["lanes", theme.soft], ["crosswalk", GREEN], ["other cars", AMBER], ["target car", theme.accent]].reduce((x, [t, c]) => {
+    p.noStroke();
+    p.fill(...c);
+    p.rect(x, H - 11, 9, 4);
+    p.fill(...theme.soft);
+    p.text(t, x + 12, H - 3);
+    return x + 18 + p.textWidth(t) + 10;
+  }, X(0));
+
+  // The explanation column: the buttons, the steps, and what this step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, STEPY + (i % perCol) * 15);
+  });
+  const ly = STEPY + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const lessons = [
+    "The scene: five lane centre lines, a crosswalk, and the last second of three cars. The blue one, driving east, is the car to predict.",
+    "Each curve becomes a chain of short vectors. A vector stores its start, its end, attributes (lane or car, time, speed limit) and the id of its polyline.",
+    "An MLP encodes every vector, and max-pooling over a polyline's vectors gives one node per polyline: 9 nodes, numbered on the map and in the graph.",
+    "Self-attention lets every node look at every other. The target's weights (made up) fall most on its own lane, the crosswalk, the left-turn lane and the car from the south.",
+    "A decoder reads the target's node and outputs futures with probabilities: on (0.62), turn left (0.28), or stop short (0.10).",
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lessons[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: How a vectorised predictor reads a made-up junction: curves become vectors, each polyline is pooled into one node, nodes attend to each other, and a decoder outputs weighted futures; press Next to step through.
+
+On Argoverse, VectorNet's encoder needed 72K parameters and 0.041 GFLOPs per predicted agent, against 246K and 10.56 GFLOPs for a raster ResNet-18, with a 3 s error of 3.67 m against 4.49 m.[^cite-vn-table] **Wayformer** feeds every input to attention as tokens; of late, early and hierarchical fusion, early fusion (one shared encoder), the simplest, led the WOMD and Argoverse leaderboards at publication in 2022.[^cite-wf] **MTR** anchors 64 motion queries at intention points from k-means on ground-truth endpoints, and ranked first on both WOMD leaderboards in 2022.[^cite-mtr]
+
+[^cite-vn-table]: Gao et al., 2020 [@gao2020], Table 4; the decoder is not counted.
+[^cite-wf]: Nayakanti et al., 2023 [@nayakanti2023].
+[^cite-mtr]: Shi et al., 2022 [@shi2022]. It keeps 6 of its 64 trajectories by non-maximum suppression.
+
+Table: Predictors in this section, by how they read the scene, model interaction and express several futures.[^read-table2]
+
+| Model | Year | Scene input | Interaction | Several futures |
+| :-- | :-- | :-- | :-- | :-- |
+| Social LSTM | 2016 | past positions | grid pooling of neighbours | one Gaussian per step |
+| MultiPath | 2019 | top-down raster, CNN | inside the raster | $K$ anchors, Gaussian mixture |
+| Trajectron++ | 2020 | agent graph, semantic map | graph edges | CVAE latent, dynamics |
+| VectorNet | 2020 | polylines | attention between polylines | MLP decoder |
+| Wayformer | 2022 | all inputs as tokens | one attention encoder | Gaussian mixture |
+| MTR | 2022 | polylines | transformer encoder | 64 queries, keep 6 |
+
+[^read-table2]: From the papers: Alahi et al., 2016 [@alahi2016]; Gupta et al., 2018 [@gupta2018], for Social LSTM's output; Chai et al., 2019 [@chai2019]; Salzmann et al., 2020 [@salzmann2020]; Gao et al., 2020 [@gao2020]; Nayakanti et al., 2023 [@nayakanti2023]; Shi et al., 2022 [@shi2022].
+
+**In practice.** Leaderboard ranks are dated and measured on offline logs; whether a better minADE makes a better driver is taken up in [Section 5.2](#section-evaluating-prediction). The detectors that feed these models are in [detection](/computer-vision/detection).

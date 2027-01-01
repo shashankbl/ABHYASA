@@ -1,0 +1,623 @@
+---
+title: Evaluating and Using Predictions
+description: How predictions are scored on the driving benchmarks, why agents that interact must be predicted jointly, and how a planner turns several possible futures into one safe decision
+date: 2027-01-01
+tags: [Autonomous Systems, Prediction]
+order: 2
+---
+
+```notes
+Section 5.2: from a predictor's output to a number on a leaderboard, and from a set of futures to a decision.
+- Metrics first: ADE, FDE, the min-over-K versions, miss rate and mAP.
+- Then joint prediction: two agents' futures are not independent.
+- Last: how planners use several futures, and why a good metric is not the same as a good drive.
+```
+
+## Metrics: ADE, FDE, minADE and Miss Rate
+
+```notes
+- Define ADE and FDE on one trajectory, then the min over K: a prediction is judged by its best guess.
+- Argoverse's twist: its minADE is the ADE of the trajectory with the best endpoint.
+- Miss rate: Argoverse uses 2 m at the end; WOMD uses lateral and longitudinal thresholds that grow with the horizon and with speed.
+- Min-over-K rewards coverage, not calibration: five good guesses score the same as one good and four bad. Hence mAP.
+- On the figure: K = 1 misses, K = 3 hits; drag the real endpoint around.
+```
+
+A predictor returns $K$ trajectories $\hat{y}^{(1)}, \dots, \hat{y}^{(K)}$ with confidences; the log holds one real future $y$.
+
+> **Definition** (Displacement errors). For one trajectory over $T$ steps, $\mathrm{ADE} = \frac{1}{T}\sum_{t=1}^{T} \lVert \hat{y}_t - y_t \rVert$ and $\mathrm{FDE} = \lVert \hat{y}_T - y_T \rVert$. For $K$ trajectories, $\mathrm{minADE}_K$ and $\mathrm{minFDE}_K$ take the smallest value over the $K$.
+
+Details differ between benchmarks. Argoverse's minADE is the ADE of the trajectory with the lowest FDE, so it scores one forecast, and it reports $K = 1, 3, 6, 9$.[^cite-argo-metrics] A **miss** is a prediction whose best trajectory ends too far from the truth; the **miss rate** (MR) is the fraction of misses. Argoverse counts a miss beyond 2 m at the endpoint.[^cite-argo-mr] WOMD uses separate lateral and longitudinal thresholds in the agent's heading frame: 1 and 2 m at 3 s, 1.8 and 3.6 m at 5 s, 3 and 6 m at 8 s, scaled between 0.5 and 1 by the agent's speed.[^cite-womd-mr]
+
+> **Remark** (Coverage is not calibration). A min-over-$K$ metric only looks at the best guess: in the Argoverse authors' words, a model with five good trajectories scores the same as one with one good and four bad.[^cite-argo-remark] WOMD's **mAP** adds the confidences: precision and recall over confidence thresholds, with a true positive defined by the miss rule, averaged over eight trajectory shapes (straight, turns, U-turns, stationary) so rare manoeuvres count.[^cite-womd-map]
+
+[^cite-argo-metrics]: Chang et al., 2019 [@chang2019].
+[^cite-argo-mr]: Chang et al., 2019 [@chang2019], Table 4.
+[^cite-womd-mr]: Ettinger et al., 2021 [@ettinger2021], supplementary: speed scale from 1.4 m/s (0.5) to 11 m/s (1).
+[^cite-argo-remark]: Chang et al., 2019 [@chang2019], Section 5.2.
+[^cite-womd-map]: Ettinger et al., 2021 [@ettinger2021].
+
+```p5
+// Six predicted trajectories for one car over 3 s (made up, with made-up
+// confidences) and the real future (ink), which you can drag by its end.
+// K keeps the K most confident. The column computes minADE, minFDE and a
+// miss by Argoverse's rule: the best endpoint more than 2 m from the truth.
+// The table lists each trajectory's ADE and FDE; point at one to find it.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 172, k = Math.min(1, W / 680);
+const NT = 30; // 3 s at 10 Hz
+const PRED = [
+  { e: [30, 0], c: 0.4, name: "straight" },
+  { e: [28, 4], c: 0.2, name: "drift left" },
+  { e: [28, -4], c: 0.15, name: "drift right" },
+  { e: [18, 0], c: 0.12, name: "slow down" },
+  { e: [20, 10], c: 0.08, name: "turn left" },
+  { e: [20, -9], c: 0.05, name: "turn right" },
+];
+const KS = [1, 3, 6];
+// A path from the origin to an endpoint: steady forward speed, lateral offset growing with t².
+const path = (e) => Array.from({ length: NT + 1 }, (_, i) => [e[0] * (i / NT), e[1] * (i / NT) ** 2]);
+const preds = PRED.map((q) => path(q.e));
+const sc = Math.min((W * 0.56) / 40, (H - 10) / 26), X = (x) => 12 + x * sc, Y = (y) => H / 2 - y * sc;
+const TX = X(40) + 24; // the table's left edge
+let canvas, kIdx = 1, gt = [28, 5.2], dragging = false, hover = -1;
+const PW = (SIDE - 30) / 3, pillX = (i) => W + 16 + i * (PW + 6);
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : KS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PW));
+const onEnd = (mx, my) => Math.hypot(mx - X(gt[0]), my - Y(gt[1])) < 12;
+const ade = (pr, tr) => pr.reduce((s, q, i) => (i ? s + Math.hypot(q[0] - tr[i][0], q[1] - tr[i][1]) : s), 0) / NT;
+const fde = (pr, tr) => Math.hypot(pr[NT][0] - tr[NT][0], pr[NT][1] - tr[NT][1]);
+const rowY = (i) => 44 + i * 17;
+const rowAt = (mx, my) => (mx < TX - 4 || mx > W ? -1 : PRED.findIndex((_, i) => my >= rowY(i) - 8 && my < rowY(i) + 9));
+const trajAt = (mx, my) => {
+  let best = -1, bd = 9;
+  preds.forEach((tr, j) => tr.forEach((q) => {
+    const d = Math.hypot(X(q[0]) - mx, Y(q[1]) - my);
+    if (d < bd) [best, bd] = [j, d];
+  }));
+  return best;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) kIdx = i;
+  else if (onEnd(mx, my)) dragging = true;
+};
+p.mouseDragged = () => {
+  if (!dragging) return;
+  const [mx, my] = mouse();
+  gt = [Math.max(12, Math.min(38, (mx - 12) / sc)), Math.max(-11, Math.min(11, (H / 2 - my) / sc))];
+};
+p.mouseReleased = () => {
+  dragging = false;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), overPill = pillAt(mx, my), overEnd = onEnd(mx, my);
+  hover = rowAt(mx, my);
+  if (hover < 0 && mx >= 0 && mx < TX - 10) hover = trajAt(mx, my);
+  p.cursor(dragging ? "grabbing" : overEnd ? "grab" : overPill >= 0 || hover >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const K = KS[kIdx], truth = path(gt);
+  const scores = preds.map((pr) => ({ ade: ade(pr, truth), fde: fde(pr, truth) }));
+  const kept = PRED.map((_, j) => j < K); // already sorted by confidence
+  let best = -1;
+  scores.forEach((s, j) => {
+    if (kept[j] && (best < 0 || s.fde < scores[best].fde)) best = j;
+  });
+  const minFDE = scores[best].fde, minADE = Math.min(...scores.filter((_, j) => kept[j]).map((s) => s.ade)), miss = minFDE > 2;
+  // A light metre grid and the car at the origin.
+  p.stroke(...theme.soft, 40);
+  p.strokeWeight(1);
+  for (let x = 0; x <= 40; x += 10) p.line(X(x), Y(12), X(x), Y(-12));
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let x = 10; x <= 40; x += 10) p.text(`${x} m`, X(x), Y(-12) + 2);
+  p.fill(...theme.ink);
+  p.rect(X(-2.2), Y(0.95), 4.5 * sc, 1.9 * sc, 2);
+  // Predictions: kept ones in the accent, width by confidence; the best bold.
+  preds.forEach((tr, j) => {
+    const on = kept[j], isBest = j === best, isHover = j === hover;
+    p.noFill();
+    p.stroke(...(on ? theme.accent : theme.soft), on ? (isBest || isHover ? 255 : 150) : 70);
+    p.strokeWeight(isHover ? 3.2 : isBest ? 2.6 : 1 + 4 * PRED[j].c);
+    if (!on) p.drawingContext.setLineDash([3, 4]);
+    p.beginShape();
+    tr.forEach((q) => p.vertex(X(q[0]), Y(q[1])));
+    p.endShape();
+    p.drawingContext.setLineDash([]);
+  });
+  // The real future, its 2 m miss circle, and the gap to the best endpoint.
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(2);
+  p.beginShape();
+  truth.forEach((q) => p.vertex(X(q[0]), Y(q[1])));
+  p.endShape();
+  p.stroke(...(miss ? [196, 60, 50] : theme.ink), 160);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([3, 3]);
+  p.circle(X(gt[0]), Y(gt[1]), 4 * sc);
+  p.line(X(gt[0]), Y(gt[1]), X(preds[best][NT][0]), Y(preds[best][NT][1]));
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.circle(X(gt[0]), Y(gt[1]), dragging || overEnd ? 11 : 8);
+  // The table: each trajectory's confidence, ADE and FDE.
+  setFont(10.5 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.CENTER);
+  const cx = [TX, TX + 88 * k, TX + 134 * k, TX + 184 * k];
+  ["trajectory", "conf.", "ADE", "FDE"].forEach((h, i) => p.text(h, cx[i], 26));
+  PRED.forEach((q, j) => {
+    const on = kept[j], isBest = j === best;
+    setFont(10.5 * k, isBest || j === hover);
+    p.fill(...(j === hover ? theme.accent : on ? theme.ink : theme.soft));
+    [q.name, q.c.toFixed(2), scores[j].ade.toFixed(1), scores[j].fde.toFixed(1)].forEach((t, i) => p.text(t, cx[i], rowY(j)));
+  });
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.text("metres; dashed: not among the K kept", TX, rowY(6) + 4);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  KS.forEach((v, i) => {
+    const on = i === kIdx;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === overPill ? 70 : 28);
+    p.rect(pillX(i), 1, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`K = ${v}`, pillX(i) + PW / 2, 12);
+  });
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(`minADE = ${minADE.toFixed(2)} m`, W + 16, 34);
+  p.text(`minFDE = ${minFDE.toFixed(2)} m`, W + 16, 52);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...(miss ? [196, 60, 50] : theme.accent));
+  p.text(miss ? "Miss: best end > 2 m away" : "Hit: best end within 2 m", W + 16, 70);
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 92, W + SIDE - 4, 92);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    K === 1
+      ? "With one guess the predictor must bet on the most likely future; if the car does something else, it misses."
+      : `With ${K} guesses only the best one counts: the others may be anywhere without cost. That rewards covering the futures, not ranking them.`,
+    W + 16,
+    99,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: Displacement errors and the miss rule on six made-up predictions of a car's next 3 s (the circle: Argoverse's 2 m threshold); pick how many guesses count, drag the real endpoint, point at a trajectory or a row.
+
+Table: Two driving benchmarks and their prediction tasks (for ETH and UCY, see Table 1).[^read-table3]
+
+| Dataset | Data | Rate | Observed | Predicted | Guesses |
+| :-- | :-- | :-- | :-- | :-- | :-- |
+| Argoverse (2019) | 324,557 sequences of 5 s, two cities | 10 Hz | 2 s | 3 s | 1, 3, 6, 9 |
+| WOMD (2021) | over 100,000 scenes of 20 s, six cities | 10 Hz | 1 s | 8 s | 6 |
+
+[^read-table3]: Chang et al., 2019 [@chang2019]; Ettinger et al., 2021 [@ettinger2021]. Argoverse 2 has 250,000 scenarios of 11 s (Wilson et al., 2021 [@wilson2021]).
+
+**In practice.** Read a leaderboard number together with its $K$, horizon, split and agent selection; [Section 5.1](#section-trajectory-prediction) showed how far these move it.
+
+## Interaction and Joint Prediction
+
+```notes
+- Marginal predictors give each agent its own distribution; when agents interact, their futures are dependent.
+- Product of marginals: K × K pairs, some of which collide. Show the 2 × 2 grid.
+- WOMD mined interacting pairs and scores joint predictions: one miss if either agent misses. Joint baseline beat marginal: 3.81 vs 4.16 m minADE at 8 s.
+- Three ways: Scene Transformer (all agents jointly, masking), M2I (influencer and reactor), PRECOG (step-by-step rollout, conditioned on the AV's goal).
+- On the figure: the same marginals, two different joints; click a cell to see that pair.
+```
+
+A **marginal** predictor gives each agent its own distribution, $p(y^A)$ and $p(y^B)$. When agents interact their futures are dependent, $p(y^A, y^B) \neq p(y^A)\,p(y^B)$: combining $K$ modes for each agent gives $K^2$ pairs, some of them physically inconsistent, such as two cars entering the same space.
+
+> **Definition** (Joint prediction). A joint prediction is a set of $K$ samples $S_k = (\hat{y}^{A,(k)}, \hat{y}^{B,(k)})$, each a trajectory for every agent of the group with one confidence. Joint minADE and minFDE take the minimum over samples of the error summed over the agents, and a sample misses if any agent misses.[^cite-womd-joint]
+
+WOMD was mined for interacting pairs (merges, unprotected turns) and has an interactive split scored this way. On it, a baseline that predicts the pair jointly reached a vehicle minADE of 3.81 m at 8 s against 4.16 m for a marginal baseline, and a mAP of 0.03 against 0.01.[^cite-womd-t4] Three designs followed. **Scene Transformer** predicts all agents at once and uses masking as the query, so the same model can predict marginally, jointly, or conditioned on the autonomous vehicle's future.[^cite-st] **M2I** labels one agent of a pair the influencer and the other the reactor, predicts the influencer marginally and the reactor conditionally on it, and keeps the combinations with the highest joint likelihood.[^cite-m2i] **PRECOG** rolls all agents forward one step at a time, each step conditioned on the others, and can condition on the vehicle's own goal.[^cite-precog][^fig5-try]
+
+[^cite-womd-joint]: Ettinger et al., 2021 [@ettinger2021].
+[^cite-womd-t4]: Ettinger et al., 2021 [@ettinger2021], Table 4.
+[^cite-st]: Ngiam et al., 2022 [@ngiam2022].
+[^cite-m2i]: Sun et al., 2022 [@sun2022].
+[^cite-precog]: Rhinehart et al., 2019 [@rhinehart2019]; the step-by-step rollout as described by Ettinger et al., 2021 [@ettinger2021].
+[^fig5-try]: **Try it:** switch between Independent and Joint, and click a cell to see that pair of futures.
+
+```p5
+// Two cars approach an uncontrolled crossing; each will go or yield. Both
+// models share the same marginals (made up): A goes with 0.55, B with 0.45.
+// "Independent" multiplies the marginals; "Joint" is a made-up joint model
+// that knows drivers coordinate. Click a cell to draw that pair of futures
+// over 3 s; red marks where the two would meet.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 206, k = Math.min(1, W / 680);
+const PA = 0.55, PB = 0.45; // P(go) for A and B
+const JOINT = [[0.02, 0.53], [0.43, 0.02]]; // rows: A go, A yield; columns: B go, B yield
+const INDEP = [[PA * PB, PA * (1 - PB)], [(1 - PA) * PB, (1 - PA) * (1 - PB)]];
+const NAMES = ["go", "yield"];
+let canvas, model = 0, cell = [0, 0];
+const PILLS = ["Independent", "Joint"];
+const PW = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PW + 6);
+// The crossing, in metres: A drives north on x = 1.75, B east on y = −1.75.
+const sc = (H - 10) / 34, X = (x) => 8 + (x + 17) * sc, Y = (y) => 5 + (17 - y) * sc;
+const GX = X(17) + 40 * k, GY = 52, CW = Math.min(92, (W - GX - 14) / 2), CH = 52;
+const posA = (go, t) => [1.75, -14.5 + (go ? 10 * t : Math.min(10 * t, 8.5))];
+const posB = (go, t) => [-14.5 + (go ? 10 * t : Math.min(10 * t, 8.5)), -1.75];
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : PILLS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PW));
+const cellAt = (mx, my) => {
+  const i = Math.floor((my - GY) / CH), j = Math.floor((mx - GX) / CW);
+  return i >= 0 && i < 2 && j >= 0 && j < 2 ? [i, j] : null;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my), c = cellAt(mx, my);
+  if (i >= 0) model = i;
+  else if (c) cell = c;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), overPill = pillAt(mx, my), overCell = cellAt(mx, my);
+  p.cursor(overPill >= 0 || overCell ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const RED = theme.dark ? [240, 110, 100] : [196, 60, 50];
+  const P = model === 0 ? INDEP : JOINT;
+  // Roads.
+  p.noStroke();
+  p.fill(...theme.soft, 38);
+  p.rect(X(-3.5), Y(17), 7 * sc, 34 * sc);
+  p.rect(X(-17), Y(3.5), 34 * sc, 7 * sc);
+  // The chosen pair's futures, 3 s, dots every 0.5 s.
+  const [ia, ib] = cell, goA = ia === 0, goB = ib === 0;
+  const clash = goA && goB;
+  [[posA, goA, AMBER, "A"], [posB, goB, GREEN, "B"]].forEach(([pos, go, c, name]) => {
+    p.stroke(...c);
+    p.strokeWeight(2);
+    const a = pos(go, 0), b = pos(go, 3);
+    p.line(X(a[0]), Y(a[1]), X(b[0]), Y(b[1]));
+    p.noStroke();
+    p.fill(...c);
+    for (let t = 0.5; t <= 3; t += 0.5) {
+      const q = pos(go, t);
+      p.circle(X(q[0]), Y(q[1]), 4);
+    }
+    p.rect(X(a[0]) - (name === "A" ? 0.95 * sc : 2.25 * sc), Y(a[1]) - (name === "A" ? 2.25 * sc : 0.95 * sc), (name === "A" ? 1.9 : 4.5) * sc, (name === "A" ? 4.5 : 1.9) * sc, 2);
+    setFont(11 * k, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, X(a[0]) + (name === "A" ? 14 : 0), Y(a[1]) + (name === "A" ? 0 : -12));
+    if (!go) {
+      p.stroke(...c);
+      p.strokeWeight(2.5);
+      const s = pos(false, 3);
+      if (name === "A") p.line(X(s[0] - 1.6), Y(s[1] + 0.6), X(s[0] + 1.6), Y(s[1] + 0.6));
+      else p.line(X(s[0] + 0.6), Y(s[1] - 1.6), X(s[0] + 0.6), Y(s[1] + 1.6));
+    }
+  });
+  if (clash) {
+    p.noFill();
+    p.stroke(...RED);
+    p.strokeWeight(2);
+    p.circle(X(1.75), Y(-1.75), 5 * sc);
+  }
+  // The 2 × 2 table of pair probabilities.
+  setFont(11 * k, true);
+  p.noStroke();
+  p.fill(...GREEN);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  NAMES.forEach((n, j) => p.text(`B ${n}`, GX + j * CW + CW / 2, GY - 4));
+  p.fill(...AMBER);
+  p.textAlign(p.RIGHT, p.CENTER);
+  NAMES.forEach((n, i) => p.text(`A ${n}`, GX - 6, GY + i * CH + CH / 2));
+  for (let i = 0; i < 2; i++)
+    for (let j = 0; j < 2; j++) {
+      const v = P[i][j], x = GX + j * CW, y = GY + i * CH, sel = i === cell[0] && j === cell[1];
+      const bad = i === 0 && j === 0;
+      p.stroke(...(sel ? theme.ink : theme.soft), sel ? 255 : 120);
+      p.strokeWeight(sel ? 1.8 : 0.8);
+      p.fill(...(bad ? RED : theme.accent), 25 + 200 * v);
+      p.rect(x + 2, y + 2, CW - 4, CH - 4, 3);
+      p.noStroke();
+      p.fill(...(v > 0.45 ? theme.paper : theme.ink));
+      setFont(14 * k, true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(v.toFixed(2), x + CW / 2, y + CH / 2 - 5);
+      setFont(9.5 * k, false);
+      p.text(bad ? "collision" : i === 1 && j === 1 ? "both wait" : "one passes", x + CW / 2, y + CH / 2 + 11);
+    }
+  setFont(10.5 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`marginals: A goes ${PA}, B goes ${PB}`, GX - 30, GY + 2 * CH + 8);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  PILLS.forEach((name, i) => {
+    const on = i === model;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === overPill ? 70 : 28);
+    p.rect(pillX(i), 1, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, pillX(i) + PW / 2, 12);
+  });
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(
+    model === 0
+      ? `Multiplying the marginals gives the collision a probability of ${INDEP[0][0].toFixed(2)}: each car's prediction ignores what the other does. A planner would see a crash a quarter of the time.`
+      : `Same marginals, but the joint model knows drivers coordinate: one goes, the other waits. The collision gets ${JOINT[0][0].toFixed(2)}, and the two consistent pairs carry nearly all the mass.`,
+    W + 16,
+    32,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: Two cars at a crossing, each going or yielding, with the same made-up marginals: multiplying them gives a collision a quarter of the probability, a joint model almost none; switch models, and click a cell to draw that pair.
+
+**In practice.** Joint prediction matters most where the vehicle itself is one of the interacting agents, which is why several of these models can condition on its plan; the next sub-section is about that loop. Graph and attention models for multi-agent scenes are in [graph neural networks](/graph-neural-networks).
+
+## Prediction for Planning
+
+```notes
+- How a planner uses K futures. Three objectives: expected cost, worst case, contingency.
+- Expected cost can ignore a rare but bad future; worst case brakes for a 1% cut-in; contingency shares a short action that is safe for every future, then plans one continuation per future (LookOut, Hardy and Campbell).
+- Conditional prediction closes the loop: others' futures depend on our plan (PRECOG, Trajectron++, Scene Transformer).
+- Planning-aware metrics: same ADE, different outcomes; Ivanovic and Pavone weight errors by how much they change the plan.
+- On the figure: slide the cut-in probability and watch the three planners choose.
+```
+
+A planner ([Chapter 6](/autonomous-systems/motion-planning)) receives $K$ futures $Y_1, \dots, Y_K$ of the scene with probabilities $p_i$ and must pick one trajectory $\tau$ for itself. Each future can be turned into moving obstacles in space and time, as the Apollo planner does when it projects obstacles onto a station–time graph.[^cite-apollo-st] How the futures are weighed then depends on the objective, with $c(\tau, Y)$ the cost of $\tau$ if $Y$ happens:[^cite-lookout-obj]
+
+$$
+\underbrace{\min_{\tau} \sum_i p_i\, c(\tau, Y_i)}_{\text{expected cost}}, \qquad \underbrace{\min_{\tau} \max_i c(\tau, Y_i)}_{\text{worst case}}, \qquad \underbrace{\min_{\tau_{0:t}} \Big[\max_i c(\tau_{0:t}, Y_i) + \sum_i p_i\, g(x_t, Y_i)\Big]}_{\text{contingency}}.
+$$
+
+The expected cost can ignore a rare future whose cost is large; the worst case plans for every future at once and brakes for a cut-in of 1%. **Contingency planning** shares one short action $\tau_{0:t}$ that is safe for every future, then plans a separate continuation for each, with best cost-to-go $g$, postponing the decision until more is known.[^cite-lookout-cont] Hardy and Campbell found that planning several contingency paths allowed more assertive driving than a single path, without losing safety in their simulations.[^cite-hardy][^fig6-try]
+
+[^cite-apollo-st]: Fan et al., 2018 [@fan2018].
+[^cite-lookout-obj]: Cui et al., 2021 [@cui2021], equations 12 and 13.
+[^cite-lookout-cont]: Cui et al., 2021 [@cui2021].
+[^cite-hardy]: Hardy and Campbell, 2013 [@hardy2013].
+[^fig6-try]: **Try it:** drag the cut-in probability; the bars are each action's expected cost, the tick its worst case.
+
+```p5
+// A car in the next lane may cut in with probability p (drag it). The ego
+// car has three first actions, each followed by its best reaction: keep
+// speed, coast (ease off, ready to brake), brake now. Made-up costs of
+// (no cut-in, cut-in): keep (0, 100), coast (2, 12), brake (8, 8). Keeping
+// speed is unsafe if the car cuts in. Three planners choose: expected cost,
+// worst case, and contingency (only actions safe in every future, then the
+// lowest expected cost).
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 192, k = Math.min(1, W / 680);
+const ACTS = [
+  { name: "keep speed", c: [0, 100], safe: false },
+  { name: "coast", c: [2, 12], safe: true },
+  { name: "brake now", c: [8, 8], safe: true },
+];
+const PLANNERS = ["expected cost", "worst case", "contingency"];
+let canvas, e = 0.35, dragging = false; // slider position; p = 10^(−2.3 + 2.3 e)
+const TX0 = W + 22, TX1 = W + SIDE - 12, TY = 52;
+const prob = () => 10 ** (-2.3 + 2.3 * e);
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const onTrack = (mx, my) => Math.abs(my - TY) < 10 && mx > TX0 - 10 && mx < TX1 + 10;
+const setE = (mx) => {
+  e = Math.max(0, Math.min(1, (mx - TX0) / (TX1 - TX0)));
+};
+const choices = (pr) => {
+  const ex = ACTS.map((a) => (1 - pr) * a.c[0] + pr * a.c[1]), wc = ACTS.map((a) => Math.max(...a.c));
+  const arg = (v, ok) => v.reduce((b, x, i) => (ok(i) && (b < 0 || x < v[b]) ? i : b), -1);
+  return { ex, wc, pick: [arg(ex, () => true), arg(wc, () => true), arg(ex, (i) => ACTS[i].safe)] };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  if (onTrack(mx, my)) {
+    dragging = true;
+    setE(mx);
+  }
+};
+p.mouseDragged = () => {
+  if (dragging) setE(mouse()[0]);
+};
+p.mouseReleased = () => {
+  dragging = false;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), overT = onTrack(mx, my);
+  p.cursor(dragging ? "grabbing" : overT ? "grab" : p.ARROW);
+  p.background(...theme.paper);
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12], GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const pr = prob(), { ex, wc, pick } = choices(pr);
+  // The road: two lanes, the ego car behind, the other car beside and ahead.
+  const RX = 10, RW = Math.min(230, W * 0.36), LH = 26, RY = 30;
+  p.noStroke();
+  p.fill(...theme.soft, 38);
+  p.rect(RX, RY, RW, 2 * LH);
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([6, 5]);
+  p.line(RX, RY + LH, RX + RW, RY + LH);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.rect(RX + 14, RY + LH + 6, 34, 14, 3);
+  p.fill(...AMBER);
+  p.rect(RX + 90, RY + 6, 34, 14, 3);
+  // The possible cut-in, faded by how unlikely it is.
+  p.noFill();
+  p.stroke(...AMBER, 70 + 185 * Math.min(1, pr * 3));
+  p.strokeWeight(1.5);
+  p.drawingContext.setLineDash([4, 3]);
+  p.beginShape();
+  for (let u = 0; u <= 1.001; u += 0.1) p.vertex(RX + 124 + 60 * u, RY + 13 + (LH) * (3 * u * u - 2 * u * u * u));
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+  setFont(10.5 * k, false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`cut-in with p = ${pr < 0.1 ? pr.toFixed(3) : pr.toFixed(2)}`, RX + 128, RY + 2 * LH + 4);
+  p.text("ego", RX + 14, RY + 2 * LH + 4);
+  // Bars: each action's expected cost (bar) and worst case (tick), on a scale to 16;
+  // anything larger is drawn at the edge with an arrow and its value.
+  const BX = RX + RW + 30 * k, BW = W - BX - 74, BY = 28, BH = 20, G = 27, VMAX = 16;
+  const xOf = (v) => BX + 90 * k + (Math.min(v, VMAX) / VMAX) * (BW - 90 * k);
+  setFont(10.5 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("expected cost (bar) and worst case (tick; red: unsafe)", BX, BY - 6);
+  ACTS.forEach((a, i) => {
+    const y = BY + i * G;
+    setFont(11.5 * k, true);
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(a.name, BX, y + BH / 2);
+    p.fill(...theme.accent, 170);
+    p.rect(xOf(0), y + 3, Math.max(1.5, xOf(ex[i]) - xOf(0)), BH - 6, 2);
+    p.stroke(...(a.safe ? theme.ink : [196, 60, 50]));
+    p.strokeWeight(2);
+    p.line(xOf(wc[i]), y, xOf(wc[i]), y + BH);
+    p.noStroke();
+    setFont(10.5 * k, false);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    if (ex[i] > VMAX) p.text(`${ex[i].toFixed(0)} →`, xOf(VMAX) + 4, y + BH / 2 - 5);
+    else p.text(ex[i].toFixed(1), xOf(ex[i]) + 5, y + BH / 2 - 5);
+    if (wc[i] > VMAX) {
+      p.fill(196, 60, 50);
+      p.text(`worst ${wc[i]} →`, xOf(VMAX) + 4, y + BH / 2 + 6);
+    }
+  });
+  // Who picks what.
+  const PY = BY + 3 * G + 4;
+  setFont(10.5 * k, true);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("planner picks", BX, PY);
+  PLANNERS.forEach((name, j) => {
+    const y = PY + 15 + j * 16;
+    setFont(11.5 * k, false);
+    p.fill(...theme.ink);
+    p.text(name, BX, y);
+    setFont(11.5 * k, true);
+    p.fill(...(ACTS[pick[j]].safe ? theme.accent : [196, 60, 50]));
+    p.text(ACTS[pick[j]].name, BX + 110 * k, y);
+  });
+
+  // The explanation column: the slider, and what the choice means.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("Cut-in probability", W + 16, TY - 7);
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text(pr < 0.1 ? pr.toFixed(3) : pr.toFixed(2), TX1, TY - 7);
+  p.stroke(...theme.soft);
+  p.strokeWeight(2);
+  p.line(TX0, TY, TX1, TY);
+  const kx = TX0 + e * (TX1 - TX0);
+  p.stroke(...theme.accent);
+  p.line(TX0, TY, kx, TY);
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(kx, TY, dragging || overT ? 14 : 12);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  const msg =
+    pick[0] === 0
+      ? "The cut-in is rare, so the expected-cost planner keeps speed and accepts a small chance of a cost of 100. The worst-case planner brakes for a car that almost never comes. Contingency coasts: safe either way, and cheap."
+      : pick[2] === 1
+        ? "Now even the expected-cost planner coasts. The worst case still brakes at once; contingency keeps coasting, ready to brake if the car moves over."
+        : "The cut-in is likely: every planner brakes.";
+  p.text(msg, W + 16, 68, SIDE - 18);
+};
+```
+
+Figure: Three planners facing a possible cut-in (made-up costs): expected cost keeps speed when the cut-in is rare, worst case always brakes, contingency coasts until it knows; drag the probability.
+
+The loop also runs the other way: **conditional prediction** asks how others will respond to a candidate plan, as PRECOG, Trajectron++ and Scene Transformer allow.[^cite-cond] And two predictions with the same ADE can have opposite consequences, so Ivanovic and Pavone weight errors by how much they change the plan,[^cite-ip] and McAllister et al. weight the training likelihood by each agent's effect on control.[^cite-capo]
+
+[^cite-cond]: Rhinehart et al., 2019 [@rhinehart2019]; Salzmann et al., 2020 [@salzmann2020]; Ngiam et al., 2022 [@ngiam2022].
+[^cite-ip]: Ivanovic and Pavone, 2022 [@ivanovic2022].
+[^cite-capo]: McAllister et al., 2022 [@mcallister2022].
+
+**In practice.** These objectives are the interface to the planner of [Chapter 6](/autonomous-systems/motion-planning) and to the decision making of [Chapter 7](/autonomous-systems/decision-making), where beliefs about others' intentions are updated as they act.
