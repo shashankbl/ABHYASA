@@ -1,0 +1,746 @@
+---
+title: RL and Imitation in Simulation
+description: "How navigation policies are trained in photoreal simulators: on-policy RL scaled to billions of steps (DD-PPO and the throughput engineering after it), imitation of tens of thousands of human demonstrations and RL fine-tuning on top (Habitat-Web, PIRLNav), and the auxiliary losses and shaped rewards that speed both up, with the results each reported."
+date: 2027-01-01
+tags: [Embodied AI, Reinforcement Learning, Imitation Learning]
+order: 1
+---
+
+```notes
+Section 7.1: three ways to get a navigation policy, all from the Habitat line of work, 2019 to 2023.
+- RL at scale: DD-PPO trains PointGoal navigation to near-perfect with 2.5 billion steps.
+- Imitation: 80k human demonstrations teach ObjectNav search that RL rewards did not; RL fine-tuning then adds on top.
+- Helpers: auxiliary self-supervised losses and shaped rewards. Each comes with a cost.
+```
+
+## Large-Scale On-Policy RL
+
+```notes
+DD-PPO: PPO spread over many GPUs with no parameter server.
+- Each worker simulates, computes its PPO gradient; an all-reduce averages them; every worker takes the same step.
+- The catch in RL: rollouts take different times. Matterport scenes range from 135 MB to 8 GB.
+- Preemption: once p% of workers are done, the rest stop early (after at least a quarter of the rollout).
+- Reported scaling: 107x on 128 GPUs; 196x on 256 GPUs for a homogeneous workload.
+```
+
+Navigation agents in Habitat are mostly trained with **on-policy** reinforcement learning: [PPO](/reinforcement-learning/policy-optimization#section-trust-regions) collects rollouts with the current policy, updates on them, and discards them. Rendering photoreal 3-D scans needs a GPU for every few environments, so scale comes from many GPUs that each simulate and learn. **DD-PPO** (Decentralized Distributed PPO) does this without a parameter server: each of $N$ workers collects a rollout with its copy of the policy, computes its PPO gradient, and an **all-reduce** averages the gradients, so every worker takes the same step:[^cite-ddppo]
+
+$$
+\theta^{k+1} = \mathrm{ParamUpdate}\Big(\theta^{k},\; \mathrm{AllReduce}\big(\nabla_\theta J^{\mathrm{PPO}}(\theta^{k}_1), \dots, \nabla_\theta J^{\mathrm{PPO}}(\theta^{k}_N)\big)\Big).
+$$
+
+A synchronous step waits for the slowest worker, the **straggler**, and 3-D scenes differ widely in cost: the Matterport3D scans range from 135 MB to 8 GB. DD-PPO therefore **preempts** stragglers: once a fraction $p$ of the workers have finished their rollouts, the rest stop early, though never before a quarter of the rollout, and all optimise. The authors found $p = 60\%$ to work well.[^cite-ddppo-pre] It scaled near-linearly: a 107× speed-up on 128 GPUs over a serial implementation, and 196× on 256 GPUs for scenes of similar cost.[^cite-ddppo-scale]
+
+[^cite-ddppo]: Wijmans et al., 2020 [@wijmans2020], Section 3. Each worker collects up to 128 steps from 4 environments, then runs 2 epochs of PPO.
+[^cite-ddppo-pre]: Wijmans et al., 2020 [@wijmans2020], Sections 3 and 5: without preemption the mixed Gibson and Matterport3D workload scaled poorly; with 60% or 80% it matched the homogeneous one.
+[^cite-ddppo-scale]: Wijmans et al., 2020 [@wijmans2020], abstract and Section 5 (relative to one GPU for the 196×).
+
+---
+
+```notes
+Figure 1: the straggler effect on eight made-up workers.
+- Mixed scenes, p = 100%: everyone waits for worker 4; the GPUs sit idle for much of the phase.
+- Switch to 60%: workers 4 and 7 stop early with fewer steps; throughput rises.
+- Same scenes: preemption barely matters, because nobody lags.
+- Point out the cost: preempted workers contribute fewer steps from their (expensive) scenes, and DD-PPO weighs all workers equally anyway.
+```
+
+Worker 4 below simulates a large scene and takes 2.6 time units for a rollout the others finish in about one.[^fig-ddppo] Preemption trades a few steps from slow scenes for far less waiting.
+
+[^fig-ddppo]: **The figure.** Eight workers, made-up rollout times, a rollout of 128 steps and a made-up optimisation time. Bars are simulation, dashed outlines the part cut by preemption, green the shared optimisation.
+
+```p5
+// DD-PPO's synchronous rollouts with stragglers (made-up times). Each worker collects up to
+// 128 steps at its own speed; with preemption, once a fraction p of the workers are done the
+// rest stop early (never before a quarter of the rollout); then all optimise together.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, k = Math.min(1, W / 680);
+const T = 128, OPT = 0.45;
+const LOADS = {
+  same: [1.0, 1.04, 0.97, 1.02, 0.99, 1.03, 0.98, 1.01],
+  mixed: [0.8, 1.0, 0.9, 2.6, 1.1, 0.85, 1.9, 0.95],
+};
+const PS = [1, 0.8, 0.6];
+let canvas, load = "mixed", pi = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const half = (SIDE - 24) / 2, third = (SIDE - 26) / 3;
+const controls = [
+  { kind: "load", v: "same", x: W + 16, y: 1, w: half, label: "Same scenes" },
+  { kind: "load", v: "mixed", x: W + 20 + half, y: 1, w: half, label: "Mixed scenes" },
+  ...PS.map((v, i) => ({ kind: "p", v: i, x: W + 16 + i * (third + 4), y: 28, w: third, label: i === 0 ? "p = 100%" : `${Math.round(v * 100)}%` })),
+];
+const controlAt = (mx, my) => controls.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 22);
+const chosen = (c) => (c.kind === "load" ? load === c.v : pi === c.v);
+
+const plan = (ld, pIndex) => {
+  const full = LOADS[ld], n = full.length;
+  const sorted = [...full].sort((a, b) => a - b);
+  const tp = sorted[Math.ceil(PS[pIndex] * n) - 1];
+  const ends = full.map((f) => Math.min(f, Math.max(tp, f / 4)));
+  const steps = full.map((f, i) => Math.round((T * ends[i]) / f));
+  const sync = Math.max(...ends);
+  const busy = ends.reduce((a, b) => a + b, 0);
+  const total = steps.reduce((a, b) => a + b, 0);
+  return { full, ends, steps, sync, tp, idle: 1 - busy / (n * sync), rate: total / (sync + OPT), total };
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my);
+  if (!c) return;
+  if (c.kind === "load") load = c.v;
+  else pi = c.v;
+};
+
+p.draw = () => {
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const P = plan(load, pi), base = plan(load, 0);
+  const LW = 62 * Math.max(k, 0.8), X0 = LW + 8, X1 = W - 10, TOP = 14, BOT = H - 26;
+  const tmax = 2.6 + OPT + 0.1, sx = (t) => X0 + ((X1 - X0) * t) / tmax;
+  const n = P.full.length, rh = (BOT - TOP) / n;
+
+  // Axis.
+  p.stroke(...theme.soft, 120);
+  p.line(X0, BOT + 2, X1, BOT + 2);
+  setFont(10 * Math.max(k, 0.85), false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= 2.5; t += 0.5) {
+    p.text(t.toFixed(1), sx(t), BOT + 6);
+  }
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("time (made-up units)", X1, BOT + 14);
+
+  P.full.forEach((f, i) => {
+    const y = TOP + i * rh + rh * 0.18, h = rh * 0.64;
+    const cut = P.ends[i] < f - 1e-9;
+    setFont(11 * Math.max(k, 0.85), cut);
+    p.noStroke();
+    p.fill(...(cut ? AMBER : theme.ink));
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`Worker ${i + 1}`, LW, y + h / 2);
+    // Simulation, then the preempted remainder, then waiting, then optimisation.
+    p.fill(...theme.accent, 200);
+    p.rect(sx(0), y, sx(P.ends[i]) - sx(0), h, 2);
+    if (cut) {
+      p.noFill();
+      p.stroke(...AMBER);
+      p.drawingContext.setLineDash([3, 3]);
+      p.rect(sx(P.ends[i]), y, sx(f) - sx(P.ends[i]), h, 2);
+      p.drawingContext.setLineDash([]);
+    }
+    if (P.sync - P.ends[i] > 0.02) {
+      p.stroke(...theme.soft, 150);
+      p.drawingContext.setLineDash([2, 3]);
+      p.line(sx(P.ends[i]) + 2, y + h / 2, sx(P.sync) - 2, y + h / 2);
+      p.drawingContext.setLineDash([]);
+    }
+    p.noStroke();
+    p.fill(...GREEN, 210);
+    p.rect(sx(P.sync), y, sx(P.sync + OPT) - sx(P.sync), h, 2);
+    setFont(9.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.paper);
+    p.textAlign(p.LEFT, p.CENTER);
+    if (sx(P.ends[i]) - sx(0) > 26) p.text(`${P.steps[i]}`, sx(0) + 4, y + h / 2);
+  });
+  // The synchronisation line and, with preemption, the moment p of the workers were done.
+  p.stroke(...theme.ink, 150);
+  p.line(sx(P.sync), TOP - 4, sx(P.sync), BOT);
+  setFont(10 * Math.max(k, 0.85), true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text("all-reduce", sx(P.sync) + 3, TOP + 2);
+  if (pi > 0) {
+    p.stroke(...AMBER, 200);
+    p.drawingContext.setLineDash([4, 3]);
+    p.line(sx(P.tp), TOP - 4, sx(P.tp), BOT);
+    p.drawingContext.setLineDash([]);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = chosen(c);
+    p.noStroke();
+    p.fill(...theme.accent, on || c === hit ? 255 : 60);
+    p.rect(c.x, c.y, c.w, 22, 4);
+    p.fill(...(on || c === hit ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, c.y + 11);
+  }
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, 56, width - 4, 56);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(pi === 0 ? "No preemption" : `Preempt at ${Math.round(PS[pi] * 100)}% done`, W + 16, 62);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const slow = P.full.map((f, i) => (P.ends[i] < f - 1e-9 ? i + 1 : 0)).filter((i) => i);
+  const what =
+    pi === 0
+      ? `Every worker waits for the slowest (${Math.max(...P.full).toFixed(1)}).`
+      : slow.length
+        ? `Worker${slow.length > 1 ? "s" : ""} ${slow.join(" and ")} stop${slow.length > 1 ? "" : "s"} early, with fewer steps.`
+        : "Nobody lags, so nobody is cut.";
+  p.text(
+    `${what} GPUs wait ${Math.round(P.idle * 100)}% of the rollout phase. ${P.total} steps per update; throughput ${(P.rate / base.rate).toFixed(2)}× that without preemption.`,
+    W + 16,
+    82,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: DD-PPO's synchronous rollouts on eight workers (made-up times): bars are simulation (steps collected inside), green the shared optimisation. Choose the workload and the preemption threshold.
+
+---
+
+```notes
+What the scale bought, and the engineering that followed.
+- 2.5 billion steps, 64 V100s, 2.75 days, 180 GPU-days; "80 years of experience" at one step per second.
+- PointGoal with RGB-D and GPS+Compass: SPL 0.969 val, 0.948 test-std; success 0.997 val. Essentially solved.
+- 90% of peak by 100 million steps: most of the compute buys the last few points.
+- BPS: batch the simulator and renderer, 19,900 frames per second on one GPU. VER: variable rollouts, no sync points, 1.6 to 2.7x DD-PPO.
+```
+
+With preemption, DD-PPO trained for 2.5 billion steps of experience on 64 V100 GPUs in 2.75 days, 180 GPU-days.[^cite-ddppo-res] On [PointGoal navigation](/embodied-ai/navigation) with a depth camera and GPS+Compass (Habitat Challenge 2019), its best agent reached an SPL of 0.969 and success of 0.997 on validation, and SPL 0.948 on test-standard, within 3–5% of the shortest-path oracle. Learning had not saturated at a billion steps, though 90% of peak performance came by 100 million. The reward was shaped by progress: $r_t = -\Delta d_{\text{geo}} - 0.01$ per step, plus $2.5\,\mathrm{SPL}$ at the end. Later systems attacked the cost of each step instead.[^cite-fast]
+
+Table: Throughput systems for training Habitat navigation agents, as their papers report them.
+
+| System | Idea | Reported speed |
+|---|---|---|
+| DD-PPO (2020) | Synchronous all-reduce, stragglers preempted | 107× on 128 GPUs over serial |
+| BPS (2021) | Batched rendering and simulation on one GPU | 19,900 frames/s on one RTX 3090, 110× DD-PPO's system |
+| VER (2022) | A variable amount of experience per environment, no synchronisation points | 1.6–2× DD-PPO on navigation, 2.5–2.7× on mobile manipulation |
+
+[^cite-ddppo-res]: Wijmans et al., 2020 [@wijmans2020], Section 6 and Table 1. The SE-ResNeXt101 encoder with a 1024-d LSTM, trained on Gibson-2+ scenes.
+[^cite-ver-emerge]: Wijmans et al., 2022 [@wijmans2022], abstract; Habitat 2.0's Home Assistant Benchmark.
+[^cite-fast]: Shacklett et al., 2021 [@shacklett2021], Table 1: depth agents; a single GPU then trains to 97% of DD-PPO's accuracy in 1.5 days. Wijmans et al., 2022 [@wijmans2022], abstract.
+
+**In practice.** Large-batch on-policy RL in a fast simulator is how every Habitat agent in this sub-section was trained, for navigation and for rearrangement. Scale also surprised: a Pick skill always started beside its table, but allowed to move its base, learned to navigate to the object and pick it with 50% success in new environments.[^cite-ver-emerge] What scale did not fix is reward design, the subject of the next two sub-sections. The collectives are those of [distributed ML training](/parallel-programming/distributed-and-ml).
+
+## Imitation from Human Demonstrations
+
+```notes
+Habitat-Web: collect human demonstrations in a browser, at crowd scale.
+- 80k ObjectNav demos, 12k Pick-and-Place; 29.3M actions, about 22.6k hours of equivalent teleoperation.
+- Humans: 93.7% success but only 42.5% SPL on MP3D val. Even people must explore.
+- Table: behaviour cloning on 70k human demos beats the best RL of the time (35.4 vs 34.6); shortest paths give 4.4.
+- "Exchange rate": one human demo is worth about four agent-gathered trajectories.
+- Why: shortest paths contain no search; humans peek into rooms and turn in place.
+```
+
+For [ObjectGoal navigation](/embodied-ai/navigation) ("find a chair"), RL needs a reward that encourages search, and engineering one is slow. **Habitat-Web** asked people instead: the Habitat simulator runs in a web browser, and crowd workers on Amazon Mechanical Turk teleoperate the virtual robot. It collected 80k ObjectNav and 12k Pick-and-Place demonstrations, 29.3M actions, the equivalent of 22.6k hours of real teleoperation.[^cite-hweb] Agents were trained by [behaviour cloning](/reinforcement-learning/exploration-offline-imitation#section-offline-and-imitation).
+
+Table: ObjectNav on the Matterport3D validation split (%), reinforcement learning against behaviour cloning on demonstrations.[^tab-hweb]
+
+| Method | Success | SPL |
+|---|---|---|
+| RL, exploration reward + added target objects | 28.4 | 11.0 |
+| RL, auxiliary tasks + exploration reward (2021 challenge winner) | 34.6 | 7.9 |
+| RL, frozen CLIP encoder | 21.6 | 8.7 |
+| BC on shortest paths | 4.4 | 2.2 |
+| BC on 35k human demonstrations | 31.6 | 8.5 |
+| BC on 70k human demonstrations | **35.4** | 10.2 |
+| Humans | 93.7 | 42.5 |
+
+Cloning 70k human demonstrations beat RL trained on 240k agent-gathered trajectories, an "exchange rate" of about four to one. The cloned agent peeked into rooms, checked corners and turned in place to look around; shortest paths hold no search at all, so cloning them fails.[^cite-hweb-b]
+
+[^cite-hweb]: Ramrakhya et al., 2022 [@ramrakhya2022].
+[^tab-hweb]: Ramrakhya et al., 2022 [@ramrakhya2022], Figure 4c. The RL rows are prior methods as reported there, among them Ye et al., 2021 [@ye2021] and Khandelwal et al., 2022 [@khandelwal2022].
+[^cite-hweb-b]: Ramrakhya et al., 2022 [@ramrakhya2022], abstract and Section 6. On Pick-and-Place the cloned agent reached about 18% on new object-receptacle placements; RL stayed at 0%.
+
+---
+
+```notes
+PIRLNav: clone first, then fine-tune with RL.
+- Problem: behaviour cloning gives an actor but no critic; a fresh critic's bad values wreck the actor early on.
+- Recipe: phase 1, learn the critic with the actor frozen; then decay the critic's learning rate while warming up the actor's, between 8M and 12M steps.
+- Step through Figure 2: each ingredient's effect on HM3D val success, 52.0 for BC to 61.9 with everything.
+- Note the SPL column moves differently: RL fine-tuning lifts SPL most.
+```
+
+Cloning copies actions, not their consequences, so it drifts in states no demonstrator visited. **PIRLNav** fine-tunes the cloned policy with RL. Cloning gives an actor but no critic, and a freshly initialised critic's poor value estimates wreck the actor early on. So the critic is trained first, with the actor frozen; then the critic's learning rate decays from $2.5\times10^{-4}$ to $1.5\times10^{-5}$ while the actor's warms up from 0 to $1.5\times10^{-5}$, between 8M and 12M steps.[^cite-pirl] Figure 2 adds the ingredients one at a time.
+
+[^cite-pirl]: Ramrakhya et al., 2023 [@ramrakhya2023], Section 3. Sparse reward: success only, no shaping.
+
+```p5
+// PIRLNav's RL fine-tuning, one ingredient at a time (HM3D validation split, 20k human
+// demonstrations, 300M steps of fine-tuning; numbers from the paper's Table 2). Left: the
+// learning-rate schedule of the full recipe. Right: success and SPL of each variant.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 230, k = Math.min(1, W / 680);
+const STEPS = ["BC only", "Naive RL fine-tune", "+ critic learning", "+ critic decay", "+ actor warm-up", "PIRLNav: all"];
+const SUCC = [52.0, 53.6, 56.7, 59.4, 58.2, 61.9];
+const SPL = [20.6, 28.6, 27.7, 26.9, 26.7, 27.9];
+const TEXT = [
+  "Behaviour cloning on 20k human demonstrations: 52.0% success, 20.6 SPL.",
+  "RL straight on top of the cloned policy, with a new critic: success barely moves (53.6%), though SPL rises to 28.6.",
+  "Train the critic first, actor frozen: 56.7%.",
+  "Critic phase, then the critic's learning rate decays: 59.4%.",
+  "Critic phase, then the actor's learning rate warms up from 0: 58.2%.",
+  "Both, as in the schedule: 61.9% success, 27.9 SPL.",
+];
+let canvas, step = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step += c.go;
+};
+
+p.draw = () => {
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const [mx, my] = mouse(), hit = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  p.cursor(usable(hit) || listed >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // Left: the schedule of the full recipe (linear axes), highlighted as the steps use it.
+  const SW = W * 0.4, X0 = 34 * Math.max(k, 0.8), X1 = SW - 6, Y0 = 26, Y1 = H - 34;
+  const sx = (m) => X0 + ((X1 - X0) * m) / 16, sy = (lr) => Y1 - ((Y1 - Y0) * lr) / 2.6e-4;
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Learning rates, full recipe", X0, 2);
+  p.noStroke();
+  p.fill(...theme.soft, step === 2 || step === 5 ? 60 : 25);
+  p.rect(sx(0), Y0, sx(8) - sx(0), Y1 - Y0);
+  p.stroke(...theme.soft, 140);
+  p.line(X0, Y1, X1, Y1);
+  p.line(X0, Y0, X0, Y1);
+  setFont(9.5 * Math.max(k, 0.85), false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  [0, 4, 8, 12, 16].forEach((m) => p.text(`${m}M`, sx(m), Y1 + 4));
+  p.text("steps of RL fine-tuning", (X0 + X1) / 2, Y1 + 16);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("actor frozen", (sx(0) + sx(8)) / 2, Y0 + 60);
+  const critic = [[0, 2.5e-4], [8, 2.5e-4], [12, 1.5e-5], [16, 1.5e-5]];
+  const actor = [[0, 0], [8, 0], [12, 1.5e-5], [16, 1.5e-5]];
+  const lineOf = (pts, col, on) => {
+    p.noFill();
+    p.stroke(...col, on ? 255 : 90);
+    p.strokeWeight(on ? 2.4 : 1.4);
+    p.beginShape();
+    pts.forEach(([m, lr]) => p.vertex(sx(m), sy(lr)));
+    p.endShape();
+    p.strokeWeight(1);
+  };
+  lineOf(critic, GREEN, step === 3 || step === 5);
+  lineOf(actor, theme.accent, step === 4 || step === 5);
+  setFont(10 * Math.max(k, 0.85), true);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.fill(...GREEN);
+  p.text("critic 2.5e-4 → 1.5e-5", sx(8.3), sy(2.5e-4) - 2);
+  p.fill(...theme.accent);
+  p.text("actor 0 → 1.5e-5", sx(8.3), sy(1.5e-5) - 6);
+
+  // Right: success (bars) and SPL (numbers) per variant, later ones faded.
+  const BX0 = SW + 96 * Math.max(k, 0.8), BX1 = W - 46, rh = (H - 26) / STEPS.length;
+  const bx = (v) => BX0 + ((BX1 - BX0) * v) / 70;
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Success % (bar) and SPL, HM3D val", SW + 10, 2);
+  STEPS.forEach((name, i) => {
+    const y = 24 + i * rh, h = rh * 0.62, on = i === step, done = i <= step;
+    setFont(10.5 * Math.max(k, 0.85), on);
+    p.noStroke();
+    p.fill(...(on ? theme.accent : done ? theme.ink : theme.soft));
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, BX0 - 6, y + h / 2);
+    if (done) {
+      p.fill(...(on ? theme.accent : theme.accent), on ? 230 : 110);
+      p.rect(BX0, y, bx(SUCC[i]) - BX0, h, 2);
+    } else {
+      p.noFill();
+      p.stroke(...theme.soft, 120);
+      p.drawingContext.setLineDash([3, 3]);
+      p.rect(BX0, y, bx(SUCC[i]) - BX0, h, 2);
+      p.drawingContext.setLineDash([]);
+      p.noStroke();
+    }
+    if (done) {
+      setFont(10.5 * Math.max(k, 0.85), on);
+      p.fill(...theme.ink);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(`${SUCC[i].toFixed(1)}`, bx(SUCC[i]) + 4, y + h / 2);
+      p.fill(...AMBER);
+      p.textAlign(p.RIGHT, p.CENTER);
+      p.text(`${SPL[i].toFixed(1)}`, W - 4, y + h / 2);
+    }
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    const short = name.replace("Naive RL fine-tune", "Naive RL").replace("PIRLNav: all", "All");
+    p.text(`${i + 1}  ${short}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 80);
+  p.line(W + 16, ly - 5, width - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(TEXT[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: PIRLNav's fine-tuning recipe, one ingredient at a time (HM3D validation split; numbers from Ramrakhya et al., 2023, Table 2). Left, the learning rates of the full recipe; right, success and SPL. Step through, or click a step.
+
+---
+
+```notes
+What the recipe reached, and what the demonstrations are worth.
+- ObjectNav Challenge 2022: 65.0% success, 33.0% SPL on both test splits; 70.4% on val.
+- Demonstration source matters: cloning 240k shortest paths 6.4%, 70k frontier-exploration runs 44.9%, 77k human 64.1%.
+- Diminishing returns: 90% of the best BC-then-RL result with under half the demonstrations.
+- Cost: 80k demos took about 2,894 hours of human time and $50k.
+```
+
+On the Habitat ObjectNav Challenge 2022, PIRLNav reached 65.0% success and 33.0% SPL on both test splits (70.4% success on validation), five points over the best published method.[^cite-pirl-res] The source of demonstrations mattered: cloning 240k shortest paths gave 6.4% success on HM3D validation, 70k runs of frontier exploration 44.9%, and 77k human demonstrations 64.1%. Returns diminished: 90% of the best result came from less than half the demonstrations, and the original 80k had cost about 2,894 hours of human teleoperation and \$50k.[^cite-pirl-cost]
+
+[^cite-pirl-res]: Ramrakhya et al., 2023 [@ramrakhya2023], Table 3. Two unpublished leaderboard entries scored higher on test-standard.
+[^cite-pirl-cost]: Ramrakhya et al., 2023 [@ramrakhya2023], Section 1 and Table 4; each source was sized to about 12M steps of experience.
+
+**In practice.** Imitation first, then RL, is also the order in which [language models](/large-language-models) are post-trained, for the same reason: demonstrations teach the shape of good behaviour, RL corrects where imitation drifts. Robot learning faces it with real data ([Learning to Act](/physical-ai/learning-to-act)).
+
+## Auxiliary Tasks and Reward Shaping
+
+```notes
+Two helpers for sample efficiency: extra losses and extra rewards.
+- Auxiliary tasks: self-supervised losses on the agent's own stream. CPC|A (contrast the future given actions), inverse dynamics, temporal distance.
+- PointNav, 40M frames: baseline SPL 0.55; best single task 0.66; all with attention fusion reach 0.55 in 7M frames, 5.5x faster.
+- They cost nothing at test time: the heads are thrown away.
+```
+
+An RL agent learns its visual encoder from the reward alone, a weak signal for a large network. **Auxiliary tasks** add self-supervised losses computed from the agent's own experience, trained beside the RL loss, $\mathcal{L} = \mathcal{L}_{\text{RL}} + \beta\,\mathcal{L}_{\text{aux}}$, with heads that are dropped at test time. Ye et al. trained [PointGoal](/embodied-ai/navigation) agents on Gibson with three kinds:[^cite-aux]
+
+- **Inverse dynamics**: predict the action taken between two consecutive observations.
+- **Temporal distance**: predict how many steps apart two observations of one trajectory are.
+- **CPC|A** (action-conditional contrastive predictive coding): given the belief state and the next $k$ actions, tell the true future observation from others.
+
+At 40M frames, the DD-PPO baseline reached SPL 0.55; the best single task reached 0.66. Adding all tasks with an attention layer that fuses their representations reached 0.55 SPL in 7M frames, 5.5× faster than the baseline, and 0.16 SPL higher at 40M.[^cite-aux-res] Adding the losses naively gave diminishing returns past a few tasks.
+
+[^cite-aux]: Ye et al., 2020 [@ye2020], Section 3; CPC|A with horizons $k$ from 1 to 16.
+[^cite-aux-res]: Ye et al., 2020 [@ye2020], Sections 1 and 4; 40M frames is about one GPU-week.
+
+---
+
+```notes
+Reward shaping for ObjectNav, and what it costs.
+- Ye et al. 2021: success 2.5, a tiny slack penalty, and a visitation bonus per 2.5 m voxel that decays with visits and with time.
+- Play Figure 3: new voxels pay, revisits pay little, late steps pay less; by the goal the bonus has paid more than success does.
+- Pathologies: no panoramic turns; "commitment" failures, still exploring after seeing the goal.
+- Fix tried: a tethered second policy head trained on the sparse reward only.
+```
+
+Shaping adds reward for progress that the task does not pay for. For [ObjectNav](/embodied-ai/navigation), Ye et al. rewarded visiting new places: the map is cut into 2.5 m voxels, and each step pays[^cite-shape]
+
+$$
+r_t = r_{\text{success}} + r_{\text{slack}} + r_{\text{explore}}, \qquad r_{\text{success}} = 2.5,\quad r_{\text{slack}} = -10^{-4},\quad r_{\text{explore}} = 0.25\,\frac{d^{\,t}}{v},
+$$
+
+where $v$ counts the steps spent so far in the current voxel and $d = 0.995$ fades exploration over the episode.[^fig-shape]
+
+[^cite-shape]: Ye et al., 2021 [@ye2021], Section 2.2. Success is paid once, on stopping within 1 m of the goal object; slack every step.
+[^fig-shape]: **The figure.** A made-up house and path, with the agent spending three steps in most voxels (a real agent moves 0.25 m per step). Bars: the exploration reward of each step.
+
+```p5
+// The visitation reward of Ye et al. (2021) along a made-up path: r_explore = 0.25 * 0.995^t / v,
+// v = steps spent so far in the current 2.5 m voxel. The agent finds the goal at the end
+// (success reward 2.5); slack is -1e-4 per step.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, k = Math.min(1, W / 680);
+const COLS = 10, ROWS = 6, D = 0.995;
+// Waypoints (voxels) of the path; the agent backtracks along the corridor (row 3).
+const WAY = [
+  [0, 3], [1, 3], [2, 3], [2, 2], [2, 1], [1, 1], [2, 1], [2, 2], [2, 3], [3, 3], [4, 3], [5, 3],
+  [5, 4], [5, 5], [6, 5], [5, 5], [5, 4], [5, 3], [6, 3], [7, 3], [7, 2], [8, 2], [8, 1],
+];
+const STAY = WAY.map((_, i) => (i === 0 ? 2 : 3));
+const PATH = WAY.flatMap((c, i) => Array(STAY[i]).fill(c));
+const N = PATH.length;
+const visits = [], reward = [];
+{
+  const seen = {};
+  PATH.forEach((c, t) => {
+    const key = c.join(",");
+    seen[key] = (seen[key] || 0) + 1;
+    visits.push(seen[key]);
+    reward.push((0.25 * Math.pow(D, t)) / seen[key]);
+  });
+}
+const GOAL = [8, 1];
+let canvas, t = 0, playing = false, last = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: Math.min(60, SIDE - 142), label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.kind === "play" || (t + c.go >= 0 && t + c.go < N));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my);
+  if (!usable(c)) return;
+  if (c.kind === "go") {
+    t += c.go;
+    playing = false;
+  } else {
+    if (!playing && t === N - 1) t = 0;
+    playing = !playing;
+    last = p.millis();
+  }
+};
+
+p.draw = () => {
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  if (playing && p.millis() - last > 110) {
+    last = p.millis();
+    if (t < N - 1) t += 1;
+    else playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The house: voxels, walls, the goal, the path so far and the agent.
+  const GW = W * 0.5, cs = Math.min((GW - 8) / COLS, (H - 24) / ROWS), gx = 4, gy = 18;
+  const cx = (c) => gx + (c + 0.5) * cs, cy = (r) => gy + (r + 0.5) * cs;
+  const count = {};
+  for (let i = 0; i <= t; i++) {
+    const key = PATH[i].join(",");
+    count[key] = (count[key] || 0) + 1;
+  }
+  const most = 6;
+  setFont(11 * Math.max(k, 0.85), true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Voxels visited (deeper = more steps)", gx, 0);
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const n = count[`${c},${r}`] || 0;
+      p.stroke(...theme.soft, 70);
+      p.fill(...theme.accent, n ? 40 + (170 * Math.min(n, most)) / most : 0);
+      p.rect(gx + c * cs, gy + r * cs, cs, cs);
+    }
+  }
+  p.stroke(...theme.ink);
+  p.strokeWeight(2.2);
+  const wall = (c0, r0, c1, r1) => p.line(gx + c0 * cs, gy + r0 * cs, gx + c1 * cs, gy + r1 * cs);
+  wall(0, 0, COLS, 0);
+  wall(0, ROWS, COLS, ROWS);
+  wall(0, 0, 0, ROWS);
+  wall(COLS, 0, COLS, ROWS);
+  wall(0, 3, 2, 3);
+  wall(3, 0, 3, 3);
+  wall(0, 4, 5, 4);
+  wall(6, 4, COLS, 4);
+  wall(7, 0, 7, 2);
+  p.strokeWeight(1);
+  p.noStroke();
+  p.fill(...GREEN);
+  p.rect(cx(GOAL[0]) - cs * 0.22, cy(GOAL[1]) - cs * 0.22, cs * 0.44, cs * 0.44, 3);
+  setFont(9.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("chair", cx(GOAL[0]) + cs * 0.3, cy(GOAL[1]));
+  p.noFill();
+  p.stroke(...AMBER, 200);
+  p.strokeWeight(1.6);
+  p.beginShape();
+  for (let i = 0; i <= t; i++) p.vertex(cx(PATH[i][0]), cy(PATH[i][1]));
+  p.endShape();
+  p.strokeWeight(1);
+  p.noStroke();
+  p.fill(...AMBER);
+  p.circle(cx(PATH[t][0]), cy(PATH[t][1]), cs * 0.36);
+
+  // The reward of each step, and the running totals.
+  const RX0 = GW + 14, RX1 = W - 4, RY0 = 30, RY1 = H - 60;
+  const bw = (RX1 - RX0) / N, ry = (v) => RY1 - ((RY1 - RY0) * v) / 0.25;
+  setFont(11 * Math.max(k, 0.85), true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("r_explore per step", RX0, 0);
+  p.stroke(...theme.soft, 120);
+  p.line(RX0, RY1, RX1, RY1);
+  p.noStroke();
+  for (let i = 0; i < N; i++) {
+    if (i <= t) p.fill(...(i === t ? theme.accent : theme.accent), i === t ? 255 : 120);
+    else p.fill(...theme.soft, 40);
+    p.rect(RX0 + i * bw, ry(reward[i]), Math.max(1, bw - 1), RY1 - ry(reward[i]));
+  }
+  setFont(9.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("0.25", RX0, RY0 - 12);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text(`step ${N - 1}`, RX1, RY1 + 3);
+  let sum = 0;
+  for (let i = 0; i <= t; i++) sum += reward[i];
+  const done = t === N - 1;
+  const totals = [
+    ["exploration", sum, theme.accent],
+    ["success", done ? 2.5 : 0, GREEN],
+  ];
+  const TX0 = RX0 + 62 * Math.max(k, 0.8), tx = (v) => TX0 + ((RX1 - 30 - TX0) * v) / 3;
+  totals.forEach(([name, v, col], i) => {
+    const y = RY1 + 18 + i * 17;
+    setFont(10.5 * Math.max(k, 0.85), false);
+    p.fill(...theme.ink);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, TX0 - 4, y + 6);
+    p.fill(...col, 210);
+    p.rect(TX0, y, Math.max(1, tx(v) - TX0), 12, 2);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(v.toFixed(2), tx(v) + 4, y + 6);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const label = c.kind === "play" ? (playing ? "Pause" : "Play") : c.label;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit || (c.kind === "play" && playing) ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...theme.accent);
+  p.text(`Step t = ${t}, visit v = ${visits[t]}`, W + 16, 32);
+  setFont(12 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const back = t > 0 && PATH[t - 1] !== PATH[t] && visits[t] > 1;
+  const why =
+    visits[t] === 1
+      ? "A new voxel pays the full bonus, faded by time."
+      : back
+        ? "Back in a voxel visited before: its earlier steps divide the bonus."
+        : "Staying in the same voxel pays less with every step.";
+  p.text(
+    `r_explore = 0.25 × 0.995^${t} / ${visits[t]} = ${reward[t].toFixed(3)}. ${why}${done ? " The agent stops by the chair: success pays 2.5, less than the exploration bonus has." : ""}`,
+    W + 16,
+    52,
+    SIDE - 18,
+  );
+};
+```
+
+Figure: The visitation reward along a made-up path: the map colours with the steps spent in each 2.5 m voxel, the bars show each step's bonus. Play it, or step with Back and Next.
+
+---
+
+```notes
+Results and the side effects of shaping.
+- Ye et al. 2021: 24.5% success, 8.1% SPL on the 2020 ObjectNav Challenge test-std, best at the time.
+- Val to test drop of 14 points: small splits.
+- Failure analysis: no panoramic turns (visiting pays, looking does not); commitment failures.
+- Tethered policy: a second head trained on sparse success only, used at the end; it quit early instead.
+- Connect to PIRLNav: with a cloned start, plain sparse reward was enough.
+```
+
+With auxiliary tasks and this reward, its agents reached 24.5% success and 8.1% SPL (the best of different variants) on the 2020 Habitat ObjectNav Challenge test-standard split, the best reported at the time, and about 34% success on validation.[^cite-shape-res] The shaping left marks on behaviour: the agent rarely turned in place to look around, because visiting pays and looking does not, and it sometimes kept exploring after seeing the goal. A second policy head trained on the sparse success reward alone, used for the final 25M frames, explored worse and quit early instead.[^cite-shape-fail] PIRLNav's fine-tuning needed no shaping at all: starting from a cloned policy, success alone was enough.
+
+[^cite-shape-res]: Ye et al., 2021 [@ye2021], Tables 1 and 2; validation and test differed by about 14 points of success.
+[^cite-shape-fail]: Ye et al., 2021 [@ye2021], Section 4.1 and Section 2.2 (the "tethered" policy).
+
+**In practice.** Auxiliary losses are cheap and now routine in embodied RL; shaped rewards are still written by hand for each task, and each one teaches some behaviour nobody asked for, the [reward hacking](/reinforcement-learning/rl-in-practice) of RL in general. Rewards for novelty itself return in [Curiosity and Development](/embodied-ai/curiosity-and-development).
