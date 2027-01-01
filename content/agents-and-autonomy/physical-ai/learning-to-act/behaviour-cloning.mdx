@@ -1,0 +1,647 @@
+---
+title: Behaviour Cloning and Its Failure Modes
+description: "Imitation as supervised learning: how a policy is fitted to demonstrations, why its small errors compound quadratically over a long task and how DAgger makes them linear, and why plain regression fails when demonstrators disagree"
+date: 2027-01-01
+tags: [Physical AI, Imitation Learning]
+order: 1
+---
+
+```notes
+Section 3.1: the simplest way to teach a robot, and the one most robot foundation models still use.
+- Supervised imitation: record (observation, action) pairs, fit a network. ALVINN did it in 1989.
+- Two failure modes that shape everything in Chapter 4: compounding error over long horizons, and averaging when demonstrators disagree.
+```
+
+## Supervised Imitation
+
+```notes
+Define learning from demonstration, then behaviour cloning as plain supervised learning.
+- ALVINN: the first famous example, trained on simulated road images, then on a human driver in under 5 minutes.
+- Point at the figure: the pipeline is the same today; only the cameras, networks and action rates changed.
+- Worked numbers: 50 demonstrations of 20 seconds at 50 Hz is 50,000 training pairs.
+```
+
+**Learning from demonstration** (LfD) derives a policy from examples of a teacher performing the task: sequences of state–action pairs recorded while the teacher acts, gathered by anything from teleoperating the robot itself to a person doing the task while being observed.[^bc-argall] The simplest way to use them ignores that they are sequences. Treat every recorded pair as an independent labelled example, and fit a network that predicts the action from the observation. This is **behaviour cloning** (BC).
+
+> **Definition** (Behaviour cloning). Given demonstrations $\mathcal{D} = \{(o_i, a_i)\}_{i=1}^{N}$ of observations and the demonstrator's actions, behaviour cloning fits a policy $\pi_\theta(a \mid o)$ by maximum likelihood, $\min_\theta \, \mathbb{E}_{(o, a) \sim \mathcal{D}} \big[-\log \pi_\theta(a \mid o)\big]$. With a Gaussian policy of fixed variance this is the mean squared error $\lVert a - f_\theta(o) \rVert^2$.
+
+The first widely known instance steered a van. ALVINN was a three-layer network that took a 30 × 32 video image and an 8 × 32 laser range image and coded the steering direction in 45 output units. Trained on 1,200 simulated road images, it drove the NAVLAB test vehicle at 0.5 m/s along a 400 m path through woods.[^bc-alvinn] A later version learned in under five minutes by watching a human driver and drove at up to 20 miles per hour on several kinds of road.[^bc-alvinn2]
+
+> **Example** (made up). A person teleoperates an arm through 50 demonstrations of 20 seconds each, logged at 50 Hz. That is $50 \times 20 \times 50 = 50{,}000$ pairs $(o_t, a_t)$, each an image plus joint angles and the next joint targets: a small supervised dataset, fitted in hours on one GPU.
+
+[^bc-argall]: Argall et al., 2009 [@argall2009].
+
+[^bc-alvinn]: Pomerleau, 1989 [@pomerleau1989]; the van was the CMU NAVLAB, and the test was "under the limited conditions tested".
+
+[^bc-alvinn2]: Pomerleau, 1991 [@pomerleau1991].
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  P["Demonstrator (teleoperation)"] --> D["Dataset of (observation, action) pairs"]
+  D --> L["Supervised loss: -log π(a | o)"]
+  L --> N["Policy network π(a | o)"]
+  N --> R["Robot acts"]
+  R -- "new observation" --> N
+```
+
+Figure: Behaviour cloning: demonstrations become a supervised dataset, and the fitted policy then runs in closed loop, on observations produced by its own actions.
+
+**In practice.** Behaviour cloning on teleoperated demonstrations trains the single-task policies of [Chapter 4](/physical-ai/imitation-at-scale) and, at scale, the vision-language-action models of [Chapter 6](/physical-ai/vla-models). The textbook treatment is in [Offline RL and Imitation Learning](/reinforcement-learning/exploration-offline-imitation#section-offline-and-imitation); what changes on robots is the observation (cameras, joint angles), the action (joint or end-effector targets, many times a second) and the price of each demonstration.
+
+## Compounding Error and DAgger
+
+```notes
+The closed loop in the last figure is the problem: the training data are the expert's states, the test states are the learner's own.
+- Derive the bound on the slide: a first mistake at time t can cost every remaining step, so the cost sums to T² ε.
+- DAgger trains on the learner's own states, labelled by the expert: cost uTε, linear.
+- On the figure: step 1 the lost runs, step 2 the quadratic curve, step 3 the DAgger runs, step 4 the numbers at T = 100. Try ε = 2%.
+- Lead-in to Chapter 4: at 50 Hz, T is large. Action chunking shortens it.
+```
+
+At training time the policy sees the expert's observations; at test time it sees the ones its own actions produce. A small error moves the robot slightly off the expert's path, to a state with no data nearby, where the next error is more likely. Ross and Bagnell made this precise.[^bc-ross10] Take a task of $T$ steps with a cost $C(s, a) \in [0, 1]$ per step, let $J(\pi)$ be the expected total cost of policy $\pi$, and let $\varepsilon$ be the learner's probability of disagreeing with the expert $\pi^*$, averaged over the states the expert visits.
+
+> **Theorem** (Compounding error). If $\mathbb{E}_{s \sim d_{\pi^*}}\big[\Pr(\hat\pi(s) \neq \pi^*(s))\big] \le \varepsilon$, then $J(\hat\pi) \le J(\pi^*) + T^2 \varepsilon$, and there are tasks where the cost grows this fast.
+
+> **Proof**. Let $\varepsilon_t$ be the learner's error rate on the expert's states at time $t$, so $\sum_t \varepsilon_t = T\varepsilon$, and $p_t$ the probability that it has made no mistake in the first $t$ steps. While it has made none, it is in states the expert visits, where its extra cost, weighted by the probability of being there, is at most $\varepsilon_t$; once it has erred, it pays at most 1 per step. So $J(\hat\pi) \le J(\pi^*) + \sum_{t=1}^{T} \big[\varepsilon_t + (1 - p_{t-1})\big]$. A first mistake by time $t - 1$ has probability $1 - p_{t-1} \le \sum_{i \lt t} \varepsilon_i$. Hence $J(\hat\pi) \le J(\pi^*) + \sum_{t=1}^{T} \sum_{i \le t} \varepsilon_i \le J(\pi^*) + T \cdot T\varepsilon$.
+
+**DAgger** (dataset aggregation) removes the cause.[^bc-dagger] Run the current policy, record the states *it* reaches, ask the expert what it would have done there, add those labels to the dataset, retrain, and repeat. The learner is then trained on its own state distribution. If one wrong action raises the expert's cost-to-go by at most $u$, DAgger finds a policy with $J(\hat\pi) \le J(\pi^*) + u T \varepsilon_N + O(1)$, where $\varepsilon_N$ is the training loss on the aggregated data: linear in $T$. The constant $u$ is small when the expert can recover from the learner's mistakes within a few steps.[^bc-u]
+
+> **Example** (made up). A 10-second task at 50 Hz has $T = 500$. With $\varepsilon = 0.001$, cloning's bound is $T^2\varepsilon = 250$ steps of cost, half the episode; DAgger's, with $u = 5$, is $uT\varepsilon = 2.5$.
+
+[^bc-ross10]: Ross and Bagnell, 2010 [@ross2010]; the proof here follows theirs.
+
+[^bc-dagger]: Ross et al., 2011 [@ross2011].
+
+[^bc-u]: **Try it:** the figure is a toy with $u = 5$: a cloned policy that errs stays lost, a DAgger policy recovers in 5 steps. Pick $\varepsilon$ in the column; all numbers made up, runs seeded.
+
+```p5
+// Compounding error, a toy. At every step the learner errs with probability
+// ε. A cloned policy that errs is lost for the rest of the run (cost 1 per
+// step: the worst case of the bound); a DAgger policy, trained on its own
+// states, recovers after u = 5 steps. Top: eight seeded runs of T = 100 steps,
+// the same random draws for both. Bottom: the expected cost against the
+// horizon T, exact for this toy, with both bounds dashed. All made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 240;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const STEPS = ["A first mistake", "Cost grows as T²", "DAgger recovers", "Compare at T = 100"];
+const T = 100, RUNS = 8, U = 5, EPS = [0.005, 0.01, 0.02];
+const seeded = (seed) => () => {
+  seed |= 0;
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const DRAWS = Array.from({ length: RUNS }, (_, i) => Array.from({ length: T }, seeded(11 + 37 * i)));
+// One run: 1 where the step costs (lost or recovering), 0 where it is on the expert's path.
+const runBC = (draws, eps) => {
+  let lost = false;
+  return draws.map((d) => (lost = lost || d < eps) ? 1 : 0);
+};
+const runDAgger = (draws, eps) => {
+  let left = 0;
+  return draws.map((d) => {
+    if (left > 0) return left--, 1;
+    if (d < eps) return (left = U - 1), 1;
+    return 0;
+  });
+};
+// Expected cumulative cost for T = 0 … 100, exact for the toy.
+const curveBC = (eps) => {
+  const out = [0];
+  for (let t = 1; t <= T; t++) out.push(out[t - 1] + 1 - Math.pow(1 - eps, t));
+  return out;
+};
+const curveDAgger = (eps) => {
+  let dist = Array(U).fill(0); // dist[r]: probability of r recovery steps left
+  dist[0] = 1;
+  const out = [0];
+  for (let t = 1; t <= T; t++) {
+    const next = Array(U).fill(0);
+    let cost = 0;
+    next[U - 1] += dist[0] * eps;
+    next[0] += dist[0] * (1 - eps);
+    cost += dist[0] * eps;
+    for (let r = 1; r < U; r++) (next[r - 1] += dist[r]), (cost += dist[r]);
+    dist = next;
+    out.push(out[t - 1] + cost);
+  }
+  return out;
+};
+const CURVES = EPS.map((e) => ({ bc: curveBC(e), dag: curveDAgger(e) }));
+let canvas, step = 0, ei = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const pills = EPS.map((e, i) => ({ i, x: W + 16 + i * 62, w: 56, label: `ε ${(e * 100).toFixed(1)}%` }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (my < 28 || my > 50 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const TOP = 58;
+const fmt = (v) => (v < 10 ? v.toFixed(1) : v.toFixed(0));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, TOP), c = controlAt(mx, my), e = pillAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+  else if (e) ei = e.i;
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const [mx, my] = mouse(), hit = controlAt(mx, my), ph = pillAt(mx, my);
+  p.cursor(usable(hit) || ph || stepHit(mx, my, STEPS.length, W, TOP) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const eps = EPS[ei], cv = CURVES[ei];
+  const X0 = 40, X1 = W - 10;
+  const bc = DRAWS.map((d) => runBC(d, eps)), dag = DRAWS.map((d) => runDAgger(d, eps));
+
+  // The runs: one bar per run, a cell per step, amber where the step costs.
+  setFont(11 * k, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  const who = step < 2 ? "cloned policy" : step === 2 ? "DAgger" : "cloned (upper half) and DAgger (lower half)";
+  p.text(`Eight runs of T = ${T} steps, ε = ${(eps * 100).toFixed(1)}% per step: ${who}`, X0, 8);
+  const cw = (X1 - X0) / T, RY = 20, RH = 8, RG = 3;
+  for (let r = 0; r < RUNS; r++) {
+    const y = RY + r * (RH + RG);
+    for (let t = 0; t < T; t++) {
+      const x = X0 + t * cw;
+      if (step === 3) {
+        p.fill(...(bc[r][t] ? AMBER : GREEN), bc[r][t] ? 230 : 70);
+        p.rect(x, y, cw + 0.3, RH / 2);
+        p.fill(...(dag[r][t] ? AMBER : GREEN), dag[r][t] ? 230 : 70);
+        p.rect(x, y + RH / 2, cw + 0.3, RH / 2);
+      } else {
+        const lost = step === 2 ? dag[r][t] : bc[r][t];
+        p.fill(...(lost ? AMBER : GREEN), lost ? 230 : 70);
+        p.rect(x, y, cw + 0.3, RH);
+      }
+    }
+  }
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("runs", X0 - 5, RY + (RUNS * (RH + RG)) / 2);
+
+  // The expected cost against the horizon.
+  const PY0 = 122, PY1 = H - 22, YMAX = 100;
+  const px = (t) => X0 + (t / T) * (X1 - X0), py = (c) => PY1 - (Math.min(c, YMAX) / YMAX) * (PY1 - PY0);
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(X0, PY1, X1, PY1);
+  p.line(X0, PY0, X0, PY1);
+  p.drawingContext.setLineDash([2, 3]);
+  p.line(px(0), py(0), px(T), py(T)); // cost = T: lost from the first step
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("0", X0 - 4, PY1);
+  p.text("100", X0 - 4, PY0);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("expected cost (steps)", X0 + 4, PY0 - 14);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("horizon T →", X1, PY1 + 4);
+  p.textAlign(p.RIGHT, p.BOTTOM);
+  p.text("cost = T: lost from the start", px(T * 0.62), py(T * 0.62) - 2);
+  const curve = (vals, hue, dashed, label) => {
+    p.noFill();
+    p.stroke(...hue);
+    p.strokeWeight(dashed ? 1.2 : 2);
+    if (dashed) p.drawingContext.setLineDash([5, 4]);
+    p.beginShape();
+    vals.forEach((c, t) => p.vertex(px(t), py(c)));
+    p.endShape();
+    p.drawingContext.setLineDash([]);
+    if (label) {
+      const t = vals.findIndex((c, i) => i > 0 && c >= i - 1e-9);
+      const at = t > 0 ? t : T;
+      p.noStroke();
+      p.fill(...hue);
+      setFont(10.5 * k, !dashed);
+      p.textAlign(p.RIGHT, p.BOTTOM);
+      p.text(label, px(at) - 4, py(vals[at]) - 3);
+    }
+  };
+  const tt = Array.from({ length: T + 1 }, (_, t) => t);
+  if (step >= 1) curve(tt.map((t) => Math.min(t * t * eps, t)), AMBER, true, "T²ε");
+  curve(cv.bc, AMBER, false, step >= 1 ? "" : "cloning");
+  if (step >= 1) {
+    p.noStroke();
+    p.fill(...AMBER);
+    setFont(10.5 * k, true);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text("cloning", px(T * 0.72) + 4, py(cv.bc[Math.round(T * 0.72)]) - 2);
+  }
+  if (step >= 2) {
+    curve(tt.map((t) => U * t * eps), GREEN, true, "");
+    curve(cv.dag, GREEN, false, "");
+    p.noStroke();
+    p.fill(...GREEN);
+    setFont(10.5 * k, true);
+    p.textAlign(p.RIGHT, p.BOTTOM);
+    p.text("DAgger, and uTε dashed", px(T), py(U * T * eps) - 3);
+  }
+  if (step === 3) {
+    for (const [v, hue] of [[cv.bc[T], AMBER], [cv.dag[T], GREEN]]) {
+      p.noStroke();
+      p.fill(...hue);
+      p.circle(px(T), py(v), 7);
+      setFont(11 * k, true);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(fmt(v), px(T) + 6, py(v));
+    }
+  }
+
+  // The explanation column.
+  const lost = bc.filter((r) => r[T - 1]).length;
+  const avg = bc.reduce((s, r) => s + r.reduce((a, b) => a + b, 0), 0) / RUNS;
+  const pct = `${(eps * 100).toFixed(1)}%`;
+  const LESSONS = [
+    `Each bar is a run of ${T} steps. The learner errs with probability ${pct} per step; after its first mistake the cloned policy is in states it never saw, and stays lost (amber). Here ${lost} of 8 runs get lost, costing ${fmt(avg)} steps on average.`,
+    `Averaged over runs, the expected cost is the sum of 1 − (1 − ε)^t over the steps, about εT²/2 for small ε: quadratic in T. The bound T²ε (dashed) is what the worst case can reach. At T = 100 the curve is at ${fmt(cv.bc[T])}.`,
+    `DAgger's learner was trained on the states it reaches itself, so after a mistake it recovers within u = 5 steps: short amber bursts. Its expected cost grows linearly, just under uTε = ${fmt(U * T * eps)}.`,
+    `At T = 100: cloning costs ${fmt(cv.bc[T])} steps, DAgger ${fmt(cv.dag[T])}. At 50 Hz, 100 steps are two seconds; a 30-second task is 1,500 steps, where T² makes cloning's bound useless. Shortening T is what action chunking does.`,
+  ];
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  for (const c of pills) {
+    const on = c.i === ei;
+    p.fill(...theme.accent, on ? 230 : c === ph ? 70 : 30);
+    p.rect(c.x, 28, c.w, 22, 11);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), on);
+    p.text(c.label, c.x + c.w / 2, 39);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, TOP + i * 15);
+  });
+  const ly = TOP + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Compounding error in a toy: a cloned policy that errs stays lost, a DAgger policy recovers in five steps; expected cost against the horizon, bounds dashed (made up, seeded). Step through, or pick ε.
+
+**In practice.** Nobody runs textbook DAgger on a robot, because an expert cannot easily label a state by watching it. The practical form is the **intervention**: a person watches the robot, takes over when it drifts, and the takeover is logged as new training data on exactly the states the policy reaches. The human-in-the-loop RL systems of [Section 3.2](/physical-ai/learning-to-act#section-rl-for-robots) collect corrections this way. The bound also explains why policies that predict several actions at once help: they cut the number of decisions $T$ ([Section 4.1](/physical-ai/imitation-at-scale#section-teleoperation-and-act)).
+
+## Multimodal Demonstrations
+
+```notes
+The second failure: two demonstrators, two right answers, and a regression loss that splits the difference.
+- Proposition: the MSE minimizer is the conditional mean, which can lie between the modes, here inside the obstacle.
+- Fixes: model the whole action distribution. Implicit BC with an energy over actions; discretize-and-offset (BeT); diffusion (next chapter).
+- On the figure: step 2 the averaged policy drives into the box; step 3 the energy over headings with two minima; step 4 the implicit policy commits to one. Toggle the mode.
+- Evidence: Implicit BC, 60 real trials per task: 83% vs 7% on a 1 mm insertion.
+```
+
+People do not all solve a task the same way, and one person does not solve it the same way twice. Facing a box on the table, half the demonstrations go around its left side and half around its right. Both are correct. A policy fitted with squared error cannot represent that choice.
+
+> **Proposition** (Regression averages modes). Over functions $f$ of the observation, $\mathbb{E}\big[\lVert a - f(o) \rVert^2\big]$ is minimized by the conditional mean $f^*(o) = \mathbb{E}[a \mid o]$.
+
+> **Proof**. For each $o$, $\mathbb{E}[\lVert a - c \rVert^2 \mid o] = \mathbb{E}[\lVert a - \mathbb{E}[a \mid o] \rVert^2 \mid o] + \lVert \mathbb{E}[a \mid o] - c \rVert^2$, smallest at $c = \mathbb{E}[a \mid o]$.
+
+> **Example** (made up). In front of the box, demonstrators steer 30° left or 30° right, equally often. The regression's answer is their mean, 0°: straight into the box, an action no demonstrator ever took.
+
+The remedy is to model the distribution $p(a \mid o)$ rather than its mean. **Implicit behaviour cloning** learns an energy $E_\theta(o, a)$ over observation–action pairs, low where the demonstrations are, and acts by optimizing it, $\hat a = \arg\min_a E_\theta(o, a)$, by sampling or gradient steps; such a policy can represent several modes and discontinuities.[^bc-ibc] On a real xArm6 pushing from images, with 60 trials per method and task, it succeeded 83.3% of the time at inserting a block into a fixture with 1 mm tolerance, against 6.7% for the same setup trained with squared error.[^bc-ibc-n] Other answers discretize actions into bins and predict an offset within the chosen bin, as the Behavior Transformer does,[^bc-bet] or generate the action by diffusion, the subject of [Section 4.2](/physical-ai/imitation-at-scale#section-diffusion-policy).[^bc-try2]
+
+[^bc-ibc]: Florence et al., 2021 [@florence2021].
+
+[^bc-ibc-n]: Florence et al., 2021 [@florence2021]: 223 demonstrations; 20 rollouts for each of 3 seeds.
+
+[^bc-try2]: **Try it:** step through, then switch the mode. The demonstrations are made up and mirror-symmetric; the regression is a kernel average.
+
+[^bc-bet]: Shafiullah et al., 2022 [@shafiullah2022].
+
+```p5
+// Two modes in the demonstrations: eight made-up paths from the start (left)
+// to the goal (right), four around each side of a box, mirror-symmetric.
+// A policy maps the position to a heading. Fitted with squared error (kernel
+// regression here), it predicts the mean heading, 0 on the centre line, and
+// drives into the box. An implicit policy keeps an energy over headings, low
+// where the demonstrations are, and follows a minimum: one mode. The inset
+// shows that energy at the probe point. Back/Next/Reset, a step, or a mode.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 232;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const STEPS = ["Demonstrations", "Regress with MSE", "An energy over actions", "Implicit policy"];
+const LESSONS = [
+  "Eight demonstrations from start to goal: four pass above the box, four below. Both ways are right; no demonstrator drives through the box.",
+  "Squared error makes the policy predict the mean heading of the demonstrations near it. On the centre line the two modes cancel: the mean is straight ahead, into the box.",
+  "An implicit policy scores every heading with an energy, low where demonstrations were (green ticks). At the probe point it has two minima, one per way around; the mean (amber) sits on a ridge.",
+  "Acting by following one minimum, the policy commits to a way around and reaches the goal. Which one it takes is a choice: try the other mode.",
+];
+const X0 = 0.08, X1 = 0.92, BOX = [0.42, 0.58, 0.36, 0.64], PROBE = [0.25, 0.5];
+const AMPS = [0.22, 0.25, 0.28, 0.31];
+const DEMOS = AMPS.flatMap((A, i) => [1, -1].map((s) => ({ A, s, i })));
+const phase = (x) => (Math.PI * (x - X0)) / (X1 - X0);
+const demoY = (d, x) => 0.5 + d.s * (d.A * Math.sin(phase(x)) + 0.015 * Math.sin(6 * x + d.i));
+const demoSlope = (d, x) => d.s * ((d.A * Math.PI) / (X1 - X0) * Math.cos(phase(x)) + 0.09 * Math.cos(6 * x + d.i));
+const weights = (x, y) => {
+  const lw = DEMOS.map((d) => -((y - demoY(d, x)) ** 2) / (2 * 0.06 * 0.06));
+  const top = Math.max(...lw);
+  return lw.map((v) => Math.exp(v - top));
+};
+const heads = (x) => DEMOS.map((d) => Math.atan(demoSlope(d, x)));
+const meanHeading = (x, y) => {
+  const w = weights(x, y), h = heads(x);
+  return w.reduce((s, wi, i) => s + wi * h[i], 0) / w.reduce((a, b) => a + b, 0);
+};
+const GRID = Array.from({ length: 141 }, (_, i) => -1.3 + (2.6 * i) / 140);
+const density = (x, y) => {
+  const w = weights(x, y), h = heads(x);
+  return GRID.map((a) => w.reduce((s, wi, i) => s + wi * Math.exp(-((a - h[i]) ** 2) / (2 * 0.1 * 0.1)), 0));
+};
+const modesAt = (x, y) => {
+  const d = density(x, y);
+  return GRID.filter((a, i) => i > 0 && i < GRID.length - 1 && d[i] >= d[i - 1] && d[i] > d[i + 1]);
+};
+const inBox = (x, y) => x >= BOX[0] && x <= BOX[1] && y >= BOX[2] && y <= BOX[3];
+const rollout = (policy) => {
+  let x = X0, y = 0.5, prev = null;
+  const pts = [[x, y]];
+  while (x < X1 && !inBox(x, y)) {
+    const a = policy(x, y, prev);
+    prev = a;
+    x += 0.008;
+    y += Math.tan(a) * 0.008;
+    pts.push([x, y]);
+  }
+  return { pts, hit: inBox(x, y) };
+};
+const MSE = rollout((x, y) => meanHeading(x, y));
+const implicit = (sign) =>
+  rollout((x, y, prev) => {
+    const ms = modesAt(x, y);
+    if (!ms.length) return meanHeading(x, y);
+    const want = prev === null ? sign * 0.6 : prev;
+    return ms.reduce((b, a) => (Math.abs(a - want) < Math.abs(b - want) ? a : b));
+  });
+const IMPLICIT = [implicit(1), implicit(-1)];
+const PROBE_D = density(...PROBE), PROBE_H = heads(PROBE[0]), PROBE_MEAN = meanHeading(...PROBE);
+let canvas, step = 0, mode = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const pills = [
+  { m: 0, x: W + 16, w: 90, label: "Mode: above" },
+  { m: 1, x: W + 112, w: 90, label: "Mode: below" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (my < 28 || my > 50 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const TOP = 58;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, TOP), c = controlAt(mx, my), m = pillAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+  else if (m) (mode = m.m), (step = 3);
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const [mx, my] = mouse(), hit = controlAt(mx, my), ph = pillAt(mx, my);
+  p.cursor(usable(hit) || ph || stepHit(mx, my, STEPS.length, W, TOP) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+
+  // The scene: normalized (x, y) in [0, 1]², y up.
+  const SX0 = 10, SX1 = W * 0.6, SY0 = 14, SY1 = H - 14;
+  const sx = (x) => SX0 + x * (SX1 - SX0), sy = (y) => SY1 - y * (SY1 - SY0);
+  p.noFill();
+  p.stroke(...theme.soft, 90);
+  p.strokeWeight(1);
+  p.rect(SX0, SY0, SX1 - SX0, SY1 - SY0, 4);
+  p.noStroke();
+  p.fill(...theme.ink, 200);
+  p.rect(sx(BOX[0]), sy(BOX[3]), sx(BOX[1]) - sx(BOX[0]), sy(BOX[2]) - sy(BOX[3]), 3);
+  p.fill(...theme.paper);
+  setFont(10.5 * k, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("box", sx(0.5), sy(0.5));
+  // Demonstrations.
+  DEMOS.forEach((d) => {
+    p.noFill();
+    p.stroke(...GREEN, step === 0 ? 200 : 90);
+    p.strokeWeight(1.3);
+    p.beginShape();
+    for (let x = X0; x <= X1 + 1e-9; x += 0.01) p.vertex(sx(x), sy(demoY(d, x)));
+    p.endShape();
+  });
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.circle(sx(X0), sy(0.5), 9);
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(2);
+  p.circle(sx(X1), sy(0.5), 12);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("start", sx(X0), sy(0.5) + 8);
+  p.text("goal", sx(X1), sy(0.5) + 9);
+  const path = (run, hue) => {
+    p.noFill();
+    p.stroke(...hue);
+    p.strokeWeight(2.4);
+    p.beginShape();
+    run.pts.forEach(([x, y]) => p.vertex(sx(x), sy(y)));
+    p.endShape();
+    if (run.hit) {
+      const [x, y] = run.pts[run.pts.length - 1];
+      p.stroke(...AMBER);
+      p.strokeWeight(2.6);
+      p.line(sx(x) - 6, sy(y) - 6, sx(x) + 6, sy(y) + 6);
+      p.line(sx(x) - 6, sy(y) + 6, sx(x) + 6, sy(y) - 6);
+    }
+  };
+  if (step === 1) path(MSE, AMBER);
+  if (step === 3) path(IMPLICIT[mode], theme.accent);
+  if (step === 2) {
+    p.noFill();
+    p.stroke(...theme.accent);
+    p.strokeWeight(2);
+    p.circle(sx(PROBE[0]), sy(PROBE[1]), 11);
+    p.noStroke();
+    p.fill(...theme.accent);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    p.text("probe", sx(PROBE[0]), sy(PROBE[1]) - 8);
+  }
+
+  // The inset: energy over headings at the probe point.
+  const IX0 = W * 0.66, IX1 = W - 8, IY0 = 34, IY1 = H - 40;
+  const ix = (a) => IX0 + ((a + 1.3) / 2.6) * (IX1 - IX0);
+  setFont(11 * k, true);
+  p.noStroke();
+  p.fill(...(step >= 2 ? theme.ink : theme.soft));
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Energy over headings at the probe", IX0, 10);
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(IX0, IY1, IX1, IY1);
+  p.noStroke();
+  setFont(10 * k, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("left", IX0 + 10, IY1 + 4);
+  p.text("straight", ix(0), IY1 + 4);
+  p.text("right", IX1 - 10, IY1 + 4);
+  p.text("heading →", (IX0 + IX1) / 2, IY1 + 17);
+  if (step >= 2) {
+    const E = PROBE_D.map((d) => -Math.log(d + 1e-6));
+    const lo = Math.min(...E), hi = Math.min(Math.max(...E), lo + 8);
+    const ey = (e) => IY1 - 12 - ((Math.min(e, hi) - lo) / (hi - lo)) * (IY1 - IY0 - 22);
+    p.noFill();
+    p.stroke(...theme.accent);
+    p.strokeWeight(2);
+    p.beginShape();
+    E.forEach((e, i) => p.vertex(ix(GRID[i]), ey(e)));
+    p.endShape();
+    p.stroke(...GREEN);
+    p.strokeWeight(1.5);
+    PROBE_H.forEach((a) => p.line(ix(a), IY1 - 7, ix(a), IY1));
+    p.stroke(...AMBER);
+    p.strokeWeight(1.6);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(ix(PROBE_MEAN), IY0, ix(PROBE_MEAN), IY1);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...AMBER);
+    setFont(10.5 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text("MSE:", ix(PROBE_MEAN) + 4, (IY0 + IY1) / 2 - 7);
+    p.text("the mean", ix(PROBE_MEAN) + 4, (IY0 + IY1) / 2 + 7);
+    const ms = GRID.map((a, i) => [a, E[i]]).filter(([, e], i) => i > 0 && i < E.length - 1 && e <= E[i - 1] && e < E[i + 1]);
+    ms.forEach(([a, e]) => {
+      p.fill(...theme.accent);
+      p.circle(ix(a), ey(e), 7);
+    });
+    p.fill(...theme.accent);
+    setFont(10.5 * k, true);
+    p.textAlign(p.CENTER, p.BOTTOM);
+    ms.forEach(([a, e]) => p.text("min", ix(a), ey(e) - 6));
+    p.fill(...theme.soft);
+    setFont(10 * k, false);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("low energy = likely action", IX0, 24);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  for (const c of pills) {
+    const on = step === 3 && c.m === mode;
+    p.fill(...theme.accent, on ? 230 : c === ph ? 70 : 30);
+    p.rect(c.x, 28, c.w, 22, 11);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), on);
+    p.text(c.label, c.x + c.w / 2, 39);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, TOP + i * 15);
+  });
+  const ly = TOP + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Two ways around a box: squared-error cloning averages them and drives into it; an implicit policy's energy over headings has a minimum per way, and it follows one (made up). Step through, or pick a mode.
+
+**In practice.** Multimodal demonstrations are why the action heads that followed are generative: diffusion and flow policies ([Chapter 4](/physical-ai/imitation-at-scale)), and autoregressive models over discretized action tokens, the two heads of [vision-language-action models](/physical-ai/vla-models). A policy that samples must also stay consistent from one step to the next, or it switches modes mid-motion; predicting whole action sequences at once is the usual answer.

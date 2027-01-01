@@ -1,0 +1,540 @@
+---
+title: Teleoperation and Action Chunking
+description: "Where imitation data comes from and how little of it a task needs: low-cost teleoperation rigs and hand-held grippers, Action Chunking with Transformers and its temporal ensemble, and the demonstration counts and trial counts behind published success rates"
+date: 2027-01-01
+tags: [Physical AI, Imitation Learning]
+order: 1
+---
+
+```notes
+Section 4.1: the data side and the first architecture that made fine bimanual manipulation work from a few dozen demonstrations.
+- a. Rigs: leader-follower arms, kinematic replicas, hand-held grippers. Cost and throughput, from the papers.
+- b. ACT: predict k actions at once, average the overlapping predictions.
+- c. How many demonstrations, and how to read a success rate from 20 trials.
+```
+
+## Collecting Demonstrations
+
+```notes
+Imitation is only as good as its demonstrations, and demonstrations are slow and expensive to collect.
+- Teleoperation: the robot's own sensors and actions are recorded, so there is no embodiment gap.
+- Read the table: ALOHA's puppeteering for under 20k dollars, Mobile ALOHA adds a base, GELLO a cheap replica of any arm.
+- UMI drops the robot: a hand-held gripper with a GoPro, SLAM recovers the motion. 3x faster than a spacemouse on its test task.
+- Trade-off: no robot means an embodiment gap to manage.
+```
+
+A demonstration for behaviour cloning must record what the robot would have sensed and what it should have done. The surest way is **teleoperation**: a person drives the robot itself, and its own cameras and joint encoders are logged. The data then need no translation. Cheaper ways record people without the robot, and must bridge the **embodiment gap**, the difference between the demonstrator's body and sensors and the robot's.
+
+> **Definition** (Leader–follower teleoperation). The operator moves a **leader** device with the same joint layout as the robot (the **follower**); the follower tracks the leader's joint angles, and the pair logs images, joint angles and commanded targets at the control rate.
+
+ALOHA used two small arms as leaders for two larger followers, about a scaled copy of each, and recorded at 50 Hz with four cameras; the whole bimanual system cost under \$20k.[^tel-aloha] Mobile ALOHA put it on a wheeled base, with the operator tethered to it, backdriving the wheels while both hands drive the arms, for \$32k including onboard power and compute.[^tel-mobile] GELLO builds a 3D-printed replica of a given arm, with a bill of materials under \$300 per device, and in its user study collected demonstrations more reliably and efficiently than a spacemouse or virtual-reality controllers.[^tel-gello] The **Universal Manipulation Interface** (UMI) removes the robot: a person holds a gripper carrying a GoPro with a 155° fisheye lens, and visual-inertial SLAM recovers the gripper's motion as the action.[^tel-umi]
+
+Table: Ways to collect manipulation demonstrations, with the authors' own figures.
+
+| Rig (year) | How it works | Cost, as reported | What the paper measured |
+| :-- | :-- | :-- | :-- |
+| ALOHA (2023)[^tel-t1] | leader arms puppeteer two follower arms | under \$20k in all | 50 Hz, four cameras; 50 demonstrations per task |
+| Mobile ALOHA (2024)[^tel-t2] | ALOHA on a base, operator tethered | \$32k in all | participants' task time fell by 39–52% over five tries |
+| GELLO (2023)[^tel-t3] | replica of the target arm, any of three arms | under \$300 per device | more reliable and efficient than spacemouse and VR in a user study |
+| UMI (2024)[^tel-t4] | hand-held gripper, GoPro, SLAM | \$73 gripper + \$298 camera | over 3× a spacemouse's demonstrations in the same time; SLAM error under 1 cm and 4° |
+
+[^tel-aloha]: Zhao et al., 2023 [@zhao2023].
+
+[^tel-mobile]: Fu et al., 2024 [@fu2024].
+
+[^tel-gello]: Wu et al., 2023 [@wu2023].
+
+[^tel-umi]: Chi et al., 2024 [@chi2024].
+
+[^tel-t1]: Zhao et al., 2023 [@zhao2023].
+
+[^tel-t2]: Fu et al., 2024 [@fu2024]; the two tasks timed were Wipe Wine and Use Cabinet.
+
+[^tel-t3]: Wu et al., 2023 [@wu2023].
+
+[^tel-t4]: Chi et al., 2024 [@chi2024]; on cup arrangement, at 48% of a bare hand's speed. On dynamic tossing, spacemouse teleoperation produced no successful demonstration in 15 minutes.
+
+**In practice.** ALOHA, GELLO and UMI were all released as open hardware and software; the data-scaling study of the last sub-section, by another group, collected its more than 40,000 demonstrations with UMI's hand-held grippers.[^tel-lin] Teleoperation gives data the robot can use directly; hand-held grippers trade some of that for throughput and variety of places. Which sources are used at scale, and how they are mixed, is the subject of [Chapter 5](/physical-ai/robot-data).
+
+[^tel-lin]: Lin et al., 2024 [@lin2024].
+
+## Action Chunking with Transformers
+
+```notes
+ACT's idea in one line: predict the next k actions, not one.
+- Chunking divides the number of decisions by k: the T in the T-squared bound of Section 3.1 becomes T/k.
+- Naive chunks jump at their boundaries; querying every step and averaging overlapping predictions (temporal ensembling) smooths them.
+- Trained as a conditional VAE to cope with noisy, multimodal human data.
+- On the figure: step 1 jitter, step 2 jumps at boundaries, step 3 the overlapping chunks at one instant, step 4 the smooth average. Try k = 20.
+- Evidence: 50 demonstrations per task, 25 trials: 96% slotting a battery. Chunk ablation: 1% at k = 1 to 44% at k = 100.
+```
+
+**Action chunking** makes the policy predict a sequence: $\pi_\theta(a_{t:t+k} \mid o_t)$ instead of $\pi_\theta(a_t \mid o_t)$. Executing $k$ actions per prediction divides the number of decisions in an episode by $k$, the effective horizon, so the compounding of [Section 3.1](/physical-ai/learning-to-act#section-behaviour-cloning) has fewer steps to compound over. It also helps with pauses and other behaviour in human demonstrations that depends on time, not only on the current observation.[^act-chunk]
+
+Executed naively, one chunk after another, the motion jumps whenever a new chunk starts from a fresh observation. **Temporal ensembling** queries the policy at every step instead. At time $t$, the chunks predicted at the last $k$ steps all contain an action for $t$, and the robot executes their weighted average
+$$
+a_t = \frac{\sum_i w_i \, \hat a_t^{(i)}}{\sum_i w_i}, \qquad w_i = e^{-m i},
+$$
+where $i = 0$ is the oldest prediction and $m$ sets how quickly new observations take over.[^act-te] **ACT** (Action Chunking with Transformers) trains the chunk predictor as a conditional variational autoencoder: an encoder, used only in training, compresses the demonstrated chunk into a style variable $z$; the policy, a transformer over four camera images and joint positions, decodes the chunk from the observation and $z$, with $z = 0$ at test time. The loss is reconstruction error plus $\beta$ times a KL term.[^act-cvae]
+
+On the authors' own bimanual rig, with 50 demonstrations per task, recorded at 50 Hz, and 25 trials per real task, ACT slotted a battery 96% of the time and opened a ziploc bag 88%, where earlier methods did not get past the first stage; it reached 20% on threading a velcro cable tie, its weakest result.[^act-res] In simulation, without the ensemble, success averaged over four settings rose from 1% at $k = 1$ to 44% at $k = 100$, and dipped for longer chunks as control became nearly open loop.[^act-abl]
+
+[^act-res]: Zhao et al., 2023 [@zhao2023]; Slot Battery and Slide Ziploc, against four earlier methods.
+
+[^act-abl]: Zhao et al., 2023 [@zhao2023]; the ensemble added 3.3 points.
+
+[^act-pi0]: Black et al., 2024 [@black2024]: π0 executes 16 or 25 actions of each 50-action chunk, then queries again.
+
+[^act-chunk]: Zhao et al., 2023 [@zhao2023].
+
+[^act-te]: Zhao et al., 2023 [@zhao2023]; averaging predictions for the same step, not neighbouring steps, avoids the bias of ordinary smoothing. **Try it:** pick a chunk size and step through; the errors are made up and seeded.
+
+[^act-cvae]: Zhao et al., 2023 [@zhao2023]: about 80M parameters, about 5 h of training per task on one RTX 2080 Ti.
+
+```p5
+// Action chunking, made up. A demonstrated path g(t) (dashed) over 80 steps.
+// Each query of the policy at step j predicts the positions for the next k
+// steps with its own error: an offset, a slope and a little jitter (seeded).
+// Four ways to execute: one step per query (k = 1), chunks one after another,
+// all overlapping chunks (shown at one instant), and ACT's temporal ensemble,
+// the weighted average w_i = exp(−m i) of the k predictions for each step
+// (m = 0.1, i = 0 the oldest). Back/Next/Reset, a step, or a chunk size.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236;
+const k0 = Math.min(1, W / 680); // smaller type on narrow screens
+const STEPS = ["One action per query", "Chunks, open loop", "Query every step", "Temporal ensemble"];
+const T = 80, KS = [5, 10, 20], M = 0.1, AT = 44;
+const seeded = (seed) => () => {
+  seed |= 0;
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const rand = seeded(2023);
+const gauss = () => Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand());
+const g = (t) => 0.5 + 0.27 * Math.sin((2 * Math.PI * t) / 70) + 0.07 * Math.sin((2 * Math.PI * t) / 19);
+const QUERY = Array.from({ length: T + 1 }, () => ({
+  r: 0.045 * gauss(),
+  s: 0.0025 * gauss(),
+  jit: Array.from({ length: 21 }, () => 0.006 * gauss()),
+}));
+const pred = (j, i) => g(j + i) + QUERY[j].r + QUERY[j].s * i + QUERY[j].jit[i]; // query j's action for step j + i
+const execute = (mode, kk) => {
+  const x = [g(0)];
+  for (let t = 1; t <= T; t++) {
+    if (mode === 0) x.push(pred(t - 1, 1));
+    else if (mode === 1) {
+      const j = Math.floor((t - 1) / kk) * kk;
+      x.push(pred(j, t - j));
+    } else {
+      let num = 0, den = 0;
+      for (let i = 0, j = Math.max(0, t - kk); j <= t - 1; j++, i++) {
+        const w = Math.exp(-M * i);
+        num += w * pred(j, t - j);
+        den += w;
+      }
+      x.push(num / den);
+    }
+  }
+  return x;
+};
+const stats = (x) => {
+  let err = 0, rough = 0;
+  for (let t = 1; t <= T; t++) err += Math.abs(x[t] - g(t));
+  for (let t = 1; t < T; t++) rough += Math.abs(x[t + 1] - 2 * x[t] + x[t - 1]);
+  return [err / T, rough / (T - 1)];
+};
+let canvas, step = 0, ki = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const pills = KS.map((kk, i) => ({ i, x: W + 16 + i * 62, w: 56, label: `k = ${kk}` }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (my < 28 || my > 50 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const TOP = 58;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, TOP), c = controlAt(mx, my), e = pillAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+  else if (e) ki = e.i;
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const [mx, my] = mouse(), hit = controlAt(mx, my), ph = pillAt(mx, my);
+  p.cursor(usable(hit) || ph || stepHit(mx, my, STEPS.length, W, TOP) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const kk = KS[ki];
+  const X0 = 30, X1 = W - 10, Y0 = 26, Y1 = H - 24;
+  const sx = (t) => X0 + (t / T) * (X1 - X0), sy = (v) => Y1 - v * (Y1 - Y0);
+  const mode = step === 0 ? 0 : step === 1 ? 1 : 2;
+  const x = execute(mode, kk), [err, rough] = stats(x);
+
+  // Axes and the demonstrated path.
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(X0, Y1, X1, Y1);
+  p.noStroke();
+  setFont(10 * k0, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("time step →", X1, Y1 + 4);
+  p.push();
+  p.translate(X0 - 10, (Y0 + Y1) / 2);
+  p.rotate(-Math.PI / 2);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text("position", 0, 0);
+  p.pop();
+  p.noFill();
+  p.stroke(...GREEN);
+  p.strokeWeight(1.4);
+  p.drawingContext.setLineDash([5, 4]);
+  p.beginShape();
+  for (let t = 0; t <= T; t += 0.5) p.vertex(sx(t), sy(g(t)));
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+
+  // Step 3: every query's chunk, faint, and the k predictions for step AT.
+  if (step >= 2) {
+    for (let j = 0; j < T; j++) {
+      p.noFill();
+      p.stroke(...theme.accent, step === 2 ? 45 : 22);
+      p.strokeWeight(1);
+      p.beginShape();
+      for (let i = 1; i <= kk && j + i <= T; i++) p.vertex(sx(j + i), sy(pred(j, i)));
+      p.endShape();
+    }
+  }
+  if (step === 2) {
+    p.stroke(...theme.soft, 160);
+    p.drawingContext.setLineDash([2, 3]);
+    p.line(sx(AT), Y0, sx(AT), Y1);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    for (let i = 0, j = AT - kk; j <= AT - 1; j++, i++) {
+      p.fill(...AMBER, 80 + (175 * Math.exp(-M * i)));
+      p.circle(sx(AT), sy(pred(j, AT - j)), 5);
+    }
+    p.fill(...theme.accent);
+    p.circle(sx(AT), sy(x[AT]), 8);
+    setFont(10.5 * k0, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${kk} predictions for step ${AT}`, sx(AT) + 8, sy(x[AT]) - 14);
+  }
+
+  // The executed path.
+  if (step !== 2) {
+    p.noFill();
+    p.stroke(...theme.accent);
+    p.strokeWeight(2.2);
+    p.beginShape();
+    x.forEach((v, t) => p.vertex(sx(t), sy(v)));
+    p.endShape();
+  }
+  if (step === 1) {
+    for (let t = kk; t < T; t += kk) {
+      p.noFill();
+      p.stroke(...AMBER);
+      p.strokeWeight(1.6);
+      p.circle(sx(t + 0.5), sy((x[t] + x[t + 1]) / 2), 10);
+    }
+  }
+  setFont(11 * k0, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  const title = step === 2 ? `Every query's chunk of ${kk} (faint)` : `Executed path (blue) against the demonstration (green, dashed)`;
+  p.text(title, X0, 9);
+  if (step !== 2) {
+    setFont(10.5 * k0, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`mean error ${err.toFixed(3)}, roughness ${(rough * 100).toFixed(2)}`, X1, 9);
+  }
+
+  // The explanation column.
+  const [e0, r0] = stats(execute(0, kk)), [e3, r3] = stats(execute(2, kk));
+  const LESSONS = [
+    `A policy asked for one action at a time: every step carries a fresh error, so the path jitters around the demonstration (roughness ${(r0 * 100).toFixed(2)}). Over a long task each of those steps is a decision that can compound.`,
+    `Predict ${kk} steps, execute them all, then look again: ${Math.ceil(T / kk)} decisions instead of ${T}. Inside a chunk the motion is smooth; where a new chunk starts (amber) it jumps.`,
+    `Query at every step anyway. At step ${AT}, the chunks predicted in the last ${kk} steps all hold an action for it (amber dots, darker = more weight). Their errors differ.`,
+    `Execute the weighted average of those predictions. Independent errors partly cancel: roughness ${(r3 * 100).toFixed(2)} against ${(r0 * 100).toFixed(2)} one step at a time, mean error ${e3.toFixed(3)} against ${e0.toFixed(3)}.`,
+  ];
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k0, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  for (const c of pills) {
+    const on = c.i === ki;
+    p.fill(...theme.accent, on ? 230 : c === ph ? 70 : 30);
+    p.rect(c.x, 28, c.w, 22, 11);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k0, 0.85), on);
+    p.text(c.label, c.x + c.w / 2, 39);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k0, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, TOP + i * 15);
+  });
+  const ly = TOP + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k0, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Action chunking: one action per query jitters, open-loop chunks jump at their boundaries, and ACT's temporal ensemble averages the overlapping predictions for each step (made up, seeded). Step through, or pick k.
+
+**In practice.** Chunked prediction became standard: diffusion policies and vision-language-action models emit chunks, π0's one second long at 50 Hz ([Section 4.2](/physical-ai/imitation-at-scale#section-diffusion-policy)). Temporal ensembling did not: the π0 authors found it hurt their model, which runs part of each chunk open loop and then queries again.[^act-pi0]
+
+## How Many Demonstrations?
+
+```notes
+The question every team asks first. The honest answer: it depends on the task and on how much must generalize.
+- Read the table: 50 demonstrations for one task in one lab; 1,400 for the same task anywhere; diversity beats repetition.
+- Then the statistics: a success rate from 20 trials is a wide interval. 19 of 20 is consistent with 76%.
+- On the figure: point at each result. Compare Mobile ALOHA with and without co-training: intervals do not overlap, so that difference is real. Switch to Wald to see it break at 20 of 20.
+```
+
+There is no single answer, but the published numbers have a pattern. One task in one lab, with the test objects and scene those of the demonstrations, took tens to a few hundred demonstrations. Generalizing to new places and objects took more, and the kind of data mattered more than its amount.
+
+Table: Demonstrations behind published results; each success rate is from the authors' own trials.
+
+| Task, system (date) | Demonstrations | Evaluation | Success |
+| :-- | :-- | :-- | :-- |
+| Slot Battery, ACT (Apr 2023)[^dem-1] | 50 | 25 trials | 96% |
+| Real Push-T, Diffusion Policy (Mar 2023)[^dem-2] | 136 | 20 trials | 95% |
+| Wipe Wine, Mobile ALOHA (Jan 2024)[^dem-3] | 50, plus static ALOHA data | 20 trials | 95% (50% without the static data) |
+| Cup arrangement, UMI (Feb 2024)[^dem-4] | 305 | 20 trials | 100% |
+| Cup arrangement, unseen places, UMI (Feb 2024)[^dem-5] | 1,400 in 30 places | 60 trials | 71.7% |
+| Fold Towels, data-scaling study (Oct 2024)[^dem-6] | 32 places × 50 | 40 trials, 8 unseen places | 87.5% |
+| Post-training π0 per task (Oct 2024)[^dem-7] | 5 to over 100 hours | task-specific | — |
+
+The data-scaling study measured the pattern directly, over more than 15,000 real rollouts: generalization to new objects and environments grew roughly as a power law in the *number of environments and objects*, while more demonstrations per environment stopped helping beyond a threshold; they recommend about 50 per environment–object pair for tasks like theirs.[^dem-law]
+
+[^dem-1]: Zhao et al., 2023 [@zhao2023].
+
+[^dem-2]: Chi et al., 2023 [@chi2023].
+
+[^dem-3]: Fu et al., 2024 [@fu2024]; co-training on static ALOHA data, 20 trials each.
+
+[^dem-4]: Chi et al., 2024 [@chi2024].
+
+[^dem-5]: Chi et al., 2024 [@chi2024]; 43 of 60, by 3 demonstrators in 12 person-hours.
+
+[^dem-6]: Lin et al., 2024 [@lin2024]; 5 trials in each of 8 unseen environments.
+
+[^dem-7]: Black et al., 2024 [@black2024]; the simplest tasks needed 5 hours, the most complex 100 or more.
+
+[^dem-law]: Lin et al., 2024 [@lin2024]; data from hand-held grippers, policies trained as diffusion policies.
+
+A success rate from $n$ trials is an estimate, and with $n = 20$ a loose one. Treat the $k$ successes as a binomial draw and report an interval.
+
+> **Definition** (Wilson score interval). For $k$ successes in $n$ trials, $\hat p = k/n$, and $z = 1.96$ for 95% confidence, the interval is
+> $$
+> \frac{\hat p + \frac{z^2}{2n} \pm z\sqrt{\frac{\hat p(1-\hat p)}{n} + \frac{z^2}{4n^2}}}{1 + \frac{z^2}{n}}.
+> $$
+> Unlike the textbook $\hat p \pm z\sqrt{\hat p(1 - \hat p)/n}$ (Wald), it stays inside $[0, 1]$ and is not zero wide at 0 or $n$ successes.[^dem-wilson]
+
+> **Example**. 19 of 20 gives $[76\%, 99\%]$; 20 of 20 gives $[84\%, 100\%]$; 10 of 20 gives $[30\%, 70\%]$. So 95% and 100% from 20 trials each are not distinguishable, but 95% and 50% are.[^dem-try]
+
+[^dem-wilson]: Wilson, 1927 [@wilson1927].
+
+[^dem-try]: **Try it:** point at a result to read its interval; switch to Wald to see the naive interval fail at 20 of 20.
+
+```p5
+// 95% confidence intervals for published success rates (the table above).
+// Each row is k successes in n trials; the dot is k/n and the bar its
+// interval: Wilson by default, or the naive Wald interval. Point at a row.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226;
+const k0 = Math.min(1, W / 680); // smaller type on narrow screens
+const ROWS = [
+  { name: "ACT, Slot Battery", k: 24, n: 25, note: "50 demonstrations, one task in one lab." },
+  { name: "ACT, Thread Velcro", k: 5, n: 25, note: "ACT's hardest task: success halved at every stage." },
+  { name: "Diffusion Policy, real Push-T", k: 19, n: 20, note: "136 demonstrations; the best baseline reached 20%." },
+  { name: "Mobile ALOHA, Wipe Wine", k: 19, n: 20, note: "50 demonstrations, co-trained with static ALOHA data." },
+  { name: "… without static data", k: 10, n: 20, note: "The same 50 demonstrations alone. The intervals do not overlap: co-training made a real difference." },
+  { name: "UMI, cup arrangement", k: 20, n: 20, note: "305 demonstrations. By Wilson's interval, 20 of 20 is still consistent with a true rate near 84%." },
+  { name: "UMI, unseen places", k: 43, n: 60, note: "1,400 demonstrations in 30 places; tested in two new ones. More trials, a narrower interval." },
+  { name: "Scaling study, Fold Towels", k: 35, n: 40, note: "32 environment–object pairs × 50 demonstrations; 8 unseen environments." },
+];
+const Z = 1.96;
+const wilson = (k, n) => {
+  const ph = k / n, den = 1 + (Z * Z) / n, mid = (ph + (Z * Z) / (2 * n)) / den;
+  const half = (Z * Math.sqrt((ph * (1 - ph)) / n + (Z * Z) / (4 * n * n))) / den;
+  return [mid - half, mid + half];
+};
+const wald = (k, n) => {
+  const ph = k / n, half = Z * Math.sqrt((ph * (1 - ph)) / n);
+  return [ph - half, ph + half];
+};
+let canvas, method = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pills = [
+  { m: 0, x: W + 16, w: 70, label: "Wilson" },
+  { m: 1, x: W + 92, w: 70, label: "Wald" },
+];
+const pillAt = (mx, my) => (my < 1 || my > 23 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const RY0 = 30, RH = (H - RY0 - 26) / ROWS.length;
+const rowAt = (mx, my) => (mx < 0 || mx > W || my < RY0 || my >= RY0 + RH * ROWS.length ? -1 : Math.floor((my - RY0) / RH));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = pillAt(mx, my);
+  if (c) method = c.m;
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const [mx, my] = mouse(), ph = pillAt(mx, my), over = rowAt(mx, my);
+  p.cursor(ph ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const LX = 8, AX0 = Math.min(230, W * 0.4), AX1 = W - 16;
+  const ax = (v) => AX0 + v * (AX1 - AX0);
+  // The axis: 0–100%, gridlines every 20.
+  setFont(10 * k0, false);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  for (let v = 0; v <= 1.0001; v += 0.2) {
+    p.stroke(...theme.soft, 60);
+    p.strokeWeight(1);
+    p.line(ax(v), RY0 - 4, ax(v), RY0 + RH * ROWS.length);
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.text(`${Math.round(v * 100)}%`, ax(v), RY0 - 6);
+  }
+  setFont(11 * k0, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`Success rate, ${method ? "Wald" : "Wilson"} 95% interval`, LX, 9);
+  ROWS.forEach((r, i) => {
+    const y = RY0 + RH * (i + 0.5), [lo, hi] = (method ? wald : wilson)(r.k, r.n), on = i === over;
+    if (on) {
+      p.noStroke();
+      p.fill(...theme.accent, 24);
+      p.rect(0, RY0 + RH * i, W, RH, 3);
+    }
+    setFont(11 * k0, on);
+    p.noStroke();
+    p.fill(...(on ? theme.accent : theme.ink));
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(r.name, LX, y);
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${r.k}/${r.n}`, AX0 - 8, y);
+    const bad = lo < 0 || hi > 1 || hi - lo < 1e-9;
+    p.stroke(...(bad ? AMBER : theme.accent), on ? 255 : 200);
+    p.strokeWeight(on ? 3 : 2.2);
+    p.line(ax(Math.max(0, lo)), y, ax(Math.min(1, hi)), y);
+    p.line(ax(Math.max(0, lo)), y - 4, ax(Math.max(0, lo)), y + 4);
+    p.line(ax(Math.min(1, hi)), y - 4, ax(Math.min(1, hi)), y + 4);
+    p.noStroke();
+    p.fill(...theme.ink);
+    p.circle(ax(r.k / r.n), y, 7);
+  });
+  setFont(10 * k0, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Amber: an interval that leaves [0, 100%] or has zero width.", LX, H - 18);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of pills) {
+    const on = c.m === method;
+    p.fill(...theme.accent, on ? 230 : c === ph ? 70 : 30);
+    p.rect(c.x, 1, c.w, 22, 11);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k0, 0.85), on);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  if (over >= 0) {
+    const r = ROWS[over], [lo, hi] = (method ? wald : wilson)(r.k, r.n);
+    setFont(12.5 * Math.max(k0, 0.85), true);
+    p.fill(...theme.accent);
+    p.text(r.name, W + 16, 34, SIDE - 18);
+    setFont(12.5 * Math.max(k0, 0.85), false);
+    p.fill(...theme.ink);
+    const pct = (v) => `${(v * 100).toFixed(0)}%`;
+    p.text(`${r.k} of ${r.n} = ${(100 * r.k / r.n).toFixed(1)}%. ${method ? "Wald" : "Wilson"} interval: ${pct(lo)} to ${pct(hi)}. ${r.note}`, W + 16, 54, SIDE - 18);
+  } else {
+    setFont(12.5 * Math.max(k0, 0.85), false);
+    p.fill(...theme.soft);
+    p.text(
+      method
+        ? "Wald's interval, p ± 1.96·√(p(1 − p)/n), breaks at the edges: at 20 of 20 it has zero width, and near 100% it runs past it. Point at a result."
+        : "Each bar is the range of true success rates consistent, at 95%, with what was observed. With 20 or 25 trials the bars are wide. Point at a result.",
+      W + 16,
+      34,
+      SIDE - 18,
+    );
+  }
+};
+```
+
+Figure: 95% intervals for the success rates in the table: with 20–25 trials a published "95%" is consistent with anything from the mid-70s up. Point at a result; switch between Wilson and Wald.
+
+**In practice.** Read a robot-learning result as $k$ of $n$, with its interval, and check that the test differs from the demonstrations in the way the claim says: new positions, new objects, new places. The evaluations in this chapter use 10 to 60 trials per task, run and scored by the authors; shared benchmarks and third-party evaluation are discussed in [Chapter 12](/physical-ai/safety-and-society).
