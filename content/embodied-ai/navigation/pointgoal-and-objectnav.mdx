@@ -1,0 +1,673 @@
+---
+title: Point-Goal and Object-Goal Navigation
+description: "The two benchmark navigation tasks and how they are scored: goals, the STOP action, geodesic distance and the SPL metric; how large-scale reinforcement learning all but solved PointNav under idealized sensing; and why finding an object remains far harder"
+date: 2027-01-01
+tags: [Embodied AI, Navigation]
+order: 1
+---
+
+```notes
+Section 3.1: what "navigation" means as a benchmark, and how well agents do.
+- The task definitions and the metric everyone reports (SPL), derived from what we want to measure.
+- PointNav: one method and 2.5 billion steps of experience took it to near-perfect, under conditions worth reading closely.
+- ObjectNav: the semantic version, still far from solved; dated challenge numbers.
+```
+
+## Task Definitions and SPL
+
+```notes
+Define the three goal types, then the three rules that make results comparable: STOP, geodesic distance, a success threshold.
+- Derive SPL: success alone ignores wasted path; path efficiency alone ignores failure; multiply them per episode.
+- The proposition: SPL is never above the success rate. The gap between them is wasted path.
+- Anderson's three examples: 0.5, 0.5, 0.25. They expected 0.5 to be a good score in unseen buildings.
+```
+
+In 2018 a working group of navigation researchers proposed common task definitions and measures for embodied navigation.[^pg-anderson] They sort tasks by the goal. In **PointGoal** navigation the agent must reach a location given as coordinates relative to its start ("go 5 m north, 3 m west"). In **ObjectGoal** navigation it must reach an instance of an object category ("find a chair"), which needs prior knowledge of what chairs look like and where they are found. In **AreaGoal** navigation the target is a kind of area, such as a kitchen. The sensors must be stated, above all any idealized ones such as perfect odometry or GPS.
+
+Three rules make results comparable.[^pg-rules] The agent must end the episode with a dedicated **STOP** action, and is judged where it stops, not at a better moment on the way. Distances are **geodesic**, the length of the shortest path through the building, because a goal behind a wall is not close. And an episode succeeds if the agent stops within a threshold of the goal, by default twice its body width.
+
+> **Definition** (Success weighted by Path Length). Run $N$ test episodes. In episode $i$ let $S_i \in \{0, 1\}$ be success, $\ell_i$ the shortest-path distance from the start to the goal and $p_i$ the length of the path the agent took. Then $\mathrm{SPL} = \frac{1}{N} \sum_{i=1}^{N} S_i \, \frac{\ell_i}{\max(p_i, \ell_i)}$.
+
+The form follows from what is wanted. Success rate alone rewards an agent that wanders the whole building before stopping at the goal; path efficiency $\ell_i / p_i$ alone says nothing about failures. Multiplying the two per episode counts a failure as 0 and a success by how little path it wasted. The maximum caps the ratio at 1, since an agent may stop inside the success zone before the exact goal and so travel slightly less than $\ell_i$.
+
+> **Proposition**. $0 \le \mathrm{SPL} \le$ success rate, with equality exactly when every successful episode follows a shortest path.
+
+> **Proof**. Each term is $S_i \, \ell_i / \max(p_i, \ell_i)$, and $0 \le \ell_i / \max(p_i, \ell_i) \le 1$, so each term lies between 0 and $S_i$, equal to $S_i$ when $S_i = 0$ or $p_i \le \ell_i$. Averaging over $i$ gives the bounds.
+
+---
+
+```notes
+The figure: one episode in a made-up flat, scored three ways.
+- Step 2 is the geodesic point: the straight line is much shorter than any real path.
+- ObjectNav: the agent finds the far chair. Success, but l is measured to the nearest chair, so SPL is low.
+- "Stops short": half a metre from the goal, outside the 0.36 m zone. SPL 0, the same as never moving.
+```
+
+Calibration: half the episodes succeeding on shortest paths gives SPL 0.5, as do all succeeding at twice the shortest length; Anderson et al. expected 0.5 to be a good score in unseen buildings.[^pg-spl] Habitat's PointNav success zone is 0.36 m, twice the agent's radius.[^pg-zone]
+
+[^pg-anderson]: Anderson et al., 2018 [@anderson2018].
+
+[^pg-rules]: Anderson et al., 2018 [@anderson2018], Recommendations 1 and 2 and Section 4.
+
+[^pg-spl]: Anderson et al., 2018 [@anderson2018]. **Try it:** the figure scores one episode in a made-up flat of 0.5 m cells; pick an episode and step through.
+
+[^pg-zone]: Habitat Challenge 2020 rules [@habitat2020].
+
+```p5
+// One episode, scored with SPL. A made-up flat of 0.5 m cells (walls in ink,
+// two chairs in amber). Geodesic distances come from Dijkstra's algorithm
+// over the free cells. Three episodes: PointNav, ObjectNav (find a chair),
+// and a PointNav run that stops 0.5 m short. All layouts and paths made up.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const MAP = [
+  "########################",
+  "#.....#........#.......#",
+  "#.....#........#.......#",
+  "#.....#........#.......#",
+  "#.....#........#.......#",
+  "###.#####.########.#####",
+  "#......................#",
+  "#......................#",
+  "#####.#####.#######.####",
+  "#.........#.......#....#",
+  "#.........#.......#....#",
+  "#.........#.......#....#",
+  "########################",
+];
+const R = MAP.length, C = MAP[0].length, CM = 0.5; // metres per cell
+const CHAIRS = [[10, 15], [1, 21]];
+const START = [10, 3], GOAL = [2, 20];
+const isChair = (r, c) => CHAIRS.some(([a, b]) => a === r && b === c);
+const blocked = (r, c) => r < 0 || c < 0 || r >= R || c >= C || MAP[r][c] === "#" || isChair(r, c);
+const NB = [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [-1, 1], [1, -1], [1, 1]];
+const dijkstra = (sr, sc) => {
+  const dist = Array.from({ length: R }, () => Array(C).fill(Infinity));
+  const prev = Array.from({ length: R }, () => Array(C).fill(null));
+  dist[sr][sc] = 0;
+  const open = [[0, sr, sc]];
+  while (open.length) {
+    open.sort((a, b) => a[0] - b[0]);
+    const [d, r, c] = open.shift();
+    if (d > dist[r][c] + 1e-9) continue;
+    for (const [dr, dc] of NB) {
+      const nr = r + dr, nc = c + dc;
+      if (blocked(nr, nc) || (dr && dc && (blocked(r + dr, c) || blocked(r, c + dc)))) continue;
+      const nd = d + (dr && dc ? Math.SQRT2 : 1) * CM;
+      if (nd < dist[nr][nc] - 1e-9) {
+        dist[nr][nc] = nd;
+        prev[nr][nc] = [r, c];
+        open.push([nd, nr, nc]);
+      }
+    }
+  }
+  return { dist, prev };
+};
+const route = (a, b) => {
+  const { prev } = dijkstra(a[0], a[1]);
+  let [r, c] = b;
+  const out = [[r, c]];
+  while (prev[r][c]) {
+    [r, c] = prev[r][c];
+    out.unshift([r, c]);
+  }
+  return out;
+};
+const walk = (pts) => pts.slice(1).reduce((acc, w, i) => acc.concat(route(pts[i], w).slice(1)), [pts[0]]);
+const length = (path) => path.slice(1).reduce((s, q, i) => s + Math.hypot(q[0] - path[i][0], q[1] - path[i][1]) * CM, 0);
+const FROM = dijkstra(START[0], START[1]).dist;
+// Success zones: the goal cell (0.36 m is under one cell), or free cells within 1 m of a chair.
+const zone = (mode) => {
+  const out = [];
+  for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
+    if (blocked(r, c)) continue;
+    if (mode === 1 ? CHAIRS.some(([a, b]) => Math.hypot(a - r, b - c) * CM <= 1.0) : r === GOAL[0] && c === GOAL[1]) out.push([r, c]);
+  }
+  return out;
+};
+const EPISODES = [
+  { name: "PointNav", mode: 0, way: [START, [7, 6], [6, 11], [7, 16], [5, 18], [3, 19], GOAL] },
+  { name: "ObjectNav", mode: 1, way: [START, [7, 5], [6, 9], [3, 10], [2, 12], [4, 9], [6, 10], [7, 17], [5, 18], [2, 20]] },
+  { name: "Stops short", mode: 0, way: [START, [7, 6], [6, 11], [7, 16], [5, 18], [3, 19], [3, 20]] },
+].map((e) => {
+  const path = walk(e.way), z = zone(e.mode), end = path[path.length - 1];
+  const target = z.reduce((best, q) => (FROM[q[0]][q[1]] < FROM[best[0]][best[1]] ? q : best), z[0]);
+  const l = FROM[target[0]][target[1]], p = length(path);
+  const S = z.some(([a, b]) => a === end[0] && b === end[1]) ? 1 : 0;
+  return { ...e, path, z, target, l, p, S, spl: (S * l) / Math.max(p, l), short: route(START, target) };
+});
+const STEPS = ["The task", "Shortest path ℓ", "The agent's path p", "STOP: success?", "SPL for the episode"];
+let canvas, step = 0, ei = 0, t0 = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const pillW = Math.floor((SIDE - 30) / 3);
+const pills = EPISODES.map((e, i) => ({ i, x: W + 16 + i * (pillW + 6), w: pillW, label: e.name }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (my < 28 || my > 50 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const TOP = 58;
+const go = (s) => {
+  if (s !== step) t0 = p.millis();
+  step = s;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, TOP), c = controlAt(mx, my), e = pillAt(mx, my);
+  if (listed >= 0) go(listed);
+  else if (usable(c)) go(c.go === 0 ? 0 : step + c.go);
+  else if (e) {
+    ei = e.i;
+    t0 = p.millis();
+  }
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const [mx, my] = mouse(), hit = controlAt(mx, my), ph = pillAt(mx, my);
+  p.cursor(usable(hit) || ph || stepHit(mx, my, STEPS.length, W, TOP) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const ep = EPISODES[ei];
+  const cs = Math.min(16 * Math.max(k, 0.8), (H - 26) / R), gx = 6, gy = 20;
+  const cx = (c) => gx + (c + 0.5) * cs, cy = (r) => gy + (r + 0.5) * cs;
+
+  // The flat.
+  setFont(11 * k, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(ep.mode === 1 ? "Find a chair (any chair)" : "Go 8.5 m east, 4 m north", gx, 9);
+  for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
+    if (MAP[r][c] === "#") {
+      p.fill(...theme.ink, 200);
+      p.rect(gx + c * cs, gy + r * cs, cs + 0.2, cs + 0.2);
+    }
+  }
+  // Success zone.
+  if (step >= 3) {
+    p.fill(...theme.accent, 45);
+    for (const [r, c] of ep.z) p.rect(gx + c * cs, gy + r * cs, cs, cs);
+  }
+  // Chairs and the point goal.
+  for (const [r, c] of CHAIRS) {
+    const on = ep.mode === 1;
+    p.fill(...AMBER, on ? 230 : 60);
+    p.rect(gx + c * cs + 2, gy + r * cs + 2, cs - 4, cs - 4, 2);
+  }
+  if (ep.mode === 0) {
+    p.stroke(...theme.accent);
+    p.strokeWeight(2);
+    const [r, c] = GOAL, s = cs * 0.3;
+    p.line(cx(c) - s, cy(r) - s, cx(c) + s, cy(r) + s);
+    p.line(cx(c) - s, cy(r) + s, cx(c) + s, cy(r) - s);
+  }
+  // Step 2: straight line and shortest path.
+  if (step >= 1) {
+    const to = ep.mode === 0 ? GOAL : ep.target;
+    p.stroke(...theme.soft, 160);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([2, 3]);
+    p.line(cx(START[1]), cy(START[0]), cx(to[1]), cy(to[0]));
+    p.stroke(...GREEN);
+    p.strokeWeight(2);
+    p.drawingContext.setLineDash([5, 4]);
+    p.noFill();
+    p.beginShape();
+    for (const [r, c] of ep.short) p.vertex(cx(c), cy(r));
+    p.endShape();
+    p.drawingContext.setLineDash([]);
+  }
+  // Step 3 on: the agent's path, drawn over 1.5 s.
+  if (step >= 2) {
+    const f = step === 2 ? Math.min(1, (p.millis() - t0) / 1500) : 1;
+    const n = Math.max(1, Math.round(f * (ep.path.length - 1)));
+    p.stroke(...AMBER);
+    p.strokeWeight(2.2);
+    p.noFill();
+    p.beginShape();
+    for (const [r, c] of ep.path.slice(0, n + 1)) p.vertex(cx(c), cy(r));
+    p.endShape();
+    const [r, c] = ep.path[n];
+    p.noStroke();
+    p.fill(...AMBER);
+    p.circle(cx(c), cy(r), cs * 0.6);
+  }
+  // The start.
+  p.noFill();
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  p.circle(cx(START[1]), cy(START[0]), cs * 0.75);
+
+  // The numbers.
+  const nx = gx + C * cs + 16, nw = W - nx - 4;
+  const lines = [];
+  const to = ep.mode === 0 ? GOAL : ep.target;
+  const eu = Math.hypot(to[0] - START[0], to[1] - START[1]) * CM;
+  if (step >= 1) lines.push(["ℓ, shortest path", `${ep.l.toFixed(1)} m`, GREEN], ["straight line", `${eu.toFixed(1)} m`, theme.soft]);
+  if (step >= 2) lines.push(["p, agent's path", `${ep.p.toFixed(1)} m`, AMBER]);
+  if (step >= 3) lines.push(["S, success", `${ep.S}`, theme.accent]);
+  setFont(10.5 * k, false);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.soft);
+  p.text(ep.mode === 1 ? "ℓ runs to the nearest chair's zone" : "ℓ runs to the goal point", nx, gy, nw);
+  lines.forEach(([a, b, hue], i) => {
+    const y = gy + 24 + i * 19;
+    setFont(11.5 * k, false);
+    p.fill(...hue);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(a, nx, y);
+    setFont(11.5 * k, true);
+    p.textAlign(p.RIGHT, p.TOP);
+    p.text(b, nx + nw, y);
+  });
+  if (step >= 4) {
+    const y = gy + 24 + lines.length * 19 + 8;
+    p.stroke(...theme.soft, 110);
+    p.line(nx, y - 4, nx + nw, y - 4);
+    p.noStroke();
+    setFont(12 * k, false);
+    p.fill(...theme.ink);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`SPL = S · ℓ / max(p, ℓ)`, nx, y + 2);
+    p.text(`= ${ep.S} × ${ep.l.toFixed(1)} / ${Math.max(ep.p, ep.l).toFixed(1)}`, nx, y + 20);
+    setFont(16 * k, true);
+    p.fill(...theme.accent);
+    p.text(`= ${ep.spl.toFixed(2)}`, nx, y + 40);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const ok = usable(c);
+    p.fill(...theme.accent, !ok ? 25 : c === hit ? 230 : 45);
+    p.rect(c.x, 1, c.w, 22, 11);
+    p.fill(...(ok && c === hit ? theme.paper : ok ? theme.accent : theme.soft));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  for (const c of pills) {
+    const on = c.i === ei;
+    p.fill(...theme.accent, on ? 230 : c === ph ? 70 : 30);
+    p.rect(c.x, 28, c.w, 22, 11);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(10.5 * Math.max(k, 0.85), on);
+    p.text(c.label, c.x + c.w / 2, 39);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, TOP + i * 15);
+  });
+  const ly = TOP + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const waste = ep.p - ep.l;
+  const LESSONS = [
+    ep.mode === 1
+      ? "The agent is told only a category. Any chair counts, and there are two. It has no map: it must recognise chairs and guess where they are likely to be."
+      : "The goal is given relative to the start. The agent has no map, only its camera and, under the 2019 rules, a GPS and compass that keep the goal vector up to date.",
+    `ℓ is geodesic: through the doors, not through walls. Here ${ep.l.toFixed(1)} m against ${eu.toFixed(1)} m in a straight line.${ep.mode === 1 ? " It runs to the nearest chair." : ""}`,
+    ep.mode === 1
+      ? `The agent looks into the wrong rooms and finds the far chair: ${ep.p.toFixed(1)} m walked, ${waste.toFixed(1)} m more than needed.`
+      : `The agent's path is ${ep.p.toFixed(1)} m, ${waste.toFixed(1)} m longer than the shortest.`,
+    ep.S
+      ? `It calls STOP inside the zone (shaded): ${ep.mode === 1 ? "within 1 m of a chair, any chair" : "within 0.36 m of the point"}. S = 1.`
+      : "It calls STOP 0.5 m from the point, outside the 0.36 m zone. S = 0: no credit at all, the same as never moving.",
+    ep.S
+      ? `SPL = ${ep.spl.toFixed(2)}: success, discounted by the path wasted. A benchmark averages this over its episodes.`
+      : "SPL = 0 despite a good path. SPL cannot tell a near miss from a gross failure.",
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: SPL on one episode in a made-up flat: the geodesic shortest path ℓ (dashed green), the agent's path p (amber) and the success zone (shaded). Pick an episode and step through.
+
+**In practice.** Report success and SPL together, with the sensors stated. Benchmark scenes are [Chapter 2](/embodied-ai/simulated-worlds); sim-to-real prediction, [Chapter 12](/embodied-ai/evaluation-and-sim-to-real).
+
+## PointNav Solved at Scale
+
+```notes
+The headline result of 2019: PointNav with RGB-D and GPS+Compass essentially solved by brute-force reinforcement learning.
+- DD-PPO: synchronous PPO on every GPU at once, no parameter server, stragglers cut off when 60% of workers are done.
+- 2.5 billion steps, 64 GPUs, under 3 days. 90% of the peak came at 100 million steps.
+- Read the conditions: perfect GPS+Compass, noiseless motion. Take those away and the same method gets 0.15 SPL.
+- The 2020 challenge removed them: the winner scored 0.21; a year later 0.74.
+```
+
+In the 2019 Habitat PointNav setting the agent has an RGB-D camera and a **GPS+Compass** sensor that reports the goal's position relative to the agent at every step, and its actions move it exactly as commanded. Learned agents had overtaken classical mapping-and-planning ones at 75 million steps of experience, without saturating.[^pg-savva] Wijmans et al. asked how far learning could go and built the tool to find out.
+
+**Decentralized distributed PPO** (DD-PPO) runs proximal policy optimization on many GPUs at once.[^pg-ddppo] Each worker both simulates and learns: it collects experience in its own copy of the simulator, computes gradients, and the workers average their gradients before every update, synchronously and with no central parameter server. Simulation time varies from scene to scene, so a **preemption threshold** ends the collection of the slowest workers once a set share of the others, 60% in their runs, have finished. The method scaled almost linearly, a 107-fold speedup on 128 GPUs over one.
+
+> **Example** (from the paper). 2.5 billion steps of experience took 64 V100 GPUs 2.75 days: 180 GPU-days, or 80 years of human experience at one second per step. Performance followed a power-law-like curve, reaching 90% of its peak at 100 million steps (under a day on 8 GPUs).[^pg-scale]
+
+---
+
+```notes
+The table is the point: the same task name covers very different problems.
+- Rows 1–2: the 2019 rules, near-perfect. Row 3: the same method without GPS+Compass, 0.15 SPL.
+- Rows 4–5: the 2020–21 challenge, no GPS+Compass plus noise measured on a LoCoBot robot. Progress came fast once the target moved.
+- Lesson for reading papers: "solves PointNav" names the sensors and noise, or it means nothing.
+```
+
+The best agent, with a larger encoder and a 1024-unit LSTM trained on Gibson scenes, reached SPL 0.969 and 99.7% success on the validation split, 0.948 and 98.0% on the challenge's test-standard split, within 3–5% of the shortest-path oracle.[^pg-best] The paper itself names the limit: from RGB alone, without GPS+Compass, the same training reached only 0.15 SPL. The 2020 challenge removed the GPS+Compass and added actuation and sensor noise measured on a LoCoBot robot.[^pg-noise]
+
+Table: PointNav in Gibson scenes under different conditions. Rows 1–3 from DD-PPO (reported at 2.5 billion steps); rows 4–5 from the challenges' published leaderboards.
+
+| Setting | Sensors and motion | Split | SPL | Success |
+| --- | --- | --- | ---: | ---: |
+| DD-PPO, best agent | RGB-D, GPS+Compass, exact motion | 2019 test-std | 0.948 | 98.0% |
+| DD-PPO | RGB, GPS+Compass, exact motion | 2019 test-std | 0.920 | 97.7% |
+| DD-PPO | RGB, no GPS+Compass | as reported | 0.15 | — |
+| Challenge winner, 2020 | RGB-D, no GPS+Compass, noisy | 2020 leaderboard | 0.21 | 28% |
+| Challenge winner, 2021 | same, camera tilted down | 2021 leaderboard | 0.74 | 96% |
+
+**In practice.** DD-PPO showed that brute-force experience is affordable in a fast simulator: 90% of its peak came within a day on 8 GPUs. Its PointNav agents also transfer to other navigation tasks, which the authors liken to ImageNet pre-training followed by fine-tuning.[^pg-transfer] PPO itself is covered in [Trust-Region Policy Optimization](/reinforcement-learning/policy-optimization#section-trust-regions). Whether a policy that is near-perfect in simulation stays so on a robot is the question of [Chapter 12](/embodied-ai/evaluation-and-sim-to-real).
+
+[^pg-savva]: Wijmans et al., 2020 [@wijmans2020], summarizing the Habitat platform paper's finding.
+
+[^pg-ddppo]: Wijmans et al., 2020 [@wijmans2020].
+
+[^pg-scale]: Wijmans et al., 2020 [@wijmans2020], Section 5.
+
+[^pg-best]: Wijmans et al., 2020 [@wijmans2020], Table 1 (SE-ResNeXt101 encoder with a 1024-d LSTM, trained on Gibson scenes rated 2+).
+
+[^pg-noise]: Habitat Challenge 2020 [@habitat2020]; the winning entries are on the 2020 and 2021 pages [@habitat2021].
+
+[^pg-transfer]: Wijmans et al., 2020 [@wijmans2020], transfer experiments on other navigation tasks.
+
+## ObjectNav and Its Difficulty
+
+```notes
+ObjectNav is the semantic version: "find a chair" in a house the agent has never seen.
+- The working group's four success conditions: intentional STOP, a valid location, within 1 m, and the object viewable (oracle visibility).
+- The known weaknesses of SPL they list: all failures equal, high variance, turning is free, no cross-dataset comparison.
+- The table: years of challenges. Note the scene set and goal categories change in 2022, so the rows are not directly comparable.
+- Humans: 94% success but SPL 0.43, because searching is not shortest-path walking.
+```
+
+**ObjectNav** asks the agent, placed at a random pose in an unexplored environment, to find an instance of an object category by navigating to it.[^pg-batra] A 2020 working group fixed the details that had varied between papers. An episode succeeds if the agent calls STOP (intentionality), at a navigable location (validity), within a distance of the object's surface, 1 m to start with (proximity), from where the object is visible or could be brought into view by turning or tilting the camera in place (oracle visibility). ObjectNav-SPL measures $\ell_i$ to the *closest* instance, so stopping at a distant chair succeeds with a low SPL.
+
+> **Remark** (Known issues with SPL). The same group lists its weaknesses.[^pg-issues] All failures are equal: stopping just outside the radius scores the same 0 as never moving. Binary success makes the estimate noisy. Turning in place is free, so a 360° look around costs nothing. And SPL cannot be compared across datasets whose shortest paths differ in length, since long paths tolerate more wandering.
+
+---
+
+```notes
+The dated table. Read it with the caveats.
+- 2020–21: Matterport3D, 21 categories. SPL around 0.1, success 25–30%.
+- 2022: a new scene set (HM3D) and only 6 categories; success jumps to 64%. Progress and an easier benchmark are mixed together.
+- Humans on the Matterport3D val split: 93.7% success but SPL 0.425. A good searcher does not walk shortest paths.
+```
+
+The Habitat challenges track the task year by year. The scene set and the goal categories changed in 2022, so the rows measure progress and a change of benchmark together.
+
+Table: Winners of the Habitat ObjectNav challenge, as published on each year's challenge page, with human performance for scale.[^pg-human]
+
+| Year | Scenes and goals | Winning entry | SPL | Success |
+| --- | --- | --- | ---: | ---: |
+| 2020 | Matterport3D, 21 categories | Semantic exploration (SemExp) | 0.10 | 25% |
+| 2021 | Matterport3D, 21 categories | Auxiliary tasks and exploration | 0.13 | 30% |
+| 2022 | HM3D-Semantics v0.1, 6 categories | Map-based plus end-to-end | 0.35 | 64% |
+| Humans | Matterport3D, val split | people teleoperating the agent | 0.425 | 93.7% |
+
+The humans' SPL shows what the metric punishes: a person who has never seen the house must search, and searching is not a shortest path.[^pg-search]
+
+[^pg-batra]: Batra et al., 2020 [@batra2020].
+
+[^pg-issues]: Batra et al., 2020 [@batra2020], Section 2.1.1.
+
+[^pg-human]: Leaderboards: 2020 [@habitat2020], 2021 [@habitat2021], 2022 [@habitat2022]. Humans: Ramrakhya et al., 2022 [@ramrakhya2022].
+
+[^pg-search]: Human demonstrations average about 243 steps against about 67 for shortest paths: Ramrakhya et al., 2022 [@ramrakhya2022].
+
+---
+
+```notes
+The variance figure, after Batra et al.'s thought experiment.
+- Step 1–2: one agent evaluated again and again on N episodes; the score scatters around its true value.
+- Step 3–4: a second agent 0.024 SPL better. At 1000 episodes the intervals overlap; at 5000 they separate.
+- Why it matters: challenges evaluate on about 1000 episodes and reserve the right to break near-ties with other metrics.
+```
+
+How noisy is an SPL estimate? If success is a coin flip with probability $q$ and successful paths have efficiency $r$, the mean over $N$ episodes has standard deviation $r\sqrt{q(1-q)/N}$. The Habitat challenges evaluate a submission on about 1000 episodes, and reserve the right to use other metrics when SPL differences are not significant.[^pg-n]
+
+[^pg-n]: 1000 episodes per submission in 2022 [@habitat2022]; the significance clause is in the 2021 rules [@habitat2021]. **Try it:** two made-up agents, true SPL 0.400 and 0.424; each dot is one whole evaluation. Pick $N$.
+
+```p5
+// How noisy is SPL? Two made-up agents: A succeeds with q = 0.50, B with
+// q = 0.53, both with path efficiency r = 0.8 on success, so their true SPL
+// is 0.400 and 0.424. Each dot is one full evaluation on N episodes (seeded
+// Bernoulli draws). Bars: the mean ± 1.96 standard deviations.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200;
+const k = Math.min(1, W / 680);
+const STEPS = ["One evaluation", "Evaluate again and again", "A better agent", "Can we tell them apart?"];
+const NS = [100, 1000, 5000], RUNS = 40, RATE = 0.8;
+const AGENTS = [{ name: "A", q: 0.5 }, { name: "B", q: 0.53 }];
+const seeded = (seed) => () => {
+  seed |= 0;
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const cache = {};
+const runs = (ni, ai) => {
+  const key = ni + "-" + ai;
+  if (!cache[key]) {
+    const rnd = seeded(1000 * ni + 17 * ai + 5), n = NS[ni], q = AGENTS[ai].q;
+    cache[key] = Array.from({ length: RUNS }, () => {
+      let s = 0;
+      for (let i = 0; i < n; i++) if (rnd() < q) s++;
+      return (RATE * s) / n;
+    });
+  }
+  return cache[key];
+};
+let canvas, step = 0, ni = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Reset" },
+];
+const pills = NS.map((n, i) => ({ i, x: W + 16 + i * 66, w: 60, label: `N ${n}` }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (my < 28 || my > 50 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? step > 0 : step + c.go >= 0 && step + c.go < STEPS.length);
+const TOP = 58;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const listed = stepHit(mx, my, STEPS.length, W, TOP), c = controlAt(mx, my), e = pillAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step = c.go === 0 ? 0 : step + c.go;
+  else if (e) ni = e.i;
+};
+
+p.draw = () => {
+  const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const HUES = [AMBER, GREEN];
+  const [mx, my] = mouse(), hit = controlAt(mx, my), ph = pillAt(mx, my);
+  p.cursor(usable(hit) || ph || stepHit(mx, my, STEPS.length, W, TOP) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const n = NS[ni], X0 = 56, X1 = W - 16, LO = 0.3, HI = 0.52;
+  const px = (v) => X0 + ((v - LO) / (HI - LO)) * (X1 - X0);
+
+  // Axis.
+  const AY = H - 34;
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(X0, AY, X1, AY);
+  setFont(10 * k, false);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.textAlign(p.CENTER, p.TOP);
+  for (let v = 0.3; v <= 0.5201; v += 0.05) {
+    p.text(v.toFixed(2), px(v), AY + 5);
+    p.stroke(...theme.soft, 150);
+    p.line(px(v), AY, px(v), AY + 3);
+    p.noStroke();
+  }
+  p.textAlign(p.RIGHT, p.TOP);
+  p.text("measured SPL →", X1, AY + 17);
+  setFont(11 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text(`Each dot: one evaluation on N = ${n} episodes`, X0, 10);
+
+  const shown = step >= 2 ? [0, 1] : [0];
+  const stats = [];
+  shown.forEach((ai) => {
+    const rows = runs(ni, ai), q = AGENTS[ai].q, hue = HUES[ai];
+    const y = 50 + ai * 60;
+    const mean = RATE * q, sd = RATE * Math.sqrt((q * (1 - q)) / n);
+    stats.push({ mean, sd });
+    setFont(11.5 * k, true);
+    p.noStroke();
+    p.fill(...hue);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`agent ${AGENTS[ai].name}`, X0 - 8, y);
+    const count = step === 0 ? 1 : RUNS;
+    rows.slice(0, count).forEach((v, j) => {
+      const jitter = ((j * 37) % 13) - 6;
+      p.fill(...hue, step === 0 ? 240 : 150);
+      p.circle(px(Math.max(LO, Math.min(HI, v))), y + jitter * 1.6, step === 0 ? 9 : 6);
+    });
+    // True value.
+    p.stroke(...theme.ink);
+    p.strokeWeight(1.5);
+    p.line(px(mean), y - 13, px(mean), y + 13);
+    if (step >= 1) {
+      p.stroke(...hue);
+      p.strokeWeight(3);
+      p.line(px(mean - 1.96 * sd), y + 22, px(mean + 1.96 * sd), y + 22);
+      p.line(px(mean - 1.96 * sd), y + 18, px(mean - 1.96 * sd), y + 26);
+      p.line(px(mean + 1.96 * sd), y + 18, px(mean + 1.96 * sd), y + 26);
+    }
+    p.noStroke();
+    setFont(10 * k, false);
+    p.fill(...theme.soft);
+    p.textAlign(p.LEFT, p.BOTTOM);
+    p.text(`true ${mean.toFixed(3)}`, px(mean) + 4, y - 14);
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const ok = usable(c);
+    p.fill(...theme.accent, !ok ? 25 : c === hit ? 230 : 45);
+    p.rect(c.x, 1, c.w, 22, 11);
+    p.fill(...(ok && c === hit ? theme.paper : ok ? theme.accent : theme.soft));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  for (const c of pills) {
+    const on = c.i === ni;
+    p.fill(...theme.accent, on ? 230 : c === ph ? 70 : 30);
+    p.rect(c.x, 28, c.w, 22, 11);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), on);
+    p.text(c.label, c.x + c.w / 2, 39);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, TOP + i * 15);
+  });
+  const ly = TOP + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  const sdA = RATE * Math.sqrt(0.25 / n);
+  const gap = 0.024, sdDiff = Math.sqrt(RATE * RATE * (0.25 / n + (0.53 * 0.47) / n));
+  const z = gap / sdDiff;
+  // Probability that one run each ranks them the wrong way: 1 - Φ(z).
+  const erf = (x) => {
+    const t = 1 / (1 + 0.3275911 * Math.abs(x));
+    const y = 1 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x);
+    return x >= 0 ? y : -y;
+  };
+  const wrong = 0.5 * (1 - erf(z / Math.SQRT2));
+  const LESSONS = [
+    `Agent A succeeds half the time, at path efficiency 0.8: its true SPL is 0.400. One run on ${n} episodes gives ${runs(ni, 0)[0].toFixed(3)}.`,
+    `Rerun it and the score scatters: standard deviation ${sdA.toFixed(3)}. The bar holds 95% of runs: ±${(1.96 * sdA).toFixed(3)}.`,
+    "Agent B succeeds 53% of the time: true SPL 0.424, a real improvement of 0.024.",
+    z >= 1.96
+      ? `At N = ${n} the gap is ${z.toFixed(1)} standard errors of the difference: one run each ranks them the wrong way only ${(100 * wrong).toFixed(1)}% of the time.`
+      : `At N = ${n} the gap is only ${z.toFixed(1)} standard errors of the difference: one run each ranks them the wrong way ${(100 * wrong).toFixed(0)}% of the time.`,
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(LESSONS[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The noise in an SPL estimate: two made-up agents evaluated 40 times each on $N$ episodes; bars hold 95% of evaluations. Step through, and pick $N$.
+
+**In practice.** ObjectNav became the standard test of semantic navigation, with success and SPL on a named scene set and split. The two families of agents that compete on it, modular and end-to-end, are the next section; learned maps and memories are [Chapter 4](/embodied-ai/spatial-memory), and instructions in full sentences are [Chapter 5](/embodied-ai/language-grounded-tasks).
