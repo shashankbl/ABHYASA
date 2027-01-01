@@ -401,10 +401,17 @@ export function startPresentation(
   const isTitle = (el: HTMLElement) => el.matches("header.note-header, h1, h2, h3, h4, .slide-title-gen");
   const unseen = (el: HTMLElement) => el.matches(".edit-only, .present-row, .presenter-notes");
   const continuedTitle = (unit: HTMLElement, part: HTMLElement[]) => {
-    const before = part.slice(0, part.indexOf(unit)).reverse();
-    const heading = before.find((el) => /^H[2-4]$/.test(el.tagName));
-    // Else the part's own title: a chapter's introduction continues its overview.
+    const isHeading = (el: HTMLElement) => /^H[2-4]$/.test(el.tagName);
     const box = unit.closest(".deck-part, .chapter-intro, [data-slides]");
+    const before = part.slice(0, part.indexOf(unit)).reverse();
+    // A part opened by a rule (---) has no heading of its own: it continues the
+    // nearest heading of an earlier part in the same box.
+    const at = units.indexOf(unit);
+    const earlier = at > 0 ? units.slice(0, at).reverse() : [];
+    const heading =
+      before.find(isHeading) ??
+      earlier.find((el) => isHeading(el) && el.closest(".deck-part, .chapter-intro, [data-slides]") === box);
+    // Else the part's own title: a chapter's introduction continues its overview.
     const h1 = box?.matches(".chapter-intro") ? root.querySelector(".deck-title h1") : box?.querySelector("h1");
     const text = (heading ?? h1)?.textContent?.trim() ?? "";
     // A div, not a p: the paragraph rules (indent after a paragraph) mustn't touch it.
