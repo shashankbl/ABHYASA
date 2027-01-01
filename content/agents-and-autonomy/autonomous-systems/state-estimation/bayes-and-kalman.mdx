@@ -1,0 +1,998 @@
+---
+title: Bayes Filters and the Kalman Filter
+description: Estimating a state that cannot be observed directly by alternating prediction and correction; the recursive Bayes filter, its exact linear-Gaussian case the Kalman filter, and the extended and unscented filters for nonlinear systems
+date: 2027-01-01
+tags: [Autonomous Systems]
+order: 1
+---
+
+```notes
+Section 2.1: how a robot keeps a belief about where it is and how fast it is going.
+- The Bayes filter: predict with the motion model, correct with the measurement model, repeat.
+- The Kalman filter: the same recursion when everything is linear and Gaussian; five lines of matrix algebra.
+- EKF and UKF: two ways to bend it to nonlinear systems.
+```
+
+## The Recursive Bayes Filter
+
+```notes
+The problem: the state is hidden; we get controls and noisy measurements.
+- The belief is a distribution over states given everything so far.
+- Two steps: prediction pushes the belief through the motion model; correction multiplies by the measurement likelihood and normalizes.
+- The Markov assumption is what makes it recursive: constant memory, however long the robot runs.
+```
+
+A robot never observes its **state** $x_t$ (position, heading, speed) directly. It knows the **controls** $u_t$ it applied and receives **measurements** $z_t$ that depend on the state through noise. Its knowledge is a **belief**, the distribution of the state given everything so far:
+
+$$
+\mathrm{bel}(x_t) = p(x_t \mid z_{1:t}, u_{1:t}).
+$$
+
+Two models describe the world: the **motion model** $p(x_t \mid x_{t-1}, u_t)$, how the state evolves under a control, and the **measurement model** $p(z_t \mid x_t)$, how likely a reading is in each state. Under the **Markov assumption**, that the current state summarizes the past (given $x_t$, earlier states, controls and measurements tell nothing more about $z_t$ or $x_{t+1}$), the belief can be updated from its last value alone.
+
+> **Proposition** (Bayes filter).[^cite-bayes] The belief obeys a two-step recursion:
+> $$
+> \overline{\mathrm{bel}}(x_t) = \int p(x_t \mid x_{t-1}, u_t)\, \mathrm{bel}(x_{t-1})\, dx_{t-1} \quad \text{(prediction)},
+> $$
+> $$
+> \mathrm{bel}(x_t) = \eta\, p(z_t \mid x_t)\, \overline{\mathrm{bel}}(x_t) \quad \text{(correction)},
+> $$
+> where $\eta$ normalizes the result to integrate to one.
+
+---
+
+```notes
+Why the recursion holds, and a first number.
+- Bayes' rule on the newest measurement, then total probability over the previous state.
+- The Markov assumption removes everything but the last belief.
+- Example: one door reading makes door places three times as likely, not certain.
+```
+
+> **Proof.** By Bayes' rule on $z_t$, $p(x_t \mid z_{1:t}, u_{1:t}) = \eta\, p(z_t \mid x_t, z_{1:t-1}, u_{1:t})\, p(x_t \mid z_{1:t-1}, u_{1:t})$, and by the Markov assumption the first factor is $p(z_t \mid x_t)$. The second is $\overline{\mathrm{bel}}(x_t)$: by total probability over $x_{t-1}$ it is $\int p(x_t \mid x_{t-1}, z_{1:t-1}, u_{1:t})\, p(x_{t-1} \mid z_{1:t-1}, u_{1:t})\, dx_{t-1}$; the Markov assumption reduces the first factor to the motion model, and the second is $\mathrm{bel}(x_{t-1})$, since a future control says nothing about the past state.
+
+[^cite-bayes]: The derivation follows Thrun, Burgard and Fox's textbook *Probabilistic Robotics* (MIT Press, 2005); a short overview: Thrun, 2002 [@thrun2002].
+
+> **Example** (One door). Made up: a corridor of 10 places, 3 of them at doors, and a uniform prior of 0.1 each. A door detector fires with probability 0.6 at a door and 0.2 elsewhere. After it fires, each door place has belief $0.6 \times 0.1 / (3 \times 0.06 + 7 \times 0.02) = 0.1875$ and each other place $0.0625$: three times as likely, but nowhere near certain.
+
+---
+
+```notes
+A grid Bayes filter in a made-up ring corridor with three doors.
+- Step 2: one door reading, three equal peaks.
+- Step 3: moving shifts and blurs them.
+- Step 4: a second door 3 places later; only one pair of doors is 3 apart, so one peak wins.
+- Step 6: a wall reading confirms it.
+```
+
+Moving blurs the belief (prediction adds the motion noise), sensing sharpens it. Run both in a ring-shaped corridor.[^fig-corr-how][^fig-corr-try]
+
+[^fig-corr-how]: **The corridor.** 20 places in a ring, doors at 3 of them; the robot (triangle) starts at the first door. A move of 3 places lands 3 ahead with probability 0.8 and one short or long with 0.1 each. The detector reports a door with probability 0.8 at a door and 0.1 elsewhere. All made up.
+
+[^fig-corr-try]: **Try it:** step through; the faint outline is the belief before the step.
+
+```p5
+// A histogram (grid) Bayes filter in a made-up ring corridor of 20 places
+// with 3 doors. Sense a door, move 3, sense a door, move 3, sense a wall.
+// Motion: +3 with 0.8, +2 or +4 with 0.1 each. Sensor: "door" with 0.8 at a
+// door, 0.1 elsewhere.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 218, STEPS = ["Start: no idea", "Sense: door", "Move 3 places", "Sense: door", "Move 3 places", "Sense: wall"], CHOICES = [], STEP_MS = 2200;
+const N = 20, DOORS = [2, 5, 13], TRUE = [2, 2, 5, 5, 8, 8];
+const isDoor = (i) => DOORS.includes(i);
+const sense = (b, door) => {
+  const out = b.map((v, i) => v * (door ? (isDoor(i) ? 0.8 : 0.1) : isDoor(i) ? 0.2 : 0.9));
+  const s = out.reduce((a, c) => a + c, 0);
+  return out.map((v) => v / s);
+};
+const move = (b, d) => {
+  const out = Array(N).fill(0);
+  b.forEach((v, i) => {
+    out[(i + d) % N] += 0.8 * v;
+    out[(i + d - 1) % N] += 0.1 * v;
+    out[(i + d + 1) % N] += 0.1 * v;
+  });
+  return out;
+};
+const BEL = [Array(N).fill(1 / N)];
+BEL.push(sense(BEL[0], true), null, null, null, null);
+BEL[2] = move(BEL[1], 3);
+BEL[3] = sense(BEL[2], true);
+BEL[4] = move(BEL[3], 3);
+BEL[5] = sense(BEL[4], false);
+const CW = (W - 20) / N, X0 = 10, CY = 34, BY = H - 26, BMAX = 0.55;
+const bx = (i) => X0 + i * CW;
+
+const drawFigure = () => {
+  const t = progress(900), b = BEL[step], prev = BEL[Math.max(0, step - 1)];
+  // The corridor: wall cells and doors.
+  for (let i = 0; i < N; i++) {
+    p.stroke(...theme.soft, 120);
+    p.strokeWeight(1);
+    p.fill(...theme.paper);
+    p.rect(bx(i), CY - 14, CW, 28);
+    if (isDoor(i)) {
+      p.noStroke();
+      p.fill(...amber(), 190);
+      p.rect(bx(i) + CW * 0.22, CY - 12, CW * 0.56, 24, 2);
+    }
+    label(String(i), bx(i) + CW / 2, CY + 24, theme.soft, false, 10, p.CENTER);
+  }
+  label("the corridor (a ring: place 19 is next to place 0)", X0, 8, theme.soft, false, 11);
+  // The robot's true place, moving during a move step.
+  const from = TRUE[Math.max(0, step - 1)], to = TRUE[step];
+  const rx = bx(lerp(from, to, step % 2 === 0 && step > 0 ? t : 1)) + CW / 2;
+  p.fill(...theme.ink);
+  p.noStroke();
+  p.triangle(rx - 6, CY + 6, rx + 6, CY + 6, rx, CY - 6);
+  // The belief: bars now, outline before.
+  p.stroke(...theme.soft, 130);
+  p.line(X0, BY, X0 + N * CW, BY);
+  label("belief", X0, BY - 118, theme.soft, false, 11);
+  for (let i = 0; i < N; i++) {
+    const v = lerp(prev[i], b[i], t), h = (Math.min(v, BMAX) / BMAX) * 110;
+    p.noStroke();
+    p.fill(...theme.accent, 210);
+    p.rect(bx(i) + 3, BY - h, CW - 6, h);
+    if (step > 0) {
+      const hp = (Math.min(prev[i], BMAX) / BMAX) * 110;
+      p.noFill();
+      p.stroke(...theme.soft, 150);
+      p.rect(bx(i) + 3, BY - hp, CW - 6, hp);
+    }
+    if (b[i] > 0.12) label(b[i].toFixed(2), bx(i) + CW / 2, BY - h - 8, theme.ink, true, 10, p.CENTER);
+  }
+};
+
+const best = () => BEL[step].indexOf(Math.max(...BEL[step]));
+const lesson = () =>
+  [
+    "The robot could be anywhere: every place has belief 1/20 = 0.05.",
+    `The detector fires. Each door is eight times as likely as a wall, but there are three doors: belief ${BEL[1][2].toFixed(2)} at each, ${BEL[1][0].toFixed(2)} elsewhere.`,
+    "Prediction shifts every bar 3 places and blurs it: the robot is less sure of itself after moving.",
+    `A second door, 3 places after the first. Only doors 2 and 5 are 3 apart, so the belief piles up at place ${best()}: ${BEL[3][best()].toFixed(2)}.`,
+    "Moving again shifts and blurs the peak.",
+    `A wall, as expected at place 8: the belief there is ${BEL[5][8].toFixed(2)}. Two door readings and two moves have made one place far more likely than any other.`,
+  ][step];
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A grid Bayes filter in a made-up ring corridor with three doors: sensing sharpens the belief, moving shifts and blurs it. Step through.
+
+**In practice.** A Bayes filter over a grid of places is exactly the forward algorithm of a hidden Markov model ([Probabilistic Graphical Models](/machine-learning/probabilistic-models#section-graphical-models)). Every estimator in this chapter is one way of representing the belief so that the two steps can be computed: a Gaussian (the Kalman filters, below) or a set of samples (the particle filter, [Section 2.2](/autonomous-systems/state-estimation#section-particle-filters)).
+
+## The Kalman Filter
+
+```notes
+When the models are linear with Gaussian noise, the belief stays Gaussian, and the Bayes filter becomes five lines.
+- Model: x = A x + B u + w, z = C x + v, with covariances Q and R.
+- Predict: push the mean through A, grow the covariance by Q.
+- Update: the gain K weighs prediction against measurement; derive it in 1-D as a product of Gaussians.
+- The proof: multiply two Gaussians and complete the square.
+```
+
+If the motion and measurement models are **linear with Gaussian noise**,
+
+$$
+x_t = A x_{t-1} + B u_t + w_t, \quad w_t \sim \mathcal N(0, Q), \qquad z_t = C x_t + v_t, \quad v_t \sim \mathcal N(0, R),
+$$
+
+then a Gaussian belief $\mathcal N(\mu, \Sigma)$ stays Gaussian through both steps, and the Bayes filter needs only the mean and the covariance. This is Kalman's filter of 1960, which derives the optimal estimate from a difference equation for the covariance of its error, and shows that filtering is the dual of the regulator problem of control.[^cite-kalman]
+
+> **Definition** (Kalman filter). Predict, then update:
+> $$
+> \bar\mu_t = A \mu_{t-1} + B u_t, \qquad \bar\Sigma_t = A \Sigma_{t-1} A^\top + Q,
+> $$
+> $$
+> K_t = \bar\Sigma_t C^\top (C \bar\Sigma_t C^\top + R)^{-1}, \qquad \mu_t = \bar\mu_t + K_t (z_t - C \bar\mu_t), \qquad \Sigma_t = (I - K_t C)\, \bar\Sigma_t.
+> $$
+> $K_t$ is the **Kalman gain**; $z_t - C\bar\mu_t$ is the **innovation**, the part of the measurement the prediction did not expect.
+
+[^cite-kalman]: Kalman, 1960 [@kalman1960]. For the Gaussian algebra, see [The Gaussian](/statistics-and-probability/multivariate#section-gaussian).
+
+> **Proposition** (The update in one dimension). With $C = 1$, prediction $\mathcal N(\bar\mu, \bar\sigma^2)$ and measurement variance $r$, the posterior has mean $\mu = \bar\mu + K (z - \bar\mu)$ and variance $\sigma^2 = (1 - K)\bar\sigma^2$, with $K = \bar\sigma^2 / (\bar\sigma^2 + r)$.
+
+> **Proof.** The correction multiplies $\exp(-(x - \bar\mu)^2 / 2\bar\sigma^2)$ by $\exp(-(z - x)^2 / 2r)$. The exponent is quadratic in $x$ with coefficient $-\tfrac12 (1/\bar\sigma^2 + 1/r)$ on $x^2$, so $1/\sigma^2 = 1/\bar\sigma^2 + 1/r$, that is $\sigma^2 = \bar\sigma^2 r / (\bar\sigma^2 + r) = (1 - K)\bar\sigma^2$; completing the square gives $\mu = \sigma^2 (\bar\mu / \bar\sigma^2 + z / r) = \bar\mu + K (z - \bar\mu)$.
+
+---
+
+```notes
+One cycle with numbers, then the filter running.
+- Worked numbers: K = 0.75; the posterior variance 0.375 is below both the prediction's and the fix's.
+- Figure: step predict, measure, update twice; switch R from 0.5 to 2 and watch K fall.
+```
+
+> **Example** (One cycle). Made up: belief $\mathcal N(0, 1)$, a commanded move of 1 m with motion noise $Q = 0.5$, a position fix $z = 2$ with $R = 0.5$. Predict: $\bar\mu = 1$, $\bar\sigma^2 = 1.5$. Gain: $K = 1.5 / 2 = 0.75$. Update: $\mu = 1 + 0.75 \times 1 = 1.75$, $\sigma^2 = 0.25 \times 1.5 = 0.375$, smaller than either the prediction's 1.5 or the fix's 0.5.
+
+The gain is a trust dial: a noisy sensor (large $R$) gives a small $K$ and the estimate follows the prediction; a precise one gives $K$ near 1.[^fig-kf-how][^fig-kf-try]
+
+[^fig-kf-how]: **The curves.** Blue: the belief; dashed: the prediction; amber: the measurement's likelihood $\mathcal N(z, R)$; the dot on the axis is the true position. Motion $u = 1$ m per step with $Q = 0.5$; all numbers made up.
+
+[^fig-kf-try]: **Try it:** step through one cycle, then switch $R$ and compare the gains.
+
+```p5
+// A 1-D Kalman filter: position only, a commanded move u = 1 per step with
+// motion noise Q = 0.5, position fixes with noise R (0.5 or 2). Made-up
+// measurements z1 = 2.0, z2 = 2.6; true positions 0, 1.2, 2.3.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 204, STEPS = ["Prior", "Predict", "Measure", "Update", "Predict", "Measure", "Update"], CHOICES = ["R = 0.5", "R = 2"], STEP_MS = 2000;
+const Q = 0.5, U = 1, Z = [2.0, 2.6], TRUTH = [0, 1.2, 2.3];
+const run = (R) => {
+  let m = 0, v = 1;
+  const out = [{ m, v }];
+  for (let c = 0; c < 2; c++) {
+    const pm = m + U, pv = v + Q, K = pv / (pv + R);
+    out.push({ m: pm, v: pv, pred: true });
+    out.push({ m: pm, v: pv, pred: true, z: Z[c], K });
+    m = pm + K * (Z[c] - pm);
+    v = (1 - K) * pv;
+    out.push({ m, v, z: Z[c], K, pm, pv });
+  }
+  return out;
+};
+const RUNS = [run(0.5), run(2)], RS = [0.5, 2];
+const XMIN = -1.5, XMAX = 4.5, AX = H - 30, TOP = 16;
+const sx = (x) => 10 + ((x - XMIN) / (XMAX - XMIN)) * (W - 20);
+const pdf = (x, m, v) => Math.exp(-((x - m) ** 2) / (2 * v)) / Math.sqrt(2 * Math.PI * v);
+const sy = (d) => AX - d * (AX - TOP) * 0.95;
+const curve = (m, v, c, alpha = 255, dash = false, weight = 2) => {
+  p.noFill();
+  p.stroke(...c, alpha);
+  p.strokeWeight(weight);
+  if (dash) p.drawingContext.setLineDash([5, 4]);
+  p.beginShape();
+  for (let i = 0; i <= 160; i++) {
+    const x = XMIN + ((XMAX - XMIN) * i) / 160;
+    p.vertex(sx(x), sy(pdf(x, m, v)));
+  }
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+};
+
+const drawFigure = () => {
+  const S = RUNS[choice][step], R = RS[choice], t = progress(800);
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.line(10, AX, W - 10, AX);
+  for (let x = -1; x <= 4; x++) {
+    p.line(sx(x), AX, sx(x), AX + 4);
+    label(`${x} m`, sx(x), AX + 13, theme.soft, false, 10.5, p.CENTER);
+  }
+  const truth = TRUTH[step === 0 ? 0 : Math.ceil(step / 3)];
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.circle(sx(truth), AX, 7);
+  label("true", sx(truth), AX - 10, theme.ink, false, 10, p.CENTER);
+  if (S.pred && step % 3 === 1) {
+    const before = RUNS[choice][step - 1];
+    curve(before.m, before.v, theme.soft, 110);
+    curve(lerp(before.m, S.m, t), lerp(before.v, S.v, t), theme.accent, 255, true);
+  } else if (S.pred) {
+    curve(S.m, S.v, theme.accent, 255, true);
+    curve(S.z, R, amber(), 255 * t);
+    p.stroke(...amber());
+    p.strokeWeight(2);
+    p.line(sx(S.z), AX, sx(S.z), AX - 8);
+  } else if (S.z !== undefined) {
+    curve(S.pm, S.pv, theme.accent, 90, true, 1.5);
+    curve(S.z, R, amber(), 120, false, 1.5);
+    curve(lerp(S.pm, S.m, t), lerp(S.pv, S.v, t), theme.accent, 255, false, 2.6);
+  } else curve(S.m, S.v, theme.accent, 255, false, 2.6);
+  label(`mean ${fmt(S.m)} m   variance ${fmt(S.v, 3)}${S.K !== undefined && step % 3 === 0 ? `   gain K = ${fmt(S.K)}` : ""}`, 12, 8, theme.ink, true, 11.5);
+};
+
+const lesson = () => {
+  const S = RUNS[choice][step], R = RS[choice];
+  if (step === 0) return "The robot starts near 0 m: belief N(0, 1).";
+  if (step % 3 === 1) return `Predict: move the mean by u = 1 m and add the motion noise Q = 0.5 to the variance: N(${fmt(S.m)}, ${fmt(S.v, 2)}). Moving makes the robot less sure.`;
+  if (step % 3 === 2) return `A fix arrives: z = ${fmt(S.z, 1)} m with variance R = ${R}. The innovation is z − mean = ${fmt(S.z - S.m)} m.`;
+  return `Update: K = ${fmt(S.pv, 2)} / (${fmt(S.pv, 2)} + ${R}) = ${fmt(S.K)}. The mean moves ${Math.round(S.K * 100)}% of the way to z, and the variance drops to ${fmt(S.v, 3)}, below both.`;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A one-dimensional Kalman filter stepping through two predict–measure–update cycles; numbers made up. Step through, and switch the measurement noise $R$.
+
+**In practice.** The Kalman filter is, in Julier and Uhlmann's words, "one of the most widely used methods for tracking and estimation due to its simplicity, optimality, tractability and robustness", usually in one of the nonlinear forms below.[^cite-kf-wide] Its duality with the regulator returns in the linear–quadratic regulator of [Chapter 8](/autonomous-systems/control).
+
+[^cite-kf-wide]: Julier and Uhlmann, 1997 [@julier1997].
+
+## Extended and Unscented Kalman Filters
+
+```notes
+Real models are nonlinear: a range and bearing to a landmark, a car turning.
+- EKF: linearize f and h at the mean with Jacobians and run the Kalman filter.
+- Julier and Uhlmann: the EKF is hard to tune and reliable only for systems almost linear over an update.
+- UKF: push 2n+1 sigma points through the true function and refit mean and covariance; same order of cost.
+- Example: three sigma points get the mean and variance of x squared exactly; linearization gets zero.
+```
+
+Real models are nonlinear: $x_t = f(x_{t-1}, u_t) + w_t$ and $z_t = h(x_t) + v_t$. A Gaussian pushed through a nonlinear function is no longer Gaussian, so both remedies approximate.
+
+> **Definition** (Extended Kalman filter). Linearize at the current estimate with the Jacobians $F_t = \partial f / \partial x$ at $\mu_{t-1}$ and $H_t = \partial h / \partial x$ at $\bar\mu_t$, and run the Kalman filter with $F_t$ and $H_t$ in place of $A$ and $C$, keeping the nonlinear $f$ and $h$ for the means: $\bar\mu_t = f(\mu_{t-1}, u_t)$, innovation $z_t - h(\bar\mu_t)$.
+
+Julier and Uhlmann summarized three decades of practice: the EKF is "difficult to implement, difficult to tune, and only reliable for systems which are almost linear on the time scale of the update intervals".[^cite-ekf] Their alternative propagates a few chosen points instead of a derivative.
+
+> **Definition** (Unscented transform).[^cite-ut] For a mean $\mu$ and covariance $\Sigma$ in $n$ dimensions, take $2n + 1$ **sigma points** $\chi_0 = \mu$ and $\chi_{\pm i} = \mu \pm \big(\sqrt{(n + \kappa)\Sigma}\big)_i$ (the $i$-th column of a matrix square root), with weights $\kappa / (n + \kappa)$ for $\chi_0$ and $1 / 2(n + \kappa)$ for the others. Their weighted mean and covariance are exactly $\mu$ and $\Sigma$. Pass each through the nonlinear function and take the weighted mean and covariance of the results.
+
+> **Example** (Squaring a Gaussian). Made up: $x \sim \mathcal N(0, 1)$, $n = 1$, $\kappa = 2$. The sigma points are $0$ and $\pm\sqrt 3$, with weights $\tfrac23$, $\tfrac16$, $\tfrac16$. Through $f(x) = x^2$ they become $0, 3, 3$: mean $\tfrac16 (3 + 3) = 1$ and variance $\tfrac23 (0 - 1)^2 + \tfrac13 (3 - 1)^2 = 2$, exactly the mean and variance of $x^2$. Linearizing at $0$, where the slope is zero, gives mean $0$ and variance $0$.
+
+The **unscented Kalman filter** uses this transform in place of linearization; it needs no Jacobians, matches the Kalman filter on linear systems, and costs the same order of computation as linearizing.[^cite-ukf]
+
+---
+
+```notes
+The classic hard case: a range and bearing converted to x and y.
+- Step 1: 600 samples bend into an arc; their mean is inside it.
+- Step 2: the EKF's tangent puts the mean on the arc; at 35 degrees it is well off.
+- Step 3: five sigma points recover the mean almost exactly.
+```
+
+See both on the classic hard case, converting a range and bearing to $(x, y)$.[^fig-ut-how][^fig-ut-try]
+
+[^cite-ekf]: Julier and Uhlmann, 1997 [@julier1997].
+
+[^cite-ut]: Julier and Uhlmann, 1997 [@julier1997], in the basic form with one parameter $\kappa$.
+
+[^cite-ukf]: Julier and Uhlmann, 2004 [@julier2004].
+
+[^fig-ut-how]: **The plots.** Left: the input, range $r \sim \mathcal N(1, 0.02^2)$ and bearing $\theta$ around 90°. Right: 600 samples pushed through $x = r\cos\theta$, $y = r\sin\theta$ (grey), their true mean and 2-sigma ellipse (ink), and each method's (accent). Made-up numbers; $\kappa = 1$.
+
+[^fig-ut-try]: **Try it:** with 35° of bearing noise, compare where each method puts the mean.
+
+```p5
+// Polar to Cartesian: r ~ N(1, 0.02²), θ ~ N(90°, σθ²) with σθ = 10° or 35°.
+// 600 seeded samples give the true spread; the EKF linearizes at the mean;
+// the unscented transform uses 5 sigma points (n = 2, κ = 1).
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+let canvas, step = 0, stepAt = 0, since = 0, playing = false, dragging = -1, choice = 0;
+// What a figure can add: draggable handles, clicks in the drawing, a change of choice or step.
+let handles = () => [], dragTo = () => {}, press = () => {}, clickable = () => false, onChoice = () => {}, onStep = () => {};
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const fmt = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? 0 : x).toFixed(d);
+// Category hues, for light and dark paper.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Time since the step (or the choice) changed, eased over ms.
+const progress = (ms = 1200) => ease((p.millis() - stepAt) / ms);
+// Made-up data, the same every time: a seeded generator and a normal draw.
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const normal = (r) => Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r());
+
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Back, Next and Play at the top of the explanation column; choices (if any)
+// in a row under them; the steps listed under those are the step buttons.
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const CHOICE_Y = 28;
+const choiceBoxes = () => {
+  setFont(11.5 * Math.max(k, 0.85), true);
+  let x = W + 16;
+  return CHOICES.map((label) => {
+    const w = p.textWidth(label) + 16, box = { x, w, label };
+    x += w + 6;
+    return box;
+  });
+};
+const choiceAt = (mx, my) => (my < CHOICE_Y || my > CHOICE_Y + 20 ? -1 : choiceBoxes().findIndex((b) => mx >= b.x && mx <= b.x + b.w));
+const stepTop = () => (CHOICES.length ? 58 : 32);
+// Which of the numbered steps in the explanation column is under the mouse:
+// they are listed from y = top, in two columns when there are more than four.
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  stepAt = p.millis();
+  onStep();
+};
+const arrow = (x1, y1, x2, y2, head) => {
+  const a = Math.atan2(y2 - y1, x2 - x1);
+  p.line(x1, y1, x2, y2);
+  if (Math.hypot(x2 - x1, y2 - y1) < 2) return;
+  p.line(x2, y2, x2 - head * Math.cos(a - 0.45), y2 - head * Math.sin(a - 0.45));
+  p.line(x2, y2, x2 - head * Math.cos(a + 0.45), y2 - head * Math.sin(a + 0.45));
+};
+// Text in the drawing.
+const label = (txt, x, y, col = theme.ink, bold = false, size = 12.5, align = p.LEFT) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align, p.CENTER);
+  p.text(txt, x, y);
+};
+
+const H = 226, STEPS = ["Samples: the true spread", "EKF: linearize at the mean", "UKF: five sigma points"], CHOICES = ["σθ = 10°", "σθ = 35°"], STEP_MS = 2600;
+const SR = 0.02, SIG = [10, 35].map((d) => (d * Math.PI) / 180), KAPPA = 1;
+const f = (r, th) => [r * Math.cos(th), r * Math.sin(th)];
+const stats = (pts, w) => {
+  const mw = w || pts.map(() => 1 / pts.length);
+  const m = [0, 0];
+  pts.forEach((q, i) => {
+    m[0] += mw[i] * q[0];
+    m[1] += mw[i] * q[1];
+  });
+  let a = 0, b = 0, c = 0;
+  pts.forEach((q, i) => {
+    const dx = q[0] - m[0], dy = q[1] - m[1];
+    a += mw[i] * dx * dx;
+    b += mw[i] * dx * dy;
+    c += mw[i] * dy * dy;
+  });
+  return { m, S: [a, b, c] };
+};
+const CASES = SIG.map((st, ci) => {
+  const r = rng(11 + ci), inp = [], out = [];
+  for (let i = 0; i < 600; i++) {
+    const rr = 1 + SR * normal(r), th = Math.PI / 2 + st * normal(r);
+    inp.push([th, rr]);
+    out.push(f(rr, th));
+  }
+  const truth = stats(out);
+  // EKF: Jacobian of f at (r, θ) = (1, 90°).
+  const J = [[Math.cos(Math.PI / 2), -Math.sin(Math.PI / 2)], [Math.sin(Math.PI / 2), Math.cos(Math.PI / 2)]];
+  const P = [SR * SR, 0, st * st];
+  const ekfS = [
+    J[0][0] ** 2 * P[0] + J[0][1] ** 2 * P[2],
+    J[0][0] * J[1][0] * P[0] + J[0][1] * J[1][1] * P[2],
+    J[1][0] ** 2 * P[0] + J[1][1] ** 2 * P[2],
+  ];
+  const ekf = { m: f(1, Math.PI / 2), S: ekfS };
+  const s = Math.sqrt(2 + KAPPA);
+  const sig = [[1, Math.PI / 2], [1 + s * SR, Math.PI / 2], [1 - s * SR, Math.PI / 2], [1, Math.PI / 2 + s * st], [1, Math.PI / 2 - s * st]];
+  const wts = [KAPPA / (2 + KAPPA), ...Array(4).fill(1 / (2 * (2 + KAPPA)))];
+  const sigOut = sig.map(([rr, th]) => f(rr, th));
+  const ukf = stats(sigOut, wts);
+  return { inp, out, truth, ekf, ukf, sig, sigOut };
+});
+// Layout: input panel (θ across, r up) and output panel (x across, y up).
+const IW = Math.round(W * 0.3), OX0 = IW + 30, OX1 = W - 6, PT = 20, PB = H - 22;
+const ix = (th) => 8 + ((th - Math.PI / 2 + 2.2) / 4.4) * (IW - 16);
+const iy = (r) => (PT + PB) / 2 - ((r - 1) / 0.1) * (PB - PT) * 0.5;
+const OS = Math.min((OX1 - OX0) / 2.5, (PB - PT) / 1.6);
+const ox = (x) => (OX0 + OX1) / 2 + x * OS, oy = (y) => PB - (y + 0.45) * OS;
+const inIn = (x, y) => x > 6 && x < IW - 2 && y > PT - 2 && y < PB + 2, inOut = (x, y) => x > OX0 - 20 && x < OX1 && y > PT - 6 && y < PB + 4;
+const ellipse = (m, S, c, weight, dash) => {
+  const tr = S[0] + S[2], det = S[0] * S[2] - S[1] * S[1];
+  const l1 = tr / 2 + Math.sqrt(Math.max(0, (tr * tr) / 4 - det)), l2 = Math.max(0, tr - l1);
+  const ang = Math.abs(S[1]) < 1e-12 ? (S[0] >= S[2] ? 0 : Math.PI / 2) : Math.atan2(l1 - S[0], S[1]);
+  p.noFill();
+  p.stroke(...c);
+  p.strokeWeight(weight);
+  if (dash) p.drawingContext.setLineDash([5, 4]);
+  p.beginShape();
+  for (let i = 0; i <= 80; i++) {
+    const a = (2 * Math.PI * i) / 80, ex = 2 * Math.sqrt(l1) * Math.cos(a), ey = 2 * Math.sqrt(l2) * Math.sin(a);
+    p.vertex(ox(m[0] + ex * Math.cos(ang) - ey * Math.sin(ang)), oy(m[1] + ex * Math.sin(ang) + ey * Math.cos(ang)));
+  }
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...c);
+  p.circle(ox(m[0]), oy(m[1]), 7);
+};
+
+const drawFigure = () => {
+  const C = CASES[choice], t = progress(900);
+  label("input: bearing θ across, range r up", 8, 8, theme.soft, false, 11);
+  label("output: x = r cos θ, y = r sin θ", OX0, 8, theme.soft, false, 11);
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.noFill();
+  p.rect(4, PT - 4, IW - 4, PB - PT + 8, 3);
+  p.line(ox(-1.15), oy(0), ox(1.15), oy(0));
+  p.line(ox(0), oy(0), ox(0), oy(1.15));
+  label("0", ox(0) + 4, oy(0) + 8, theme.soft, false, 10);
+  label("1", ox(0) + 4, oy(1), theme.soft, false, 10);
+  p.noStroke();
+  p.fill(...theme.soft, 90);
+  C.inp.forEach(([th, r]) => inIn(ix(th), iy(r)) && p.circle(ix(th), iy(r), 2.4));
+  C.out.forEach(([x, y]) => inOut(ox(x), oy(y)) && p.circle(ox(x), oy(y), 2.4));
+  ellipse(C.truth.m, C.truth.S, theme.ink, 1.6, false);
+  if (step === 1) {
+    ellipse(C.ekf.m, C.ekf.S.map((v) => v * t), theme.accent, 2.2, true);
+    p.stroke(...theme.accent);
+    p.strokeWeight(1.6);
+    p.line(ox(-1.1), oy(1), ox(1.1), oy(1));
+  }
+  if (step === 2) {
+    C.sig.forEach(([r, th], i) => {
+      const [x, y] = C.sigOut[i];
+      p.noStroke();
+      p.fill(...theme.accent);
+      p.circle(ix(th), iy(r), 8);
+      p.circle(lerp(ox(0), ox(x), t), lerp(oy(1), oy(y), t), 8);
+    });
+    ellipse(C.ukf.m, C.ukf.S.map((v) => v * t), theme.accent, 2.2, true);
+  }
+};
+
+const lesson = () => {
+  const C = CASES[choice];
+  return [
+    `A bearing spread of ${choice ? 35 : 10}° bends the samples into an arc. Their mean (ink dot) lies inside the arc, at y = ${fmt(C.truth.m[1], 3)}, not on it.`,
+    `The EKF replaces the arc by its tangent at the mean: mean y = 1.000, spread along the tangent only. It misses the mean by ${fmt(1 - C.truth.m[1], 3)}${choice ? ", and its ellipse leaves much of the arc outside." : ", little at this small spread."}`,
+    `Five sigma points go through the true function and are refitted: mean y = ${fmt(C.ukf.m[1], 3)}, against ${fmt(C.truth.m[1], 3)} from the samples. The arc's bend is captured without a derivative.`,
+  ][step];
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), ch = choiceAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, stepTop());
+  const grab = handles().findIndex((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  if (grab >= 0) dragging = grab;
+  else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (ch >= 0) {
+    choice = ch;
+    stepAt = p.millis();
+    onChoice();
+  } else if (usable(c)) {
+    if (c.kind === "go") goTo(step + c.go);
+    else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+    if (c.kind !== "play") playing = false;
+  } else press(mx, my);
+};
+p.mouseDragged = () => {
+  if (dragging < 0) return;
+  const [mx, my] = mouse();
+  dragTo(dragging, Math.max(0, Math.min(W, mx)), Math.max(0, Math.min(H, my)));
+};
+p.mouseReleased = () => {
+  dragging = -1;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my);
+  const overHandle = handles().some((h) => h && Math.hypot(mx - h[0], my - h[1]) < 10);
+  p.cursor(dragging >= 0 || overHandle || usable(hit) || choiceAt(mx, my) >= 0 || stepHit(mx, my, STEPS.length, W, stepTop()) >= 0 || clickable(mx, my) ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > STEP_MS) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  drawFigure(mx, my);
+
+  // The buttons: Back, Next, Play; then the choices.
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on ? 255 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  choiceBoxes().forEach((b, i) => {
+    p.stroke(...theme.accent);
+    p.strokeWeight(1);
+    p.fill(...(i === choice ? theme.accent : theme.paper));
+    p.rect(b.x, CHOICE_Y, b.w, 20, 10);
+    p.noStroke();
+    p.fill(...(i === choice ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, CHOICE_Y + 10);
+  });
+
+  // The steps, the current one highlighted (done ones in ink, the rest faint),
+  // then what the current step does.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H); // the column of the explanation
+  const stepNames = STEPS, at = step;
+  const perCol = stepNames.length > 4 ? Math.ceil(stepNames.length / 2) : stepNames.length;
+  const colW = (SIDE - 18) / (stepNames.length > 4 ? 2 : 1);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  stepNames.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === at);
+    p.fill(...(i === at ? theme.accent : i < at ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, stepTop() + (i % perCol) * 15);
+  });
+  const ly = stepTop() + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson(mx, my), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: A range and bearing converted to $(x, y)$: the true spread of 600 samples against the EKF's linearization and the unscented transform's five sigma points; numbers made up. Step through, and switch the bearing noise.
+
+**In practice.** The EKF is "probably the most widely used estimation algorithm for nonlinear systems";[^cite-ekf-wide] inertial and visual–inertial navigation run it in an error-state form that keeps the linearization small ([Section 2.2](/autonomous-systems/state-estimation#section-particle-filters)). The UKF trades the Jacobians for a few more function evaluations. When the belief is not even roughly Gaussian, with two or more places the robot could be, neither works, and samples take over.
+
+[^cite-ekf-wide]: Julier and Uhlmann, 2004 [@julier2004].
