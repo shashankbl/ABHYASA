@@ -1,0 +1,642 @@
+---
+title: Sensing for Contact and Space
+description: 'What robot policies see and feel: cameras and depth, vision-based touch, and the robot''s own joint and force signals'
+date: 2027-01-01
+tags: [Physical AI]
+order: 2
+---
+
+```notes
+Section 2.2: the inputs of the policy.
+- Cameras and depth: where to put them, and what depth sensors miss.
+- Touch: vision-based tactile sensors such as GelSight and DIGIT.
+- Proprioception and force: the robot's own sense of its joints, and how contact is detected without any extra sensor.
+```
+
+## Cameras and Depth for Manipulation
+
+```notes
+Most learned manipulation policies see through a few ordinary cameras.
+- ALOHA: four webcams, two on the wrists; Diffusion Policy: two RGB-D cameras, downsampled to 320 × 240 at 10 fps.
+- Hsu et al.: a wrist camera improves training efficiency and generalization, when it can see enough; otherwise add a third-person view.
+- Depth gives geometry (DP3: 85% success on 4 real tasks with 40 demonstrations each), but depth sensors fail on glass (ClearGrasp).
+- On the figure: switch the camera and the cup's material; watch the arm hide the cup, and the glass vanish from the depth image.
+```
+
+A robot's cameras are of two kinds: **third-person** (fixed, looking at the scene) and **wrist** (eye-in-hand, moving with the gripper). Learned policies mostly use a few ordinary colour cameras: ALOHA has four webcams at 480 × 640, two on the wrists, one in front and one on top;[^cite-aloha-cam] a Diffusion Policy setup streams two RGB-D cameras, downsampled to 320 × 240 at 10 frames a second for the policy;[^cite-dp-cam] and the π0 authors note that most robot datasets have "one or two cameras".[^cite-pi0-cam]
+
+[^cite-aloha-cam]: Zhao et al., 2023 [@zhao2023aloha].
+[^cite-dp-cam]: Chi et al., 2023 [@chi2023].
+[^cite-pi0-cam]: Black et al., 2024 [@black2024pi0].
+
+Where the camera sits matters. Comparing the two views across learning algorithms, tasks and robots, Hsu and colleagues found that the wrist view "consistently improves training efficiency and out-of-distribution generalization", as long as it sees enough of the task; when it does not, a third-person view is needed too.[^cite-hsu]
+
+A **depth camera** adds a distance per pixel, from which a point cloud of the scene follows: 3D Diffusion Policy, working from sparse point clouds, reached 85% success on 4 real tasks with 40 demonstrations each (2024).[^cite-dp3] But depth sensors fail on transparent objects,[^cite-clear] which "often appear as noisy or distorted approximations of the surfaces that lie behind them".
+
+[^cite-hsu]: Hsu et al., 2022 [@hsu2022].
+[^cite-dp3]: Ze et al., 2024 [@ze2024].
+[^cite-clear]: Sajjan et al., 2020 [@sajjan2020], whose ClearGrasp estimates the missing geometry from one RGB-D image.
+
+```p5
+// A depth camera's rays in a made-up 2-D scene: a box, a cup and the robot's
+// arm over a table. Pick the camera (third-person or on the wrist) and the
+// cup's material; the strip at the bottom is the depth image the camera gets.
+// A glass cup lets the rays through, so the camera reports the table behind it.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 215, k = Math.min(1, W / 680);
+const BOT = H - 34, RAYS = 56;
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+let canvas, cam = 0, glass = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+
+// The scene, in drawing pixels.
+const rect = (x0, y0, x1, y1) => [[x0, y0, x1, y0], [x1, y0, x1, y1], [x1, y1, x0, y1], [x0, y1, x0, y0]];
+const BOX = rect(0.3 * W, BOT - 52, 0.42 * W, BOT);
+const CUP = rect(0.6 * W, BOT - 46, 0.68 * W, BOT);
+const WRIST = [0.645 * W, BOT - 92];
+const ARM = [[0.97 * W, 6, 0.8 * W, 40], [0.8 * W, 40, WRIST[0], WRIST[1]]];
+const FINGERS = [[WRIST[0] - 12, WRIST[1], WRIST[0] - 12, WRIST[1] + 16], [WRIST[0] + 12, WRIST[1], WRIST[0] + 12, WRIST[1] + 16], [WRIST[0] - 12, WRIST[1], WRIST[0] + 12, WRIST[1]]];
+const TABLE = [[0, BOT, W, BOT], [W, 0, W, BOT]]; // the table and a wall at the back
+const CAMS = [
+  { name: "Third-person", at: [0.04 * W, 16], aim: Math.atan2(BOT - 20 - 16, 0.5 * W - 0.04 * W), fov: 0.62 },
+  { name: "Wrist", at: [WRIST[0], WRIST[1] + 4], aim: Math.PI / 2, fov: 1.15 },
+];
+
+// The nearest crossing of a ray with a segment, or Infinity.
+const cross = (o, d, s) => {
+  const ex = s[2] - s[0], ey = s[3] - s[1], den = d[0] * ey - d[1] * ex;
+  if (Math.abs(den) < 1e-9) return Infinity;
+  const wx = s[0] - o[0], wy = s[1] - o[1];
+  const t = (wx * ey - wy * ex) / den, u = (wx * d[1] - wy * d[0]) / den;
+  return t > 0.5 && u >= 0 && u <= 1 ? t : Infinity;
+};
+const cast = (c) => {
+  const out = [];
+  for (let i = 0; i < RAYS; i++) {
+    const a = c.aim - c.fov / 2 + (c.fov * i) / (RAYS - 1), d = [Math.cos(a), Math.sin(a)];
+    const parts = [["table", TABLE], ["box", BOX], ["arm", cam === 0 ? ARM.concat(FINGERS) : []], ["cup", CUP]];
+    let best = { t: 2 * W, what: "none" }, throughGlass = false;
+    for (const [what, segs] of parts) {
+      for (const s of segs) {
+        const t = cross(c.at, d, s);
+        if (t >= best.t) continue;
+        if (what === "cup" && glass) { throughGlass = true; continue; }
+        best = { t, what };
+      }
+    }
+    // A ray counts as passing through the glass only if the glass is nearer than what it hits.
+    const glassT = Math.min(...CUP.map((s) => cross(c.at, d, s)));
+    out.push({ d, t: best.t, what: best.what, glass: glass && throughGlass && glassT < best.t });
+  }
+  return out;
+};
+
+const pillW = (SIDE - 18 - 6) / 2;
+const pills = [
+  ...CAMS.map((c, i) => ({ row: 0, i, x: W + 16 + i * (pillW + 6), y: 1, w: pillW, label: c.name })),
+  ...["Opaque cup", "Glass"].map((m, i) => ({ row: 1, i, x: W + 16 + i * (pillW + 6), y: 28, w: pillW, label: m })),
+];
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+const on = (b) => (b.row === 0 ? cam : glass) === b.i;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (!b) return;
+  if (b.row === 0) cam = b.i;
+  else glass = b.i;
+};
+
+const poly = (segs) => {
+  p.beginShape();
+  segs.forEach((s) => p.vertex(s[0], s[1]));
+  p.endShape(p.CLOSE);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const c = CAMS[cam], rays = cast(c);
+
+  // The rays, faint, and where each one lands.
+  for (const r of rays) {
+    const end = [c.at[0] + r.d[0] * Math.min(r.t, 2 * W), c.at[1] + r.d[1] * Math.min(r.t, 2 * W)];
+    p.stroke(...(r.glass ? AMBER : theme.accent), r.glass ? 110 : 45);
+    p.strokeWeight(1);
+    p.line(c.at[0], c.at[1], end[0], end[1]);
+    if (r.what !== "none") {
+      p.noStroke();
+      p.fill(...(r.glass ? AMBER : r.what === "arm" ? theme.soft : theme.accent));
+      p.circle(end[0], end[1], 4);
+    }
+  }
+
+  // The scene: table, box, cup (outlined if glass), arm and gripper.
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.5);
+  p.line(0, BOT, W, BOT);
+  p.fill(...theme.ink, 40);
+  poly(BOX);
+  if (glass) {
+    p.noFill();
+    p.drawingContext.setLineDash([3, 3]);
+    p.stroke(...theme.ink, 150);
+    poly(CUP);
+    p.drawingContext.setLineDash([]);
+  } else {
+    p.fill(...theme.ink, 40);
+    poly(CUP);
+  }
+  p.stroke(...theme.ink, 200);
+  p.strokeWeight(7);
+  for (const s of ARM) p.line(s[0], s[1], s[2], s[3]);
+  p.strokeWeight(3);
+  for (const s of FINGERS) p.line(s[0], s[1], s[2], s[3]);
+  p.noStroke();
+  setFont(10.5 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("box", (BOX[0][0] + BOX[0][2]) / 2, BOX[0][1] - 3);
+  p.text(glass ? "glass" : "cup", (CUP[0][0] + CUP[0][2]) / 2 + 24 * k, CUP[0][1] - 3);
+  // The camera.
+  p.fill(...theme.accent);
+  p.circle(c.at[0], c.at[1], 9);
+  p.textAlign(p.LEFT, p.CENTER);
+  if (cam === 0) p.text("camera", c.at[0] + 8, c.at[1] - 10);
+
+  // The depth image: one column per ray, near dark, far light.
+  const sy = BOT + 6, sh = 10, cw = W / RAYS;
+  const near = Math.min(...rays.map((r) => r.t)), far = Math.max(...rays.map((r) => Math.min(r.t, 2 * W)));
+  rays.forEach((r, i) => {
+    const v = (Math.min(r.t, 2 * W) - near) / Math.max(1, far - near);
+    p.fill(...theme.ink, 230 - 200 * v);
+    p.rect(i * cw, sy, cw + 0.5, sh);
+    if (r.glass) {
+      p.fill(...AMBER);
+      p.rect(i * cw, sy + sh, cw + 0.5, 3);
+    }
+  });
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("depth image (near dark, far light)", 0, sy + sh + 5);
+
+  // The explanation column: the choices, and what they show.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    p.fill(...theme.accent, on(b) ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on(b) ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 12);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 58, W + SIDE - 4, 58);
+  p.noStroke();
+  const count = (w) => rays.filter((r) => r.what === w).length;
+  const through = rays.filter((r) => r.glass).length;
+  let lesson =
+    cam === 0
+      ? `The fixed camera sees the whole table: ${count("box")} of ${RAYS} rays land on the box,${glass ? "" : ` ${count("cup")} on the cup,`} and ${count("arm")} are blocked by the arm, which hides what the gripper is doing.`
+      : `The wrist camera moves with the gripper and looks into the cup from close up, unblocked${glass ? "" : ` (${count("cup")} of ${RAYS} rays land on it)`}; the box is out of view.`;
+  if (glass) lesson += ` The glass returns no depth of its own: ${through} rays pass through it and report the table behind (amber).`;
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(lesson, W + 16, 66, SIDE - 18);
+};
+```
+
+Figure: A depth camera's rays in a made-up 2-D scene, and the depth image they return (the strip: near is dark); switch between a fixed and a wrist camera, and make the cup glass.
+
+**In practice.** The policies in [vision-language-action models](/physical-ai/vla-models) (Chapter 6) take one to a few colour images, encoded by pretrained vision models from [computer vision](/computer-vision/vision-foundation-models); depth and point clouds come from the geometry of [multi-view and 3D vision](/computer-vision/multi-view-and-3d), and point-cloud encoders that respect rotations from [geometric deep learning](/graph-neural-networks/geometric).
+
+## Tactile Sensing
+
+```notes
+Touch is what a camera cannot see once the fingers close.
+- GelSight: a soft elastomer with a camera behind it; it measures geometry at very high resolution, and infers force and slip from the deformation.
+- DIGIT: the same idea miniaturized for fingertips: 20 g, 19 × 16 mm, 640 × 480 at 60 fps, about 15 dollars of parts at volume.
+- On the figure: press a ball, an edge or a ridged object, lightly or firmly; the coloured shading is how the camera sees slope; the contact area grows with the press.
+- Used to manipulate glass marbles in hand with a multi-finger hand.
+```
+
+Vision sees the scene until the fingers close; after that, contact decides. A **vision-based tactile sensor** puts a camera behind a soft elastomer with an opaque skin, lit by coloured LEDs (three in DIGIT), and images how the skin deforms.[^cite-vbts]
+
+[^cite-vbts]: Lambeta et al., 2020 [@lambeta2020].
+
+> **Definition** (GelSight). GelSight is a vision-based optical tactile sensor: a soft elastomer whose deformation, "both vertical and lateral", is imaged by a camera. Unlike traditional sensors that measure contact force, it "basically measures geometry, with very high spatial resolution"; contact force and slip are inferred from the deformation.[^cite-gelsight]
+
+[^cite-gelsight]: Yuan et al., 2017 [@yuan2017].
+
+DIGIT (2020) miniaturized the idea to fit the fingertips of a multi-fingered hand, and was used to train controllers that manipulate glass marbles in hand.[^cite-digit]
+
+[^cite-digit]: Lambeta et al., 2020 [@lambeta2020].
+
+| Sensor | Size | Sensing field | Image | Cost of parts |
+| --- | --- | --- | --- | --- |
+| DIGIT | 20 × 27 × 18 mm, 20 g | 19 × 16 mm | 640 × 480 at 60 fps | \$15, at 1,000 pieces |
+| GelSight fingertip | 35 × 60 × 35 mm | 18 × 14 mm | 1920 × 1080 at 30 fps | about \$30 |
+| GelSlim | 50 × 205 × 20 mm | 30 × 40 mm | 640 × 480 at 60 fps | |
+
+Table: Three vision-based tactile sensors, as tabulated by the DIGIT authors in 2020.[^t-digit]
+
+[^t-digit]: Lambeta et al., 2020 [@lambeta2020].
+
+> **Remark** (Imprint size). For a ball of radius $R$ pressed a small depth $d$ into a flat gel, geometry gives a contact radius $a = \sqrt{2Rd - d^2} \approx \sqrt{2Rd}$: doubling the press widens the imprint by only about $\sqrt 2$. The size of the contact patch alone is a coarse measure of the press; the depth map holds much more.
+
+
+```p5
+// A made-up press into a vision-based tactile sensor (DIGIT's 19 x 16 mm
+// field). Left: the gel as its camera sees it, lit from the left (accent),
+// the right (amber) and above (green), so slopes take a light's colour.
+// Right: a cut through the middle. Pick the object and how hard it presses.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200, k = Math.min(1, W / 680);
+const FX = 19, FY = 16, GX = 76, GY = 64, MM = FX / GX; // field (mm), grid, mm per cell
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+const GREEN = theme.dark ? [110, 205, 150] : [36, 135, 82];
+const OBJECTS = ["Ball", "Edge", "Ridges"], PRESSES = [0.15, 0.4, 0.8];
+let canvas, obj = 0, press = 1, img, imgKey = "";
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+
+// The object's surface height above its lowest point (mm), at (x, y) mm from the field's centre.
+const shape = (x, y) => {
+  if (obj === 0) { const R = 4, r2 = x * x + y * y; return r2 < R * R ? R - Math.sqrt(R * R - r2) : 9; }
+  if (obj === 1) { const R = 3; return Math.abs(x) < R ? R - Math.sqrt(R * R - x * x) : 9; }
+  return 0.3 * (1 - Math.cos((2 * Math.PI * x) / 2.4)) + 0.012 * (x * x + y * y);
+};
+// How deep the gel is pushed in at each cell.
+const depthMap = () => {
+  const d = PRESSES[press], h = [];
+  for (let j = 0; j < GY; j++) {
+    const row = [];
+    for (let i = 0; i < GX; i++) row.push(Math.max(0, d - shape((i + 0.5) * MM - FX / 2, (j + 0.5) * MM - FY / 2)));
+    h.push(row);
+  }
+  return h;
+};
+
+// The gel image: drawn once per choice and theme, into its own buffer.
+const GW = Math.round(Math.min(W * 0.58, (H - 24) * (FX / FY))), GH = Math.round((GW * FY) / FX);
+const paint = (h) => {
+  const g = p.createGraphics(GW, GH), cw = GW / GX, ch = GH / GY;
+  g.noStroke();
+  g.noSmooth();
+  const base = theme.dark ? [60, 60, 66] : [232, 232, 236];
+  for (let j = 0; j < GY; j++) {
+    for (let i = 0; i < GX; i++) {
+      const gx = (h[j][Math.min(GX - 1, i + 1)] - h[j][Math.max(0, i - 1)]) / (2 * MM);
+      const gy = (h[Math.min(GY - 1, j + 1)][i] - h[Math.max(0, j - 1)][i]) / (2 * MM);
+      const lit = [[theme.accent, Math.max(0, -gx)], [AMBER, Math.max(0, gx)], [GREEN, Math.max(0, -gy)]];
+      let c = base.slice();
+      for (const [hue, s] of lit) {
+        const w = Math.min(1, 2.2 * s);
+        c = c.map((v, q) => v + (hue[q] - v) * w * 0.8);
+      }
+      if (h[j][i] > 0) c = c.map((v) => v * 0.96);
+      g.fill(...c);
+      const x0 = Math.floor(i * cw), y0 = Math.floor(j * ch);
+      g.rect(x0, y0, Math.floor((i + 1) * cw) - x0 + 1, Math.floor((j + 1) * ch) - y0 + 1);
+    }
+  }
+  return g;
+};
+
+const pillW3 = (SIDE - 18 - 12) / 3;
+const pills = [
+  ...OBJECTS.map((o, i) => ({ row: 0, i, x: W + 16 + i * (pillW3 + 6), y: 1, w: pillW3, label: o })),
+  ...PRESSES.map((d, i) => ({ row: 1, i, x: W + 16 + i * (pillW3 + 6), y: 28, w: pillW3, label: `${d} mm` })),
+];
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+const on = (b) => (b.row === 0 ? obj : press) === b.i;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (!b) return;
+  if (b.row === 0) obj = b.i;
+  else press = b.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const h = depthMap(), key = `${obj}-${press}-${theme.dark}`;
+  if (key !== imgKey) {
+    if (img) img.remove();
+    img = paint(h);
+    imgKey = key;
+  }
+
+  // The gel as the camera sees it, with its field in millimetres.
+  const gx0 = 0, gy0 = 18;
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("What the sensor's camera sees (19 × 16 mm)", gx0, 0);
+  p.image(img, gx0, gy0);
+  p.noFill();
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.rect(gx0, gy0, GW, GH);
+  p.stroke(...theme.ink, 90);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(gx0, gy0 + GH / 2, gx0 + GW, gy0 + GH / 2);
+  p.drawingContext.setLineDash([]);
+
+  // The cut through the middle row: the gel surface, pushed in, and the object.
+  const cx0 = GW + 24 * k, cw = W - cx0, cy = gy0 + GH * 0.35, zs = (GH * 0.45) / 1.2;
+  const row = h[GY / 2], XS = (i) => cx0 + (cw * (i + 0.5)) / GX;
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.text("Cut along the dashed line", cx0, 0);
+  p.fill(...theme.ink, 30);
+  p.beginShape();
+  p.vertex(cx0, cy + 1.2 * zs);
+  row.forEach((v, i) => p.vertex(XS(i), cy + v * zs));
+  p.vertex(cx0 + cw, cy + 1.2 * zs);
+  p.endShape(p.CLOSE);
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.5);
+  p.beginShape();
+  row.forEach((v, i) => p.vertex(XS(i), cy + v * zs));
+  p.endShape();
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.5);
+  p.beginShape();
+  for (let i = 0; i < GX; i++) {
+    const z = shape((i + 0.5) * MM - FX / 2, 0);
+    if (z < 1.2) p.vertex(XS(i), cy + (PRESSES[press] - z) * zs);
+  }
+  p.endShape();
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(`gel (grey) and object (blue), depth × ${Math.round(zs / (cw / FX))}`, cx0, cy + 1.2 * zs + 6);
+
+  // Contact area and deepest point.
+  let cells = 0, deepest = 0;
+  h.forEach((r) => r.forEach((v) => { if (v > 0) cells++; deepest = Math.max(deepest, v); }));
+  const area = cells * MM * MM;
+
+  // The explanation column: the choices, and what they show.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    p.fill(...theme.accent, on(b) ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on(b) ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 12);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 58, W + SIDE - 4, 58);
+  p.noStroke();
+  const what = [
+    "a 4 mm ball: a round imprint whose rim faces every light",
+    "a cylinder's edge: a stripe, lit on its two flanks",
+    "a ridged plate: stripes that reveal its texture",
+  ][obj];
+  const lesson = `Pressing ${PRESSES[press]} mm with ${what}. Contact covers ${area.toFixed(area < 10 ? 1 : 0)} mm² of the gel. From the colours the sensor recovers the slope at every pixel, hence the shape; force and slip are inferred from the deformation.`;
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(lesson, W + 16, 66, SIDE - 18);
+};
+```
+
+Figure: A made-up press into a gel with DIGIT's 19 × 16 mm field, seen by its camera under three coloured lights (slopes take a light's colour) and in a cut; pick the object and the depth.
+
+**In practice.** In the papers of this chapter, touch appears in purpose-built setups such as DIGIT's in-hand marbles, not in the generalist policies of [Chapter 6](/physical-ai/vla-models), which are trained on images, language and joint states. It returns in [manipulation](/physical-ai/manipulation) (Chapter 10), where in-hand tasks need it.
+
+## Proprioception and Force/Torque
+
+```notes
+The robot's sense of itself: joint angles, velocities, motor currents, and a wrist force/torque sensor.
+- Lee et al. 2020: a legged controller acting only on proprioception walked ANYmal through mud, snow, rubble and vegetation, trained in simulation, running at 400 Hz on the robot's CPU.
+- Lee et al. 2019: force/torque at 1 kHz plus vision; removing either sense hurt peg insertion.
+- Collision detection from proprioception alone: compare measured torque with what the model predicts.
+- On the figure: raise the threshold; false alarms disappear but detection comes later.
+```
+
+**Proprioception** is the robot's sense of its own body: joint angles and velocities from encoders, motor currents (and so torques), and an inertial measurement unit for its orientation. A **force/torque (F/T) sensor**, usually at the wrist, measures the six components of force and torque at the end-effector.
+
+Proprioception alone can carry a lot. Lee and colleagues trained a legged controller in simulation that acts "on a stream of proprioceptive signals", without cameras, and it took two generations of the ANYmal quadruped over mud, snow, rubble, thick vegetation and gushing water (2020); the network ran at 400 Hz on the robot's onboard CPU.[^cite-blind] For contact-rich manipulation, force adds what vision lacks: in peg insertion in simulation, a policy using vision, F/T (read at 1 kHz) and proprioception reached a completion rate near 80%, while every variant missing vision or force stayed below 5%.[^cite-vt] Octo was fine-tuned to a task that "necessitates the use of force/torque measurements" by adding the F/T reading as a new input.[^cite-octo-ft]
+
+[^cite-blind]: Lee et al., 2020 [@lee2020].
+[^cite-vt]: Lee et al., 2019 [@lee2019]; the policy commanded at 20 Hz through a 200 Hz controller.
+[^cite-octo-ft]: Octo Model Team, 2024 [@octo2024].
+[^cite-pi0-q]: Black et al., 2024 [@black2024pi0].
+[^cite-octo-q]: Octo Model Team, 2024 [@octo2024].
+
+> **Definition** (Torque residual). With a model of the robot's dynamics, the torque its joints should need for the measured motion is $\hat\tau(q, \dot q, \ddot q)$. The **residual** $r = \tau_{\text{measured}} - \hat\tau$ is near zero in free motion; a contact adds the external torque to it. Declaring a collision when $|r|$ exceeds a threshold uses "only proprioceptive sensors",[^cite-haddadin] the approach Haddadin and colleagues survey and find applied from manipulators to humanoids and commercial products.
+
+[^cite-haddadin]: Haddadin et al., 2017 [@haddadin2017], who compare several model-based residuals experimentally.
+
+```p5
+// A made-up joint-torque residual over 3 s: noise, a model error while the arm
+// accelerates, and a contact at 2.0 s. A collision is declared when |r|
+// crosses the threshold: a low one raises false alarms, a high one detects late.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 180, k = Math.min(1, W / 680);
+const T = 3, DT = 0.005, CONTACT = 2.0, THRESH = [0.6, 1.2, 2.5];
+const L = 40 * k + 10, R = W - 8, TOP = 20, BOT = H - 24, MAX = 5.5;
+const AMBER = theme.dark ? [240, 175, 85] : [196, 112, 12];
+let canvas, at = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The residual (N·m), seeded, so it is the same every time.
+let seed = 11;
+const rand = () => (seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296;
+const res = [];
+for (let t = 0; t <= T + 1e-9; t += DT) {
+  const noise = 0.32 * (rand() + rand() + rand() - 1.5) * 2;
+  const model = t > 0.6 && t < 1.0 ? 0.9 * Math.sin((Math.PI * (t - 0.6)) / 0.4) : 0;
+  const contact = t >= CONTACT ? 4.2 * Math.min(1, (t - CONTACT) / 0.12) : 0;
+  res.push(noise + model + contact);
+}
+// False alarms (separate crossings before the contact) and the detection delay.
+const judge = (th) => {
+  let alarms = 0, inside = false, found = -1;
+  res.forEach((r, i) => {
+    const t = i * DT, over = Math.abs(r) > th;
+    if (t < CONTACT) {
+      if (over && !inside) alarms++;
+      inside = over;
+    } else if (over && found < 0) found = t;
+  });
+  return { alarms, delay: found < 0 ? null : Math.round((found - CONTACT) * 1000) };
+};
+
+const pillW = (SIDE - 18 - 12) / 3;
+const pills = THRESH.map((v, i) => ({ i, x: W + 16 + i * (pillW + 6), y: 1, w: pillW, label: `${v} N·m` }));
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (b) at = b.i;
+};
+
+const X = (t) => L + ((R - L) * t) / T;
+const Y = (v) => (TOP + BOT) / 2 - ((BOT - TOP) / 2) * (v / MAX);
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = pillAt(mx, my);
+  p.cursor(hit ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const th = THRESH[at], j = judge(th);
+
+  // The axes.
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Torque residual at one joint (N·m, made up)", L, 0);
+  setFont(10.5 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [-4, 0, 4].forEach((v) => p.text(`${v}`, L - 6, Y(v)));
+  p.textAlign(p.CENTER, p.TOP);
+  [0, 1, 2, 3].forEach((t) => p.text(`${t} s`, X(t), BOT + 6));
+  p.stroke(...theme.soft, 120);
+  p.strokeWeight(1);
+  p.line(L, TOP, L, BOT);
+  p.line(L, Y(0), R, Y(0));
+
+  // The model error and the contact, shaded.
+  p.noStroke();
+  p.fill(...AMBER, 28);
+  p.rect(X(0.6), TOP, X(1.0) - X(0.6), BOT - TOP);
+  p.fill(...theme.accent, 22);
+  p.rect(X(CONTACT), TOP, R - X(CONTACT), BOT - TOP);
+  setFont(10.5 * k, true);
+  p.fill(...AMBER);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("model error", X(0.6) + 3, TOP + 2);
+  p.fill(...theme.accent);
+  p.text("contact", X(CONTACT) + 3, TOP + 2);
+
+  // The threshold, both signs.
+  p.stroke(...theme.accent);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(L, Y(th), R, Y(th));
+  p.line(L, Y(-th), R, Y(-th));
+  p.drawingContext.setLineDash([]);
+
+  // The residual, with its alarms.
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.3);
+  p.beginShape();
+  res.forEach((r, i) => p.vertex(X(i * DT), Y(r)));
+  p.endShape();
+  p.noStroke();
+  res.forEach((r, i) => {
+    const t = i * DT;
+    if (t < CONTACT && Math.abs(r) > th) {
+      p.fill(...AMBER);
+      p.circle(X(t), Y(r), 5);
+    }
+  });
+  if (j.delay !== null) {
+    const t = CONTACT + j.delay / 1000, r = res[Math.round(t / DT)];
+    p.fill(...theme.accent);
+    p.circle(X(t), Y(r), 8);
+  }
+
+  // The explanation column: the threshold, and what it costs.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    const on = b.i === at;
+    p.fill(...theme.accent, on ? 255 : b === hit ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 12);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 31, W + SIDE - 4, 31);
+  p.noStroke();
+  const lesson =
+    `At ${th} N·m: ${j.alarms === 0 ? "no false alarms" : `${j.alarms} false alarm${j.alarms > 1 ? "s" : ""} (amber) from noise and the model error`}, ` +
+    `and the contact is detected ${j.delay === null ? "never" : `${j.delay} ms after it starts`}. ` +
+    "A better dynamics model shrinks the model error, so the threshold can come down.";
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(lesson, W + 16, 39, SIDE - 18);
+};
+```
+
+Figure: A made-up torque residual with sensor noise, a model error while the arm accelerates, and a contact at 2 s; pick a detection threshold and trade false alarms against delay.
+
+**In practice.** π0 takes the joint angles as an input beside its images,[^cite-pi0-q] while the Octo authors found that adding proprioceptive inputs generally made their policies worse, possibly because past states correlate too strongly with future actions.[^cite-octo-q] Residual-based collision detection, meanwhile, has reached commercial robots. Legged controllers that rely on proprioception return in [locomotion](/physical-ai/locomotion) (Chapter 9), and what a robot may do once it has detected a person belongs to [safety and society](/physical-ai/safety-and-society) (Chapter 12).
