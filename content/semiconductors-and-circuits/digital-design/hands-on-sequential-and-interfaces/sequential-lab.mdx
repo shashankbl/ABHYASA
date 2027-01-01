@@ -1,0 +1,488 @@
+---
+title: Counters, State Machines and Synchronizers
+description: A PWM counter and an LFSR on a PMOD pin, a traffic-light state machine stepped from Python and proved safe, and AMD's metastability detector with the numbers it should give
+date: 2027-01-01
+tags: [Digital Design, Hands-On]
+order: 1
+---
+
+```notes
+Section 15.1: three exercises on flip-flops that count, decide and wait.
+- Each has the same six steps: Predict, Build, Simulate, On the board, Explain, Try next.
+- Everything in Simulate was run for these notes; everything in On the board is a prediction until the owner measures it.
+```
+
+## Counters, LFSRs and PWM
+
+```notes
+Start with numbers before any code: 100 MHz clock, 8-bit counter, so 256 clocks per period.
+- PWM: 390.625 kHz, duty D/256. LFSR: 255 states, then it repeats.
+- Walk the RTL: one counter, one compare, one shift register with XNOR feedback.
+- The step input is synchronised and edge-detected, so Python can step the LFSR one state per write.
+```
+
+A counter with a comparator on its output is a **pulse-width modulator** (PWM): the pin is high while the count is below $D$. An **LFSR** (linear-feedback shift register) feeds back an XOR or XNOR of some of its bits; with the right taps it visits every state but one before repeating.[^cite-xapp052]
+
+[^cite-xapp052]: Alfke, 1996 [@xapp052].
+
+**Predict.** The PL clock here is FCLK0, set to 100 MHz (`Clocks.fclk0_mhz` in PYNQ).[^cite-clocks] An 8-bit counter wraps every 2.56 µs: PWM at 390.625 kHz, duty $D/256$. With XNOR taps 8, 6, 5, 4 the LFSR has period $2^8 - 1 = 255$ and never reaches all ones.[^cite-xapp-taps] **Build.** One counter, one compare, one shift register:
+
+[^cite-clocks]: PYNQ, 2022 [@pynq-ps].
+[^cite-xapp-taps]: Alfke, 1996 [@xapp052].
+
+```verilog
+module pwm_lfsr (input wire clk,               // FCLK0, 100 MHz
+  input wire [7:0] duty, input wire step,      // from Python (AXI GPIO)
+  output reg pwm = 0, output reg [7:0] lfsr = 0);
+  reg [7:0] cnt = 0; reg [1:0] s = 0;          // s: step, synchronised
+  always @(posedge clk) begin
+    cnt <= cnt + 1'b1;                         // wraps every 256 clocks
+    pwm <= (cnt < duty);
+    s <= {s[0], step};
+    if (s == 2'b01)                            // one step per rising edge, taps 8,6,5,4
+      lfsr <= {lfsr[6:0], ~(lfsr[7] ^ lfsr[5] ^ lfsr[4] ^ lfsr[3])};
+  end
+endmodule
+```
+
+---
+
+```notes
+The simulation results first: duty exact at every setting, period 2.56 µs, LFSR period 255 and identical to the Python model.
+- The figure is a virtual scope with the same knobs as the real one: pick D and the timebase.
+- Yosys's estimate: 15 LUTs, 19 flip-flops, 3 CARRY4.
+```
+
+**Simulate.** In Icarus Verilog, the pin was high for exactly $D$ of every 256 clocks at $D$ = 1, 64, 128, 192 and 255 (0.0039 to 0.9961), the period between rising edges was 2560.00 ns (390.625 kHz), and 300 LFSR steps matched the Python model state for state: period 255, all ones never reached.[^cite-iverilog] Yosys (`synth_xilinx -family xc7`) estimates 15 LUTs, 19 flip-flops and 3 CARRY4.[^cite-yosys][^fig1-try]
+
+[^cite-iverilog]: Williams, 2026 [@icarus].
+[^cite-yosys]: YosysHQ, 2026 [@yosys-xilinx].
+[^fig1-try]: **Try it:** pick $D$ and the timebase. The trace follows the RTL's rule; the readouts are the scope's predicted measurements.
+
+```p5
+// A virtual oscilloscope on the PWM pin: high while the 8-bit count is below D,
+// 256 clocks of 10 ns per period (the rule the simulation checked). The D values
+// are the ones simulated; the readouts are the predicted scope measurements.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 190, k = Math.min(1, W / 680);
+const DS = [1, 64, 128, 192, 255], SIMD = ["0.0039", "0.2500", "0.5000", "0.7500", "0.9961"];
+const TBS = [0.5, 1, 2], P = 2.56;             // µs per division; period in µs
+const GREEN = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+let canvas, di = 1, ti = 1;
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pillW = (n) => (SIDE - 18 - (n - 1) * 5) / n;
+const pillX = (n, i) => W + 16 + i * (pillW(n) + 5);
+const hit = (mx, my, n, y) => (my < y || my > y + 22 ? -1 : [...Array(n).keys()].findIndex((i) => mx >= pillX(n, i) && mx <= pillX(n, i) + pillW(n)));
+const pill = (n, i, y, label, on, over) => {
+  p.noStroke(); p.fill(...theme.accent, on ? 255 : over ? 70 : 28);
+  p.rect(pillX(n, i), y, pillW(n), 22, 4);
+  p.fill(...(on ? theme.paper : theme.accent)); setFont(11, true);
+  p.textAlign(p.CENTER, p.CENTER); p.text(label, pillX(n, i) + pillW(n) / 2, y + 11);
+};
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(20); };
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  const a = hit(mx, my, 5, 1), b = hit(mx, my, 3, 28);
+  if (a >= 0) di = a; if (b >= 0) ti = b;
+};
+p.draw = () => {
+  const [mx, my] = mouse(), a = hit(mx, my, 5, 1), b = hit(mx, my, 3, 28);
+  p.cursor(a >= 0 || b >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const D = DS[di], tb = TBS[ti], SW = W * 0.8, SH = H - 34, dx = SW / 10, dy = SH / 8;
+  // the screen: 10 x 8 divisions
+  p.stroke(...theme.soft, 70); p.strokeWeight(1);
+  for (let i = 0; i <= 10; i++) p.line(2 + i * dx, 2, 2 + i * dx, 2 + SH);
+  for (let j = 0; j <= 8; j++) p.line(2, 2 + j * dy, 2 + SW, 2 + j * dy);
+  const vy = (v) => 2 + SH - (1 + v) * dy;        // 1 V/div, ground one division up
+  const tx = (t) => 2 + (t / tb + 1) * dx;        // trigger one division in
+  p.noFill(); p.stroke(...theme.accent); p.strokeWeight(1.8); p.beginShape();
+  const hi = (D / 256) * P;
+  for (let t = -tb; t <= 9 * tb; t += tb / 200) {
+    const ph = ((t % P) + P) % P;
+    p.vertex(tx(t), vy(ph < hi ? 3.3 : 0));
+  }
+  p.endShape();
+  p.noStroke(); p.fill(...theme.accent); p.triangle(tx(0) - 5, 2, tx(0) + 5, 2, tx(0), 9);
+  setFont(10.5 * k, false); p.fill(...theme.soft); p.textAlign(p.LEFT, p.TOP);
+  p.text(`CH1 1 V/div   ${tb} µs/div   trig ↑ 1.6 V`, 2, SH + 8);
+  setFont(11 * k, true); p.fill(...theme.ink); p.textAlign(p.RIGHT, p.TOP);
+  p.text(`Freq 390.6 kHz   +Duty ${((100 * D) / 256).toFixed(1)}%`, 2 + SW, SH + 8);
+  // the LED, as bright as the average
+  const lx = 2 + SW + (W - SW) / 2, ly = SH / 2;
+  p.stroke(...theme.soft); p.strokeWeight(1); p.fill(...GREEN(), 30 + 225 * (D / 256));
+  p.circle(lx, ly, 34 * k + 10);
+  p.noStroke(); p.fill(...theme.soft); setFont(10.5 * k, false); p.textAlign(p.CENTER, p.TOP);
+  p.text("LED0", lx, ly + 24 * k + 6);
+  // the column
+  p.stroke(...theme.accent, 90); p.line(W + 7, 0, W + 7, H);
+  DS.forEach((d, i) => pill(5, i, 1, `${d}`, i === di, i === a));
+  TBS.forEach((t, i) => pill(3, i, 28, `${t} µs/div`, i === ti, i === b));
+  p.noStroke(); p.fill(...theme.ink); setFont(12.5 * Math.max(k, 0.85), false); p.textAlign(p.LEFT, p.TOP);
+  p.text(`D = ${D}: high for ${D} of every 256 clocks, ${((D / 256) * P).toFixed(2)} µs of each 2.56 µs period. Simulated duty: ${SIMD[di]}. The LED looks dimmer or brighter; the frequency never changes.`, W + 16, 60, SIDE - 18);
+};
+```
+
+Figure: A virtual scope on the PWM pin: the waveform follows the RTL's counter rule and the duty values are the simulated ones; the readouts are the predicted measurements. Pick $D$ and the timebase.
+
+---
+
+```notes
+The board side: one AXI GPIO drives duty, another drives step and reads the LFSR back.
+- The XDC: PACKAGE_PIN from the Digilent master XDC; 3.3 V standard.
+- The Python loop is the golden model: it steps the hardware and checks every state.
+- Scope: 1 µs/div shows about four periods; trigger on the rising edge; read Freq and +Duty.
+```
+
+**On the board.** Put the module in a block design with the Zynq PS and two AXI GPIO blocks, as in [Chapter 13](/digital-design/hands-on-fpga-lab). PMOD pins are 3.3 V;[^cite-pmod] take each `PACKAGE_PIN` from the PYNQ-Z1 master XDC that PYNQ's documentation links.[^cite-xdc] Each AXI GPIO appears in Jupyter under its block-design name, with channels read and written through a mask.[^cite-gpio]
+
+[^cite-pmod]: PYNQ, 2022 [@pynq-pmod].
+[^cite-xdc]: PYNQ, 2022 [@pynq-board].
+[^cite-gpio]: PYNQ, 2022 [@pynq-axigpio].
+
+```tcl
+set_property -dict {PACKAGE_PIN <JA pin 1> IOSTANDARD LVCMOS33} [get_ports pwm_pmod]
+set_property -dict {PACKAGE_PIN <LED0 pin> IOSTANDARD LVCMOS33} [get_ports pwm_led]
+```
+
+```python
+from pynq import Overlay
+from pynq.ps import Clocks
+ol = Overlay("seq_lab.bit"); print(Clocks.fclk0_mhz)      # 100.0 expected
+ol.axi_gpio_0.channel1.write(64, 0xFF)                     # D = 64: 25%
+step, lf = ol.axi_gpio_1.channel1, ol.axi_gpio_1.channel2
+nxt = lambda s: ((s << 1) & 0xFF) | (1 ^ ((s >> 7 ^ s >> 5 ^ s >> 4 ^ s >> 3) & 1))
+s = lf.read()
+for i in range(255): step.write(1, 1); step.write(0, 1); s = nxt(s); assert lf.read() == s
+```
+
+Probe the PMOD pin with a 10x probe: CH1 at 1 V/div, 1 µs/div, rising-edge trigger near 1.6 V. Predicted: 390.6 kHz and +duty 25.0% at $D = 64$, in steps of 0.39% as $D$ changes; the loop passes all 255 steps. **Explain.** A PWM is a counter and a comparator; brightness is the average voltage. **Try next:** widen the counter to 16 bits and predict the new frequency (1.526 kHz).
+
+## A State Machine You Can Watch
+
+```notes
+The traffic light from Chapter 5, with an all-red state between the two greens.
+- Six states, three bits, advanced one step per tick from Python; a car request on the east-west road.
+- The safety property in words: never both roads moving, and never green straight after the other road's yellow.
+```
+
+The traffic light of [Finite State Machines](/digital-design/state-machines#section-fsm-design), with an **all-red** state between the roads, advanced one step per **tick** so it can be watched. Its safety property: the roads are never both moving (green or yellow), and neither turns green straight after the other's yellow.
+
+**Predict.** Six states, three bits; a request runs north-south green, yellow, all red, east-west green (three ticks), yellow, all red: nine ticks a cycle. With the edge detector of the PWM exercise making `step`, the state pins follow the tick pin by one to two clocks (10–20 ns) plus I/O delay. **Build.** The machine:
+
+```verilog
+module traffic (input wire clk, step, req,       // step: one clock per tick (edge detector)
+                output reg [2:0] state = 0, output wire ns_go, ew_go);  // go: green or yellow
+  localparam NSG = 0, NSY = 1, RED1 = 2, EWG = 3, EWY = 4, RED2 = 5;
+  reg [1:0] t = 0;                               // ticks spent in a green
+  always @(posedge clk) if (step) begin
+    t <= (state == NSG || state == EWG) ? t + 1'b1 : 2'd0;
+    case (state)
+      NSG: if (req && t >= 1) state <= NSY;  NSY: state <= RED1;  RED1: state <= EWG;
+      EWG: if (t == 2) state <= EWY;         EWY: state <= RED2;  default: state <= NSG;
+    endcase
+  end
+  assign ns_go = (state == NSG || state == NSY);  assign ew_go = (state == EWG || state == EWY);
+endmodule
+```
+
+---
+
+```notes
+Simulation: the tick trace matches the predicted sequence.
+- Formal: the engine SymbiYosys drives (yosys-smtbmc with Z3) proved it: BMC 25 steps, induction at depth 2.
+- The bug: NS yellow straight to EW green. BMC fails at step 4. Show it on the figure: turn the bug on, press Tick until the assertion fires.
+```
+
+**Simulate.** In Icarus Verilog, with `req` high on ticks 3 and 4, the states ran 0,0,1,2,3,3,3,4,5,0, with no violation. With the properties below, SymbiYosys's `smtbmc` engine (run as `yosys-smtbmc` with Z3; SymbiYosys itself was not installable here) passed the bounded check for 25 steps and induction at depth 2: the property holds in every reachable state. With a bug, yellow straight to east-west green, the bounded check failed at step 4. Yosys estimates 9 LUTs and 5 flip-flops.[^fig2-try]
+
+[^fig2-try]: **Try it:** press Tick, turn the car request on and off, and turn the bug on to see the assertion fail.
+
+```p5
+// The traffic light stepped by hand: the state ring on the left, a logic
+// analyser of the last ticks on the right. Same next-state rule as the RTL;
+// "Bug" sends north-south yellow straight to east-west green, the fault the
+// formal check caught.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200, k = Math.min(1, W / 680);
+const NAMES = ["NS green", "NS yellow", "all red", "EW green", "EW yellow", "all red"];
+const AMBER = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+let canvas, st = 0, t = 0, req = false, bug = false, hist = [], bad = false;
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 23) / 2, px = (i) => W + 16 + i * (PW + 5);
+const LABELS = () => ["Tick", "Reset", req ? "req: on" : "req: off", bug ? "bug: on" : "bug: off"];
+const hit = (mx, my) => { for (let i = 0; i < 4; i++) { const y = i < 2 ? 1 : 27; if (my >= y && my <= y + 22 && mx >= px(i % 2) && mx <= px(i % 2) + PW) return i; } return -1; };
+const go = (s) => [s === 0 || s === 1, s === 3 || s === 4];
+const reset = () => { st = 0; t = 0; hist = [{ st: 0, req: false }]; bad = false; };
+reset();
+const step = () => {
+  const [pns, pew] = go(st);
+  const n = st === 0 ? (req && t >= 1 ? 1 : 0) : st === 1 ? (bug ? 3 : 2) : st === 2 ? 3 : st === 3 ? (t === 2 ? 4 : 3) : st === 4 ? 5 : 0;
+  t = st === 0 || st === 3 ? t + 1 : 0;
+  st = n;
+  const [ns, ew] = go(st);
+  bad = (ns && ew) || (ew && !pew && pns) || (ns && !pns && pew);
+  hist.push({ st, req, bad }); if (hist.length > 12) hist.shift();
+};
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(20); };
+p.mousePressed = () => {
+  const h = hit(...mouse());
+  if (h === 0) step(); if (h === 1) reset(); if (h === 2) req = !req; if (h === 3) { bug = !bug; reset(); }
+};
+p.draw = () => {
+  const [mx, my] = mouse(), h = hit(mx, my);
+  p.cursor(h >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  // the ring of states
+  const cx = W * 0.2, cy = H / 2, R = Math.min(W * 0.16, H * 0.36);
+  const at = (i) => [cx + R * Math.cos(-Math.PI / 2 + (i * Math.PI) / 3), cy + R * Math.sin(-Math.PI / 2 + (i * Math.PI) / 3)];
+  p.strokeWeight(1.2);
+  for (let i = 0; i < 6; i++) {
+    const [x1, y1] = at(i), [x2, y2] = at((i + 1) % 6);
+    const skip = bug && (i === 1 || i === 2);
+    p.stroke(...theme.soft, skip ? 60 : 200);
+    if (skip) p.drawingContext.setLineDash([3, 3]);
+    p.line(x1, y1, x2, y2); p.drawingContext.setLineDash([]);
+  }
+  if (bug) { const [x1, y1] = at(1), [x2, y2] = at(3); p.stroke(...AMBER()); p.strokeWeight(2); p.line(x1, y1, x2, y2); }
+  for (let i = 0; i < 6; i++) {
+    const [x, y] = at(i), on = i === st;
+    p.stroke(...(on ? theme.accent : theme.soft)); p.strokeWeight(1);
+    p.fill(...(on ? theme.accent : theme.paper)); p.ellipse(x, y, 64 * k + 6, 26);
+    p.noStroke(); p.fill(...(on ? theme.paper : theme.ink)); setFont(10.5 * k, on);
+    p.textAlign(p.CENTER, p.CENTER); p.text(`${i} ${NAMES[i]}`, x, y);
+  }
+  // logic analyser: one column per tick
+  const LX = W * 0.44, CW = (W - LX - 4) / 12, rows = ["tick", "req", "ns_go", "ew_go", "state[2]", "state[1]", "state[0]"];
+  const RH = (H - 20) / rows.length;
+  rows.forEach((r, j) => {
+    const y = 10 + j * RH;
+    p.noStroke(); p.fill(...theme.soft); setFont(10 * k, false); p.textAlign(p.RIGHT, p.CENTER);
+    p.text(r, LX - 4, y + RH / 2);
+    p.noFill(); p.stroke(...theme.accent); p.strokeWeight(1.5); p.beginShape();
+    hist.forEach((s, c) => {
+      const [ns, ew] = go(s.st);
+      const v = j === 0 ? null : j === 1 ? s.req : j === 2 ? ns : j === 3 ? ew : (s.st >> (6 - j)) & 1;
+      const x0 = LX + c * CW, lv = (on) => y + (on ? 3 : RH - 4);
+      if (j === 0) { p.vertex(x0, lv(0)); p.vertex(x0, lv(1)); p.vertex(x0 + CW * 0.3, lv(1)); p.vertex(x0 + CW * 0.3, lv(0)); p.vertex(x0 + CW, lv(0)); }
+      else { p.vertex(x0, lv(v)); p.vertex(x0 + CW, lv(v)); }
+    });
+    p.endShape();
+  });
+  hist.forEach((s, c) => { if (s.bad) { p.noStroke(); p.fill(...AMBER(), 60); p.rect(LX + c * CW, 6, CW, H - 14); } });
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  LABELS().forEach((l, i) => {
+    const y = i < 2 ? 1 : 27, on = (i === 2 && req) || (i === 3 && bug);
+    p.noStroke(); p.fill(...(i === 3 && bug ? AMBER() : theme.accent), on ? 255 : i === h ? 70 : 28);
+    p.rect(px(i % 2), y, PW, 22, 4);
+    p.fill(...(on ? theme.paper : i === 3 && bug ? AMBER() : theme.accent)); setFont(11, true);
+    p.textAlign(p.CENTER, p.CENTER); p.text(l, px(i % 2) + PW / 2, y + 11);
+  });
+  p.noStroke(); p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true);
+  p.fill(...(bad ? AMBER() : theme.accent));
+  p.text(bad ? "Assertion fails" : `State ${st}: ${NAMES[st]}`, W + 16, 58, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  const say = bad ? "East-west went green straight after north-south yellow. The formal check found this in 7 steps without being told where to look."
+    : st === 0 ? (req ? "A car waits: after one more tick of green, yellow." : "Green until a car waits on the east-west road: turn req on.")
+    : st === 3 ? `East-west green for three ticks (${t} so far).` : st === 2 || st === 5 ? "All red for one tick: the margin the property demands." : "Yellow for one tick.";
+  p.text(say, W + 16, 78, SIDE - 18);
+};
+```
+
+Figure: The traffic light stepped by hand, with its state bits on a logic analyser (same rule as the RTL). Press Tick, switch the request, and turn the bug on to see the assertion fire.
+
+**Explain.** Simulation shows the runs you thought of; a proof covers every run. **Try next:** re-encode the states one-hot and compare Yosys's counts.
+
+---
+
+```notes
+The properties live in a wrapper, the top for the formal tool: three assertions on the outputs and one on the state code.
+- SymbiYosys: a traffic.sby in prove mode runs a bounded check and induction.
+- Board: state bits and the tick on PMOD pins, tick and req from Python; scope on the tick, single shot, 20 ns/div.
+```
+
+The properties sit in a wrapper, the formal tool's top; SymbiYosys's `prove` mode runs a bounded check and induction on it (`traffic.sby`: mode `prove`, engine `smtbmc z3`, files read with `-formal`).[^cite-sby]
+
+[^cite-sby]: YosysHQ, 2023 [@sby].
+
+```verilog
+module traffic_check (input wire clk, step, req);   // the top for the formal tool
+  wire [2:0] state; wire ns_go, ew_go; reg past = 0;
+  traffic dut (.clk(clk), .step(step), .req(req), .state(state), .ns_go(ns_go), .ew_go(ew_go));
+  always @(posedge clk) begin
+    past <= 1;
+    if (past && ew_go && !$past(ew_go)) assert (!$past(ns_go));  // a red between
+    if (past && ns_go && !$past(ns_go)) assert (!$past(ew_go));
+  end
+  always @(*) begin assert (!(ns_go && ew_go)); assert (state <= 5); end  // never both; legal codes
+endmodule
+```
+
+**On the board.** `state` and `tick` go to PMOD pins; `tick` and `req` come from an AXI GPIO, which reads `state` back:
+
+```python
+g = ol.axi_gpio_2                                    # ch1: bit 0 tick, bit 1 req; ch2: state
+tick = lambda r: (g.channel1.write(r << 1 | 1, 3), g.channel1.write(r << 1, 3), g.channel2.read())[2]
+print([tick(i in (2, 3)) for i in range(10)])        # simulated: 0,0,1,2,3,3,3,4,5,0
+```
+
+On a 4-channel scope, trigger on `tick` (rising, single shot, 20 ns/div) and watch three state bits; with two channels, `tick` and `state[0]`.
+
+## Metastability and Synchronizers
+
+```notes
+The hardest thing in this chapter to see: a flip-flop that is late to decide.
+- AMD's own circuit from XAPP094: QA is the flop under test, QB and QC sample it on opposite edges, they disagree when QA was late.
+- The knob is the clock: half a period is the time QA is given to settle.
+```
+
+A flip-flop whose input changes inside its setup-and-hold window may settle late, with a chance of still being undecided that falls only exponentially with the time allowed ([Clocks and Clock Domains](/digital-design/timing-and-clocking#section-clocking)). AMD's detector measures it: QA samples an asynchronous input, QB samples QA on the next rising edge and QC on the falling edge; when QA settled too late for QC, the two disagree and a counter adds one.[^cite-xapp094]
+
+[^cite-xapp094]: Alfke, 2005 [@xapp094].
+
+**Predict.** QC gives QA half a period, less clock-to-out (at most 0.53 ns at speed grade -1), routing and QC's setup (0.11 ns); the global clock runs to 464 MHz, a half period of 1.08 ns.[^cite-ds187] Expect no events at 100–300 MHz, and perhaps none up to 464 MHz: a zero is a result too. **Build.** The detector, with a `run` input so Python reads a stopped counter:
+
+[^cite-ds187]: AMD, 2020 [@ds187].
+
+```verilog
+module meta_detect (input wire clk, async_in, run,   // clk: fast, from an MMCM; run: from Python
+                    output reg [31:0] events = 0);    // read only after run falls
+  reg qa = 0, qb = 0, qc = 0, qd = 0;
+  (* ASYNC_REG = "TRUE" *) reg [1:0] r = 0;
+  always @(posedge clk) begin qa <= async_in; qb <= qa; end
+  always @(negedge clk) begin qc <= qa; qd <= qb ^ qc; end
+  always @(posedge clk) begin
+    r <= {r[0], run};
+    if (r[1]) events <= events + qd;                  // QC missed a late QA
+  end
+endmodule
+```
+
+---
+
+```notes
+The simulation: a behavioural QA whose late arrivals follow an exponential tail with tau = 36.8 ps, fed by random data edges.
+- The counts fall by about 17 per 100 ps; fitting the points recovers tau = 35 ps.
+- With a second flip-flop: zero.
+- On the figure, click a point: the traces on the left are QA settling, the dashed line is QC's sample.
+```
+
+**Simulate.** QA was modelled in Icarus Verilog: data that changes within 100 ps before the clock makes it late by $\tau \ln(100\ \text{ps}/\Delta t)$, an exponential tail with $\tau = 36.8$ ps (model values, not silicon), fed 400,000 random data edges per run. The detector counted 6572 events with 25 ps of settling time left, 826 with 100 ps and 11 with 250 ps; a straight-line fit of the log counts gave back $\tau = 35.0$ ps, and with a second flip-flop in front it counted none.[^fig3-try]
+
+[^fig3-try]: **Try it:** click a simulated point to move QC's sample. Left: QA settling after a clock edge, late traces in amber (drawn from the model); right: the simulated counts.
+
+```p5
+// Left: QA settling after the clock edge in a persistence view; each trace
+// resolves at a random extra delay, exponential with tau (model), and the
+// dashed line is where QC samples. Right: the simulated event counts (log
+// scale) against the settling time left, with the fitted line.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 190, k = Math.min(1, W / 680), TAU = 36.8;
+const PTS = [[25, 6572], [50, 3171], [75, 1566], [100, 826], [125, 360], [150, 200], [175, 77], [200, 45], [250, 11]];
+const AMBER = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+let canvas, sel = 3, two = false;
+let seed = 11; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+const traces = Array.from({ length: 70 }, () => ({ t: -TAU * Math.log(rnd()), up: rnd() < 0.5 }));
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 23) / 2, px = (i) => W + 16 + i * (PW + 5);
+const L = 4, LW = W * 0.46, RX = W * 0.56, RW = W - RX - 6, TOP = 8, BOT = H - 26;
+const xL = (t) => L + (t / 300) * LW;
+const xR = (t) => RX + (t / 260) * RW, yR = (n) => BOT - (Math.log10(n) / 4) * (BOT - TOP);
+const ptAt = (mx, my) => PTS.findIndex(([t, n]) => Math.hypot(mx - xR(t), my - yR(n)) < 9);
+const btn = (mx, my) => (my < 1 || my > 23 ? -1 : [0, 1].findIndex((i) => mx >= px(i) && mx <= px(i) + PW));
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(20); };
+p.mousePressed = () => { const [mx, my] = mouse(), a = ptAt(mx, my), b = btn(mx, my); if (a >= 0) sel = a; if (b >= 0) two = b === 1; };
+p.draw = () => {
+  const [mx, my] = mouse(), a = ptAt(mx, my), b = btn(mx, my);
+  p.cursor(a >= 0 || b >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const tr = PTS[sel][0], cut = two ? 1e9 : tr;
+  // persistence view
+  const mid = (TOP + BOT) / 2, amp = (BOT - TOP) / 2 - 4;
+  traces.forEach(({ t, up }) => {
+    const late = t > cut;
+    p.noFill(); p.stroke(...(late ? AMBER() : theme.ink), late ? 230 : 60); p.strokeWeight(1.2);
+    p.beginShape();
+    for (let x = 0; x <= 300; x += 3) { const v = x < t ? 0 : Math.min(1, (x - t) / 25); p.vertex(xL(x), mid + (up ? -1 : 1) * v * amp); }
+    p.endShape();
+  });
+  if (!two) { p.stroke(...theme.accent); p.drawingContext.setLineDash([4, 3]); p.line(xL(tr), TOP, xL(tr), BOT); p.drawingContext.setLineDash([]); }
+  p.noStroke(); p.fill(...theme.soft); setFont(10.5 * k, false); p.textAlign(p.LEFT, p.TOP);
+  p.text("QA, extra settling time (0–300 ps, model)", L, BOT + 8);
+  // counts, log scale
+  p.stroke(...theme.soft, 120); p.strokeWeight(1); p.line(RX, TOP, RX, BOT); p.line(RX, BOT, RX + RW, BOT);
+  [1, 10, 100, 1000, 10000].forEach((n) => { p.noStroke(); p.fill(...theme.soft); setFont(9.5 * k, false); p.textAlign(p.RIGHT, p.CENTER); p.text(n, RX - 3, yR(n)); });
+  p.stroke(...theme.accent, 120); p.line(xR(20), yR(13408 * Math.exp(-20 / 34.98)), xR(255), yR(13408 * Math.exp(-255 / 34.98))); // the fit
+  PTS.forEach(([t, n], i) => { p.noStroke(); p.fill(...(i === sel && !two ? theme.accent : theme.ink)); p.circle(xR(t), yR(n), i === sel ? 9 : i === a ? 8 : 6); });
+  p.noStroke(); p.fill(...theme.soft); setFont(10.5 * k, false); p.textAlign(p.LEFT, p.TOP);
+  p.text("events per 400,000 edges vs time left (ps)", RX, BOT + 8);
+  // column
+  p.stroke(...theme.accent, 90); p.line(W + 7, 0, W + 7, H);
+  ["1 flip-flop", "2 flip-flops"].forEach((l, i) => {
+    const on = two === (i === 1);
+    p.noStroke(); p.fill(...theme.accent, on ? 255 : i === b ? 70 : 28); p.rect(px(i), 1, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent)); setFont(11, true); p.textAlign(p.CENTER, p.CENTER); p.text(l, px(i) + PW / 2, 12);
+  });
+  p.noStroke(); p.fill(...theme.ink); setFont(12.5 * Math.max(k, 0.85), false); p.textAlign(p.LEFT, p.TOP);
+  const late = traces.filter((x) => x.t > cut).length;
+  p.text(two ? "A second flip-flop gives QA a whole clock period more to settle. Simulated: 0 events in 400,000 edges."
+    : `QC samples ${tr} ps after QA's normal arrival: ${late} of these 70 traces are still undecided. Simulated: ${PTS[sel][1]} events in 400,000 edges; each 100 ps more divides the count by about 17.`, W + 16, 32, SIDE - 18);
+};
+```
+
+Figure: Metastability in the detector's model: QA's settling traces (left, drawn from the model's exponential tail) and the simulated event counts against settling time (right, 400,000 edges per point). Click a point, or add a second flip-flop.
+
+---
+
+```notes
+Board path: the clock from a Clocking Wizard, one bitstream per frequency; the asynchronous input from a generator or from FCLK1.
+- For scale: Virtex-II Pro flip-flops, tau 23 to 52 ps, a factor of 7 to 82 per 100 ps, no events below 300 MHz.
+- Python: run for a minute, stop, read the counter.
+- Safety: the generator must be a 0 to 3.3 V square wave.
+```
+
+**On the board.** Clock the detector from a Clocking Wizard (MMCM) on FCLK0, one bitstream per frequency: 300, 350, 400, 450 MHz. For the asynchronous input, use a function generator on a PMOD pin (a 1–10 MHz square wave, 0 to 3.3 V, set before connecting) or a flip-flop toggled by FCLK1, since the PL clocks from the PS are asynchronous to each other.[^cite-ug585-clk] Vivado times QA to QC as a half-cycle path: its slack is the settling time QA is given.
+
+[^cite-ug585-clk]: AMD, 2026 [@ug585].
+
+```python
+import time
+g = ol.axi_gpio_3                                   # ch1 bit 0: run; ch2: events
+before = g.channel2.read()
+g.channel1.write(1, 1); time.sleep(60); g.channel1.write(0, 1); time.sleep(0.01)
+print("events per minute:", g.channel2.read() - before)
+```
+
+Plot log events per minute against the half period: a straight line of slope $-1/\tau$. For scale, AMD measured Virtex-II Pro flip-flops at τ = 23–52 ps, each extra 100 ps multiplying the MTBF by 7 to 82, with no events below 300 MHz;[^cite-xapp094-data] the Zynq-7000 data sheet gives no τ, and Vivado's synchronizer MTBF report is documented for UltraScale devices.[^cite-ug912] **Explain.** Waiting is the cure: each τ of settling divides the failure rate by $e$, so a second flip-flop that waits a period makes failures vanish. **Try next:** change FCLK1 and check that the count scales with the data rate.
+
+[^cite-xapp094-data]: Alfke, 2005 [@xapp094].
+[^cite-ug912]: AMD, 2024 [@ug912].
+
+## Checklist
+
+```notes
+Close the section with what the owner should have in hand.
+- Each line is a measurement or a check, with the number it should give.
+- If a board number disagrees with the prediction, the prediction's basis is stated, so the disagreement teaches something.
+```
+
+- `Clocks.fclk0_mhz` reads 100.0; the PWM pin shows 390.6 kHz and +duty $D/256$.
+- The Python loop steps the LFSR 255 times with no assertion and never sees `0xFF`.
+- `traffic.sby` proves the property; the buggy version fails with a trace.
+- The tick-to-state delay on the scope is one to two clock periods plus I/O delay.
+- Events per minute against half period lie on a straight line on a log scale, or stay at zero up to 464 MHz.
+- Every synchronizer flip-flop carries `ASYNC_REG`, which makes Vivado place the chain close together for MTBF.[^cite-asyncreg]
+
+[^cite-asyncreg]: AMD, 2024 [@ug912].
