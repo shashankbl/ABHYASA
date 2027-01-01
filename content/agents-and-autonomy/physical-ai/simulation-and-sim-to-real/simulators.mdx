@@ -1,0 +1,664 @@
+---
+title: Physics Simulators for Robot Learning
+description: What a robot simulator computes, how it approximates contact, how GPUs made it fast, and what differentiable and learned simulators add
+date: 2027-01-01
+tags: [Physical AI, Simulation]
+order: 1
+---
+
+```notes
+Section 8.1: the simulator itself.
+- Contact is where simulators approximate most, and where policies learn to cheat.
+- GPUs run thousands of robots at once: training in minutes, with a new trade-off in the batch.
+- Differentiable simulators give gradients, but not always useful ones; learned simulators replace the equations.
+```
+
+## Contact Simulation and Its Approximations
+
+```notes
+The equations of motion are easy; the contact force is the hard part.
+- Hard contact: no penetration, Coulomb friction, a complementarity problem; ill-posed in continuous time (Painlevé).
+- MuJoCo: drop strict complementarity, solve a convex problem, accept a little penetration.
+- Figure: hard, soft and stiff contact at 1, 5 and 20 ms. Stiff at 5 ms explodes. This is the stiffness and time-step trade-off every simulator has.
+```
+
+A rigid-body simulator integrates the **equations of motion** in the robot's joint coordinates $q$, with velocities $v$:
+
+$$
+M(q)\,\dot v + c(q, v) = \tau + J^\top f ,
+$$
+
+with $M$ the inertia matrix, $c$ the Coriolis, centrifugal and gravity forces, $\tau$ the applied torques and $J^\top f$ the contact and constraint forces mapped into the joints.[^cite-mjdocs] Everything but $f$ follows from the robot's description; $f$ is the hard part. **Hard contact** demands no penetration and Coulomb friction, a complementarity problem (an LCP); **soft contact** lets bodies sink in a little and pushes back harder the deeper they go.[^contact-try]
+
+[^cite-mjdocs]: The notation is MuJoCo's documentation, DeepMind, 2026 [@mujocodocs].
+
+[^contact-try]: **Try it:** choose *stiff* and step between 1 and 5 ms: the stiffer the contact, the shorter the time step it needs.
+
+```p5
+// Three ways to stop a falling block, at three time steps. A 1 kg block falls
+// from 10 cm onto the floor. "Hard": when it would pass through the floor, its
+// position and velocity are set so that it doesn't (an impulse, as in
+// velocity-stepping methods). "Soft" and "stiff": a spring-damper pushes back
+// once the block is inside the floor, softly and critically damped, or stiffly
+// and lightly damped. Each is stepped with semi-implicit Euler at 1, 5 or 20 ms.
+// Point at the plot to read the height; Play drops the block. Made-up parameters.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200, k = Math.min(1, W / 680);
+const MODELS = [
+  { name: "hard", kind: "hard" },
+  { name: "soft", kind: "spring", w: 60, z: 1 },
+  { name: "stiff", kind: "spring", w: 600, z: 0.15 },
+];
+const DTS = [0.001, 0.005, 0.02], TEND = 0.6, Y0 = 0.1, G = 9.81;
+const SX = 8, SW = 96, PX0 = SW + 58, PX1 = W - 10, PY0 = 18, PY1 = H - 30, YMIN = -0.03, YMAX = 0.12;
+let canvas, model = 1, dtAt = 1, playing = false, playFrom = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+
+// Simulate: semi-implicit Euler (velocity first, then position).
+const simulate = (m, dt) => {
+  let y = Y0, v = 0;
+  const out = [{ t: 0, y }];
+  let maxPen = 0, peak = 0, touched = false, blown = false;
+  for (let t = dt; t <= TEND + 1e-9; t += dt) {
+    let a = -G;
+    if (m.kind === "spring" && y < 0) a += -m.w * m.w * y - 2 * m.z * m.w * v;
+    v += dt * a;
+    y += dt * v;
+    if (m.kind === "hard" && y < 0) {
+      y = 0;
+      v = Math.max(0, v);
+    }
+    if (y < 0) touched = true;
+    if (m.kind === "hard" && y === 0) touched = true;
+    maxPen = Math.max(maxPen, -y);
+    if (touched && y > peak) peak = y;
+    if (Math.abs(y) > 1) blown = true;
+    out.push({ t, y: Math.max(-1, Math.min(1, y)) });
+  }
+  return { out, maxPen, peak, blown: blown || peak > Y0 * 1.02 };
+};
+let runs = [];
+const runAll = () => (runs = MODELS.map((m) => DTS.map((dt) => simulate(m, dt))));
+runAll();
+
+const PXt = (t) => PX0 + (t / TEND) * (PX1 - PX0);
+const PYy = (y) => PY1 - ((Math.max(YMIN, Math.min(YMAX, y)) - YMIN) / (YMAX - YMIN)) * (PY1 - PY0);
+
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 18 - 2 * 6) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const rowAt = (mx, my, y0) => (my < y0 || my > y0 + 20 ? -1 : [0, 1, 2].findIndex((i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const playBox = { x: W + 16, y: 55, w: 70, h: 20 };
+const overPlay = (mx, my) => mx >= playBox.x && mx <= playBox.x + playBox.w && my >= playBox.y && my <= playBox.y + playBox.h;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const m = rowAt(mx, my, 1), d = rowAt(mx, my, 29);
+  if (m >= 0) model = m;
+  else if (d >= 0) dtAt = d;
+  else if (overPlay(mx, my)) {
+    playing = !playing;
+    playFrom = p.millis();
+  }
+};
+
+const label = (s, x, y, col, bold, size, align) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align ?? p.LEFT, p.CENTER);
+  p.text(s, x, y);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const om = rowAt(mx, my, 1), od = rowAt(mx, my, 29), inPlot = mx >= PX0 && mx <= PX1 && my >= PY0 && my <= PY1;
+  p.cursor(om >= 0 || od >= 0 || overPlay(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const run = runs[model][dtAt], dt = DTS[dtAt];
+  // The time shown in the scene: the pointer on the plot, else the playback, else the end.
+  let tNow = TEND;
+  if (playing) {
+    tNow = ((p.millis() - playFrom) / 1000) * 0.5;
+    if (tNow >= TEND) {
+      playing = false;
+      tNow = TEND;
+    }
+  }
+  if (inPlot) tNow = ((mx - PX0) / (PX1 - PX0)) * TEND;
+  const at = run.out[Math.min(run.out.length - 1, Math.round(tNow / dt))];
+
+  // Axes and the floor.
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.line(PX0, PY0, PX0, PY1);
+  p.line(PX0, PY1, PX1, PY1);
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.5);
+  p.line(PX0, PYy(0), PX1, PYy(0));
+  p.noStroke();
+  p.fill(...amber(), 28);
+  p.rect(PX0, PYy(0), PX1 - PX0, PYy(YMIN) - PYy(0));
+  label("inside the floor", PX1 - 4, (PYy(0) + PYy(YMIN)) / 2, amber(), false, 10.5, p.RIGHT);
+  [0, 50, 100].forEach((mm) => label(`${mm}`, PX0 - 6, PYy(mm / 1000), theme.soft, false, 10, p.RIGHT));
+  label("mm", PX0 - 6, PY0 - 6, theme.soft, false, 10, p.RIGHT);
+  [0, 200, 400, 600].forEach((ms) => label(`${ms}`, PXt(ms / 1000), PY1 + 11, theme.soft, false, 10, p.CENTER));
+  label("time (ms)", PX1, PY1 + 23, theme.soft, false, 10.5, p.RIGHT);
+
+  // The other two models at this step, faint; the chosen one solid, with its sample points.
+  runs.forEach((r, i) => {
+    if (i === model) return;
+    p.noFill();
+    p.stroke(...theme.soft, 70);
+    p.strokeWeight(1);
+    p.beginShape();
+    r[dtAt].out.forEach((q) => p.vertex(PXt(q.t), PYy(q.y)));
+    p.endShape();
+  });
+  p.noFill();
+  p.stroke(...(run.blown ? amber() : theme.accent));
+  p.strokeWeight(2);
+  p.beginShape();
+  run.out.forEach((q) => p.vertex(PXt(q.t), PYy(q.y)));
+  p.endShape();
+  if (dt >= 0.005) {
+    p.noStroke();
+    p.fill(...(run.blown ? amber() : theme.accent));
+    run.out.forEach((q) => p.circle(PXt(q.t), PYy(q.y), 3));
+  }
+  if (inPlot || playing) {
+    p.stroke(...theme.accent, 110);
+    p.strokeWeight(1);
+    p.line(PXt(tNow), PY0, PXt(tNow), PY1);
+    label(`${Math.round(tNow * 1000)} ms: ${(at.y * 1000).toFixed(1)} mm`, PX0 + 8, PY0 + 4, theme.accent, true, 11);
+  }
+
+  // The scene: the block over the floor at the time shown.
+  const sy = (y) => PYy(y);
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.5);
+  p.line(SX, sy(0), SX + SW, sy(0));
+  p.noStroke();
+  p.fill(...theme.soft, 40);
+  p.rect(SX, sy(0), SW, 12);
+  const bs = 30;
+  p.fill(...theme.accent, 200);
+  p.rect(SX + SW / 2 - bs / 2, sy(Math.min(at.y, Y0)) - bs, bs, bs, 3);
+  label("1 kg", SX + SW / 2, sy(Math.min(at.y, Y0)) - bs / 2, theme.paper, true, 10.5, p.CENTER);
+  label("dropped from 100 mm", SX, PY1 + 11, theme.soft, false, 10.5);
+
+  // The explanation column: the model, the time step, Play, and what happened.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  MODELS.forEach((m, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === model ? 255 : i === om ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === model ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(m.name, pillX(i) + PILL / 2, 12);
+  });
+  DTS.forEach((d, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === dtAt ? 255 : i === od ? 70 : 28);
+    p.rect(pillX(i), 29, PILL, 20, 4);
+    p.fill(...(i === dtAt ? theme.paper : theme.accent));
+    setFont(11, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`step ${d * 1000} ms`, pillX(i) + PILL / 2, 39);
+  });
+  p.noStroke();
+  p.fill(...theme.accent, playing ? 255 : overPlay(mx, my) ? 70 : 28);
+  p.rect(playBox.x, playBox.y, playBox.w, playBox.h, 4);
+  p.fill(...(playing ? theme.paper : theme.accent));
+  setFont(11.5, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(playing ? "Pause" : "Drop", playBox.x + playBox.w / 2, playBox.y + 10);
+  const m = MODELS[model];
+  const title = run.blown ? "Unstable: energy grows" : m.kind === "hard" ? "No penetration, no bounce" : run.peak > 0.002 ? "Stable, but it bounces" : "Stable: sinks in, then rests";
+  setFont(13 * Math.max(k, 0.85), true);
+  p.fill(...(run.blown ? amber() : green()));
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(title, W + 16, 84, SIDE - 18);
+  const pen = (run.maxPen * 1000).toFixed(run.maxPen < 0.01 ? 1 : 0);
+  const say =
+    m.kind === "hard"
+      ? "The block stops at the floor at any step size. The contact force is not a function of the state: it is whatever stops the motion."
+      : run.blown
+        ? `A ${dt * 1000} ms step is too long for this spring and damper (ω·h = ${(m.w * dt).toFixed(1)}, 2ζω·h = ${(2 * m.z * m.w * dt).toFixed(1)}): each step overshoots, and the block gains energy.`
+        : `It sinks up to ${pen} mm, because the force grows with penetration.${run.peak > 0.002 ? ` It bounces back to ${(run.peak * 1000).toFixed(0)} mm.` : ""} Stable at ${dt * 1000} ms (ω·h = ${(m.w * dt).toFixed(2)}).`;
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(say, W + 16, 104, SIDE - 18);
+};
+```
+
+Figure: A falling block under three contact models at three time steps (made-up parameters; semi-implicit Euler). Choose a model and a step; point at the plot or press Drop.
+
+Coulomb friction is not even well-defined in continuous time (Painlevé's paradox), so simulators step in discrete time, solving for the velocities at the end of each step (**velocity stepping**). **MuJoCo** (2012) was built this way for model-based control, with dynamics in generalised coordinates computed by recursive algorithms; its paper reported about 400,000 dynamics evaluations per second on a 12-core machine for an 18-degree-of-freedom humanoid with 6 contacts.[^cite-mujoco] It drops strict complementarity and finds the contact forces as the unique solution of a convex optimisation, accepting soft contact; its documentation argues that for real materials, which do deform, this is no less realistic than hard contact.
+
+[^cite-mujoco]: Todorov et al., 2012 [@todorov2012].
+
+Every simulator approximates in the same places: contacts as points, friction cones as pyramids or ellipses, soft-contact stiffness and damping, the time step, and the collision geometry itself. These are exactly the parameters sim-to-real methods randomise or identify (Section 8.2).
+
+**In practice.** Robot learning uses engines such as MuJoCo, PyBullet, DART and Drake, and PhysX on GPUs.[^cite-engines] Contact parameters are tuned by hand or identified from data, and a policy trained in simulation is trusted only after tests on the robot.
+
+[^cite-engines]: The list of engines is Makoviychuk et al., 2021 [@makoviychuk2021].
+
+## GPU-Parallel Simulation
+
+```notes
+The change that made sim-to-real routine: physics and the policy on one GPU, thousands of robots at once.
+- Rudin et al.: ANYmal walking on rough terrain in 20 minutes, then on the real robot.
+- The trade-off in the figure: batch = robots × steps. Click 4k (the paper's choice, 24 steps), then 16k (6 steps: learning collapses).
+- Next slide: Isaac Gym's 2 to 3 orders of magnitude; the same on JAX (Brax, MJX, Playground, whose zero-shot transfer is the paper's report).
+```
+
+A CPU simulator steps one robot at a time, and RL needs millions of steps. **Isaac Gym** (NVIDIA, 2021) put both the physics and the policy's training on one GPU, with thousands of robots simulated in parallel.[^cite-isaacgym] **Rudin et al.** (2022) used it to train the ANYmal quadruped to walk on flat ground in under 4 minutes and on rough terrain in 20, then ran the policy on the real robot.[^cite-rudin] Parallelism changes the on-policy trade-off: a PPO update uses a batch of $B = n_\text{robots} \times n_\text{steps}$ samples, so with $B$ fixed, more robots means fewer steps per robot. Below about 25 consecutive steps (0.5 s of simulated time), the algorithm struggled to learn.[^batch-try]
+
+[^cite-isaacgym]: Makoviychuk et al., 2021 [@makoviychuk2021].
+
+[^cite-rudin]: Rudin et al., 2022 [@rudin2022]. Its terrain curriculum is in Chapter 9, [Locomotion](/physical-ai/locomotion).
+
+[^batch-try]: **The plot.** Robot counts, batch sizes and the 25-step limit are from the paper; the curves are illustrative shapes.
+
+```p5
+// Thousands of robots, one GPU: the batch trade-off in on-policy RL (after
+// Rudin et al., 2022). A PPO update uses a batch of B = robots × steps samples.
+// With B fixed, more robots in parallel means fewer steps per robot between
+// updates: the wall-clock time falls while the GPU has spare capacity, but below
+// about 25 consecutive steps (0.5 s of simulated time) the algorithm stops
+// learning well. Click a robot count on either plot, or choose a batch size.
+// The robot counts, batch sizes and the 25-step threshold are from the paper;
+// the curves are illustrative shapes, not its measurements.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200, k = Math.min(1, W / 680);
+const ROBOTS = [128, 256, 512, 1024, 2048, 4096, 8192, 16384];
+const BATCHES = [49152, 98304, 196608], UPDATES = 1500, MIN_STEPS = 25, DT = 0.02;
+const GAPX = 44, AW = (W - 40 - GAPX) / 2, AX = [36, 36 + AW + GAPX], PY0 = 26, PY1 = H - 34;
+let canvas, robotsAt = 5, batchAt = 1, hoverPt = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+// Illustrative model: the GPU's simulation throughput saturates with the robot
+// count; each update also costs a fixed learning time. Reward falls off when a
+// robot's stretch of experience gets shorter than about 25 steps.
+const steps = (n, b) => b / n;
+const throughput = (n) => (4e5 * (n / 4096)) / Math.sqrt(1 + (n / 4096) ** 2);
+const hours = (n, b) => (UPDATES * (b / throughput(n) + 0.3)) / 3600;
+const reward = (n, b) => {
+  const s = steps(n, b), j = BATCHES.indexOf(b);
+  const diverse = 1 - 0.035 * Math.max(0, Math.log2(2048 / n)); // few robots: similar samples
+  return ((0.84 + 0.06 * j) * diverse) / (1 + Math.exp(-(s - 18) / 2.5));
+};
+const lx = (i, a) => AX[a] + (i / (ROBOTS.length - 1)) * AW;
+const HMAX = 4;
+const ly = (a, v) => (a === 0 ? PY1 - (Math.min(v, HMAX) / HMAX) * (PY1 - PY0) : PY1 - Math.max(0, Math.min(1, v)) * (PY1 - PY0));
+
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 18 - 2 * 6) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const batchAtMouse = (mx, my) => (my < 1 || my > 23 ? -1 : BATCHES.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const pointAt = (mx, my) => {
+  if (my < PY0 - 6 || my > PY1 + 24) return -1;
+  for (let a = 0; a < 2; a++)
+    for (let i = 0; i < ROBOTS.length; i++) if (Math.abs(mx - lx(i, a)) < AW / (ROBOTS.length - 1) / 2) return i;
+  return -1;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = batchAtMouse(mx, my), pt = pointAt(mx, my);
+  if (b >= 0) batchAt = b;
+  else if (pt >= 0) robotsAt = pt;
+};
+
+const label = (s, x, y, col, bold, size, align) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align ?? p.LEFT, p.CENTER);
+  p.text(s, x, y);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const ob = batchAtMouse(mx, my);
+  hoverPt = pointAt(mx, my);
+  p.cursor(ob >= 0 || hoverPt >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const B = BATCHES[batchAt], n = ROBOTS[robotsAt], s = steps(n, B), ok = s >= MIN_STEPS - 1;
+
+  [0, 1].forEach((a) => {
+    const x0 = AX[a];
+    p.stroke(...theme.soft, 140);
+    p.strokeWeight(1);
+    p.line(x0, PY1, x0 + AW, PY1);
+    p.line(x0, PY0, x0, PY1);
+    label(a === 0 ? "training time (hours)" : "final reward (relative)", x0, PY0 - 12, theme.ink, true, 11.5);
+    ROBOTS.forEach((r, i) => {
+      if (i % 2 === 1 && k < 0.9) return;
+      label(r >= 1024 ? `${r / 1024}k` : String(r), lx(i, a), PY1 + 11, i === robotsAt ? theme.accent : theme.soft, i === robotsAt, 10, p.CENTER);
+    });
+    label("robots in parallel", x0 + AW, PY1 + 24, theme.soft, false, 10.5, p.RIGHT);
+    (a === 0 ? [0, 1, 2, 3, 4] : [0, 0.5, 1]).forEach((v) => label(String(v), x0 - 5, ly(a, v), theme.soft, false, 10, p.RIGHT));
+    // The zone where a robot gets fewer than 25 steps per update.
+    const first = ROBOTS.findIndex((r) => steps(r, B) < MIN_STEPS - 1);
+    if (first >= 0) {
+      const xs = (lx(first - 1, a) + lx(first, a)) / 2;
+      p.noStroke();
+      p.fill(...amber(), 30);
+      p.rect(xs, PY0, x0 + AW - xs, PY1 - PY0);
+      if (a === 1) label("< 25 steps per robot", x0 + AW - 4, PY0 + 8, amber(), true, 10.5, p.RIGHT);
+    }
+    // The other batch sizes faint, the chosen one solid.
+    BATCHES.forEach((b, j) => {
+      p.noFill();
+      p.stroke(...(j === batchAt ? theme.accent : theme.soft), j === batchAt ? 255 : 70);
+      p.strokeWeight(j === batchAt ? 2 : 1);
+      p.beginShape();
+      ROBOTS.forEach((r, i) => p.vertex(lx(i, a), ly(a, a === 0 ? hours(r, b) : reward(r, b))));
+      p.endShape();
+    });
+    ROBOTS.forEach((r, i) => {
+      const v = a === 0 ? hours(r, B) : reward(r, B);
+      p.noStroke();
+      p.fill(...(i === robotsAt ? theme.accent : theme.paper));
+      p.stroke(...theme.accent);
+      p.strokeWeight(1.5);
+      p.circle(lx(i, a), ly(a, v), i === robotsAt ? 10 : i === hoverPt ? 8 : 6);
+    });
+  });
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  BATCHES.forEach((b, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === batchAt ? 255 : i === ob ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === batchAt ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`B = ${Math.round(b / 1024)}k`, pillX(i) + PILL / 2, 12);
+  });
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(13 * Math.max(k, 0.85), true);
+  p.fill(...(ok ? theme.accent : amber()));
+  p.text(`${n.toLocaleString("en")} robots × ${s >= 10 ? Math.round(s) : s.toFixed(1)} steps`, W + 16, 34, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  const say =
+    n === 4096 && B === 98304
+      ? "The paper's choice for the real robot: 4096 robots × 24 steps, 1500 updates in under 20 minutes, just at the edge of the 25-step limit."
+      : ok
+        ? `Each robot runs ${(s * DT).toFixed(s * DT < 1 ? 2 : 1)} s of simulated time per update, enough for the advantage estimates. ${n >= 4096 ? "The GPU is near its limit, so more robots gain little time." : "The GPU has room: more robots in parallel cut the wall-clock time."}`
+        : `Only ${s.toFixed(1)} steps (${(s * DT).toFixed(2)} s) per robot per update: too short for the advantage estimates, and the policy learns less, however fast it trains.`;
+  p.text(say, W + 16, 56, SIDE - 18);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("Curves: illustrative shapes. Faint: the other batch sizes.", W + 16, H - 34, SIDE - 18);
+};
+```
+
+Figure: With a fixed batch, more parallel robots train faster until each gets too few steps per update (illustrative curves after Rudin et al., 2022). Click a robot count; choose a batch size.
+
+Isaac Gym passes simulator state straight into PyTorch tensors, never through the CPU, and reported training 2 to 3 orders of magnitude faster than with a CPU simulator: on one A100, a humanoid walked after 4 minutes and ANYmal after under 2, and a hand reorientation set-up that had taken OpenAI 30 hours on 384 CPU machines and 8 V100 GPUs reached similar performance in about an hour.[^cite-isaacgym2] The same idea runs on JAX: **Brax** (2021) reached millions of simulation steps per second on one accelerator for an Ant robot, and MuJoCo's own **MJX** runs on GPUs and TPUs, with a Warp implementation tuned for NVIDIA GPUs.[^cite-brax] **MuJoCo Playground** (2025) builds on MJX and reports training policies in minutes on one GPU and transferring them zero-shot to quadrupeds, humanoids, hands and arms.[^cite-playground]
+
+[^cite-isaacgym2]: Makoviychuk et al., 2021 [@makoviychuk2021].
+
+[^cite-brax]: Freeman et al., 2021 [@freeman2021]; DeepMind, 2026 [@mujocomjx].
+
+[^cite-playground]: Zakka et al., 2025 [@zakka2025].
+
+**In practice.** With training in minutes, the bottleneck moves to designing rewards, which needs many training runs (the MuJoCo Playground authors' argument for speed), and to testing on hardware. The accelerators are covered in [Hardware for ML](/hardware-for-ml).
+
+## Differentiable and Neural Simulators
+
+```notes
+Two ways to change the simulator itself.
+- Differentiable: gradients of the outcome with respect to actions. But contact makes them unreliable: Suh et al. on stiffness and discontinuities. The figure shows the cliff: move the push near 1.8 with σ = 0.15.
+- SHAC made them work anyway, with a smooth critic and short windows: 17× less training time on a muscle model.
+- Neural: learn the simulator from data, as GNS does for particles; Chapter 7's video models are the pixel version.
+```
+
+A **differentiable simulator** also returns the gradient of the outcome with respect to the actions or physical parameters, so a policy can be improved by backpropagation instead of by trial and error. Contact makes such gradients treacherous: Suh et al. (2022) showed that stiffness and discontinuities, both common in physical systems, can make the exact gradients a worse estimate of the expected cost's gradient than estimates from the costs alone, through bias and variance, and proposed a blend of the two.[^cite-suh]
+
+[^cite-suh]: Suh et al., 2022 [@suh2022]. **The figure:** the smoothed cost is the expected cost with noise σ on the push; arrows point the way each estimate says to go.
+
+```p5
+// Gradients through a discontinuity (after Suh et al., 2022). A puck is pushed
+// along a table with speed u and slides to x = u²/4 m; the cost is the squared
+// distance to a target at 0.85 m, but past the table's edge at 1 m the puck
+// falls and the cost jumps. With noise σ on the push, the objective is the
+// smoothed cost E f(u + σw). Two estimates of its gradient from the same 32
+// samples: first-order (the average of the simulator's exact gradients, blind
+// to the edge) and zeroth-order (from the costs alone, which sees it). Click
+// the plot to move the push; choose σ. Made-up numbers.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222, k = Math.min(1, W / 680);
+const TARGET = 0.85, EDGE = 1, FALL = 0.5, UMIN = 1.2, UMAX = 2.3, N = 32;
+const SIGMAS = [0.05, 0.15, 0.3];
+const PX0 = 40, PX1 = W - 8, PY0 = 64, PY1 = H - 28, FMAX = 0.6;
+const TX0 = 40, TX1 = PX0 + (PX1 - PX0) * 0.62, TY = 30; // the table
+let canvas, u0 = 1.8, sAt = 1;
+
+const rng = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let r = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r;
+  return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+};
+const rand = rng(11);
+const NOISE = Array.from({ length: N }, () => Math.sqrt(-2 * Math.log(rand() + 1e-9)) * Math.cos(2 * Math.PI * rand()));
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+
+const reach = (u) => (u * u) / 4;
+const f = (u) => (reach(u) > EDGE ? FALL : (reach(u) - TARGET) ** 2);
+const df = (u) => (reach(u) > EDGE ? 0 : 2 * (reach(u) - TARGET) * (u / 2)); // the exact gradient
+// The smoothed objective, by quadrature over the noise.
+const GRID = Array.from({ length: 81 }, (_, i) => -4 + i * 0.1), WTS = GRID.map((z) => Math.exp(-z * z / 2));
+const WSUM = WTS.reduce((a, b) => a + b, 0);
+const smooth = (u, s) => GRID.reduce((a, z, i) => a + WTS[i] * f(u + s * z), 0) / WSUM;
+const estimates = (u, s) => {
+  const us = NOISE.map((w) => u + s * w), fs = us.map(f), f0 = f(u);
+  const first = us.reduce((a, v) => a + df(v), 0) / N;
+  const zeroth = NOISE.reduce((a, w, i) => a + (fs[i] - f0) * w, 0) / (N * s);
+  // The smoothed cost's true slope: the smooth part, plus the jump at the edge.
+  const UEDGE = 2 * Math.sqrt(EDGE), zE = (UEDGE - u) / s;
+  const truth = GRID.reduce((a, z, i) => a + WTS[i] * df(u + s * z), 0) / WSUM + ((FALL - (EDGE - TARGET) ** 2) * Math.exp(-zE * zE / 2)) / (Math.sqrt(2 * Math.PI) * s);
+  return { us, fs, first, zeroth, truth, fallen: fs.filter((v) => v === FALL).length };
+};
+const PXu = (u) => PX0 + ((u - UMIN) / (UMAX - UMIN)) * (PX1 - PX0), PYf = (v) => PY1 - (Math.min(v, FMAX) / FMAX) * (PY1 - PY0);
+const TXx = (x) => TX0 + (x / (EDGE * 1.25)) * (TX1 - TX0);
+
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PILL = (SIDE - 18 - 2 * 6) / 3, pillX = (i) => W + 16 + i * (PILL + 6);
+const sigmaAt = (mx, my) => (my < 1 || my > 23 ? -1 : SIGMAS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PILL));
+const inPlot = (mx, my) => mx >= PX0 && mx <= PX1 && my >= PY0 - 10 && my <= PY1 + 10;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+const setU = (mx) => (u0 = Math.round(Math.min(2.2, Math.max(1.3, UMIN + ((mx - PX0) / (PX1 - PX0)) * (UMAX - UMIN))) * 100) / 100);
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const s = sigmaAt(mx, my);
+  if (s >= 0) sAt = s;
+  else if (inPlot(mx, my)) setU(mx);
+};
+p.mouseDragged = () => {
+  const [mx, my] = mouse();
+  if (inPlot(mx, my)) setU(mx);
+};
+
+const label = (s, x, y, col, bold, size, align) => {
+  p.noStroke();
+  p.fill(...col);
+  setFont(size * k, bold);
+  p.textAlign(align ?? p.LEFT, p.CENTER);
+  p.text(s, x, y);
+};
+const arrow = (x, y, dx, col, name) => {
+  const len = Math.max(-90, Math.min(90, dx));
+  p.stroke(...col);
+  p.strokeWeight(3);
+  p.line(x, y, x + len, y);
+  p.noStroke();
+  p.fill(...col);
+  const sgn = len >= 0 ? 1 : -1;
+  p.triangle(x + len + 7 * sgn, y, x + len, y - 5, x + len, y + 5);
+  label(name, x + len + 11 * sgn, y, col, true, 11, sgn > 0 ? p.LEFT : p.RIGHT);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const os = sigmaAt(mx, my);
+  p.cursor(os >= 0 || inPlot(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const s = SIGMAS[sAt], e = estimates(u0, s);
+
+  // The table, the target and where this push stops the puck.
+  p.stroke(...theme.ink);
+  p.strokeWeight(3);
+  p.line(TXx(0), TY, TXx(EDGE), TY);
+  p.line(TXx(EDGE), TY, TXx(EDGE), TY + 14);
+  p.noStroke();
+  label("table edge", TXx(EDGE) + 6, TY + 8, theme.soft, false, 10.5);
+  p.fill(...green());
+  p.triangle(TXx(TARGET), TY - 2, TXx(TARGET) - 5, TY - 10, TXx(TARGET) + 5, TY - 10);
+  label("target", TXx(TARGET), TY - 18, green(), true, 10.5, p.CENTER);
+  const stop = reach(u0), off = stop > EDGE;
+  p.fill(...(off ? amber() : theme.accent));
+  p.rect(TXx(Math.min(stop, EDGE * 1.2)) - 8, off ? TY + 16 : TY - 9, 16, 8, 2);
+  label(off ? `falls off (${stop.toFixed(2)} m)` : `stops at ${stop.toFixed(2)} m`, TXx(0), TY - 18, off ? amber() : theme.accent, true, 11);
+
+  // Axes.
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.line(PX0, PY1, PX1, PY1);
+  p.line(PX0, PY0, PX0, PY1);
+  [1.4, 1.6, 1.8, 2.0, 2.2].forEach((u) => label(u.toFixed(1), PXu(u), PY1 + 11, theme.soft, false, 10, p.CENTER));
+  label("push speed u (m/s)", PX1, PY1 + 22, theme.soft, false, 10.5, p.RIGHT);
+  label("cost", PX0 - 6, PY0 - 4, theme.soft, false, 10.5, p.RIGHT);
+
+  // The cost (solid) and the smoothed cost (dashed).
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.8);
+  p.beginShape();
+  for (let u = UMIN; u <= 2.0; u += 0.005) p.vertex(PXu(u), PYf(f(u)));
+  p.endShape();
+  p.line(PXu(2.0001), PYf(FALL), PXu(UMAX), PYf(FALL));
+  p.stroke(...theme.soft);
+  p.strokeWeight(1.5);
+  p.drawingContext.setLineDash([5, 4]);
+  p.beginShape();
+  for (let u = UMIN; u <= UMAX; u += 0.01) p.vertex(PXu(u), PYf(smooth(u, s)));
+  p.endShape();
+  p.drawingContext.setLineDash([]);
+  label("smoothed cost", PXu(UMAX) - 2, PYf(smooth(UMAX, s)) + 12, theme.soft, false, 10.5, p.RIGHT);
+
+  // The samples, and the push.
+  p.noStroke();
+  e.us.forEach((u, i) => {
+    if (u < UMIN || u > UMAX) return;
+    p.fill(...(e.fs[i] === FALL ? amber() : theme.accent), 170);
+    p.circle(PXu(u), PYf(e.fs[i]), 6);
+  });
+  p.stroke(...theme.accent, 130);
+  p.strokeWeight(1);
+  p.line(PXu(u0), PY0 - 4, PXu(u0), PY1);
+  // Gradient-descent directions: minus each estimate, drawn from the push.
+  const scale = 60;
+  arrow(PXu(u0), PY0 + 4, -e.first * scale, amber(), "first-order");
+  arrow(PXu(u0), PY0 + 22, -e.zeroth * scale, green(), "zeroth-order");
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  SIGMAS.forEach((v, i) => {
+    p.noStroke();
+    p.fill(...theme.accent, i === sAt ? 255 : i === os ? 70 : 28);
+    p.rect(pillX(i), 1, PILL, 22, 4);
+    p.fill(...(i === sAt ? theme.paper : theme.accent));
+    setFont(11.5, true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(`σ = ${v}`, pillX(i) + PILL / 2, 12);
+  });
+  const agree = Math.sign(e.first) === Math.sign(e.truth), agree0 = Math.sign(e.zeroth) === Math.sign(e.truth);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(13 * Math.max(k, 0.85), true);
+  p.fill(...theme.ink);
+  p.text(`u = ${u0.toFixed(2)} m/s: ${e.fallen} of ${N} samples fall`, W + 16, 34, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  const dir = (g) => (g < 0 ? "push harder" : "push softer");
+  const say = e.fallen === N
+    ? `All ${N} samples fall off: every exact gradient is zero, and every cost is the same. Neither estimate knows which way the table is; only a larger σ reaches back to it.`
+    : e.fallen === 0
+    ? `None of the 32 samples reaches the edge, so both estimates see only the smooth slope: ${dir(e.first)}.${Math.sign(e.truth) !== Math.sign(e.first) ? " Yet the smoothed cost already rises here, because of the edge beyond the samples." : " Here the exact gradients are the better estimate: less noisy, from the same samples."}`
+    : `The smoothed cost says ${dir(e.truth)}. The exact gradients are zero for the ${e.fallen} fallen samples and never see the edge: they say ${dir(e.first)}${agree ? "" : ", the wrong way"}. The costs alone see the jump: ${dir(e.zeroth)}${agree0 ? "" : " (noisy)"}.`;
+  p.fill(...theme.ink);
+  p.text(say, W + 16, 56, SIDE - 18);
+  setFont(11.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.soft);
+  p.text("Arrows: descent directions from 32 samples. Click or drag on the plot.", W + 16, H - 34, SIDE - 18);
+};
+```
+
+Figure: Near a table edge, the exact gradients (first-order) point the wrong way; the costs alone (zeroth-order) see the edge. Made-up numbers; click or drag on the plot, and vary σ.
+
+Brax and the JAX version of MJX are differentiable; MJX's Warp version is not.[^cite-diffmj] **SHAC** (2022) made simulator gradients work on hard control tasks with a smooth learned critic and a short, truncated window of backpropagation over many parallel environments, and reported a training time over 17 times shorter than the best RL algorithm on a muscle-actuated locomotion task.[^cite-shac]
+
+[^cite-diffmj]: DeepMind, 2026 [@mujocomjx].
+
+[^cite-shac]: Xu et al., 2022 [@xu2022].
+
+A **neural simulator** learns the dynamics from data instead of writing them down. The Graph Network-based Simulator (GNS, 2020) represents a fluid or granular material as particles, nodes in a graph, and learns their interactions by message passing; trained on single steps with thousands of particles, it generalised to thousands of steps and at least ten times as many particles.[^cite-gns] Chapter 7's video world models learn the same thing from pixels.
+
+[^cite-gns]: Sanchez-Gonzalez et al., 2020 [@sanchezgonzalez2020]. See [Simulation and Weather](/graph-neural-networks/gnns-in-science#section-simulation-and-weather), and [Geometric GNNs](/graph-neural-networks/geometric) for the symmetries such models build in.
+
+**In practice.** Exact gradients pay off where the dynamics are smooth; through contact, sampling-based RL remains the usual choice for policies as of 2026. Learned simulators are used where the physics is expensive (fluids, cloth, granular media), usually checked against a conventional solver.
