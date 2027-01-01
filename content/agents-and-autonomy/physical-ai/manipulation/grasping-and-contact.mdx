@@ -1,0 +1,348 @@
+---
+title: Grasping and Contact-Rich Manipulation
+description: 'Grasping learned from synthetic point clouds and from hundreds of thousands of real attempts, assembly at sub-millimetre clearances, and cloth and cables, with their measured results'
+date: 2027-01-01
+tags: [Physical AI]
+order: 1
+---
+
+```notes
+Section 10.1: three kinds of contact, in order of difficulty.
+- Grasping: where to put two fingers. The first manipulation skill learned at scale (2016–2018).
+- Contact-rich tasks: insertion and assembly, where forces at contact decide success.
+- Deformable objects: cloth and cables, whose shape changes with every touch.
+```
+
+## Learning to Grasp
+
+```notes
+Two routes to a grasping policy, both from 2016–2018, both still the pattern today.
+- Dex-Net 2.0: label 6.7 million synthetic depth images with an analytic robustness metric, train a network to predict it. 93% on eight hard known objects, 99% precision on 40 novel ones.
+- Levine et al. and QT-Opt: learn from real attempts: 800,000 with up to 14 arms; 580,000 with 7 arms, 96% on unseen objects over 714 attempts.
+- Use the figure: the quality map is a toy version of the metric Dex-Net learns; raise the friction and more of the object becomes graspable; raise the noise and only the centres of parallel faces survive.
+```
+
+A **parallel-jaw grasp** is a line through an object along which two fingers close, with a centre and an angle. It holds if the two contacts can squeeze the object without slipping, which for rigid objects and Coulomb friction means that the squeezing direction lies inside each contact's **friction cone** (the directions within $\arctan \mu$ of the surface normal, for a friction coefficient $\mu$).
+
+> **Definition** (Grasp robustness). The **robustness** of a grasp $u$ on an object is its probability of success $Q(u) = \Pr[S(u, x) = 1]$, where $S$ is a success test (force closure, or a real lift) and $x$ the uncertain state: the object's pose, the gripper's pose, the friction. A grasp planner picks the candidate that maximizes $Q$.
+
+Mahler et al. (2017) generated Dex-Net 2.0, 6.7 million synthetic depth images of 1,500 object models, each grasp labelled with an analytic robustness metric under uncertainty in pose and friction, and trained a Grasp Quality CNN (GQ-CNN) to predict it from a depth image.[^cite-dexnet][^try-grasp]
+
+[^cite-dexnet]: Mahler et al., 2017 [@mahler2017]; grasps are planar: a position, an angle and a depth relative to the camera.
+[^try-grasp]: Try it: a made-up 2-D object; each grasp is tried 40 times with noise in its centre and angle, and counts if both contacts stay inside their friction cones and the jaws open wide enough (9 cm). Point at the object; pick the friction and the noise.
+
+```p5
+// A grasp-quality map on a made-up object, a toy version of the robust grasp
+// metrics behind Dex-Net 2.0. For each point inside the object the map shows
+// the best parallel-jaw grasp through it: the share of 40 noisy tries (jitter
+// in centre and angle) in which both contacts stay in their friction cones and
+// the jaws open at most 9 cm. Point at the object; pick friction and noise.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 214, k = Math.min(1, W / 680);
+const MUS = [0.2, 0.5, 0.8], NOISES = [[2, 3], [6, 8]], MAXW = 90, TRIES = 40, ANGLES = 12, CELL = 6;
+// The object, in millimetres around its middle (counter-clockwise).
+const SHAPE = [[-100, -55], [70, -55], [100, -25], [100, 5], [10, 5], [10, 60], [-45, 60], [-100, 20]];
+let canvas, muAt = 1, noiseAt = 0, maps = {}, art = null, artKey = "";
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+
+// Geometry in object millimetres: the edges with their outward normals.
+const edges = SHAPE.map((a, i) => {
+  const b = SHAPE[(i + 1) % SHAPE.length], dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy);
+  return { a, b, n: [dy / len, -dx / len] };
+});
+const inside = (x, y) => {
+  let c = false;
+  for (const { a, b } of edges) if (a[1] > y !== b[1] > y && x < ((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]) + a[0]) c = !c;
+  return c;
+};
+// The two outermost contacts of the line through (cx, cy) at angle phi.
+const contacts = (cx, cy, phi) => {
+  const ux = Math.cos(phi), uy = Math.sin(phi);
+  let lo = null, hi = null;
+  for (const e of edges) {
+    const ex = e.b[0] - e.a[0], ey = e.b[1] - e.a[1], den = ux * ey - uy * ex;
+    if (Math.abs(den) < 1e-9) continue;
+    const t = ((e.a[0] - cx) * ey - (e.a[1] - cy) * ex) / den, s = ((e.a[0] - cx) * uy - (e.a[1] - cy) * ux) / den;
+    if (s < 0 || s > 1) continue;
+    if (!lo || t < lo.t) lo = { t, n: e.n };
+    if (!hi || t > hi.t) hi = { t, n: e.n };
+  }
+  return lo && hi && hi.t - lo.t > 1 ? { lo, hi, ux, uy } : null;
+};
+// Does one grasp hold? Each finger pushes along the line, into the object.
+const holds = (cx, cy, phi, mu) => {
+  const c = contacts(cx, cy, phi);
+  if (!c) return "miss";
+  if (c.hi.t - c.lo.t > MAXW) return "wide";
+  const cosCone = 1 / Math.sqrt(1 + mu * mu);
+  const ok1 = c.ux * -c.lo.n[0] + c.uy * -c.lo.n[1] >= cosCone, ok2 = -c.ux * -c.hi.n[0] - c.uy * -c.hi.n[1] >= cosCone;
+  return ok1 && ok2 ? "ok" : "slip";
+};
+// Seeded jitter, the same for every grasp.
+let seed = 2017;
+const rand = () => (seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296;
+const gauss = () => Math.sqrt(-2 * Math.log(rand() + 1e-12)) * Math.cos(2 * Math.PI * rand());
+const JITTER = Array.from({ length: TRIES }, () => [gauss(), gauss(), gauss()]);
+const quality = (cx, cy, phi, mu, [sc, sa]) => {
+  let ok = 0, why = { slip: 0, wide: 0, miss: 0 };
+  for (const [a, b, c] of JITTER) {
+    const r = holds(cx + sc * a, cy + sc * b, phi + (sa * c * Math.PI) / 180, mu);
+    if (r === "ok") ok++;
+    else why[r]++;
+  }
+  return { q: ok / TRIES, why };
+};
+// The map for one choice of friction and noise: the best angle at each cell.
+const mapFor = (mu, noise) => {
+  const key = `${mu}/${noise}`;
+  if (maps[key]) return maps[key];
+  const cells = [];
+  let best = null;
+  for (let x = -100 + CELL / 2; x < 100; x += CELL)
+    for (let y = -55 + CELL / 2; y < 60; y += CELL) {
+      if (!inside(x, y)) continue;
+      let top = { q: -1 };
+      for (let a = 0; a < ANGLES; a++) {
+        const phi = (a * Math.PI) / ANGLES, r = quality(x, y, phi, mu, NOISES[noise]);
+        if (r.q > top.q) top = { ...r, phi, x, y };
+      }
+      cells.push(top);
+      if (!best || top.q > best.q) best = top;
+    }
+  return (maps[key] = { cells, best });
+};
+
+const pillW3 = (SIDE - 18 - 12) / 3, pillW2 = (SIDE - 18 - 6) / 2;
+const pills = [
+  ...MUS.map((m, i) => ({ kind: "mu", i, x: W + 16 + i * (pillW3 + 6), y: 1, w: pillW3, label: `μ = ${m}` })),
+  ...["noise ±2 mm", "noise ±6 mm"].map((label, i) => ({ kind: "noise", i, x: W + 16 + i * (pillW2 + 6), y: 28, w: pillW2, label })),
+];
+const pillAt = (mx, my) => pills.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(20);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = pillAt(mx, my);
+  if (b && b.kind === "mu") muAt = b.i;
+  if (b && b.kind === "noise") noiseAt = b.i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), over = pillAt(mx, my);
+  p.background(...theme.paper);
+  const S = 1.6 * k, OX = W * 0.42, OY = H / 2 + 4; // object millimetres to pixels
+  const toPx = (x, y) => [OX + x * S, OY + y * S];
+  const { cells, best } = mapFor(MUS[muAt], noiseAt);
+
+  // The map, drawn once per choice and theme.
+  const key = `${muAt}/${noiseAt}/${theme.dark}`;
+  if (artKey !== key) {
+    art = art || p.createGraphics(width, H);
+    art.clear();
+    art.noStroke();
+    for (const c of cells) {
+      const [px, py] = toPx(c.x - CELL / 2, c.y - CELL / 2), t = c.q;
+      art.fill(...theme.paper.map((v, j) => v + (theme.accent[j] - v) * t));
+      art.rect(px, py, CELL * S + 0.6, CELL * S + 0.6);
+    }
+    artKey = key;
+  }
+  p.image(art, 0, 0, width, H);
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.5);
+  p.beginShape();
+  for (const [x, y] of SHAPE) p.vertex(...toPx(x, y));
+  p.endShape(p.CLOSE);
+
+  // The grasp under the mouse (or the best one): jaws, contacts, friction cones.
+  const ox = (mx - OX) / S, oy = (my - OY) / S, pointing = mx < W && inside(ox, oy);
+  const g = pointing ? cells.reduce((a, c) => (Math.hypot(c.x - ox, c.y - oy) < Math.hypot(a.x - ox, a.y - oy) ? c : a)) : best;
+  p.cursor(over ? p.HAND : p.ARROW);
+  const c = contacts(g.x, g.y, g.phi);
+  if (c) {
+    const P = (t) => toPx(g.x + c.ux * t, g.y + c.uy * t), cone = Math.atan(MUS[muAt]);
+    const ends = [[c.lo, -1], [c.hi, 1]];
+    p.stroke(...theme.ink, 110);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(...P(c.lo.t - 14), ...P(c.hi.t + 14));
+    p.drawingContext.setLineDash([]);
+    for (const [end, side] of ends) {
+      const [px, py] = P(end.t), ang = Math.atan2(-end.n[1], -end.n[0]);
+      // The friction cone, opening into the object.
+      const R = 30 * k;
+      p.stroke(...theme.ink, 170);
+      p.strokeWeight(1);
+      p.fill(...theme.ink, 40);
+      p.triangle(px, py, px + R * Math.cos(ang - cone), py + R * Math.sin(ang - cone), px + R * Math.cos(ang + cone), py + R * Math.sin(ang + cone));
+      // The finger: a short bar just outside the contact, across the line.
+      const [fx, fy] = P(end.t + side * 6);
+      p.stroke(...theme.ink);
+      p.strokeWeight(5);
+      p.line(fx - 8 * c.uy, fy + 8 * c.ux, fx + 8 * c.uy, fy - 8 * c.ux);
+      p.noStroke();
+      p.fill(...theme.ink);
+      p.circle(px, py, 5);
+    }
+  }
+  setFont(11 * k, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(pointing ? "Best grasp through this point" : "Best grasp on the object", 4, 0);
+
+  // A legend: quality from 0 to 100%.
+  const LX = W - 28 * k - 30, LT = 30, LB = H - 30;
+  for (let y = LT; y <= LB; y++) {
+    const t = (LB - y) / (LB - LT);
+    p.stroke(...theme.paper.map((v, j) => v + (theme.accent[j] - v) * t));
+    p.line(LX, y, LX + 12, y);
+  }
+  p.noFill();
+  p.stroke(...theme.soft, 140);
+  p.strokeWeight(1);
+  p.rect(LX, LT, 12, LB - LT);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.text("100%", LX + 16, LT);
+  p.text("0%", LX + 16, LB);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("quality", LX + 6, LT - 6);
+
+  // The explanation column: friction, noise, and what the grasp does.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of pills) {
+    const on = b.kind === "mu" ? b.i === muAt : b.i === noiseAt;
+    p.fill(...theme.accent, on ? 255 : b === over ? 70 : 28);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11.5 * Math.max(k, 0.85), true);
+    p.text(b.label, b.x + b.w / 2, b.y + 12);
+  }
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, 57, W + SIDE - 4, 57);
+  p.noStroke();
+  const deg = Math.round((g.phi * 180) / Math.PI), width_ = c ? Math.round(c.hi.t - c.lo.t) : 0;
+  const worst = Object.entries(g.why).sort((a, b) => b[1] - a[1])[0];
+  const reason = { slip: "a contact leaves its friction cone, so the fingers slide", wide: "the jaws would have to open wider than 9 cm", miss: "the jaws miss the object" }[worst[0]];
+  const lesson =
+    `At ${deg}°, the jaws ${width_} mm apart: it holds in ${Math.round(100 * g.q)}% of ${TRIES} noisy tries.` +
+    (g.q < 1 && worst[1] > 0 ? ` When it fails, ${reason}.` : "") +
+    (pointing ? "" : " Point at the object to see the best grasp through any point.");
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(lesson, W + 16, 64, SIDE - 18);
+};
+```
+
+Figure: A grasp-quality map on a made-up object: the bluer a point, the more robust the best parallel-jaw grasp through it; the wedges are the friction cones. Point at the object; pick the friction and the noise.
+
+The other route learns from real attempts. Levine et al. collected over 800,000 grasp attempts over two months with 6 to 14 robot arms, and trained a network that predicts whether a motion of the gripper will lead to a successful grasp, used to servo the gripper continuously.[^cite-levine-grasp] QT-Opt trained a Q-function by off-policy reinforcement learning on 580,000 real attempts from 7 robots; the closed-loop policy learned to regrasp and to push objects apart before grasping.[^cite-qtopt]
+
+[^cite-levine-grasp]: Levine et al., 2018 [@levine2018].
+[^cite-qtopt]: Kalashnikov et al., 2018 [@kalashnikov2018]; the Q-function has 1.2 million parameters and sees only an over-the-shoulder RGB camera.
+
+| System (year) | Data | Measured result |
+| --- | --- | --- |
+| Dex-Net 2.0 (2017) | 6.7 million synthetic images, analytic labels | 93% success on eight known objects with adversarial shapes, over 1,000 trials in all on an ABB YuMi; 99% precision on 40 novel household objects (one false positive in 69 grasps judged robust); 0.8 s per plan[^t-dex] |
+| Levine et al. (2018) | 800,000 real attempts | 80% success in 100 attempts at a cluttered bin, against 65% for a hand-designed baseline and 31% for random grasps[^t-lev] |
+| QT-Opt (2018) | 580,000 real attempts, then 28,000 on-policy | 96% on unseen objects (7 robots × 102 attempts), against 78% for the method of Levine et al. trained on its 900,000 grasps[^t-qt] |
+
+[^t-dex]: Mahler et al., 2017 [@mahler2017].
+[^t-lev]: Levine et al., 2018 [@levine2018]; success is one minus the failure rates in its Table 1 (grasping with replacement).
+[^t-qt]: Kalashnikov et al., 2018 [@kalashnikov2018].
+
+Table: Learned grasping, with each paper's own evaluation protocol.
+
+**In practice.** Warehouse picking systems descend from both routes: a learned grasp-quality network over depth images, trained on synthetic or real data, choosing among sampled candidates. The vision side (depth, segmentation) is in the [Computer Vision](/computer-vision/multi-view-and-3d) notes.
+
+## Contact-Rich Tasks
+
+```notes
+Insertion and assembly: the robot must control forces, not only positions.
+- The early landmark: Levine et al. (2016) trained image-to-torque policies end to end on a PR2 (bottle caps, shape sorters).
+- IndustReal (RSS 2023): trained in simulation, transferred to a Franka with 0.5–0.6 mm clearances: 77–93% full insertion on pegs and gears.
+- HIL-SERL (2024, Science Robotics 2025): RL on the real robot with human corrections: 100% over 100 trials on most tasks after 1–2.5 hours, against 49.7% on average for imitation.
+- Point at the diagram: the human corrects early, the policy learns from both.
+```
+
+A task is **contact-rich** when success depends on the forces at contact as much as on positions: inserting a peg with a fraction of a millimetre to spare, seating a gear, clipping a cable. Vision alone rarely suffices: the last millimetres happen inside the part, and the arm's position errors are as large as the clearance. Levine et al. (2016) showed that a convolutional network with 92,000 parameters could map camera images directly to motor torques for tasks such as screwing a cap onto a bottle and inserting a block into a shape-sorting cube, trained on a PR2 robot.[^cite-levine-e2e]
+
+[^cite-levine-e2e]: Levine et al., 2016 [@levine2016]; trained by guided policy search.
+
+Two later routes reach industrial precision. IndustReal trains insertion policies by RL in simulation and transfers them to a real arm; HIL-SERL trains on the real robot with reinforcement learning, starting from a few demonstrations and taking corrections from a human during training.[^cite-hil]
+
+[^cite-hil]: Luo et al., 2025 [@luo2025hilserl]. It builds on SERL (Luo et al., 2024 [@luo2024serl]), which learned PCB insertion and cable routing in 25–50 minutes of training per policy.
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  H["Demos and human corrections"] --> B["Replay buffer"]
+  B --> A["Off-policy RL"]
+  A --> P["Policy"]
+  P -->|"rollouts"| B
+```
+
+Figure: Human-in-the-loop reinforcement learning as in HIL-SERL: demonstrations, the robot's own attempts and a human's corrections all train one off-policy learner.
+
+| System (year) | Setup | Measured result |
+| --- | --- | --- |
+| IndustReal (2023) | Trained in simulation; Franka arm; pegs 8–16 mm, clearances 0.5–0.6 mm | Picking: 98.8% of pegs; full insertion: pegs 76.7%, gears 92.5%, unseen electrical connectors 85% (10–20 trials per part)[^t-ind] |
+| HIL-SERL (2024) | Real-world RL, 1–2.5 hours per task (6 for a timing belt) | 100% over 100 trials on all 12 tasks reported that way (RAM insertion, dashboard and IKEA panel assembly, Jenga whipping, among others), against 49.7% on average for imitation with the same data; cycle time 5.4 s against 9.6 s[^t-hil] |
+
+[^t-ind]: Tang et al., 2023 [@tang2023industreal]; failures were mostly slip in the gripper and wedging of the peg.
+[^t-hil]: Luo et al., 2025 [@luo2025hilserl]; the imitation baseline is HG-DAgger. A Diffusion Policy trained on 200 demonstrations reached 27% on RAM insertion.
+
+Table: Learned contact-rich manipulation, with each paper's trials.
+
+**In practice.** Factory assembly is still mostly programmed by hand; these results show learned policies reaching industrial success rates on single tasks in one lab. Training directly on the real robot relies on the [real-world RL](/reinforcement-learning/rl-in-practice#section-real-world-rl) methods of the RL notes; training in simulation on [Chapter 8](/physical-ai/simulation-and-sim-to-real).
+
+## Deformable Objects
+
+```notes
+Cloth and cables: no fixed shape, so no pose to estimate.
+- The state is effectively infinite-dimensional and hides itself (folds, knots); success is measured by proxies: coverage for cloth, no knots for cables.
+- FlingBot (CoRL 2021): fling instead of drag: over 80% coverage in three actions in simulation; in the real world, coverage rose four times as much as with pick-and-place.
+- SpeedFolding (IROS 2022): 93% success, 30–40 folds per hour against 3–6 before.
+- HULK (CoRL 2020): dense knots, 61.7% untangled over 60 real trials.
+- Newer results with large demonstration datasets (shirt hanging) are in Section 10.2.
+```
+
+A **deformable object** (cloth, rope, cable, dough) has no fixed shape: its configuration has far more degrees of freedom than any rigid body, much of it hidden under folds, and every touch changes it. The methods therefore avoid estimating the full state; they learn to pick actions from images that improve a simple measure of progress. For cloth, the usual measure is **coverage**: the area of the table the cloth covers, as a fraction of its area when flat.
+
+| System (year) | Task and method | Measured result |
+| --- | --- | --- |
+| FlingBot (2021) | Unfolding cloth with two arms: learned grasp points, then a fast fling | Over 80% coverage within 3 actions on novel cloths in simulation; on real UR5 arms, it increased coverage more than four times as much as a pick-and-place baseline[^t-fling] |
+| SpeedFolding (2022) | Smoothing and folding garments, a network predicting pairs of gripper poses, learned from 4,300 annotated and self-supervised actions | 93% success, under 120 s per garment on average; 30–40 folds per hour, against 3–6 for earlier systems[^t-speed] |
+| HULK (2020) | Untangling dense knots in a cable, with learned keypoints and a geometric planner | 97.9% of 378 simulated trials; 61.7% of physical trials on 60 knotted cables, on a da Vinci surgical robot[^t-hulk] |
+
+[^t-fling]: Ha and Song, 2021 [@ha2021flingbot]; trained in simulation, fine-tuned in the real world.
+[^t-speed]: Avigal et al., 2022 [@avigal2022speedfolding]; experiments averaged over 15 trials each.
+[^t-hulk]: Grannen et al., 2020 [@grannen2020hulk]; up to two overhand and figure-eight knots.
+
+Table: Learned manipulation of cloth and cables (each paper's own objects and trials).
+
+**In practice.** These systems use hand-designed primitives (fling, fold, pull a keypoint) and learn where to apply them; the imitation systems of Section 10.2 learn the motions themselves. Laundry folding is now a standard demo for the [generalist policies](/physical-ai/vla-models) of Chapter 6: read such demos for their trial counts.
