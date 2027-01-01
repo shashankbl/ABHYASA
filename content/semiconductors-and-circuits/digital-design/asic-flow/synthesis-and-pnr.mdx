@@ -1,0 +1,752 @@
+---
+title: Synthesis, Placement and Routing
+description: How RTL becomes a netlist of library cells, how those cells are placed and wired on the die, and the checks a layout must pass before it is sent to the foundry
+date: 2027-01-01
+tags: [Digital Design]
+order: 1
+---
+
+```notes
+Section 11.1: from RTL to a layout that can be manufactured.
+- Synthesis: RTL to a netlist of library cells, with technology mapping by dynamic programming, and a measured example in SKY130.
+- Physical design: floorplan, placement, clock tree, routing, with the open OpenROAD tools.
+- Signoff: DRC, LVS, extraction and timing, the checks before tapeout.
+```
+
+## Logic Synthesis and Technology Mapping
+
+```notes
+What a synthesis tool does, in four steps.
+- Infer logic and state, optimise independently of the technology, map to the library, optimise for the technology.
+- Technology-independent: multilevel logic (MIS), today And-Inverter Graphs in ABC.
+- Mapping: DAGON's idea: cover the circuit graph with the library's patterns; optimal on trees by dynamic programming.
+- In Yosys: synth, dfflibmap for flip-flops, abc -liberty for the logic.
+```
+
+**Logic synthesis** turns a register-transfer description into a **netlist**: instances of a library's cells and the wires between them. It runs in four steps: infer the logic and the state elements from the HDL, optimise the logic independently of the technology, **map** it onto the target library, and optimise again for that library (choosing drive strengths, inserting buffers, retiming).[^cite-steps] How RTL constructs become logic and registers is [Chapter 6](/digital-design/hardware-description-languages); this section starts after that.
+
+The technology-independent step works on multilevel logic: MIS, an early multilevel synthesis system, produced optimised logic equations that preserve the input-output behaviour, with algorithms for area and for timing.[^cite-mis] Its modern successor, Berkeley's ABC, represents logic as an **And-Inverter Graph** (AIG): a directed acyclic graph of two-input AND nodes whose edges may be complemented.[^cite-abc] Mapping then covers that graph with library cells.
+
+> **Definition** (Technology mapping as covering). Write the logic as a *subject graph* in a base of NAND2 and INV, and each library cell as a *pattern graph* in the same base. A cover is a set of pattern matches such that every gate of the subject graph is in exactly one match and every input of a match is an output of another match or a primary input. Mapping seeks a cover of least total cost.
+
+DAGON cast this as pattern matching against a directed acyclic graph.[^cite-dagon] On a DAG the problem is hard, so the graph is cut into trees at every gate with fanout above one, each tree is covered optimally, and the covers are stitched together. On a tree the optimum follows from one recurrence, solved from the inputs up in time linear in the tree's size:[^cite-dp]
+
+$$
+\text{cost}(v) = \min_{\text{matches } m \text{ at } v} \Big( \text{area}(m) + \sum_{u \,\in\, \text{inputs}(m)} \text{cost}(u) \Big), \qquad \text{cost}(\text{primary input}) = 0.
+$$
+
+[^cite-steps]: Arvind and Asanović, 2005 [@mit6884synth].
+[^cite-mis]: Brayton et al., 1987 [@brayton1987].
+[^cite-abc]: Brayton and Mishchenko, 2010 [@brayton2010].
+[^cite-dagon]: Keutzer, 1987 [@keutzer1987].
+[^cite-dp]: Arvind and Asanović, 2005 [@mit6884synth].
+
+---
+
+```notes
+The recurrence, on a tree of six gates.
+- Step 1: the subject graph, f = ab + c + de, all NAND2 and INV. One cell per gate: 22.52 square microns.
+- Step 2: click a node: every cell whose pattern fits there. At the INV under the root: INV, AND2 or A21OI.
+- Step 3: best cost bottom-up. A21OI swallows four gates for 5.00.
+- Step 4: the cover: NAND2, A21OI, NAND2, 12.51, 44% less area.
+- The areas are SKY130's real cell areas.
+```
+
+The figure maps a small tree onto five cells of the SkyWater SKY130 high-density library, with each cell's area from its typical-corner Liberty file.[^fig-lib] The pattern of the AND-OR-INVERT cell A21OI, $\overline{a_1 a_2 + b_1}$, is INV(NAND(NAND($a_1$, $a_2$), INV($b_1$))): four gates of the subject graph in one cell.
+
+[^fig-lib]: Cell areas from `sky130_fd_sc_hd__tt_025C_1v80.lib` as distributed with OpenROAD-flow-scripts: inv_1, nand2_1 3.7536 µm²; nand3_1, a21oi_1 5.0048 µm²; and2_1 6.2560 µm².
+
+```p5
+// Technology mapping by dynamic programming (tree covering, as in DAGON).
+// The subject tree computes f = ab + c + de in NAND2/INV form; the library
+// is five SKY130 HD cells with their areas (µm²) from the typical-corner
+// Liberty file. Step through with Back/Next or the step list; click a node.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 240;
+const k = Math.min(1, W / 680);
+const NODES = {
+  g6: ["NAND", ["g4", "g5"], 0.50, 0],
+  g4: ["INV", ["g3"], 0.32, 1],
+  g3: ["NAND", ["g1", "g2"], 0.32, 2],
+  g5: ["NAND", ["d", "e"], 0.76, 2],
+  g1: ["NAND", ["a", "b"], 0.17, 3],
+  g2: ["INV", ["c"], 0.47, 3],
+  a: ["IN", [], 0.09, 4], b: ["IN", [], 0.25, 4], c: ["IN", [], 0.47, 4],
+  d: ["IN", [], 0.68, 4], e: ["IN", [], 0.84, 4],
+};
+const GATES = ["g1", "g2", "g3", "g4", "g5", "g6"];
+const LIB = [
+  { name: "INV", area: 3.7536, pat: ["INV", "x"] },
+  { name: "NAND2", area: 3.7536, pat: ["NAND", "x", "y"] },
+  { name: "AND2", area: 6.256, pat: ["INV", ["NAND", "x", "y"]] },
+  { name: "NAND3", area: 5.0048, pat: ["NAND", ["INV", ["NAND", "x", "y"]], "z"] },
+  { name: "A21OI", area: 5.0048, pat: ["INV", ["NAND", ["NAND", "x", "y"], ["INV", "z"]]] },
+];
+const STEPS = ["Subject graph", "Match patterns", "Best cost, bottom-up", "Best cover"];
+let canvas, step = 0, sel = "g4";
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Every way a pattern fits at node id: the gates it covers and its inputs.
+const matchAt = (pat, id) => {
+  if (typeof pat === "string") return [{ cov: [], leaves: [id] }];
+  const [type, kids] = NODES[id];
+  if (type !== pat[0] || kids.length !== pat.length - 1) return [];
+  const out = [];
+  for (const ord of kids.length === 2 ? [[0, 1], [1, 0]] : [[0]]) {
+    let part = [{ cov: [id], leaves: [] }];
+    ord.forEach((ci, pi) => {
+      const subs = matchAt(pat[pi + 1], kids[ci]), next = [];
+      for (const a of part) for (const s of subs) next.push({ cov: [...a.cov, ...s.cov], leaves: [...a.leaves, ...s.leaves] });
+      part = next;
+    });
+    out.push(...part);
+  }
+  const seen = new Set();
+  return out.filter((m) => {
+    const key = [...m.cov].sort().join() + "|" + [...m.leaves].sort().join();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+};
+// Dynamic programming from the inputs up.
+const best = {};
+const cost = (id) => (NODES[id][0] === "IN" ? 0 : best[id].total);
+for (const id of GATES) {
+  const cands = [];
+  LIB.forEach((g) => matchAt(g.pat, id).forEach((m) => cands.push({ g, ...m, total: g.area + m.leaves.reduce((s, l) => s + cost(l), 0) })));
+  cands.sort((x, y) => x.total - y.total);
+  best[id] = { cands, total: cands[0].total };
+}
+const cover = [];
+const take = (id) => {
+  if (NODES[id][0] === "IN") return;
+  const m = best[id].cands[0];
+  cover.push(m);
+  m.leaves.forEach(take);
+};
+take("g6");
+const naive = GATES.length * 3.7536; // INV and NAND2 have the same area
+
+const X = (id) => 14 + NODES[id][2] * (W * 0.86);
+const Y = (id) => 20 + NODES[id][3] * ((H - 40) / 4);
+const R = 13 * k + 5;
+const controls = [
+  { id: "back", x: W + 16, w: 56, label: "Back" },
+  { id: "next", x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my) => {
+  if (mx < W + 16 || mx > width || my < 29) return -1;
+  const i = Math.floor((my - 29) / 15);
+  return i < STEPS.length ? i : -1;
+};
+const nodeAt = (mx, my) => GATES.find((id) => (mx - X(id)) ** 2 + (my - Y(id)) ** 2 <= (R + 3) ** 2);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), s = stepHit(mx, my), n = nodeAt(mx, my);
+  if (c) step = Math.max(0, Math.min(STEPS.length - 1, step + (c.id === "next" ? 1 : -1)));
+  else if (s >= 0) step = s;
+  else if (n) { sel = n; if (step === 0) step = 1; }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), hs = stepHit(mx, my), hn = nodeAt(mx, my);
+  p.cursor(hit || hs >= 0 || hn ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const hues = [theme.accent, amber, green];
+
+  // Which gates are shaded, and in which hue.
+  const shade = {};
+  if (step === 1) best[sel].cands[0].cov.forEach((id) => (shade[id] = theme.accent));
+  if (step === 3) cover.forEach((m, i) => m.cov.forEach((id) => (shade[id] = hues[i % 3])));
+
+  // Edges, then nodes.
+  p.strokeWeight(1.3);
+  for (const id in NODES) for (const ch of NODES[id][1]) {
+    const both = shade[id] && shade[id] === shade[ch];
+    p.stroke(...(both ? shade[id] : theme.soft));
+    p.strokeWeight(both ? 3 : 1.3);
+    p.line(X(id), Y(id), X(ch), Y(ch));
+  }
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const id in NODES) {
+    const [type] = NODES[id];
+    if (type === "IN") {
+      p.noStroke(); p.fill(...theme.ink); setFont(13 * k + 2, true);
+      p.text(id, X(id), Y(id));
+      continue;
+    }
+    p.stroke(...(id === sel && step > 0 && step < 3 ? theme.accent : theme.ink));
+    p.strokeWeight(id === sel && step > 0 && step < 3 ? 2.4 : 1.1);
+    p.fill(...(shade[id] ? shade[id] : theme.paper), shade[id] ? 70 : 255);
+    p.circle(X(id), Y(id), 2 * R);
+    p.noStroke(); p.fill(...theme.ink); setFont(9 * k + 1.2, true);
+    p.text(type, X(id), Y(id));
+    p.fill(...theme.soft); setFont(9.5 * k + 1.2, false); p.textAlign(p.RIGHT, p.CENTER);
+    p.text(id, X(id) - R - 2, Y(id) + R * 0.55);
+    p.textAlign(p.CENTER, p.CENTER);
+    if (step === 2) {
+      p.fill(...theme.accent); setFont(10.5 * k + 1.5, true); p.textAlign(p.LEFT, p.CENTER);
+      p.text(best[id].total.toFixed(2), X(id) + R + 3, Y(id) - R * 0.4);
+      p.textAlign(p.CENTER, p.CENTER);
+    }
+  }
+  p.noStroke(); p.fill(...theme.ink); setFont(11 * k + 2, true); p.textAlign(p.LEFT, p.CENTER);
+  p.text("f", X("g6") + R + 4, Y("g6") + R * 0.55);
+  if (step === 3) cover.forEach((m, i) => {
+    const root = m.cov[0];
+    p.fill(...hues[i % 3]); setFont(11.5 * k + 1.5, true); p.textAlign(p.RIGHT, p.CENTER);
+    p.text(m.g.name, X(root) - R - 4, Y(root) - R * 0.5);
+  });
+  // Totals.
+  p.textAlign(p.RIGHT, p.TOP); setFont(11.5 * k + 1.5, true);
+  p.fill(...theme.ink); p.text(`one cell per gate: ${naive.toFixed(2)} µm²`, W - 4, 2);
+  if (step >= 2) { p.fill(...theme.accent); p.text(`best cover: ${best.g6.total.toFixed(2)} µm²`, W - 4, 18); }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  for (const c of controls) {
+    const off = (c.id === "back" && step === 0) || (c.id === "next" && step === STEPS.length - 1);
+    p.noStroke(); p.fill(...theme.accent, off ? 70 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...theme.paper); setFont(12 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  const ly = 32 + STEPS.length * 15 + 8;
+  p.stroke(...theme.soft, 120); p.line(W + 16, ly - 5, width - 4, ly - 5);
+  const TXT = [
+    "f = ab + c + de, rewritten with NAND2 and INV only: six gates. One cell per gate costs 22.52 µm².",
+    `Every cell whose pattern fits at the chosen node (click another). At ${sel}:`,
+    `cost = cell area + best cost of its inputs, from the inputs up, each node once. At ${sel}:`,
+    `Read the choices back from f: NAND2, A21OI and NAND2, ${best.g6.total.toFixed(2)} µm², 44% less than gate by gate.`,
+  ];
+  p.noStroke(); p.fill(...theme.ink); setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(TXT[step], W + 16, ly, SIDE - 18);
+  if (step === 1 || step === 2) {
+    best[sel].cands.forEach((m, i) => {
+      const ins = m.leaves.reduce((s, l) => s + cost(l), 0);
+      setFont(11.5 * Math.max(k, 0.85), i === 0);
+      p.fill(...(i === 0 ? theme.accent : theme.ink));
+      p.text(step === 1 ? `${m.g.name}: covers ${m.cov.length}, inputs ${m.leaves.join(", ")}` :
+        `${m.g.name}: ${m.g.area.toFixed(2)} + ${ins.toFixed(2)} = ${m.total.toFixed(2)}`, W + 16, ly + 52 + i * 15);
+    });
+  }
+};
+```
+
+Figure: Optimal tree covering of a six-gate subject graph with five SKY130 cells (areas from the library; the circuit is made up). Step through, and click a gate to see its matches and costs.
+
+---
+
+```notes
+What this looks like on a real adder, measured.
+- Same 32-bit addition, two architectures: ripple (Yosys's default) and Kogge-Stone (a prefix adder, Chapter 3), both checked equal on 100,000 random inputs.
+- Each mapped by ABC twice: delay-oriented (map) and area-oriented (amap).
+- The architecture moves delay most: 4.8 to 3.1 ns. The mapper trades area for delay within one architecture.
+- Delays are ABC's estimates with library tables and no wires: placement and routing will add to them.
+```
+
+The same trade appears on a real circuit. I mapped a 32-bit adder, written as Yosys's default ripple-carry structure and as a Kogge-Stone prefix adder ([Chapter 3](/digital-design/combinational-blocks)), onto the SKY130 high-density library with ABC, once delay-oriented and once area-oriented.[^sim-adders] In Yosys the same steps are `synth`, then `dfflibmap -liberty` for the flip-flops and `abc -liberty` for the logic.[^cite-yosys]
+
+Table: A 32-bit adder mapped to SKY130 HD cells (typical corner, 1.8 V, 25 °C). Delay is ABC's estimate from the library's tables, without wires.
+
+| Architecture | Mapping | Cells | Area (µm²) | Delay (ns) |
+| :-- | :-- | --: | --: | --: |
+| Ripple carry | delay-oriented | 213 | 1,082 | 4.80 |
+| Ripple carry | area-oriented | 181 | 855 | 6.13 |
+| Kogge-Stone | delay-oriented | 236 | 1,210 | 3.13 |
+| Kogge-Stone | area-oriented | 185 | 897 | 4.31 |
+
+The architecture sets the delay most: the prefix adder is about a third faster. Within one architecture, area-oriented mapping saves 21 to 26% of the area and costs 28 to 38% more delay.
+
+[^sim-adders]: My runs: Yosys 0.33 to an AIG, then ABC's `dch; map` or `dch; amap`, and `stime` for delay and area. The two RTL adders agreed with each other and with Verilog's `+` on 100,000 random inputs (Icarus Verilog 12).
+[^cite-yosys]: YosysHQ, 2026 [@yosyscells].
+
+**In practice.** Commercial and open flows alike iterate synthesis with timing constraints (an SDC file), and later stages resize and buffer cells again once wire lengths are known. The FPGA version of this step maps into lookup tables instead of cells ([Chapter 10](/digital-design/fpgas)).
+
+## Floorplanning, Placement and Routing
+
+```notes
+Physical design, with the open tools as the example.
+- OpenROAD: DARPA IDEA, launched June 2018, target: layout in 24 hours with no human in the loop.
+- Floorplan: core area, rows, tracks, pins, power grid, tap cells.
+- Placement: global (RePlAce, electrostatics, Nesterov), then legalisation onto sites.
+- Clock tree: TritonCTS. Routing: global on gcells, then detailed: TritonRoute, A* and search-and-repair.
+```
+
+**Physical design** turns the netlist into geometry. The open OpenROAD project, launched in June 2018 within DARPA's IDEA program, aims at layout generation in 24 hours with no human in the loop.[^cite-idea] Its flow, as packaged by OpenLane for SKY130, runs these stages:[^cite-ol]
+
+- **Floorplan**: define the core area, the **rows** in which cells sit and the **tracks** on which wires run; place the pins; build the power distribution network; insert well-tap and decoupling cells.
+- **Placement**: **global placement** spreads the cells over the core; OpenROAD's is based on RePlAce, an analytic placer that solves electrostatic force equations with Nesterov's method.[^cite-gpl] **Detailed placement** then legalises: it moves each cell to a legal site in a row, with as little displacement as possible.[^cite-dpl]
+- **Clock tree synthesis**: TritonCTS builds the clock network for low power, skew and latency.[^cite-ajayi]
+- **Routing**: a **global router** assigns each net to coarse routing cells (gcells), minimising congestion, wirelength and vias; the **detailed router**, TritonRoute, then draws every wire on tracks, routing clips with a multi-terminal A* search and repairing design-rule violations in further passes.[^cite-ajayi2]
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  N["Netlist + SDC + LEF/Liberty"] --> F["Floorplan: rows, pins, power grid, taps"]
+  F --> G["Global placement"] --> D["Detailed placement: legal sites"]
+  D --> C["Clock tree synthesis"] --> R1["Global routing: gcells"]
+  R1 --> R2["Detailed routing: tracks, DRC repair"] --> O["Routed layout (DEF), then GDS"]
+```
+
+Figure: The physical-design stages of the OpenROAD flow, with the tools' inputs (the netlist, timing constraints, and the library's abstract and timing views) on the left.
+
+[^cite-idea]: The OpenROAD Project, 2027 [@openroaddocs].
+[^cite-ol]: Efabless, 2022 [@openlanearch].
+[^cite-gpl]: Cheng et al., 2019 [@cheng2019]; The OpenROAD Project, 2027 [@openroadgpl].
+[^cite-dpl]: The OpenROAD Project, 2027 [@openroaddpl].
+[^cite-ajayi]: Ajayi et al., 2019 [@ajayi2019].
+[^cite-ajayi2]: Ajayi et al., 2019 [@ajayi2019].
+
+---
+
+```notes
+Placement and routing, on a toy netlist.
+- Step 2: minimise the squared wire length: each cell moves to the average of its neighbours. Short wires, but the cells pile up.
+- Step 3: spread: cells repel like charges, RePlAce's electrostatic analogy. Wires lengthen a little, overlaps go.
+- Step 4: legalise onto sites in rows.
+- Step 5: route on gcells; amber gcells are over capacity, where the detailed router will struggle.
+- Numbers are illustrative: made-up netlist, made-up capacity.
+```
+
+Analytic placement minimises a smooth estimate of wirelength, which pulls connected cells together until they overlap, together with a density term that pushes them apart; RePlAce builds that term on an electrostatic analogy, with cells as charges.[^cite-replace] The figure runs a small version of each stage.
+
+[^cite-replace]: Ajayi et al., 2019 [@ajayi2019]; Cheng et al., 2019 [@cheng2019]. The figure uses plain quadratic placement and pairwise repulsion, not RePlAce's algorithm.
+
+```p5
+// Placement and routing of a made-up 16-cell netlist between six fixed
+// pads: quadratic wirelength minimisation, spreading by pairwise
+// repulsion, legalisation onto sites in rows, then global routing with
+// L-shaped routes on gcells. Deterministic: every run is the same.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 230;
+const k = Math.min(1, W / 680);
+const ROWS = 6, SITES = 16, CW = 2, N = 16;
+const PADS = [[-1, 1], [-1, 3], [-1, 5], [SITES + 1, 1], [SITES + 1, 3], [SITES + 1, 5]];
+const NETS = [[16, 0], [17, 1], [17, 2], [18, 3], [0, 4], [1, 4], [1, 5], [2, 5], [2, 6], [3, 6], [3, 7],
+  [4, 8], [5, 8], [5, 9], [6, 9], [6, 10], [7, 10], [7, 11], [8, 12], [9, 12], [9, 13], [10, 13],
+  [10, 14], [11, 14], [11, 15], [12, 19], [13, 19], [14, 20], [15, 21], [0, 14], [3, 8], [4, 15]];
+const STEPS = ["Random start", "Minimise wirelength", "Spread (density)", "Legalise into rows", "Route on gcells"];
+const GX = 8, GY = 3, CAP = 6;
+let canvas, step = 0, from, t0 = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const mulberry = (a) => () => {
+  a |= 0; a = (a + 0x6d2b79f5) | 0;
+  let t = Math.imul(a ^ (a >>> 15), 1 | a);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const pin = (pos, c) => (c >= N ? PADS[c - N] : pos[c]);
+const hpwl = (pos) => NETS.reduce((s, [a, b]) => {
+  const [p1, p2] = [pin(pos, a), pin(pos, b)];
+  return s + Math.abs(p1[0] - p2[0]) + Math.abs(p1[1] - p2[1]);
+}, 0);
+const overlaps = (pos) => {
+  let n = 0;
+  for (let i = 0; i < N; i++) for (let j = i + 1; j < N; j++)
+    if (Math.abs(pos[i][0] - pos[j][0]) < CW * 0.98 && Math.abs(pos[i][1] - pos[j][1]) < 0.98) n++;
+  return n;
+};
+const clampPos = (q) => [Math.max(CW / 2, Math.min(SITES - CW / 2, q[0])), Math.max(0.5, Math.min(ROWS - 0.5, q[1]))];
+const nbrs = Array.from({ length: N }, () => []);
+NETS.forEach(([a, b]) => { if (a < N) nbrs[a].push(b); if (b < N) nbrs[b].push(a); });
+
+// The five placements, computed once.
+const rng = mulberry(7);
+const P0 = Array.from({ length: N }, () => [CW / 2 + rng() * (SITES - CW), 0.5 + rng() * (ROWS - 1)]);
+const P1 = P0.map((q) => [...q]);
+for (let it = 0; it < 400; it++) for (let i = 0; i < N; i++) {
+  const m = nbrs[i].map((c) => pin(P1, c));
+  P1[i] = [m.reduce((s, q) => s + q[0], 0) / m.length, m.reduce((s, q) => s + q[1], 0) / m.length];
+}
+const P2 = P1.map((q) => [...q]);
+for (let it = 0; it < 600; it++) {
+  const f = P2.map(() => [0, 0]);
+  for (let i = 0; i < N; i++) {
+    const m = nbrs[i].map((c) => pin(P2, c));
+    f[i][0] += 0.05 * (m.reduce((s, q) => s + q[0], 0) / m.length - P2[i][0]);
+    f[i][1] += 0.05 * (m.reduce((s, q) => s + q[1], 0) / m.length - P2[i][1]);
+    for (let j = 0; j < N; j++) if (j !== i) {
+      const dx = (P2[i][0] - P2[j][0]) / CW, dy = P2[i][1] - P2[j][1], d = Math.hypot(dx, dy) + 1e-3;
+      if (d < 1.3) { f[i][0] += 0.12 * (1.3 - d) * (dx / d) * CW; f[i][1] += 0.12 * (1.3 - d) * (dy / d); }
+    }
+  }
+  for (let i = 0; i < N; i++) P2[i] = clampPos([P2[i][0] + f[i][0] + (i % 2 ? 1e-3 : -1e-3), P2[i][1] + f[i][1]]);
+}
+// Legalise: cells in order of x; each takes the row and site that move it least.
+const P3 = P2.map((q) => [...q]);
+const rowEnd = Array(ROWS).fill(0);
+[...P2.keys()].sort((i, j) => P2[i][0] - P2[j][0]).forEach((i) => {
+  let bestCost = Infinity, pick = null;
+  for (let r = 0; r < ROWS; r++) {
+    const left = Math.max(rowEnd[r], Math.round(P2[i][0] - CW / 2));
+    if (left + CW > SITES) continue;
+    const c = Math.abs(left + CW / 2 - P2[i][0]) + 2 * Math.abs(r + 0.5 - P2[i][1]);
+    if (c < bestCost) { bestCost = c; pick = [r, left]; }
+  }
+  rowEnd[pick[0]] = pick[1] + CW;
+  P3[i] = [pick[1] + CW / 2, pick[0] + 0.5];
+});
+// Global routing: each net an L (horizontal, then vertical); count the
+// nets through each gcell.
+const gcell = (x, y) => [Math.max(0, Math.min(GX - 1, Math.floor(((x + 1) / (SITES + 2)) * GX))), Math.max(0, Math.min(GY - 1, Math.floor((y / ROWS) * GY)))];
+const use = Array.from({ length: GX }, () => Array(GY).fill(0));
+NETS.forEach(([a, b]) => {
+  const [p1, p2] = [pin(P3, a), pin(P3, b)], seen = new Set();
+  for (let s = 0; s <= 40; s++) {
+    const t = s / 40, x = t < 0.5 ? p1[0] + (p2[0] - p1[0]) * 2 * t : p2[0];
+    const y = t < 0.5 ? p1[1] : p1[1] + (p2[1] - p1[1]) * (2 * t - 1);
+    seen.add(gcell(x, y).join());
+  }
+  seen.forEach((g) => { const [gx, gy] = g.split(",").map(Number); use[gx][gy]++; });
+});
+const overflow = use.flat().filter((u) => u > CAP).length;
+const PLACES = [P0, P1, P2, P3, P3];
+const STATS = PLACES.map((q) => ({ wl: hpwl(q), ov: overlaps(q) }));
+
+const controls = [
+  { id: "back", x: W + 16, w: 56, label: "Back" },
+  { id: "next", x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const perCol = STEPS.length, colW = SIDE - 18;
+const stepHit = (mx, my) => {
+  if (mx < W + 16 || mx > width || my < 29 || my > 29 + perCol * 15) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * perCol + Math.floor((my - 29) / 15);
+  return i < STEPS.length ? i : -1;
+};
+const go = (s) => { if (s === step) return; from = shown(); step = s; t0 = p.millis(); };
+const ease = (t) => (t < 0 ? 0 : t > 1 ? 1 : t * t * (3 - 2 * t));
+const shown = () => {
+  const e = ease((p.millis() - t0) / 900), to = PLACES[step];
+  return from ? to.map((q, i) => [from[i][0] + (q[0] - from[i][0]) * e, from[i][1] + (q[1] - from[i][1]) * e]) : to;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), s = stepHit(mx, my);
+  if (c) go(Math.max(0, Math.min(STEPS.length - 1, step + (c.id === "next" ? 1 : -1))));
+  else if (s >= 0) go(s);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), hs = stepHit(mx, my);
+  p.cursor(hit || hs >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+
+  // The core: rows of sites, pads outside it.
+  const DW = W * 0.74, u = Math.min((DW - 20) / (SITES + 2), (H - 16) / ROWS);
+  const ox = 8 + u, oy = (H - ROWS * u) / 2;
+  const sx = (x) => ox + x * u, sy = (y) => oy + (ROWS - y) * u;
+  p.noStroke();
+  for (let r = 0; r < ROWS; r++) { p.fill(...theme.soft, r % 2 ? 22 : 36); p.rect(sx(0), sy(r + 1), SITES * u, u); }
+  if (step >= 3) {
+    p.stroke(...theme.soft, 60); p.strokeWeight(0.6);
+    for (let s = 0; s <= SITES; s++) p.line(sx(s), sy(ROWS), sx(s), sy(0));
+  }
+  if (step === 4) {
+    for (let gx = 0; gx < GX; gx++) for (let gy = 0; gy < GY; gy++) {
+      const x0 = ((gx / GX) * (SITES + 2)) - 1, x1 = (((gx + 1) / GX) * (SITES + 2)) - 1;
+      const y0 = (gy / GY) * ROWS, y1 = ((gy + 1) / GY) * ROWS, v = use[gx][gy];
+      p.noStroke(); p.fill(...(v > CAP ? amber : theme.accent), Math.min(150, 25 * v));
+      p.rect(sx(x0), sy(y1), (x1 - x0) * u, (y1 - y0) * u);
+      p.fill(...theme.ink, 160); setFont(9.5 * k + 1.5, v > CAP); p.textAlign(p.RIGHT, p.TOP);
+      p.text(v, sx(x1) - 2, sy(y1) + 1);
+    }
+  }
+  const pos = shown();
+  // Nets: straight lines while placing, L-shaped routes at the end.
+  NETS.forEach(([a, b]) => {
+    const [p1, p2] = [pin(pos, a), pin(pos, b)];
+    p.stroke(...theme.ink, step === 4 ? 170 : 90); p.strokeWeight(step === 4 ? 1.3 : 1); p.noFill();
+    if (step === 4) { p.line(sx(p1[0]), sy(p1[1]), sx(p2[0]), sy(p1[1])); p.line(sx(p2[0]), sy(p1[1]), sx(p2[0]), sy(p2[1])); }
+    else p.line(sx(p1[0]), sy(p1[1]), sx(p2[0]), sy(p2[1]));
+  });
+  pos.forEach((q, i) => {
+    p.stroke(...theme.ink); p.strokeWeight(1);
+    p.fill(...theme.accent, 110);
+    p.rect(sx(q[0] - CW / 2) + 1, sy(q[1] + 0.5) + 2, CW * u - 2, u - 4, 2);
+  });
+  PADS.forEach((q) => { p.noStroke(); p.fill(...green); p.rect(sx(q[0]) - u * 0.35, sy(q[1]) - u * 0.35, u * 0.7, u * 0.7, 2); });
+
+  // Numbers for the step shown.
+  const st = STATS[step], mx0 = DW + 14;
+  p.noStroke(); p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.ink); setFont(11.5 * k + 1.5, true); p.text("wirelength", mx0, 30);
+  setFont(18 * k + 3, true); p.fill(...theme.accent); p.text(st.wl.toFixed(0), mx0, 46);
+  p.fill(...theme.ink); setFont(11.5 * k + 1.5, true); p.text("overlapping pairs", mx0, 86);
+  setFont(18 * k + 3, true); p.fill(...(st.ov ? amber : green)); p.text(st.ov, mx0, 102);
+  if (step === 4) {
+    p.fill(...theme.ink); setFont(11.5 * k + 1.5, true); p.text("gcells over capacity", mx0, 142);
+    setFont(18 * k + 3, true); p.fill(...(overflow ? amber : green)); p.text(overflow, mx0, 158);
+  }
+  p.fill(...theme.soft); setFont(10 * k + 1.5, false); p.text("in site widths", mx0, 70);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  for (const c of controls) {
+    const off = (c.id === "back" && step === 0) || (c.id === "next" && step === STEPS.length - 1);
+    p.noStroke(); p.fill(...theme.accent, off ? 70 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...theme.paper); setFont(12 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120); p.line(W + 16, ly - 5, width - 4, ly - 5);
+  const TXT = [
+    `16 cells (blue) and 6 fixed pins (green) dropped at random: wirelength ${STATS[0].wl.toFixed(0)}.`,
+    `Each cell moves to the average of its neighbours, which minimises squared wirelength: ${STATS[1].wl.toFixed(0)}, but the cells pile up.`,
+    `Cells repel each other like charges while wires pull: overlaps fall to ${STATS[2].ov}, wirelength rises to ${STATS[2].wl.toFixed(0)}.`,
+    `Each cell snaps to the free site in a row that moves it least: a legal placement, wirelength ${STATS[3].wl.toFixed(0)}.`,
+    `Each net as an L through coarse gcells. Numbers count nets per gcell; amber is over the capacity of ${CAP}.`,
+  ];
+  p.noStroke(); p.fill(...theme.ink); setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(TXT[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Placing and routing a made-up netlist of 16 cells between six pins, stage by stage (numbers illustrative). Step through; wirelength is the half-perimeter sum in site widths.
+
+**In practice.** Placement and routing decide most of a design's wire delay, so modern flows optimise timing inside them: RePlAce reweights nets by their timing slack from OpenSTA during placement.[^cite-tdp] The FPGA counterpart, annealing-based placement on a fixed fabric, is in [Chapter 10](/digital-design/fpgas).
+
+[^cite-tdp]: Ajayi et al., 2019 [@ajayi2019].
+
+## Signoff: DRC, LVS, Parasitic Extraction and STA
+
+```notes
+Before tapeout, four questions.
+- DRC: can the foundry make it? Magic and KLayout in the open flow.
+- LVS: is the layout the circuit we meant? Netgen compares.
+- Extraction: what resistance and capacitance do the real wires have? OpenRCX writes SPEF.
+- STA with those parasitics: is it fast enough at every corner? OpenSTA. Slack goes back to Hitchcock, 1982.
+```
+
+**Signoff** is the set of checks a layout passes before it is sent to the foundry (taped out). In the OpenLane flow each has an open tool:[^cite-signoff]
+
+Table: The signoff checks and the open tools that run them in OpenLane.
+
+| Check | Question | Open tool |
+| :-- | :-- | :-- |
+| Design-rule check (DRC) | Does every shape obey the foundry's geometric rules? | Magic, KLayout |
+| Layout versus schematic (LVS) | Does the layout's extracted circuit match the netlist? | Netgen |
+| Parasitic extraction | What resistance and capacitance do the routed wires have? | OpenRCX (SPEF) |
+| Static timing analysis (STA) | With those parasitics, does every path meet its clock? | OpenSTA |
+
+**Parasitic extraction** computes each wire's resistance, ground capacitance and coupling capacitance to its neighbours; OpenRCX interpolates them from equations calibrated once per process node and corner, and writes them as a SPEF file.[^cite-rcx] **Static timing analysis** then checks every path without test vectors; reporting a **slack** at every block, a measure of how severe its timing problem is, goes back to the Timing Analysis program of 1982.[^cite-hitchcock] OpenSTA, the open timer, is an open-sourced version of the commercial Parallax timer.[^cite-opensta] Setup and hold, slack and corners are in [Chapter 7](/digital-design/timing-and-clocking); at signoff the same analysis runs with extracted parasitics instead of estimates.
+
+[^cite-signoff]: Efabless, 2022 [@openlanearch].
+[^cite-rcx]: The OpenROAD Project, 2027 [@openroadrcx].
+[^cite-hitchcock]: Hitchcock, 1982 [@hitchcock1982].
+[^cite-opensta]: Ajayi et al., 2019 [@ajayi2019].
+
+---
+
+```notes
+DRC, with SKY130's own rule values.
+- Each step is one rule; the pills change the drawn dimension.
+- Width and spacing of metal 1: 0.14 micrometres each.
+- Poly endcap: the gate must extend 0.13 past the diffusion, or the transistor may not switch off cleanly.
+- Poly spacing: 0.21.
+- A real deck checks hundreds of rules like these on every shape.
+```
+
+A **design rule** is a minimum (or maximum) width, spacing, extension or area for shapes on a layer. The figure checks four of SKY130's rules: metal-1 width and spacing at least 0.14 µm, polysilicon extending at least 0.13 µm beyond diffusion (the gate's endcap), and polysilicon spacing at least 0.21 µm.[^cite-rules]
+
+[^cite-rules]: SkyWater PDK Authors, 2020 [@sky130rules], rules m1.1, m1.2, poly.8 and poly.2.
+
+```p5
+// A design-rule check on four SKY130 rules (values from the PDK's
+// periphery rules). Each step draws shapes to scale; the pills set the
+// dimension under test, and the checker marks a violation.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220;
+const k = Math.min(1, W / 680);
+const RULES = [
+  { name: "Metal-1 width", id: "m1.1", min: 0.14, opts: [0.1, 0.14, 0.2], what: "width of the wire" },
+  { name: "Metal-1 spacing", id: "m1.2", min: 0.14, opts: [0.1, 0.14, 0.2], what: "gap between the wires" },
+  { name: "Poly endcap", id: "poly.8", min: 0.13, opts: [0.08, 0.13, 0.2], what: "poly beyond the diffusion" },
+  { name: "Poly spacing", id: "poly.2", min: 0.21, opts: [0.15, 0.21, 0.3], what: "gap between the gates" },
+];
+let canvas, step = 0;
+const choice = [0, 0, 0, 0];
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { id: "back", x: W + 16, w: 56, label: "Back" },
+  { id: "next", x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my) => {
+  if (mx < W + 16 || mx > width || my < 29 || my > 29 + RULES.length * 15) return -1;
+  return Math.floor((my - 29) / 15);
+};
+const PY = 32 + RULES.length * 15 + 6, PW = (SIDE - 30) / 3;
+const pillAt = (mx, my) => (my < PY || my > PY + 22 ? -1 : [0, 1, 2].find((i) => mx >= W + 16 + i * (PW + 6) && mx <= W + 16 + i * (PW + 6) + PW) ?? -1);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), s = stepHit(mx, my), q = pillAt(mx, my);
+  if (c) step = Math.max(0, Math.min(RULES.length - 1, step + (c.id === "next" ? 1 : -1)));
+  else if (s >= 0) step = s;
+  else if (q >= 0) choice[step] = q;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hit = controlAt(mx, my), hs = stepHit(mx, my), hq = pillAt(mx, my);
+  p.cursor(hit || hs >= 0 || hq >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const rule = RULES[step], v = rule.opts[choice[step]], ok = v >= rule.min - 1e-9;
+
+  // Scale: 1 µm = S px, with a 0.1 µm grid.
+  const S = Math.min((W - 40) / 1.6, (H - 50) / 0.9), x0 = (W - 1.6 * S) / 2, y0 = 20;
+  const gx = (u) => x0 + u * S, gy = (u) => y0 + u * S;
+  p.stroke(...theme.soft, 45); p.strokeWeight(0.6);
+  for (let u = 0; u <= 1.6 + 1e-9; u += 0.1) p.line(gx(u), gy(0), gx(u), gy(0.9));
+  for (let u = 0; u <= 0.9 + 1e-9; u += 0.1) p.line(gx(0), gy(u), gx(1.6), gy(u));
+  const metal = theme.accent, poly = theme.ink, diff = green;
+  const box = (col, a, x, y, w, h) => { p.noStroke(); p.fill(...col, a); p.rect(gx(x), gy(y), w * S, h * S); };
+  // The dimension under test: a measuring line between two x (or y) values.
+  let mark;
+  if (step === 0) {
+    box(metal, 150, 0.2, 0.45 - v / 2, 1.2, v);
+    mark = { vert: true, x: 1.45, a: 0.45 - v / 2, b: 0.45 + v / 2 };
+  } else if (step === 1) {
+    box(metal, 150, 0.15, 0.2, 1.3, 0.14);
+    box(metal, 150, 0.15, 0.34 + v, 1.3, 0.14);
+    mark = { vert: true, x: 1.5, a: 0.34, b: 0.34 + v };
+  } else if (step === 2) {
+    box(diff, 110, 0.35, 0.3, 0.9, 0.35);
+    box(poly, 120, 0.72, 0.3 - v, 0.15, 0.35 + 2 * v);
+    mark = { vert: true, x: 0.95, a: 0.65, b: 0.65 + v };
+  } else {
+    box(diff, 110, 0.2, 0.3, 1.2, 0.35);
+    box(poly, 120, 0.55, 0.17, 0.15, 0.61);
+    box(poly, 120, 0.7 + v, 0.17, 0.15, 0.61);
+    mark = { vert: false, y: 0.82, a: 0.7, b: 0.7 + v };
+  }
+  const col = ok ? green : amber;
+  p.stroke(...col); p.strokeWeight(1.6);
+  if (mark.vert) {
+    p.line(gx(mark.x), gy(mark.a), gx(mark.x), gy(mark.b));
+    p.line(gx(mark.x) - 5, gy(mark.a), gx(mark.x) + 5, gy(mark.a));
+    p.line(gx(mark.x) - 5, gy(mark.b), gx(mark.x) + 5, gy(mark.b));
+    p.noStroke(); p.fill(...col); setFont(11.5 * k + 1.5, true); p.textAlign(p.LEFT, p.CENTER);
+    p.text(`${v.toFixed(2)} µm`, gx(mark.x) + 8, gy((mark.a + mark.b) / 2));
+  } else {
+    p.line(gx(mark.a), gy(mark.y), gx(mark.b), gy(mark.y));
+    p.line(gx(mark.a), gy(mark.y) - 5, gx(mark.a), gy(mark.y) + 5);
+    p.line(gx(mark.b), gy(mark.y) - 5, gx(mark.b), gy(mark.y) + 5);
+    p.noStroke(); p.fill(...col); setFont(11.5 * k + 1.5, true); p.textAlign(p.CENTER, p.TOP);
+    p.text(`${v.toFixed(2)} µm`, gx((mark.a + mark.b) / 2), gy(mark.y) + 7);
+  }
+  // Legend and the checker's verdict.
+  p.noStroke(); setFont(10.5 * k + 1.5, false); p.textAlign(p.LEFT, p.TOP);
+  const legend = step < 2 ? [["metal 1", metal]] : [["poly", poly], ["diffusion", diff]];
+  legend.forEach(([name, c], i) => { p.fill(...c, 130); p.rect(8 + i * 90, H - 18, 12, 12); p.fill(...theme.ink); p.text(name, 8 + i * 90 + 16, H - 18); });
+  p.fill(...theme.soft); p.textAlign(p.RIGHT, p.TOP); p.text("grid 0.1 µm", W - 4, H - 18);
+  p.fill(...col); setFont(13 * k + 2, true); p.textAlign(p.RIGHT, p.TOP);
+  p.text(ok ? `${rule.id}: clean` : `${rule.id}: violation`, W - 4, 2);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  for (const c of controls) {
+    const off = (c.id === "back" && step === 0) || (c.id === "next" && step === RULES.length - 1);
+    p.noStroke(); p.fill(...theme.accent, off ? 70 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...theme.paper); setFont(12 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  RULES.forEach((r, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${r.name}`, W + 16, 32 + i * 15);
+  });
+  rule.opts.forEach((o, i) => {
+    const x = W + 16 + i * (PW + 6), on = i === choice[step];
+    p.noStroke(); p.fill(...theme.accent, on ? 255 : hq === i ? 110 : 40);
+    p.rect(x, PY, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent)); setFont(11.5 * Math.max(k, 0.85), true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(`${o.toFixed(2)} µm`, x + PW / 2, PY + 11);
+  });
+  const ly = PY + 34;
+  p.stroke(...theme.soft, 120); p.line(W + 16, ly - 5, width - 4, ly - 5);
+  p.noStroke(); p.fill(...theme.ink); setFont(12.5 * Math.max(k, 0.85), false); p.textAlign(p.LEFT, p.TOP);
+  p.text(`Rule ${rule.id}: the ${rule.what} must be at least ${rule.min.toFixed(2)} µm. Drawn: ${v.toFixed(2)} µm, ` +
+    (ok ? "so the check passes." : "so the checker flags it; the layout must be changed before tapeout."), W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: Four SKY130 design rules checked on shapes drawn to scale (rule values from the PDK; the shapes are made up). Pick a rule, then a dimension.
+
+**In practice.** LVS catches a layout that obeys every rule but wires the wrong circuit, such as a missing contact; DRC and LVS must both be clean, and timing met at every corner, before a design is taped out. Section 11.2 turns to the cells, the open flow and the process behind all of this.
