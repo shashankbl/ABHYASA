@@ -1,0 +1,1109 @@
+---
+title: Choosing the Architecture
+description: "When an agent is worth its cost (compounding errors and growing token bills, worked with numbers); graphs, checkpoints and handoffs in LangGraph and the OpenAI Agents SDK; and scripts that orchestrate agents with structured outputs, headless runs and fan-out"
+date: 2027-01-01
+tags: [agentic AI, workflows, LangGraph, OpenAI Agents SDK, durable execution, orchestration]
+order: 2
+---
+
+```notes
+Section 5.2: from patterns to choices.
+- First: should this be an agent at all? Numbers on errors and tokens.
+- Then: how frameworks hold the state of long runs (checkpoints, resume, handoffs, guardrails).
+- Last: the plan in a script, agents as steps: structured outputs, headless and batch runs, fan-out and fan-in.
+```
+
+## When to Use an Agent
+
+```notes
+Analogy first: a train runs a fixed route, a taxi goes anywhere, at a price and with a driver's judgement.
+- Anthropic's advice: the simplest solution first; often a single well-prompted call with retrieval is enough.
+- Proposition: independent steps multiply, p to the n.
+- Worked numbers: 0.95 per step, 10 steps, 60%; with a check and one retry, 97.5%.
+- Tokens: a loop re-reads its history, so cost grows faster than the number of turns; Anthropic's 4x and 15x.
+- Figure: move n with the pointer, change p.
+```
+
+A train runs a fixed route on a timetable; a taxi goes wherever the passenger needs, at a higher fare and on the driver's judgement. A workflow is the train and an agent the taxi: worth it when the route cannot be known in advance.
+
+Anthropic's advice is to find the simplest solution that works and add complexity only when it demonstrably improves results: often one model call, optimised with retrieval and examples, is enough. Agentic systems trade latency and cost for better task performance, and an agent's autonomy brings higher costs and the potential for compounding errors.[^cite-bea-simple] Measured the same way, elaborate agents have often been needlessly complex and costly: accuracy and cost should be judged together.[^cite-kapoor]
+
+> **Proposition** (Compounding). If each of $n$ steps succeeds independently with probability $p$, a run succeeds with probability $p^n$. If a check catches every failed step and the step is retried once, each step succeeds with probability $1-(1-p)^2$.
+
+> **Example** (Made-up numbers). With $p = 0.95$: $0.95^{10} \approx 0.60$ and $0.95^{20} \approx 0.36$. With a check and one retry, each step succeeds with $0.9975$, and ten steps with $0.9975^{10} \approx 0.975$. Tokens: if a task and its tool definitions take 2,000 tokens and each turn adds 1,500, turn $i$ re-reads $2000 + 1500\,i$ tokens, so ten turns read $102{,}500$ input tokens, against $35{,}000$ for ten independent calls of 3,500 tokens.
+
+[^cite-bea-simple]: Anthropic, 2024 [@anthropic2024].
+[^cite-kapoor]: Kapoor et al., 2024 [@kapoor2024], abstract.
+
+---
+
+```notes
+The figure.
+- Step 2: the blue curve falls fast; point at n = 20.
+- Step 3: the green curve, with a check and a retry, stays high: checks are what make long runs possible.
+- Step 4: the amber curve bends up: the agent loop re-reads its history every turn. Caching lowers the price of that, not the length.
+- Anthropic's measured ratios, June 2025: agents about 4x the tokens of a chat, multi-agent systems about 15x.
+```
+
+Real steps are not independent, and checks miss errors, so the curves are a bound on intuition, not a forecast. But the shapes hold: unchecked errors compound, and a loop's bill grows faster than its number of turns. Anthropic reported in June 2025 that its agents typically used about 4 times the tokens of a chat, and its multi-agent systems about 15 times.[^cite-mars-tokens][^fig-compound]
+
+[^cite-mars-tokens]: Hadfield et al., 2025 [@hadfield2025]: vendor-reported, from Anthropic's own data.
+[^fig-compound]: **Try it.** Point at either plot to move $n$; change $p$ with the pills. Both plots use made-up numbers.
+
+```p5
+// When to use an agent: errors compound over steps, and tokens grow with every
+// turn. Left: the chance that a run of n steps succeeds, if each step succeeds
+// with probability p and failures are independent; with a check that catches
+// a failed step and retries it once, each step succeeds with 1 − (1 − p)².
+// Right: input tokens over a run, when every turn re-reads the whole history.
+// All numbers are made up. Pick p, step through, point at the plot to move n.
+const H = 236;
+const CHOICES = ["p = 0.90", "p = 0.95", "p = 0.99"];
+const STEPS = ["One step", "Many steps", "Checks recover", "Token cost"];
+// ---- Shared layout and controls (as in the other figures of these notes) ----
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const stepsNow = () => (typeof STEPS === "function" ? STEPS() : STEPS);
+let canvas, step = 0, since = 0, stepAt = 0, playing = false;
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Category hues, amber and green, in light and dark.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const since0 = () => p.millis() - stepAt;
+const anim = (ms) => ease(since0() / (ms || 1200));
+// Back, Next and Play at the top of the explanation column.
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (step + c.go >= 0 && step + c.go < stepsNow().length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(stepsNow().length - 1, s));
+  stepAt = p.millis();
+};
+// Choice pills (if any) in a row under the buttons; the steps are listed under them.
+const CH = typeof CHOICES === "undefined" ? [] : CHOICES;
+const STEP_TOP = CH.length ? 56 : 32;
+const pillW = () => (SIDE - 18 - (CH.length - 1) * 5) / Math.max(1, CH.length);
+const choiceAt = (mx, my) => (my < 28 || my > 48 ? -1 : CH.findIndex((_, i) => mx >= W + 16 + i * (pillW() + 5) && mx <= W + 16 + i * (pillW() + 5) + pillW()));
+// Which of the numbered steps is under the mouse (two columns past four).
+const stepHit = (mx, my) => {
+  const n = stepsNow().length, perCol = n > 4 ? Math.ceil(n / 2) : n, colW = (SIDE - 18) / (n > 4 ? 2 : 1);
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < STEP_TOP - 2 || my > STEP_TOP + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * perCol + Math.floor((my - STEP_TOP + 2) / 15);
+  return i < n && (n > 4 || mx < W + 16 + colW) ? i : -1;
+};
+// Handle a click on the controls, a choice or a step; true if it was one of them.
+let choice = 0;
+const clickControls = (mx, my) => {
+  const c = controlAt(mx, my), s = stepHit(mx, my), ch = choiceAt(mx, my);
+  if (s >= 0) {
+    playing = false;
+    goTo(s);
+  } else if (ch >= 0) {
+    choice = ch;
+    playing = false;
+    goTo(0);
+  } else if (usable(c)) {
+    if (c.go === 0) {
+      playing = !playing;
+      if (playing && step === stepsNow().length - 1) goTo(0);
+      since = p.millis();
+    } else {
+      playing = false;
+      goTo(step + c.go);
+    }
+  } else return false;
+  return true;
+};
+// Play: move on every `ms` milliseconds, and stop at the last step.
+const tick = (ms) => {
+  if (!playing || p.millis() - since < (ms || 2200)) return;
+  if (step === stepsNow().length - 1) playing = false;
+  else goTo(step + 1);
+  since = p.millis();
+};
+const overControls = (mx, my) => usable(controlAt(mx, my)) || stepHit(mx, my) >= 0 || choiceAt(mx, my) >= 0;
+// The explanation column: buttons, choices, numbered steps, then the text.
+const drawColumn = (lesson) => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.go === 0 && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.go === 0 && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  CH.forEach((name, i) => {
+    const x = W + 16 + i * (pillW() + 5), on = i === choice;
+    p.stroke(...theme.accent, on ? 255 : 150);
+    p.strokeWeight(1);
+    p.fill(...(on ? theme.accent : theme.paper));
+    p.rect(x, 28, pillW(), 20, 10);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(name, x + pillW() / 2, 38);
+  });
+  const n = stepsNow().length, perCol = n > 4 ? Math.ceil(n / 2) : n, colW = (SIDE - 18) / (n > 4 ? 2 : 1);
+  p.textAlign(p.LEFT, p.TOP);
+  stepsNow().forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, STEP_TOP + (i % perCol) * 15);
+  });
+  const ly = STEP_TOP + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, ly, SIDE - 18);
+};
+// Drawing helpers: an arrow, a rounded box with a label, a moving token.
+const arrow = (x1, y1, x2, y2, col, a, wt) => {
+  const ang = Math.atan2(y2 - y1, x2 - x1), hd = 6;
+  p.stroke(...col, a === undefined ? 255 : a);
+  p.strokeWeight(wt || 1.3);
+  p.line(x1, y1, x2, y2);
+  p.line(x2, y2, x2 - hd * Math.cos(ang - 0.45), y2 - hd * Math.sin(ang - 0.45));
+  p.line(x2, y2, x2 - hd * Math.cos(ang + 0.45), y2 - hd * Math.sin(ang + 0.45));
+};
+const box = (x, y, w, h, label, o) => {
+  o = o || {};
+  const col = o.col || theme.ink, a = o.alpha === undefined ? 255 : o.alpha;
+  p.stroke(...col, a);
+  p.strokeWeight(o.on ? 2 : 1);
+  if (o.dash) p.drawingContext.setLineDash([3, 3]);
+  p.fill(...(o.fill ? col : theme.paper), o.fill ? a : 255);
+  p.rect(x, y, w, h, o.r === undefined ? 6 : o.r);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...(o.fill ? theme.paper : col), a);
+  setFont((o.size || 11.5) * k, o.bold !== false);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(label, x + w / 2, y + h / 2 + (o.sub ? -6 * k : 0));
+  if (o.sub) {
+    setFont((o.subSize || 9.5) * k, false);
+    p.fill(...(o.fill ? theme.paper : theme.soft), a);
+    p.text(o.sub, x + w / 2, y + h / 2 + 7 * k);
+  }
+};
+const token = (x, y, label, col) => {
+  setFont(10 * k, true);
+  const w = p.textWidth(label) + 12 * k;
+  p.noStroke();
+  p.fill(...(col || theme.accent));
+  p.rect(x - w / 2, y - 8 * k, w, 16 * k, 8 * k);
+  p.fill(...theme.paper);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(label, x, y);
+};
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+// ---- End of the shared part ----
+choice = 1;
+const PS = [0.9, 0.95, 0.99], NMAX = 30;
+const LX = 34, LW = W * 0.5 - 40, TY = 22, PH = H - 64; // the success plot
+const RX = W * 0.5 + 36, RW = W - RX - 6; // the token plot
+const S0 = 2000, C = 1500; // made-up tokens: the task and tools, and what each turn adds
+let nAt = 10;
+const xs = (n) => LX + ((n - 1) / (NMAX - 1)) * LW, ys = (v) => TY + PH - v * PH;
+const loopTokens = (n) => n * S0 + (C * n * (n + 1)) / 2; // turn i re-reads S0 + C·i tokens
+const fixedTokens = (n) => n * (S0 + C); // independent calls of a fixed workflow
+const TMAX = loopTokens(NMAX);
+const xr = (n) => RX + ((n - 1) / (NMAX - 1)) * RW, yr = (v) => TY + PH - (v / TMAX) * PH;
+const pct = (v) => (v > 0.995 && v < 1 ? `${(v * 100).toFixed(1)}%` : `${Math.round(v * 100)}%`);
+const kTok = (v) => (v >= 1e6 ? `${(v / 1e6).toFixed(2)}M` : `${Math.round(v / 1000)}k`);
+
+const lesson = () => {
+  const P = PS[choice], q = 1 - (1 - P) ** 2, n = nAt;
+  return [
+    `One model call does its step right with probability p = ${P} (made up). For a single call, that may be plenty.`,
+    `A run of n steps succeeds only if every step does: pⁿ. At n = ${n}: ${P}^${n} = ${pct(P ** n)}. Point at the plot to change n.`,
+    `A check that catches a failed step and retries it once gives 1 − (1 − p)² = ${q.toFixed(4)} per step: ${pct(q ** n)} over ${n} steps (if the check catches every failure).`,
+    `Tokens: each turn of a loop re-reads the history, so ${n} turns read ${kTok(loopTokens(n))} input tokens; ${n} independent calls read ${kTok(fixedTokens(n))}.`,
+  ][step];
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  clickControls(mx, my);
+};
+
+const axes = (x0, w, label, yl) => {
+  p.stroke(...theme.soft, 160);
+  p.strokeWeight(1);
+  p.line(x0, TY + PH, x0 + w, TY + PH);
+  p.line(x0, TY, x0, TY + PH);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text(label, x0 + w / 2, TY + PH + 16);
+  [1, 10, 20, 30].forEach((n) => p.text(String(n), x0 + ((n - 1) / (NMAX - 1)) * w, TY + PH + 3));
+  p.textAlign(p.LEFT, p.BOTTOM);
+  setFont(10.5 * k, true);
+  p.fill(...theme.ink);
+  p.text(yl, x0 - 30, TY - 6);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const overPlot = mx >= LX && mx <= RX + RW && my >= TY - 10 && my <= TY + PH + 10 && step >= 1;
+  if (overPlot) {
+    const inLeft = mx <= LX + LW + 10;
+    nAt = Math.max(1, Math.min(NMAX, Math.round(1 + ((mx - (inLeft ? LX : RX)) / (inLeft ? LW : RW)) * (NMAX - 1))));
+  }
+  p.cursor(overControls(mx, my) ? p.HAND : overPlot ? p.CROSS : p.ARROW);
+  tick(3000);
+  p.background(...theme.paper);
+  const P = PS[choice], q = 1 - (1 - P) ** 2, t = anim(1200);
+
+  // Left: the chance a whole run succeeds.
+  axes(LX, LW, "steps in the run (n)", "P(run succeeds)");
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, 0.5, 1].forEach((v) => p.text(pct(v), LX - 4, ys(v)));
+  const curve = (f, col, upto) => {
+    p.noFill();
+    p.stroke(...col);
+    p.strokeWeight(2);
+    p.beginShape();
+    for (let n = 1; n <= upto; n++) p.vertex(xs(n), ys(f(n)));
+    p.endShape();
+  };
+  if (step === 0) {
+    p.fill(...theme.accent);
+    p.noStroke();
+    p.circle(xs(1), ys(P), 9);
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.text(`one step: ${pct(P)}`, xs(1) + 9, ys(P) - 12);
+  }
+  if (step >= 1) curve((n) => P ** n, theme.accent, step === 1 ? Math.max(2, Math.round(1 + t * (NMAX - 1))) : NMAX);
+  if (step >= 2) curve((n) => q ** n, green(), step === 2 ? Math.max(2, Math.round(1 + t * (NMAX - 1))) : NMAX);
+  if (step >= 1) {
+    const x = xs(nAt);
+    p.stroke(...theme.ink, 90);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(x, TY, x, TY + PH);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    setFont(11 * k, true);
+    p.textAlign(p.LEFT, p.CENTER);
+    p.fill(...theme.accent);
+    p.circle(x, ys(P ** nAt), 7);
+    p.text(`no checks: ${pct(P ** nAt)}`, Math.min(x + 6, LX + LW - 90 * k), ys(P ** nAt) + 12);
+    if (step >= 2) {
+      p.fill(...green());
+      p.circle(x, ys(q ** nAt), 7);
+      p.text(`checked: ${pct(q ** nAt)}`, Math.min(x + 6, LX + LW - 90 * k), ys(q ** nAt) - 11);
+    }
+  }
+
+  // Right: input tokens over a run.
+  const a = step >= 3 ? 255 : 60;
+  axes(RX, RW, "turns", "input tokens");
+  p.noStroke();
+  p.fill(...theme.soft, a);
+  setFont(10 * k, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  [0, TMAX / 2, TMAX].forEach((v) => p.text(kTok(v), RX - 4, yr(v)));
+  const upto = step === 3 ? Math.max(2, Math.round(1 + t * (NMAX - 1))) : NMAX;
+  const tcurve = (f, col) => {
+    p.noFill();
+    p.stroke(...col, a);
+    p.strokeWeight(2);
+    p.beginShape();
+    for (let n = 1; n <= upto; n++) p.vertex(xr(n), yr(f(n)));
+    p.endShape();
+  };
+  tcurve(loopTokens, amber());
+  tcurve(fixedTokens, theme.ink);
+  setFont(10.5 * k, true);
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...amber(), a);
+  p.text("agent loop: history re-read each turn", RX + 8, TY + 2);
+  p.fill(...theme.ink, a);
+  p.text("fixed workflow: independent calls", RX + 8, TY + 17);
+  if (step >= 3) {
+    const x = xr(nAt);
+    p.fill(...amber());
+    p.circle(x, yr(loopTokens(nAt)), 7);
+    p.fill(...theme.ink);
+    p.circle(x, yr(fixedTokens(nAt)), 7);
+  }
+
+  drawColumn(lesson());
+};
+```
+
+Figure: Why agents cost more: the chance that an $n$-step run succeeds, with and without a check that retries failed steps, and the input tokens of a loop that re-reads its history against independent calls. Made-up numbers; choose $p$ and point to move $n$.
+
+**In practice.** Use an agent when the number and kind of steps cannot be known in advance, when there is ground truth at each step to steer by (tests, tool results), and when the task is worth the tokens. Otherwise prefer a workflow, or an agent inside a workflow's step. Agents' failures are studied in [/agentic-software-engineering](/agentic-software-engineering/agent-architectures) for coding, and measured in [Chapter 10](/agentic-ai/evaluation).
+
+## Graphs, State and Durable Execution
+
+```notes
+Analogy: save points in a video game. Die in level 5 and you restart at the last save, not the beginning.
+- Definitions: state graph, checkpoint, durable execution.
+- LangGraph, per its docs (January 2027): nodes, edges, shared state, super-steps, a checkpoint per super-step under a thread id; resume with invoke(None, config); interrupt() for people.
+- The code: run it and it crashes in refund; the second invoke finishes without re-running classify (I ran this with a stand-in for the API).
+```
+
+A video game saves at checkpoints: lose a life in the fifth level and you restart at the last save, not at the beginning. A long agent run needs the same, because a crash, a timeout or a person who takes a day to approve something must not throw away an hour of work.
+
+> **Definition** (State graph, checkpoint, durable execution). A **state graph** is a program written as **nodes** (functions that read a shared **state** and return updates to it) joined by **edges** (fixed or conditional transitions). A **checkpoint** is a saved snapshot of that state. **Durable execution** saves checkpoints as the run proceeds, so that a run can stop and later resume from the last one.
+
+In LangGraph, as documented in January 2027, a graph runs in **super-steps** in the style of Google's Pregel: nodes due in the same step run in parallel, and a checkpointer saves a snapshot after each super-step, keyed by a `thread_id`.[^cite-lg-graph] Invoking the graph again with no input and the same thread loads the latest checkpoint and retries only the unfinished work; writes from nodes that had finished in a failed super-step are kept, so they are not re-run.[^cite-lg-ckpt] A node can call `interrupt()` to pause for a person; the run resumes with `Command(resume=...)`, which becomes that call's return value.[^cite-lg-int]
+
+[^cite-lg-graph]: LangChain, LangGraph Graph API [@langgraphGraph].
+[^cite-lg-ckpt]: LangChain, LangGraph Checkpointers [@langgraphCheckpointers]: also three durability modes, from saving only at exit to saving before every next step.
+[^cite-lg-int]: LangChain, LangGraph Interrupts [@langgraphInterrupts].
+
+```python
+from langgraph.graph import StateGraph, START, END
+from langgraph.checkpoint.memory import InMemorySaver
+
+g = StateGraph(State)                        # State: request, route, reply
+g.add_node(classify); g.add_node(refund); g.add_node(answer)
+g.add_edge(START, "classify")
+g.add_conditional_edges("classify", lambda s: s["route"])
+g.add_edge("refund", END); g.add_edge("answer", END)
+graph = g.compile(checkpointer=InMemorySaver())
+
+config = {"configurable": {"thread_id": "ticket-1182"}}
+try:
+    graph.invoke({"request": "I was charged twice"}, config)
+except TimeoutError:                         # refund's payments call timed out
+    pass
+graph.invoke(None, config)                   # resume: classify is not run again
+```
+
+---
+
+```notes
+The OpenAI Agents SDK takes the other road: not a graph but agents that hand the conversation to each other.
+- Handoffs are tools named transfer_to_ plus the agent's name; the receiving agent sees the whole history unless an input filter trims it.
+- Agents as tools: the manager keeps the conversation.
+- Guardrails: input and output checks; parallel by default, blocking if you can't afford side effects.
+- I built these objects locally and checked the tool names; I did not call a model.
+```
+
+The OpenAI Agents SDK, as documented in January 2027, has few primitives: agents (models with instructions and tools), **handoffs** and agents used as tools, and **guardrails**. A handoff is offered to the model as a tool named `transfer_to_<agent>`; when called, the receiving agent takes over and sees the whole conversation, unless an input filter trims it. An agent used as a tool instead answers a bounded question while the calling agent keeps the conversation.[^cite-oa-handoff] Input guardrails check the input and raise a tripwire exception when it fails; by default they run in parallel with the agent, which saves time but may let the agent spend tokens or call tools before it is cancelled, so a guardrail can be made blocking.[^cite-oa-guard]
+
+[^cite-oa-handoff]: OpenAI, Agents SDK: Handoffs [@openaiHandoffs], and Agent orchestration [@openaiOrchestration].
+[^cite-oa-guard]: OpenAI, Agents SDK: Guardrails [@openaiGuardrails].
+
+```python
+import re
+from agents import Agent, GuardrailFunctionOutput, handoff, input_guardrail
+
+@input_guardrail(run_in_parallel=False)            # blocking: runs before the agent
+async def no_card_numbers(ctx, agent, text):
+    found = bool(re.search(r"\b\d{16}\b", str(text)))
+    return GuardrailFunctionOutput(output_info=None, tripwire_triggered=found)
+
+refund = Agent(name="Refund agent", instructions="Refund duplicate charges.")
+faq = Agent(name="FAQ agent", instructions="Answer billing questions.")
+triage = Agent(name="Triage agent", instructions="Send each customer to the right specialist.",
+               handoffs=[refund, handoff(faq)],   # tools: transfer_to_refund_agent, ...
+               input_guardrails=[no_card_numbers])
+```
+
+---
+
+```notes
+The figure: the LangGraph run, animated.
+- Step through: checkpoint after classify, the crash in refund, the resume from checkpoint 2.
+- Last step: a second ticket paused at an approval node; interrupt() saves the state and waits.
+```
+
+The two designs answer the same needs differently: LangGraph makes the control flow an explicit graph and persists its state; the Agents SDK keeps the control flow in the model's handoffs and runs guardrails around it. Both let code, not the model, set the boundaries.[^fig-durable]
+
+[^fig-durable]: **Try it.** Step through the run of ticket 1182; the last step shows another ticket waiting at an approval.
+
+```p5
+// Durable execution, in the style of LangGraph: a graph of nodes that share a
+// state, run in super-steps, with a checkpoint saved after each. The refund
+// call times out; the run resumes from the last checkpoint without re-running
+// what finished; a human approval pauses the graph until it is answered.
+// Made-up ticket; step through.
+const H = 222;
+const STEPS = ["The graph", "Step + checkpoint", "Crash", "Resume", "Pause for approval"];
+// ---- Shared layout and controls (as in the other figures of these notes) ----
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const stepsNow = () => (typeof STEPS === "function" ? STEPS() : STEPS);
+let canvas, step = 0, since = 0, stepAt = 0, playing = false;
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Category hues, amber and green, in light and dark.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const since0 = () => p.millis() - stepAt;
+const anim = (ms) => ease(since0() / (ms || 1200));
+// Back, Next and Play at the top of the explanation column.
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (step + c.go >= 0 && step + c.go < stepsNow().length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(stepsNow().length - 1, s));
+  stepAt = p.millis();
+};
+// Choice pills (if any) in a row under the buttons; the steps are listed under them.
+const CH = typeof CHOICES === "undefined" ? [] : CHOICES;
+const STEP_TOP = CH.length ? 56 : 32;
+const pillW = () => (SIDE - 18 - (CH.length - 1) * 5) / Math.max(1, CH.length);
+const choiceAt = (mx, my) => (my < 28 || my > 48 ? -1 : CH.findIndex((_, i) => mx >= W + 16 + i * (pillW() + 5) && mx <= W + 16 + i * (pillW() + 5) + pillW()));
+// Which of the numbered steps is under the mouse (two columns past four).
+const stepHit = (mx, my) => {
+  const n = stepsNow().length, perCol = n > 4 ? Math.ceil(n / 2) : n, colW = (SIDE - 18) / (n > 4 ? 2 : 1);
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < STEP_TOP - 2 || my > STEP_TOP + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * perCol + Math.floor((my - STEP_TOP + 2) / 15);
+  return i < n && (n > 4 || mx < W + 16 + colW) ? i : -1;
+};
+// Handle a click on the controls, a choice or a step; true if it was one of them.
+let choice = 0;
+const clickControls = (mx, my) => {
+  const c = controlAt(mx, my), s = stepHit(mx, my), ch = choiceAt(mx, my);
+  if (s >= 0) {
+    playing = false;
+    goTo(s);
+  } else if (ch >= 0) {
+    choice = ch;
+    playing = false;
+    goTo(0);
+  } else if (usable(c)) {
+    if (c.go === 0) {
+      playing = !playing;
+      if (playing && step === stepsNow().length - 1) goTo(0);
+      since = p.millis();
+    } else {
+      playing = false;
+      goTo(step + c.go);
+    }
+  } else return false;
+  return true;
+};
+// Play: move on every `ms` milliseconds, and stop at the last step.
+const tick = (ms) => {
+  if (!playing || p.millis() - since < (ms || 2200)) return;
+  if (step === stepsNow().length - 1) playing = false;
+  else goTo(step + 1);
+  since = p.millis();
+};
+const overControls = (mx, my) => usable(controlAt(mx, my)) || stepHit(mx, my) >= 0 || choiceAt(mx, my) >= 0;
+// The explanation column: buttons, choices, numbered steps, then the text.
+const drawColumn = (lesson) => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.go === 0 && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.go === 0 && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  CH.forEach((name, i) => {
+    const x = W + 16 + i * (pillW() + 5), on = i === choice;
+    p.stroke(...theme.accent, on ? 255 : 150);
+    p.strokeWeight(1);
+    p.fill(...(on ? theme.accent : theme.paper));
+    p.rect(x, 28, pillW(), 20, 10);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(name, x + pillW() / 2, 38);
+  });
+  const n = stepsNow().length, perCol = n > 4 ? Math.ceil(n / 2) : n, colW = (SIDE - 18) / (n > 4 ? 2 : 1);
+  p.textAlign(p.LEFT, p.TOP);
+  stepsNow().forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, STEP_TOP + (i % perCol) * 15);
+  });
+  const ly = STEP_TOP + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, ly, SIDE - 18);
+};
+// Drawing helpers: an arrow, a rounded box with a label, a moving token.
+const arrow = (x1, y1, x2, y2, col, a, wt) => {
+  const ang = Math.atan2(y2 - y1, x2 - x1), hd = 6;
+  p.stroke(...col, a === undefined ? 255 : a);
+  p.strokeWeight(wt || 1.3);
+  p.line(x1, y1, x2, y2);
+  p.line(x2, y2, x2 - hd * Math.cos(ang - 0.45), y2 - hd * Math.sin(ang - 0.45));
+  p.line(x2, y2, x2 - hd * Math.cos(ang + 0.45), y2 - hd * Math.sin(ang + 0.45));
+};
+const box = (x, y, w, h, label, o) => {
+  o = o || {};
+  const col = o.col || theme.ink, a = o.alpha === undefined ? 255 : o.alpha;
+  p.stroke(...col, a);
+  p.strokeWeight(o.on ? 2 : 1);
+  if (o.dash) p.drawingContext.setLineDash([3, 3]);
+  p.fill(...(o.fill ? col : theme.paper), o.fill ? a : 255);
+  p.rect(x, y, w, h, o.r === undefined ? 6 : o.r);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...(o.fill ? theme.paper : col), a);
+  setFont((o.size || 11.5) * k, o.bold !== false);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(label, x + w / 2, y + h / 2 + (o.sub ? -6 * k : 0));
+  if (o.sub) {
+    setFont((o.subSize || 9.5) * k, false);
+    p.fill(...(o.fill ? theme.paper : theme.soft), a);
+    p.text(o.sub, x + w / 2, y + h / 2 + 7 * k);
+  }
+};
+const token = (x, y, label, col) => {
+  setFont(10 * k, true);
+  const w = p.textWidth(label) + 12 * k;
+  p.noStroke();
+  p.fill(...(col || theme.accent));
+  p.rect(x - w / 2, y - 8 * k, w, 16 * k, 8 * k);
+  p.fill(...theme.paper);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(label, x, y);
+};
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+// ---- End of the shared part ----
+const GY = 74, NH = 36, NW = 118 * k, GAPX = (W - 28 - 40 - 3 * NW) / 3.2;
+const N = {
+  start: [0, GY],
+  classify: [28 + 0.6 * GAPX, GY],
+  approve: [28 + 0.6 * GAPX + NW + GAPX, GY - 38],
+  refund: [28 + 0.6 * GAPX + 2 * NW + 2 * GAPX, GY - 38],
+  answer: [28 + 0.6 * GAPX + NW + GAPX, GY + 38],
+  end: [W - 32, GY],
+};
+const TL = 154; // the timeline of checkpoints
+const LESSONS = [
+  "A graph: nodes are functions that read and update a shared state; edges (fixed or conditional) pick the next node. This one answers ticket 1182.",
+  "Each super-step runs the nodes that are due, then saves a checkpoint of the state under the ticket's thread id. classify set route = refund.",
+  "The payments API times out inside refund. The process dies, but checkpoint 2 is stored: nothing before the failure is lost.",
+  "Invoking the graph again with no input and the same thread id loads the latest checkpoint and retries only the unfinished work. classify is not re-run.",
+  "An interrupt pauses the graph before a large refund and saves its state; it waits, minutes or days, until a person answers, then goes on.",
+];
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  if (!clickControls(mx, my) && mx <= W) goTo((step + 1) % STEPS.length);
+};
+
+const node = (key, label, st) => {
+  const [x, y] = N[key];
+  if (key === "start" || key === "end") {
+    p.stroke(...theme.ink);
+    p.strokeWeight(1);
+    p.fill(...(key === "end" && st === "done" ? theme.ink : theme.paper));
+    p.circle(x + 14, y, 24);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(9.5 * k, false);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(key.toUpperCase(), x + 14, y + 15);
+    return;
+  }
+  const col = st === "fail" ? amber() : st === "run" || st === "wait" ? theme.accent : st === "done" ? green() : theme.ink;
+  box(x, y - NH / 2, NW, NH, label, { col, on: st === "run" || st === "fail" || st === "wait", alpha: st === "idle" ? 120 : 255, sub: { fail: "TimeoutError", done: "done", run: "running", wait: "waiting for a person", skip: "from checkpoint" }[st] || "" });
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(overControls(mx, my) || (mx >= 0 && mx <= W && my >= 0 && my <= H) ? p.HAND : p.ARROW);
+  tick(3000);
+  p.background(...theme.paper);
+  const t = anim(1200);
+  const right = (k2) => [N[k2][0] + (k2 === "start" ? 28 : NW), N[k2][1]], left = (k2) => [N[k2][0], N[k2][1]];
+  const edge = (a, b, lbl, on) => {
+    const [x1, y1] = right(a), [x2, y2] = left(b);
+    arrow(x1 + 2, y1, x2 - 3, y2, theme.soft, on ? 230 : 110);
+    if (lbl) {
+      p.noStroke();
+      p.fill(...theme.soft);
+      setFont(9.5 * k, false);
+      p.textAlign(p.CENTER, p.BOTTOM);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(lbl, x1 + 8, y1 + (y2 > y1 ? 12 : -12));
+    }
+  };
+  edge("start", "classify", "", true);
+  edge("classify", "approve", "refund", step >= 1);
+  edge("classify", "answer", "answer", false);
+  edge("approve", "refund", "", step >= 3);
+  edge("refund", "end", "", step >= 3);
+  edge("answer", "end", "", false);
+  const st = {
+    classify: step === 0 ? "idle" : step === 1 ? (t < 0.6 ? "run" : "done") : step === 3 ? "skip" : "done",
+    approve: step <= 1 ? "idle" : step === 4 ? (t < 0.3 ? "run" : "wait") : "done",
+    refund: step <= 1 ? "idle" : step === 2 ? (t < 0.5 ? "run" : "fail") : step === 3 ? (t < 0.5 ? "run" : "done") : "idle",
+    answer: "idle",
+  };
+  // In the last step we look at a second ticket, stopped at the approval.
+  if (step === 4) st.refund = "idle";
+  node("start", "", "");
+  node("classify", "classify", st.classify);
+  node("approve", "approve?", st.approve);
+  node("refund", "refund", st.refund);
+  node("answer", "answer", st.answer);
+  node("end", "", step === 3 && t > 0.8 ? "done" : "");
+  if (step === 2 && t > 0.5) token(N.refund[0] + NW / 2, N.refund[1] - NH / 2 - 9, "✗ crash", amber());
+  if (step === 4) token(N.approve[0] + NW / 2, N.approve[1] - NH / 2 - 9, "interrupt()", theme.accent);
+
+  // The timeline: one checkpoint per super-step, kept under the thread id.
+  setFont(10.5 * k, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(step === 4 ? "thread “ticket-2041” (another ticket)" : "thread “ticket-1182”: checkpoints", 0, TL - 8);
+  const ck = step === 4
+    ? [["1", "request"], ["2", "route = refund"], ["3", "paused at approve?"]]
+    : [["1", "request"], ["2", "route = refund"], ["3", "reply = refunded"]];
+  const shown = step === 0 ? 1 : step === 1 ? (t > 0.6 ? 2 : 1) : step === 2 ? 2 : step === 3 ? (t > 0.5 ? 3 : 2) : 3;
+  const cw = (W - 20) / 3;
+  ck.forEach(([id, what], i) => {
+    const x = i * cw, on = i < shown, latest = i === shown - 1;
+    p.stroke(...(latest ? theme.accent : theme.soft), on ? 255 : 70);
+    p.strokeWeight(latest ? 2 : 1);
+    if (!on) p.drawingContext.setLineDash([3, 3]);
+    p.fill(...theme.paper);
+    p.rect(x, TL, cw - 12, 40, 5);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...(on ? theme.ink : theme.soft), on ? 255 : 110);
+    setFont(10.5 * k, true);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`checkpoint ${id}`, x + 8, TL + 6);
+    setFont(10 * k, false);
+    p.text(`state: ${what}`, x + 8, TL + 21);
+    if (i < 2) arrow(x + cw - 10, TL + 20, x + cw - 2, TL + 20, theme.soft, on ? 200 : 60);
+  });
+  if (step === 3) {
+    setFont(10 * k, true);
+    p.fill(...theme.accent);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("graph.invoke(None, config): load checkpoint 2, retry refund", 0, TL + 48);
+  }
+  if (step === 4) {
+    setFont(10 * k, true);
+    p.fill(...theme.accent);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text("graph.invoke(Command(resume=\"approved\"), config): go on", 0, TL + 48);
+  }
+  drawColumn(LESSONS[step]);
+};
+```
+
+Figure: Durable execution in a state graph: a checkpoint after each super-step, a crash in one node, a resume from the last checkpoint that does not repeat finished work, and an interrupt that waits for a person. Made-up tickets; step through.
+
+**In practice.** Any agent that runs for minutes, waits for people or calls flaky services needs checkpoints; Anthropic describes resuming its research agents from where an error occurred, because restarting from the beginning is expensive.[^cite-mars-resume] Which framework, if any, is a matter of taste; the principles (explicit state, checkpoints, bounded handoffs, guardrails) are not.
+
+[^cite-mars-resume]: Hadfield et al., 2025 [@hadfield2025], which combines retry logic with regular checkpoints.
+
+## Deterministic Orchestration of Agents
+
+```notes
+Analogy: an orchestra's score. The score fixes who plays when; each musician interprets their own part.
+- Definition: the plan in code, open-ended work inside each agent step.
+- Headless runs: claude -p with JSON output and a schema; check is_error and that structured_output exists. Dated January 2027.
+- Structured outputs in the APIs; batches at half price for work that can wait.
+- The Python script: fan-out with a thread pool, fan-in by filtering; failed runs become None.
+```
+
+An orchestra plays from a score: the score fixes who plays when and for how long, and each musician interprets their own part. **Deterministic orchestration** puts the plan of a job in code and leaves to agents only the open-ended work inside each step.
+
+> **Definition** (Deterministic orchestration, fan-out, fan-in). In **deterministic orchestration**, a program decides which agent runs, with what input and in what order, and validates what each returns; agents do the work inside the steps. **Fan-out** starts one agent per item of a list, in parallel; **fan-in** gathers and merges their results.
+
+Three capabilities make this practical. **Structured outputs** constrain a model's answer to a JSON schema, so code can parse it: in the Claude API, a schema passed in `output_config.format`.[^cite-so] **Headless runs** start a whole agent from a script: Claude Code's `claude -p` with `--output-format json` returns the result, the session id and metadata, and `--json-schema` adds a `structured_output` field; scripts should check `is_error` and that the field is present (January 2027).[^cite-headless] **Batches** run many independent requests asynchronously: Anthropic's Message Batches API takes up to 100,000 requests, finishes most within an hour and costs half the usual price.[^cite-batch] The OpenAI Agents SDK's guide lists the same moves for "orchestrating via code": classify with structured outputs, chain, loop with an evaluator, and run in parallel with `asyncio.gather`.[^cite-oa-code]
+
+[^cite-so]: Anthropic, Structured outputs [@anthropicStructured].
+[^cite-headless]: Anthropic, Run Claude Code programmatically [@claudeHeadless]. Claude itself is [Chapter 8](/agentic-ai/claude); Codex's equivalent is in [Chapter 9](/agentic-ai/codex).
+[^cite-batch]: Anthropic, Batch processing [@anthropicBatch], as of January 2027.
+[^cite-oa-code]: OpenAI, Agents SDK: Agent orchestration [@openaiOrchestration].
+
+```python
+AUDIT = json.dumps({"type": "object", "required": ["file", "missing_auth"],
+                    "properties": {"file": {"type": "string"}, "missing_auth": {"type": "boolean"}}})
+
+def audit(path: str):                                   # one headless agent run
+    run = subprocess.run(
+        ["claude", "-p", f"Does {path} check authentication?", "--allowedTools", "Read",
+         "--output-format", "json", "--json-schema", AUDIT],
+        capture_output=True, text=True, timeout=600)
+    reply = json.loads(run.stdout or "{}")
+    if run.returncode or reply.get("is_error"):
+        return None                                     # a failed run: skip or retry it
+    return reply.get("structured_output")               # absent if no valid output
+
+with ThreadPoolExecutor(max_workers=8) as pool:         # fan-out
+    results = [r for r in pool.map(audit, files) if r]  # fan-in
+```
+
+---
+
+```notes
+The figure, and the product that packages the pattern.
+- Step through: the lister returns JSON; six auditors run; one fails and is dropped; the summariser merges; a rerun reuses saved results.
+- Claude Code's dynamic workflows, January 2027: a script with agent(), pipeline(), parallel(); results in script variables, not in the context; resumable.
+- Why it matters: repeatable, testable, cheap on context.
+```
+
+Claude Code packages the pattern as **dynamic workflows** (as of January 2027): a script, written by Claude or by hand, calls `agent()` for one sub-agent, `pipeline()` for one per item and `parallel()` for a set at once; intermediate results stay in script variables rather than in the conversation's context, up to 16 agents run concurrently by default, and a stopped run resumes with finished agents returning their saved results.[^cite-wf][^fig-fanout]
+
+[^cite-wf]: Anthropic, Dynamic workflows [@claudeWorkflows]; a run is capped at 1,000 `agent()` calls.
+[^fig-fanout]: **Try it.** Step through the script: the highlighted lines are running, the grid shows the agents they started.
+
+```p5
+// Deterministic orchestration: a script holds the plan and calls agents. It
+// asks one agent for a list (as JSON matching a schema), fans out one agent
+// per item, drops the runs that failed, fans the results back in, and on a
+// rerun reuses the saved results of agents whose prompts did not change.
+// Made-up files and results; step through.
+const H = 224;
+const STEPS = ["List, as JSON", "Fan out", "A run fails", "Fan in", "Rerun, reuse"];
+// ---- Shared layout and controls (as in the other figures of these notes) ----
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const k = Math.min(1, W / 680); // smaller type on narrow screens
+const stepsNow = () => (typeof STEPS === "function" ? STEPS() : STEPS);
+let canvas, step = 0, since = 0, stepAt = 0, playing = false;
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// Category hues, amber and green, in light and dark.
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+const lerp = (a, b, t) => a + (b - a) * t;
+const since0 = () => p.millis() - stepAt;
+const anim = (ms) => ease(since0() / (ms || 1200));
+// Back, Next and Play at the top of the explanation column.
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 || (step + c.go >= 0 && step + c.go < stepsNow().length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(stepsNow().length - 1, s));
+  stepAt = p.millis();
+};
+// Choice pills (if any) in a row under the buttons; the steps are listed under them.
+const CH = typeof CHOICES === "undefined" ? [] : CHOICES;
+const STEP_TOP = CH.length ? 56 : 32;
+const pillW = () => (SIDE - 18 - (CH.length - 1) * 5) / Math.max(1, CH.length);
+const choiceAt = (mx, my) => (my < 28 || my > 48 ? -1 : CH.findIndex((_, i) => mx >= W + 16 + i * (pillW() + 5) && mx <= W + 16 + i * (pillW() + 5) + pillW()));
+// Which of the numbered steps is under the mouse (two columns past four).
+const stepHit = (mx, my) => {
+  const n = stepsNow().length, perCol = n > 4 ? Math.ceil(n / 2) : n, colW = (SIDE - 18) / (n > 4 ? 2 : 1);
+  if (mx < W + 16 || mx > W + 16 + 2 * colW || my < STEP_TOP - 2 || my > STEP_TOP + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - W - 16) / colW) * perCol + Math.floor((my - STEP_TOP + 2) / 15);
+  return i < n && (n > 4 || mx < W + 16 + colW) ? i : -1;
+};
+// Handle a click on the controls, a choice or a step; true if it was one of them.
+let choice = 0;
+const clickControls = (mx, my) => {
+  const c = controlAt(mx, my), s = stepHit(mx, my), ch = choiceAt(mx, my);
+  if (s >= 0) {
+    playing = false;
+    goTo(s);
+  } else if (ch >= 0) {
+    choice = ch;
+    playing = false;
+    goTo(0);
+  } else if (usable(c)) {
+    if (c.go === 0) {
+      playing = !playing;
+      if (playing && step === stepsNow().length - 1) goTo(0);
+      since = p.millis();
+    } else {
+      playing = false;
+      goTo(step + c.go);
+    }
+  } else return false;
+  return true;
+};
+// Play: move on every `ms` milliseconds, and stop at the last step.
+const tick = (ms) => {
+  if (!playing || p.millis() - since < (ms || 2200)) return;
+  if (step === stepsNow().length - 1) playing = false;
+  else goTo(step + 1);
+  since = p.millis();
+};
+const overControls = (mx, my) => usable(controlAt(mx, my)) || stepHit(mx, my) >= 0 || choiceAt(mx, my) >= 0;
+// The explanation column: buttons, choices, numbered steps, then the text.
+const drawColumn = (lesson) => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.go === 0 && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.go === 0 && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  CH.forEach((name, i) => {
+    const x = W + 16 + i * (pillW() + 5), on = i === choice;
+    p.stroke(...theme.accent, on ? 255 : 150);
+    p.strokeWeight(1);
+    p.fill(...(on ? theme.accent : theme.paper));
+    p.rect(x, 28, pillW(), 20, 10);
+    p.noStroke();
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * Math.max(k, 0.85), true);
+    p.text(name, x + pillW() / 2, 38);
+  });
+  const n = stepsNow().length, perCol = n > 4 ? Math.ceil(n / 2) : n, colW = (SIDE - 18) / (n > 4 ? 2 : 1);
+  p.textAlign(p.LEFT, p.TOP);
+  stepsNow().forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, STEP_TOP + (i % perCol) * 15);
+  });
+  const ly = STEP_TOP + perCol * 15 + 8;
+  p.stroke(...theme.soft, 110);
+  p.line(W + 16, ly - 5, W + SIDE - 4, ly - 5);
+  p.noStroke();
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.fill(...theme.ink);
+  p.text(lesson, W + 16, ly, SIDE - 18);
+};
+// Drawing helpers: an arrow, a rounded box with a label, a moving token.
+const arrow = (x1, y1, x2, y2, col, a, wt) => {
+  const ang = Math.atan2(y2 - y1, x2 - x1), hd = 6;
+  p.stroke(...col, a === undefined ? 255 : a);
+  p.strokeWeight(wt || 1.3);
+  p.line(x1, y1, x2, y2);
+  p.line(x2, y2, x2 - hd * Math.cos(ang - 0.45), y2 - hd * Math.sin(ang - 0.45));
+  p.line(x2, y2, x2 - hd * Math.cos(ang + 0.45), y2 - hd * Math.sin(ang + 0.45));
+};
+const box = (x, y, w, h, label, o) => {
+  o = o || {};
+  const col = o.col || theme.ink, a = o.alpha === undefined ? 255 : o.alpha;
+  p.stroke(...col, a);
+  p.strokeWeight(o.on ? 2 : 1);
+  if (o.dash) p.drawingContext.setLineDash([3, 3]);
+  p.fill(...(o.fill ? col : theme.paper), o.fill ? a : 255);
+  p.rect(x, y, w, h, o.r === undefined ? 6 : o.r);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...(o.fill ? theme.paper : col), a);
+  setFont((o.size || 11.5) * k, o.bold !== false);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(label, x + w / 2, y + h / 2 + (o.sub ? -6 * k : 0));
+  if (o.sub) {
+    setFont((o.subSize || 9.5) * k, false);
+    p.fill(...(o.fill ? theme.paper : theme.soft), a);
+    p.text(o.sub, x + w / 2, y + h / 2 + 7 * k);
+  }
+};
+const token = (x, y, label, col) => {
+  setFont(10 * k, true);
+  const w = p.textWidth(label) + 12 * k;
+  p.noStroke();
+  p.fill(...(col || theme.accent));
+  p.rect(x - w / 2, y - 8 * k, w, 16 * k, 8 * k);
+  p.fill(...theme.paper);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(label, x, y);
+};
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+// ---- End of the shared part ----
+const CODE = [
+  "files = agent(\"List the route files\",",
+  "              schema=FILES)",
+  "audits = [agent(f\"Audit {f} for auth\",",
+  "                schema=AUDIT) for f in files]",
+  "ok = [a for a in audits if a]",
+  "report = agent(\"Summarise\", ok)",
+];
+const LINES = [[0, 1], [2, 3], [2, 3], [4, 5], [5]];
+const FILES = ["users.ts", "orders.ts", "admin.ts", "login.ts", "export.ts", "health.ts"];
+const RES = ["ok", "ok", "no auth", "ok", null, "no auth"]; // made up; null = the run failed
+const SX = 0, SW = W * 0.44, AX = W * 0.5, AW = W - AX;
+const cellW = (AW - 10) / 3, cellH = 34;
+const LESS = [
+  "The script, not a model, holds the plan. Its first call asks one agent for the files to audit, as JSON matching a schema, so code can loop over them.",
+  "Fan-out: one agent per file, all at once (up to a concurrency limit). Each starts with a fresh context and one small job.",
+  "One run fails (a timeout, made up) and returns nothing. The script drops or retries that one item; the job as a whole goes on.",
+  "Fan-in: code keeps the valid results and a last agent summarises them. Only the summary, not six transcripts, reaches the person.",
+  "After an edit to the summary prompt, a rerun reuses the saved results of agents whose prompts are unchanged; only the failed audit and the summary run again.",
+];
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  if (!clickControls(mx, my) && mx <= W) goTo((step + 1) % STEPS.length);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(overControls(mx, my) || (mx >= 0 && mx <= W && my >= 0 && my <= H) ? p.HAND : p.ARROW);
+  tick(3000);
+  p.background(...theme.paper);
+  const t = anim(1400);
+
+  // The script, with the lines running now highlighted.
+  setFont(10.5 * k, true);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("orchestrate.py: plain code", SX, 2);
+  p.fill(...theme.soft, 25);
+  p.rect(SX, 20, SW, CODE.length * 17 + 10, 5);
+  CODE.forEach((line, i) => {
+    const on = LINES[step].includes(i);
+    if (on) {
+      p.fill(...theme.accent, 40);
+      p.rect(SX + 2, 24 + i * 17, SW - 4, 17, 3);
+    }
+    p.textFont("JetBrains Mono");
+    p.textStyle(p.NORMAL);
+    p.textSize(10 * k);
+    p.fill(...(on ? theme.accent : theme.ink));
+    p.text(line, SX + 8, 27 + i * 17);
+  });
+  // What the current call returned.
+  const out = [
+    '{"files": ["users.ts", "orders.ts", "admin.ts",\n  "login.ts", "export.ts", "health.ts"]}',
+    "six agents running …",
+    'export.ts: no result (timed out)\nadmin.ts: {"missing_auth": true}',
+    'ok = 5 results\nreport: "2 of 5 routes check no auth: admin.ts, health.ts"',
+    "5 audits: saved results, not re-run\nexport.ts (failed) and the summary: run again",
+  ][step];
+  const oy = 34 + CODE.length * 17;
+  setFont(10 * k, true);
+  p.fill(...theme.soft);
+  p.text("returned", SX, oy);
+  p.textFont("JetBrains Mono");
+  p.textStyle(p.NORMAL);
+  p.textSize(9.5 * k);
+  p.fill(...theme.ink, 255 * Math.min(1, t * 1.5));
+  p.text(out, SX, oy + 15, SW, 60);
+
+  // The agents.
+  setFont(10.5 * k, true);
+  p.fill(...theme.ink);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("agents (each with a fresh context)", AX, 2);
+  // The lister.
+  box(AX, 20, AW, 26, "lister agent → JSON list", { col: step === 0 ? theme.accent : theme.ink, on: step === 0, size: 11, alpha: step === 0 || step === 4 ? 255 : 130, sub: step === 4 ? "" : "" });
+  if (step === 4) token(AX + AW - 30, 20, "saved", green());
+  // The summariser: fan-in.
+  const sy = 58 + 2 * (cellH + 6) + 8;
+  if (step >= 3) {
+    FILES.forEach((f, i) => {
+      if (RES[i] === null) return;
+      const x = AX + (i % 3) * (cellW + 5) + cellW / 2, y = 58 + Math.floor(i / 3) * (cellH + 6) + cellH;
+      arrow(x, y + 1, AX + AW / 2, sy - 2, theme.soft, 90);
+    });
+  }
+  // The auditors, one per file.
+  FILES.forEach((f, i) => {
+    const x = AX + (i % 3) * (cellW + 5), y = 58 + Math.floor(i / 3) * (cellH + 6);
+    const started = step >= 1, r = RES[i];
+    let sub = "", col = theme.ink, on = false, a = started ? 255 : 70;
+    if (step === 1) {
+      sub = "working…";
+      col = theme.accent;
+      on = true;
+    } else if (step >= 2) {
+      sub = r === null ? "failed: no result" : r;
+      col = r === null ? amber() : r === "no auth" ? theme.accent : theme.ink;
+      if (step === 3 && r === null) a = 90;
+      if (step === 4 && r === null) {
+        sub = "runs again";
+        col = theme.accent;
+        on = true;
+      }
+    }
+    box(x, y, cellW, cellH, f, { col, on, sub: started ? sub : "", alpha: a, dash: !started || (step === 3 && r === null), size: 10.5 });
+    if (step === 1) {
+      p.noStroke();
+      p.fill(...theme.accent, 160);
+      p.rect(x + 3, y + cellH - 4, (cellW - 6) * Math.min(1, t * (0.6 + 0.08 * i)), 2);
+    }
+    if (step === 4 && r !== null) token(x + cellW - 22, y, "saved", green());
+  });
+  box(AX, sy, AW, 30, step >= 3 ? "summariser agent → one report" : "summariser agent", { col: step >= 3 ? theme.accent : theme.ink, on: step >= 3, alpha: step >= 3 ? 255 : 70, dash: step < 3, size: 11, sub: step === 4 ? "runs again: its prompt changed" : "" });
+
+  drawColumn(LESS[step]);
+};
+```
+
+Figure: A script orchestrating agents: a list returned as JSON, one auditing agent per file, a failed run dropped, the results fanned in to a summary, and a rerun that reuses saved results. Files and results are made up; step through.
+
+**In practice.** Migrations, audits, evaluations and data labelling are fan-out jobs: the same small task over hundreds of items, where a script gives what a single long agent cannot, namely a fixed cost per item, retries per item, and a run that can be repeated and compared. The price is flexibility: when items depend on each other, the plan has to return to a model, as in [Chapter 6](/agentic-ai/multi-agent-systems).
