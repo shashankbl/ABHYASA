@@ -1,0 +1,796 @@
+---
+title: Numerical Inverse Kinematics
+description: 'Solving inverse kinematics by iteration: Newton–Raphson with the Jacobian, damped least squares near singularities, and inverse kinematics as constrained optimisation for redundant arms'
+date: 2027-01-02
+tags: [Robotics]
+order: 2
+---
+
+```notes
+Section 5.2: when there is no formula, iterate.
+- Newton–Raphson: linearise the forward kinematics with the Jacobian, solve, repeat. Fast near a solution, wild far from one.
+- Damped least squares: trade a little accuracy for bounded steps near singularities.
+- Optimisation: joint limits, collisions and redundancy turn IK into a constrained nonlinear program.
+```
+
+## Newton–Raphson with the Jacobian
+
+```notes
+The workhorse: Newton's method on the forward kinematics.
+- Write the goal as g(θ) = x_d − f(θ) = 0 and linearise: J Δθ = e. Solve, step, repeat.
+- Not square or singular: the pseudoinverse gives the least-squares or minimum-norm step.
+- For a full pose, the error is a twist: the matrix log of T_sb⁻¹ T_sd, the body twist that reaches the goal in unit time.
+- Lynch and Park's example converges in three steps (the table); the first step's vx is positive because the twist is a screw motion, not a straight line.
+```
+
+Write the goal as a root-finding problem, $g(\theta) = x_d - f(\theta) = 0$, where $f$ is the forward kinematics in coordinates $x$. Near a guess $\theta^i$, $f(\theta^i + \Delta\theta) \approx f(\theta^i) + J(\theta^i)\Delta\theta$ with the Jacobian $J = \partial f/\partial\theta$ of [Chapter 4](/robotics/velocity-kinematics), so each step solves a linear system: this is [Newton's method](/optimization/constrained-and-second-order#section-second-order) for roots.[^cite-nr]
+
+> **Definition** (Newton–Raphson IK). From a guess $\theta^0$, repeat $\theta^{i+1} = \theta^i + J^{\dagger}(\theta^i)\,\big(x_d - f(\theta^i)\big)$ until the error is small. $J^\dagger$ is $J^{-1}$ when $J$ is square and invertible, otherwise the Moore–Penrose [pseudoinverse](/linear-algebra/decompositions#section-svd): the least-squares step if no step fits exactly, the smallest one if many do.[^cite-pinv]
+
+For a pose $T_{sd} \in SE(3)$ the error is not a difference of matrices but a twist: the body twist $\mathcal V_b$ that carries the current end-effector frame to the goal in unit time, $[\mathcal V_b] = \log\!\big(T_{sb}^{-1}(\theta^i)\,T_{sd}\big)$. The step is $\theta^{i+1} = \theta^i + J_b^\dagger(\theta^i)\,\mathcal V_b$, stopped when $\|\omega_b\| \lt \epsilon_\omega$ and $\|v_b\| \lt \epsilon_v$.[^cite-nrse3]
+
+[^cite-nr]: Lynch and Park, 2017 [@lynch2017], Sections 6.2.1 and 6.2.2.
+[^cite-pinv]: Lynch and Park, 2017 [@lynch2017], Section 6.2.2.
+[^cite-nrse3]: Lynch and Park, 2017 [@lynch2017], Section 6.2.2.
+
+Table: Lynch and Park's Example 6.1: a 2R arm with 1 m links, goal $\theta_d = (30°, 90°)$, guess $(0°, 30°)$, tolerances $\epsilon_\omega = 0.001$ rad and $\epsilon_v = 10^{-4}$ m.[^cite-ex61]
+
+| $i$ | $(\theta_1, \theta_2)$ | $(x, y)$ (m) | $\mathcal V_b = (\omega_{zb}, v_{xb}, v_{yb})$ | $\lVert\omega_b\rVert$ | $\lVert v_b\rVert$ |
+| --- | --- | --- | --- | --- | --- |
+| 0 | $(0.00°, 30.00°)$ | $(1.866, 0.500)$ | $(1.571, 0.498, 1.858)$ | 1.571 | 1.924 |
+| 1 | $(34.23°, 79.18°)$ | $(0.429, 1.480)$ | $(0.115, -0.074, 0.108)$ | 0.115 | 0.131 |
+| 2 | $(29.98°, 90.22°)$ | $(0.363, 1.364)$ | $(-0.004, 0.000, -0.004)$ | 0.004 | 0.004 |
+| 3 | $(30.00°, 90.00°)$ | $(0.366, 1.366)$ | $(0.000, 0.000, 0.000)$ | 0.000 | 0.000 |
+
+[^cite-ex61]: Lynch and Park, 2017 [@lynch2017], Example 6.1. We reproduced the table with NumPy (row 2 gives $-0.003$ where the book rounds to $-0.004$).
+
+---
+
+```notes
+The figure: position-only Newton on the same arm, and its basins.
+- Same target, same guess (0°, 30°), but only the tip position is asked: the first step jumps to (−99°, 301°) and the iterates wander before landing on the other solution, (120°, −90°), after about eight steps.
+- Guess (20°, 80°): a few steps to (30°, 90°). Guess (0°, −30°): never converges in 11 steps.
+- Each solution has a basin of attraction; start near the answer. In a control loop, last step's solution is the guess.
+- Click to move the target and try again.
+```
+
+Newton converges fast from close by, and only from close by: each solution has its own **basin of attraction**, and a guess outside every basin can wander without converging.[^cite-basin] Step through the same arm, asked only for the tip's position, from three guesses (numbers match a NumPy run).
+
+[^cite-basin]: Lynch and Park, 2017 [@lynch2017], Section 6.2.2.
+
+```p5
+// Newton-Raphson inverse kinematics of a 2R arm (position only): each step
+// solves J(θ) Δθ = x_d − f(θ). Pick an initial guess, click to move the target,
+// and step through the iterations with Back and Next.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 212, k = Math.min(1, W / 680);
+const L1 = 1, L2 = 1, D = 180 / Math.PI;
+const GUESSES = [[0, 30], [20, 80], [0, -30]];
+const AS = H / 4.5, AOX = 2.25 * AS, AOY = H / 2; // the arm panel, 4.5 m square
+const PL = 4.5 * AS + 44, PR = W - 8, PT = 18, PB = H - 22; // the error plot
+let canvas, target = [0.366, 1.366], guess = 0, iters = [], it = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const f = (t) => [L1 * Math.cos(t[0]) + L2 * Math.cos(t[0] + t[1]), L1 * Math.sin(t[0]) + L2 * Math.sin(t[0] + t[1])];
+const jac = (t) => {
+  const s1 = Math.sin(t[0]), c1 = Math.cos(t[0]), s12 = Math.sin(t[0] + t[1]), c12 = Math.cos(t[0] + t[1]);
+  return [[-L1 * s1 - L2 * s12, -L2 * s12], [L1 * c1 + L2 * c12, L2 * c12]];
+};
+// The iterations from the guess: theta <- theta + J^-1 e, at most 11 steps.
+const run = () => {
+  let t = GUESSES[guess].map((d) => d / D);
+  iters = [];
+  for (let i = 0; i < 12; i++) {
+    const x = f(t), e = [target[0] - x[0], target[1] - x[1]], err = Math.hypot(e[0], e[1]);
+    iters.push({ t: t.slice(), x, err });
+    if (err < 1e-6) break;
+    const J = jac(t), det = J[0][0] * J[1][1] - J[0][1] * J[1][0];
+    if (Math.abs(det) < 1e-9) break;
+    t = [t[0] + (J[1][1] * e[0] - J[0][1] * e[1]) / det, t[1] + (-J[1][0] * e[0] + J[0][0] * e[1]) / det];
+  }
+  it = 0;
+};
+run();
+
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+  { go: 0, x: W + 140, w: 56, label: "Reset" },
+];
+const pills = GUESSES.map((g, i) => ({ i, x: W + 16 + i * 62, w: 58, label: `(${g[0]}°, ${g[1]}°)` }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (my < 44 || my > 64 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.go === 0 ? it > 0 : it + c.go >= 0 && it + c.go < iters.length);
+const ax = (x) => AOX + AS * x, ay = (y) => AOY - AS * y;
+const wrapDeg = (r) => ((((r * D + 180) % 360) + 360) % 360) - 180;
+const inArm = (mx, my) => mx >= 0 && mx <= 4.5 * AS && my >= 0 && my <= H;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), g = pillAt(mx, my);
+  if (usable(c)) it = c.go === 0 ? 0 : it + c.go;
+  else if (g) {
+    guess = g.i;
+    run();
+  } else if (inArm(mx, my)) {
+    const x = (mx - AOX) / AS, y = (AOY - my) / AS, r = Math.hypot(x, y);
+    target = r > 1.98 ? [(1.98 * x) / r, (1.98 * y) / r] : [x, y];
+    run();
+  }
+};
+
+const drawArm = (t, col, alpha, w) => {
+  const e = [L1 * Math.cos(t[0]), L1 * Math.sin(t[0])], x = f(t);
+  p.stroke(...col, alpha);
+  p.strokeWeight(w);
+  p.line(ax(0), ay(0), ax(e[0]), ay(e[1]));
+  p.line(ax(e[0]), ay(e[1]), ax(x[0]), ay(x[1]));
+  p.noStroke();
+  p.fill(...col, alpha);
+  p.circle(ax(e[0]), ay(e[1]), w + 4);
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || pillAt(mx, my) || inArm(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const fk = Math.max(k, 0.85);
+
+  // The arm panel: reach circle, earlier iterates faded, the current one bold.
+  p.noFill();
+  p.stroke(...theme.accent, 70);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([4, 4]);
+  p.circle(ax(0), ay(0), 4 * AS);
+  p.drawingContext.setLineDash([]);
+  for (let i = 0; i < it; i++) drawArm(iters[i].t, theme.soft, 60 + (120 * i) / Math.max(1, it), 1.5);
+  p.stroke(...theme.accent, 120);
+  p.strokeWeight(1);
+  for (let i = 1; i <= it; i++) p.line(ax(iters[i - 1].x[0]), ay(iters[i - 1].x[1]), ax(iters[i].x[0]), ay(iters[i].x[1]));
+  drawArm(iters[it].t, theme.accent, 255, 3.5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.circle(ax(0), ay(0), 8);
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.6);
+  p.circle(ax(target[0]), ay(target[1]), 13);
+  p.line(ax(target[0]) - 9, ay(target[1]), ax(target[0]) + 9, ay(target[1]));
+  p.line(ax(target[0]), ay(target[1]) - 9, ax(target[0]), ay(target[1]) + 9);
+
+  // The error plot, log scale from 1e-6 to 10.
+  const lx = (i) => PL + (i / 11) * (PR - PL), ly = (e) => PT + ((1 - Math.log10(Math.max(e, 1e-6))) / 7) * (PB - PT);
+  p.stroke(...theme.soft, 50);
+  p.strokeWeight(1);
+  for (const e of [10, 1, 0.1, 0.01, 1e-3, 1e-4, 1e-5, 1e-6]) p.line(PL, ly(e), PR, ly(e));
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * fk, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (const [e, s] of [[10, "10"], [1, "1"], [0.01, "0.01"], [1e-4, "10⁻⁴"], [1e-6, "10⁻⁶"]]) p.text(s, PL - 4, ly(e));
+  p.textAlign(p.CENTER, p.TOP);
+  for (let i = 0; i <= 11; i += 1) p.text(i, lx(i), PB + 4);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(10.5 * fk, true);
+  p.text("ERROR |x_d − f(θ)| (m) BY ITERATION", PL, 2);
+  p.stroke(...theme.accent);
+  p.strokeWeight(1.8);
+  for (let i = 1; i <= it; i++) p.line(lx(i - 1), ly(iters[i - 1].err), lx(i), ly(iters[i].err));
+  p.noStroke();
+  for (let i = 0; i <= it; i++) {
+    p.fill(...(i === it ? theme.accent : theme.ink));
+    p.circle(lx(i), ly(iters[i].err), i === it ? 8 : 5);
+  }
+
+  // The explanation column: buttons, guesses, then the current iterate.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * fk, true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  setFont(11 * fk, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Initial guess", W + 16, 30);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const g of pills) {
+    const on = g.i === guess;
+    p.fill(...theme.accent, on ? 255 : 40);
+    p.rect(g.x, 44, g.w, 20, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(10.5 * fk, true);
+    p.text(g.label, g.x + g.w / 2, 54);
+  }
+  const cur = iters[it], last = iters[iters.length - 1];
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * fk, true);
+  p.fill(...theme.accent);
+  p.text(`Iteration ${it}`, W + 16, 74);
+  setFont(12 * fk, false);
+  p.fill(...theme.ink);
+  p.text(`θ = (${(cur.t[0] * D).toFixed(2)}°, ${(cur.t[1] * D).toFixed(2)}°)\nerror ${cur.err < 1e-6 ? "< 10⁻⁶" : cur.err.toFixed(4)} m`, W + 16, 92);
+  const verdict = last.err < 1e-6 ? `Converged in ${iters.length - 1} steps to (${wrapDeg(last.t[0]).toFixed(0)}°, ${wrapDeg(last.t[1]).toFixed(0)}°), angles wrapped.` : "Not converged in 11 steps: the guess is outside this target's basins.";
+  p.text(`Each step solves J(θ)Δθ = x_d − f(θ). ${verdict}`, W + 16, 130, SIDE - 18);
+  setFont(11.5 * fk, false);
+  p.fill(...theme.soft);
+  p.text("Click the arm panel to move the target.", W + 16, H - 18, SIDE - 18);
+};
+```
+
+Figure: Newton–Raphson IK of a 2R arm (1 m links) for the tip position: iterates faded, error on a log scale; step through, change the guess, or click to move the target.
+
+**In practice.** A controller tracking a moving goal starts from a known home configuration, then seeds each solve with the previous one.[^cite-seed]
+
+[^cite-seed]: Lynch and Park, 2017 [@lynch2017], Section 6.2.2.
+
+## Damped Least Squares
+
+```notes
+Near a singularity the Newton step explodes; damping fixes it.
+- The Jacobian's smallest singular value σ goes to zero; the pseudoinverse multiplies by 1/σ.
+- Example: arm at (0°, 5°), nearly straight, σ = 0.039: a 0.87 m error asks for steps of −284° and 610°.
+- Damped least squares: minimise error plus λ² times the step size. Closed form with J Jᵀ + λ² I.
+- In SVD terms the gain is σ/(σ² + λ²): like 1/σ for large σ, capped at 1/(2λ).
+```
+
+Near a singularity the Newton step explodes. In the singular-value decomposition $J = \sum_i \sigma_i u_i v_i^{\mathsf T}$, the pseudoinverse step is $\sum_i \sigma_i^{-1}(u_i^{\mathsf T}e)\,v_i$, and $\sigma_i^{-1}$ blows up as $\sigma_i \to 0$. The 2R arm with 1 m links at $(0°, 5°)$, nearly straight, has $\sigma = (2.234, 0.039)$; asked to move its tip by $e = (-0.496, 0.713)$ m, Newton wants $\Delta\theta = (-284°, 610°)$.[^cite-np-sing]
+
+> **Definition** (Damped least squares). The **damped least-squares** (DLS) step minimises the error plus the step's size, weighted by a damping $\lambda > 0$:
+>
+> $$\Delta\theta = \arg\min_{d}\; \lVert J d - e\rVert^2 + \lambda^2\lVert d\rVert^2 = (J^{\mathsf T}J + \lambda^2 I)^{-1}J^{\mathsf T}e = J^{\mathsf T}(JJ^{\mathsf T} + \lambda^2 I)^{-1}e.$$
+>
+> Wampler proposed it for inverse kinematics in 1986, and Nakamura and Hanafusa's singularity-robust inverse the same year: both trade exactness for a feasible motion near singular points.[^cite-dls]
+
+> **Proposition** (The damped gain). $\Delta\theta = \sum_i \frac{\sigma_i}{\sigma_i^2 + \lambda^2}(u_i^{\mathsf T}e)\,v_i$. For $\sigma_i \gg \lambda$ the gain is close to $1/\sigma_i$; it never exceeds $1/(2\lambda)$, reached at $\sigma_i = \lambda$, and falls to zero with $\sigma_i$.
+
+*Proof.* Setting the gradient $2J^{\mathsf T}(Jd - e) + 2\lambda^2 d$ to zero gives the first form; $J^{\mathsf T}(JJ^{\mathsf T} + \lambda^2 I) = (J^{\mathsf T}J + \lambda^2 I)J^{\mathsf T}$ gives the second. Substituting the SVD diagonalises both; $\sigma/(\sigma^2 + \lambda^2)$ peaks where $\sigma = \lambda$. $\square$
+
+[^cite-np-sing]: Made-up numbers, computed with NumPy.
+[^cite-dls]: Wampler, 1986 [@wampler1986]; Nakamura and Hanafusa, 1986 [@nakamura1986].
+
+---
+
+```notes
+The numbers, the code, and the figure.
+- Same arm, same error: λ = 0.1 gives (−22.9°, 87.9°); λ = 0.3 gives (11.6°, 18.3°). Smaller, and in a sensible direction.
+- The code is four lines; the comments are its output.
+- The figure: a target out of reach. λ = 0 thrashes (errors up to 3.9 m); λ = 0.3 settles at 0.280 m, the distance to the nearest reachable point.
+- The price: damping slows convergence when the target is reachable; hence damping that grows only near singularities.
+```
+
+On the same arm, $\lambda = 0.1$ turns the step into $(-22.9°, 87.9°)$ and $\lambda = 0.3$ into $(11.6°, 18.3°)$; iterated, both reach the target in 6 and 12 steps.[^cite-np-dls] Chiaverini, Siciliano and Egeland made the damping vary, acting only near singularities, and drove an industrial arm through its shoulder and wrist singularities with it.[^cite-chiav]
+
+[^cite-np-dls]: Made-up example, run with NumPy; plain Newton also converges here, but only after steps of hundreds of degrees.
+[^cite-chiav]: Chiaverini et al., 1994 [@chiaverini1994], on a six-joint ABB IRb2000.
+
+```python
+import numpy as np
+def dls_step(J, e, lam):
+    """Damped least-squares step: argmin |J d - e|^2 + lam^2 |d|^2."""
+    return J.T @ np.linalg.solve(J @ J.T + lam**2 * np.eye(J.shape[0]), e)
+
+J = np.array([[-0.087, -0.087], [1.996, 0.996]])   # 2R arm at (0°, 5°)
+e = np.array([-0.496, 0.713])
+print(np.degrees(dls_step(J, e, 0.0)).round(1))    # [-284.5  611.1]
+print(np.degrees(dls_step(J, e, 0.3)).round(1))    # [11.6 18.3]
+```
+
+---
+
+```notes
+The figure: damping against an unreachable target.
+- Play with λ = 0: the pseudoinverse divides by σ near the straight arm, and the arm thrashes.
+- λ = 0.1 caps the gain at 5: still wandering.
+- λ = 0.3 caps it at 1.7: the arm settles stretched toward the target, 0.280 m away, the best possible (dashed line on the plot).
+- Click the arm panel to try reachable targets: damping then only slows convergence.
+```
+
+Aim the arm at a target it cannot reach: the least-squares answer is the stretched arm pointing at it, and only damping finds it.[^fig-dls]
+
+[^fig-dls]: Made-up target $(2.2, 0.6)$ m, guess $(10°, 40°)$. With $\lambda = 0.3$ the error settles at 0.280 m, the distance from the target to the reach circle; checked with NumPy.
+
+```p5
+// Damped least squares on a 2R arm reaching for a target it cannot reach:
+// pick the damping λ and play the iterations. λ = 0 is the plain pseudoinverse.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236, k = Math.min(1, W / 680);
+const L1 = 1, L2 = 1, D = 180 / Math.PI, N = 30;
+const LAMBDAS = [0, 0.1, 0.3];
+const AS = H / 5.2, AOX = 2.2 * AS, AOY = H / 2 + 0.4 * AS; // the arm panel
+const PL = 4.8 * AS + 40, PR = W - 8, PT = 18, PB = H - 22; // the error plot
+let canvas, target = [2.2, 0.6], lam = 2, runs = [], it = 0, playing = false, last = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const f = (t) => [L1 * Math.cos(t[0]) + L2 * Math.cos(t[0] + t[1]), L1 * Math.sin(t[0]) + L2 * Math.sin(t[0] + t[1])];
+const jac = (t) => {
+  const s1 = Math.sin(t[0]), c1 = Math.cos(t[0]), s12 = Math.sin(t[0] + t[1]), c12 = Math.cos(t[0] + t[1]);
+  return [[-L1 * s1 - L2 * s12, -L2 * s12], [L1 * c1 + L2 * c12, L2 * c12]];
+};
+// One damped step: J^T (J J^T + λ² I)^-1 e (the pseudoinverse when λ = 0).
+const step = (t, l) => {
+  const x = f(t), e = [target[0] - x[0], target[1] - x[1]], J = jac(t);
+  const a = J[0][0] ** 2 + J[0][1] ** 2 + l * l, b = J[0][0] * J[1][0] + J[0][1] * J[1][1], d = J[1][0] ** 2 + J[1][1] ** 2 + l * l;
+  const det = a * d - b * b;
+  if (Math.abs(det) < 1e-12) return t;
+  const y = [(d * e[0] - b * e[1]) / det, (-b * e[0] + a * e[1]) / det];
+  return [t[0] + J[0][0] * y[0] + J[1][0] * y[1], t[1] + J[0][1] * y[0] + J[1][1] * y[1]];
+};
+// The smallest singular value of J, for the gain σ/(σ² + λ²).
+const sigmaMin = (t) => {
+  const J = jac(t), a = J[0][0] ** 2 + J[1][0] ** 2, b = J[0][0] * J[0][1] + J[1][0] * J[1][1], d = J[0][1] ** 2 + J[1][1] ** 2;
+  return Math.sqrt(Math.max(0, (a + d) / 2 - Math.sqrt(((a - d) / 2) ** 2 + b * b)));
+};
+const run = () => {
+  runs = LAMBDAS.map((l) => {
+    let t = [10 / D, 40 / D];
+    const out = [];
+    for (let i = 0; i <= N; i++) {
+      const x = f(t);
+      out.push({ t: t.slice(), x, err: Math.hypot(target[0] - x[0], target[1] - x[1]) });
+      t = step(t, l);
+    }
+    return out;
+  });
+  it = 0;
+};
+run();
+
+const controls = [
+  { id: "back", x: W + 16, w: 56, label: "Back" },
+  { id: "next", x: W + 78, w: 56, label: "Next" },
+  { id: "play", x: W + 140, w: 56, label: "Play" },
+];
+const pills = LAMBDAS.map((l, i) => ({ i, x: W + 16 + i * 62, w: 58, label: `λ = ${l}` }));
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const pillAt = (mx, my) => (my < 32 || my > 52 ? undefined : pills.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && (c.id === "play" || (c.id === "back" ? it > 0 : it < N));
+const ax = (x) => AOX + AS * x, ay = (y) => AOY - AS * y;
+const inArm = (mx, my) => mx >= 0 && mx <= 4.6 * AS && my >= 0 && my <= H;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), g = pillAt(mx, my);
+  if (usable(c)) {
+    if (c.id === "play") {
+      if (!playing && it >= N) it = 0;
+      playing = !playing;
+    } else {
+      playing = false;
+      it += c.id === "back" ? -1 : 1;
+    }
+  } else if (g) lam = g.i;
+  else if (inArm(mx, my)) {
+    target = [(mx - AOX) / AS, (AOY - my) / AS];
+    playing = false;
+    run();
+  }
+};
+
+const drawArm = (t, col, alpha, w) => {
+  const e = [L1 * Math.cos(t[0]), L1 * Math.sin(t[0])], x = f(t);
+  p.stroke(...col, alpha);
+  p.strokeWeight(w);
+  p.line(ax(0), ay(0), ax(e[0]), ay(e[1]));
+  p.line(ax(e[0]), ay(e[1]), ax(x[0]), ay(x[1]));
+  p.noStroke();
+  p.fill(...col, alpha);
+  p.circle(ax(e[0]), ay(e[1]), w + 4);
+};
+
+p.draw = () => {
+  if (playing && p.millis() - last > 350) {
+    last = p.millis();
+    if (it < N) it++;
+    else playing = false;
+  }
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || pillAt(mx, my) || inArm(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const fk = Math.max(k, 0.85), run0 = runs[lam], cur = run0[it];
+
+  // The arm panel: the reach circle and the point on it nearest the target.
+  p.noFill();
+  p.stroke(...theme.accent, 70);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([4, 4]);
+  p.circle(ax(0), ay(0), 4 * AS);
+  p.drawingContext.setLineDash([]);
+  const r = Math.hypot(target[0], target[1]);
+  if (r > 2) {
+    const n = [(2 * target[0]) / r, (2 * target[1]) / r];
+    p.stroke(...theme.soft, 160);
+    p.line(ax(n[0]), ay(n[1]), ax(target[0]), ay(target[1]));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.circle(ax(n[0]), ay(n[1]), 6);
+  }
+  // The tip's path so far, then the arm.
+  p.stroke(...theme.accent, 110);
+  p.strokeWeight(1);
+  for (let i = 1; i <= it; i++) p.line(ax(run0[i - 1].x[0]), ay(run0[i - 1].x[1]), ax(run0[i].x[0]), ay(run0[i].x[1]));
+  if (it > 0) drawArm(run0[it - 1].t, theme.soft, 90, 1.5);
+  drawArm(cur.t, theme.accent, 255, 3.5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.circle(ax(0), ay(0), 8);
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.6);
+  p.circle(ax(target[0]), ay(target[1]), 13);
+  p.line(ax(target[0]) - 9, ay(target[1]), ax(target[0]) + 9, ay(target[1]));
+  p.line(ax(target[0]), ay(target[1]) - 9, ax(target[0]), ay(target[1]) + 9);
+
+  // The error plot: all three dampings, the chosen one in the accent.
+  const emax = 4;
+  const lx = (i) => PL + (i / N) * (PR - PL), ly = (e) => PB - (Math.min(e, emax) / emax) * (PB - PT);
+  p.stroke(...theme.soft, 50);
+  p.strokeWeight(1);
+  for (let e = 0; e <= emax; e++) p.line(PL, ly(e), PR, ly(e));
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * fk, false);
+  p.textAlign(p.RIGHT, p.CENTER);
+  for (let e = 0; e <= emax; e++) p.text(e, PL - 4, ly(e));
+  p.textAlign(p.CENTER, p.TOP);
+  for (let i = 0; i <= N; i += 5) p.text(i, lx(i), PB + 4);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(10.5 * fk, true);
+  p.text("ERROR (m) BY ITERATION", PL, 2);
+  runs.forEach((rr, j) => {
+    const on = j === lam;
+    p.stroke(...(on ? theme.accent : theme.soft), on ? 255 : 90);
+    p.strokeWeight(on ? 2 : 1);
+    const upto = on ? it : N;
+    for (let i = 1; i <= upto; i++) p.line(lx(i - 1), ly(rr[i - 1].err), lx(i), ly(rr[i].err));
+  });
+  p.noStroke();
+  p.fill(...theme.accent);
+  p.circle(lx(it), ly(cur.err), 8);
+  if (r > 2) {
+    p.stroke(...theme.ink, 120);
+    p.drawingContext.setLineDash([3, 3]);
+    p.line(PL, ly(r - 2), PR, ly(r - 2));
+    p.drawingContext.setLineDash([]);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * fk, true);
+    p.text(c.id === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  for (const g of pills) {
+    const on = g.i === lam;
+    p.fill(...theme.accent, on ? 255 : 40);
+    p.rect(g.x, 32, g.w, 20, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(11 * fk, true);
+    p.text(g.label, g.x + g.w / 2, 42);
+  }
+  const l = LAMBDAS[lam], s = sigmaMin(cur.t), prev = run0[Math.max(0, it - 1)];
+  const moved = Math.max(Math.abs(cur.t[0] - prev.t[0]), Math.abs(cur.t[1] - prev.t[1])) * D;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * fk, true);
+  p.fill(...theme.accent);
+  p.text(`Iteration ${it}, error ${cur.err.toFixed(3)} m`, W + 16, 62);
+  setFont(12 * fk, false);
+  p.fill(...theme.ink);
+  const gain = l === 0 ? `1/σ = ${(1 / s).toFixed(1)}` : `σ/(σ² + λ²) = ${(s / (s * s + l * l)).toFixed(1)}`;
+  p.text(`Last step: ${moved.toFixed(1)}° at most.\nSmallest singular value σ = ${s.toFixed(3)}, gain ${gain}.`, W + 16, 80, SIDE - 18);
+  const words = l === 0 ? "The pseudoinverse divides by σ: near the stretched-out arm the steps explode and the arm thrashes." : l < 0.2 ? "Light damping caps the gain at 1/(2λ) = 5, but the arm still wanders." : "Heavier damping caps it at 1/(2λ) ≈ 1.7: the arm settles stretched out toward the target, as close as it can get (dashed line).";
+  p.text(words, W + 16, 134, SIDE - 18);
+  setFont(11.5 * fk, false);
+  p.fill(...theme.soft);
+  p.text("Click the arm panel to move the target.", W + 16, H - 18, SIDE - 18);
+};
+```
+
+Figure: Damped least-squares iterations of a 2R arm toward an unreachable target, for $\lambda = 0$, $0.1$ and $0.3$ (made-up numbers): the arm, and the error of all three runs; play, step, or click to move the target.
+
+**In practice.** Damping is the default near singularities: small or zero away from them, larger as the smallest singular value falls, as in Chiaverini's scheme.[^cite-vary] Hauser adds a line search, scaling each step down until the error decreases.[^cite-ls]
+
+[^cite-vary]: Chiaverini et al., 1994 [@chiaverini1994].
+[^cite-ls]: Hauser [@hauserik], Chapter 6, on step size control.
+
+## IK as Optimisation: Constraints and Redundancy
+
+```notes
+Real requests are not "this pose exactly": they come with limits, obstacles and preferences.
+- Tedrake: think of IK as an optimisation problem with costs and constraints, not an inverse function.
+- The standard form: stay close to a comfortable posture q0, reach the pose, respect joint limits, keep clear of obstacles.
+- Nonconvex: solvers like SNOPT often succeed at interactive rates, with no guarantee.
+- Differential IK (the Jacobian step) is one step of such a solver.
+```
+
+A real request is rarely "this pose, exactly". It comes with joint limits, obstacles and preferences, and may leave some freedom (a grasp whose rotation about the object does not matter). Tedrake recommends treating inverse kinematics as an optimisation problem with costs and constraints rather than as an inverse function:[^cite-opt]
+
+$$
+\min_{q}\ \lVert q - q_0\rVert^2 \quad \text{subject to} \quad X(q) = X_d, \quad q_{\min} \le q \le q_{\max}, \quad d_j(q) \ge d_{\min},
+$$
+
+with $q_0$ a comfortable posture and $d_j$ the distances between bodies that must not collide. The problem is nonconvex. Nonlinear solvers such as SNOPT often solve it at interactive rates, but with no guarantee: a solver can report "infeasible" when a solution exists. A Jacobian step of the kind above is one step of such a solver.[^cite-opt2] See [optimisation](/optimization/constrained-and-second-order#section-lagrange-and-kkt) for constraints and multipliers.
+
+> **Remark** (Advice for the formulation). Keep the cost simple, a joint-centring term on $q$, and write the minimal constraints: if the gripper's rotation about an axis does not matter, do not constrain it. Penalties in place of constraints lead to endless tuning.[^cite-advice]
+
+[^cite-opt]: Tedrake, 2026 [@tedrake2026], Chapter 6, "IK as constrained optimization".
+[^cite-opt2]: Tedrake, 2026 [@tedrake2026], Chapter 6.
+[^cite-advice]: Tedrake, 2026 [@tedrake2026], Chapter 6.
+
+---
+
+```notes
+Redundancy: more joints than task coordinates.
+- A redundant arm's solutions form a set of dimension n − m: a curve for the 3R arm reaching a point.
+- At the velocity level, the null space of J moves the joints without moving the tool (Chapter 4). Lynch and Park weight by the mass matrix and descend a potential h in the null space.
+- Task priority: lower-priority tasks use what redundancy the higher ones leave.
+- TRAC-IK: the common pseudoinverse solver with joint limits fails falsely; SQP plus the improved pseudoinverse, run together, solve more often and faster.
+```
+
+A **redundant** arm has more joints $n$ than task coordinates $m$, and its solutions form a set of dimension $n - m$.[^cite-dim] At the velocity level the freedom is the null space of $J$ ([Chapter 4](/robotics/velocity-kinematics)). Minimising the kinetic energy $\tfrac12\dot\theta^{\mathsf T}M\dot\theta$ plus the rate of a potential $h(\theta)$, subject to $J\dot\theta = \mathcal V_d$, gives
+
+$$
+\dot\theta = G\mathcal V_d + (I - GJ)M^{-1}\nabla h, \qquad G = M^{-1}J^{\mathsf T}(JM^{-1}J^{\mathsf T})^{-1},
+$$
+
+with $M$ the mass matrix of [Chapter 6](/robotics/dynamics).[^cite-weighted] Nakamura, Hanafusa and Yoshikawa ordered tasks by priority, so that lower-priority tasks use the redundancy the higher ones leave.[^cite-prio] In software, the TRAC-IK study found that the widely used KDL library's joint-limited pseudoinverse solver often fails when solutions exist; its best alternative, drawn from sequential quadratic programming (SQP) solvers and a solver running SQP and an improved pseudoinverse side by side, found solutions much more often and was faster on average.[^cite-trac]
+
+[^cite-dim]: Hauser [@hauserik], Chapter 6, "Counting solutions".
+[^cite-weighted]: Lynch and Park, 2017 [@lynch2017], Section 6.3.
+[^cite-prio]: Nakamura et al., 1987 [@nakamura1987].
+[^cite-trac]: Beeson and Ames, 2015 [@beeson2015], on several humanoid platforms.
+
+---
+
+```notes
+The figure: the whole solution set of a redundant arm, and the optimiser's choice.
+- The 3R arm reaching a point: fix the last link's angle φ, and the first two joints are the 2R problem. Each φ gives up to two solutions.
+- The plot: the cost |θ − q0|² along the loop of solutions; faded where a joint limit is broken. The dot is the optimum.
+- Change q0 and the optimum jumps to another part of the loop; switch limits off and infeasible postures become available.
+- Drag the target toward the edge: the loop shrinks and vanishes.
+```
+
+For a 3R arm reaching a point, the solution set is a loop, traced by the last link's angle $\phi$: each $\phi$ leaves a 2R problem for the first two joints. Along the loop, the optimiser picks the lowest cost that respects the limits.[^fig-red]
+
+[^fig-red]: Made-up links 1.0, 0.8 and 0.6 m; limits $\pm 120°$; cost in rad². The figure searches $\phi$ in 1° steps rather than calling a solver.
+
+```p5
+// A redundant 3R arm reaching a point: its solutions form a loop (the
+// self-motion), parametrised here by the angle φ of the last link. IK as
+// optimisation picks the one closest to q₀ that respects the joint limits.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236, k = Math.min(1, W / 680);
+const L = [1.0, 0.8, 0.6], D = 180 / Math.PI, LIM = 120;
+const Q0S = [[0, 0, 0], [90, -60, -30]];
+const AS = H / 3.5, AOX = 1.2 * AS, AOY = H - 0.6 * AS; // the arm panel
+const PL = 3.7 * AS + 40, PR = W - 8, PT = 18, PB = H - 22; // cost against φ
+let canvas, target = [1.2, 1.0], q0i = 0, limits = true, sols = [], best = null, hoverPhi = null, dragging = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const wrap = (a) => ((((a + 180) % 360) + 360) % 360) - 180;
+// For each φ and each elbow branch: the wrist point, a 2R solve, then θ3 = φ − θ1 − θ2.
+const solveAll = () => {
+  sols = [[], []];
+  const q0 = Q0S[q0i];
+  for (let phi = -180; phi <= 180; phi += 1) {
+    const wx = target[0] - L[2] * Math.cos(phi / D), wy = target[1] - L[2] * Math.sin(phi / D);
+    const c2 = (wx * wx + wy * wy - L[0] ** 2 - L[1] ** 2) / (2 * L[0] * L[1]);
+    for (const [b, sg] of [[0, 1], [1, -1]]) {
+      if (Math.abs(c2) > 1) {
+        sols[b].push(null);
+        continue;
+      }
+      const t2 = sg * Math.acos(c2), t1 = Math.atan2(wy, wx) - Math.atan2(L[1] * Math.sin(t2), L[0] + L[1] * Math.cos(t2));
+      const q = [wrap(t1 * D), t2 * D, wrap(phi - t1 * D - t2 * D)];
+      const cost = q.reduce((s, v, i) => s + ((v - q0[i]) / D) ** 2, 0);
+      const ok = !limits || q.every((v) => Math.abs(v) <= LIM);
+      sols[b].push({ phi, q, cost, ok });
+    }
+  }
+  best = null;
+  for (const br of sols) for (const s of br) if (s && s.ok && (!best || s.cost < best.cost)) best = s;
+};
+solveAll();
+
+const pills = [
+  ...Q0S.map((q, i) => ({ kind: "q0", i, x: W + 16 + i * 122, w: 116, y: 18, label: i === 0 ? "q₀ = (0°, 0°, 0°)" : "q₀ = (90°, −60°, −30°)" })),
+  { kind: "lim", x: W + 16, w: 150, y: 44, label: "Limits |θᵢ| ≤ 120°" },
+];
+const pillAt = (mx, my) => pills.find((c) => mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + 20);
+const ax = (x) => AOX + AS * x, ay = (y) => AOY - AS * y;
+const inArm = (mx, my) => mx >= 0 && mx <= 3.6 * AS && my >= 0 && my <= H;
+const lx = (phi) => PL + ((phi + 180) / 360) * (PR - PL);
+const CMAX = 12;
+const ly = (c) => PB - (Math.min(c, CMAX) / CMAX) * (PB - PT);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const g = pillAt(mx, my);
+  if (g) {
+    if (g.kind === "q0") q0i = g.i;
+    else limits = !limits;
+    solveAll();
+  } else if (inArm(mx, my)) {
+    dragging = true;
+    target = [(mx - AOX) / AS, (AOY - my) / AS];
+    solveAll();
+  }
+};
+p.mouseDragged = () => {
+  if (!dragging) return;
+  const [mx, my] = mouse();
+  target = [(Math.max(0, Math.min(3.6 * AS, mx)) - AOX) / AS, (AOY - Math.max(0, Math.min(H, my))) / AS];
+  solveAll();
+};
+p.mouseReleased = () => {
+  dragging = false;
+};
+
+const drawArm = (q, col, alpha, w) => {
+  let x = 0, y = 0, a = 0;
+  p.stroke(...col, alpha);
+  p.strokeWeight(w);
+  for (let i = 0; i < 3; i++) {
+    a += q[i] / D;
+    const nx = x + L[i] * Math.cos(a), ny = y + L[i] * Math.sin(a);
+    p.line(ax(x), ay(y), ax(nx), ay(ny));
+    if (i < 2) {
+      p.noStroke();
+      p.fill(...col, alpha);
+      p.circle(ax(nx), ay(ny), w + 3);
+      p.stroke(...col, alpha);
+    }
+    x = nx;
+    y = ny;
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  hoverPhi = mx >= PL && mx <= PR && my >= PT && my <= PB ? Math.round(-180 + ((mx - PL) / (PR - PL)) * 360) : null;
+  p.cursor(pillAt(mx, my) || inArm(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const fk = Math.max(k, 0.85);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12], green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const cols = [amber, green];
+
+  // The arm panel: a few members of the self-motion, faint, then the chosen one.
+  p.stroke(...theme.soft, 60);
+  p.strokeWeight(1);
+  p.line(ax(-1.1), ay(0), ax(2.4), ay(0));
+  sols.forEach((br, b) => br.forEach((s) => s && s.phi % 30 === 0 && drawArm(s.q, s.ok ? cols[b] : theme.soft, s.ok ? 70 : 40, 1.2)));
+  const hov = hoverPhi === null ? null : [0, 1].map((b) => sols[b][hoverPhi + 180]).filter((s) => s);
+  if (hov) hov.forEach((s) => drawArm(s.q, theme.ink, 200, 2));
+  if (best) drawArm(best.q, theme.accent, 255, 3.5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.rect(ax(0) - 8, ay(0), 16, 6, 2);
+  p.noFill();
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.6);
+  p.circle(ax(target[0]), ay(target[1]), 13);
+
+  // Cost against φ for both branches; dashed where a joint limit is broken.
+  p.stroke(...theme.soft, 50);
+  p.strokeWeight(1);
+  for (const phi of [-180, -90, 0, 90, 180]) p.line(lx(phi), PT, lx(phi), PB);
+  p.line(PL, PB, PR, PB);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10 * fk, false);
+  p.textAlign(p.CENTER, p.TOP);
+  for (const phi of [-180, -90, 0, 90, 180]) p.text(`${phi}°`, lx(phi), PB + 4);
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(10.5 * fk, true);
+  p.text("COST |θ − q₀|² (rad²) AGAINST φ", PL, 2);
+  sols.forEach((br, b) => {
+    for (let i = 1; i < br.length; i++) {
+      const s0 = br[i - 1], s1 = br[i];
+      if (!s0 || !s1 || Math.abs(s1.cost - s0.cost) > 3) continue;
+      p.stroke(...cols[b], s1.ok ? 255 : 90);
+      p.strokeWeight(s1.ok ? 2 : 1);
+      p.line(lx(s0.phi), ly(s0.cost), lx(s1.phi), ly(s1.cost));
+    }
+  });
+  if (best) {
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.circle(lx(best.phi), ly(best.cost), 9);
+  }
+  if (hoverPhi !== null) {
+    p.stroke(...theme.ink, 120);
+    p.line(lx(hoverPhi), PT, lx(hoverPhi), PB);
+  }
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  setFont(11 * fk, false);
+  p.fill(...theme.soft);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Preferred posture", W + 16, 3);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const g of pills) {
+    const on = g.kind === "q0" ? g.i === q0i : limits;
+    p.fill(...theme.accent, on ? 255 : 40);
+    p.rect(g.x, g.y, g.w, 20, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(10.5 * fk, true);
+    p.text(g.label, g.x + g.w / 2, g.y + 10);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * fk, true);
+  p.fill(...theme.accent);
+  p.text(best ? "The optimum" : "No feasible solution", W + 16, 74);
+  setFont(12 * fk, false);
+  p.fill(...theme.ink);
+  const txt = best
+    ? `θ = (${best.q.map((v) => v.toFixed(0) + "°").join(", ")}), cost ${best.cost.toFixed(2)} rad², at φ = ${best.phi}°.`
+    : "Every solution breaks a joint limit (or the target is out of reach).";
+  p.text(txt, W + 16, 92, SIDE - 18);
+  p.text("Every φ on a solid curve reaches the target; amber and green are the two elbows. The optimiser picks the lowest feasible point.", W + 16, 130, SIDE - 18);
+  setFont(11.5 * fk, false);
+  p.fill(...theme.soft);
+  p.text("Drag the target; point at the plot.", W + 16, H - 18, SIDE - 18);
+};
+```
+
+Figure: The self-motion of a redundant 3R arm (made-up lengths) and the cost $\lVert\theta - q_0\rVert^2$ along it: the optimum in the accent, faded where a joint limit is broken; drag the target, choose $q_0$, toggle the limits.
+
+**In practice.** Drake's `InverseKinematics` class assembles position, orientation and minimum-distance constraints into one optimisation problem, and Tedrake builds trajectory planning on the same formulation: [motion planning for manipulators](/robotics/motion-planning-for-manipulators) (Chapter 9).[^cite-drake] Learning-based manipulation is in [Physical AI](/physical-ai/manipulation).
+
+[^cite-drake]: Tedrake, 2026 [@tedrake2026], Chapter 6.
