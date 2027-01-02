@@ -445,33 +445,31 @@ Build: the design and why it survives synthesis.
 - Simulation: functional RTL cannot show delays, so I simulated Yosys's netlist with small timing models (Table 2, next slide).
 ```
 
-**Build.** The delay chain is made of LUT1 buffers marked `DONT_TOUCH`, which Vivado carries through to place and route, so the chain survives optimization:[^cite-ug901-dt]
+**Build.** The chain is LUT1 buffers marked `DONT_TOUCH`, which Vivado keeps through place and route:[^cite-ug901-dt]
 
 [^cite-ug901-dt]: AMD, 2026 [@ug901] (UG901 2026.2, DONT_TOUCH).
 
 ```verilog
 // glitch: an unregistered decoder of a counter, with bit 3 delayed on purpose
-// through a chain of K buffer LUTs, so the 7 -> 8 step passes through 0000.
+// through K buffer LUTs, so the 7 -> 8 step passes through 0000.
 module glitch #(parameter integer K = 6) (
-  input  wire       clk,
-  output wire [1:0] ja            // JA1: raw decode (glitches), JA2: registered
-);
+  input wire clk, output wire [1:0] ja);    // ja[0]: raw decode, ja[1]: registered
   reg  [3:0] cnt = 4'd0;
   reg        zero_q = 1'b0;
-  wire [K:0] d;                   // the delay chain on bit 3
-  always @(posedge clk) cnt <= cnt + 4'd1;
+  wire [K:0] d;                             // the delay chain on bit 3
   assign d[0] = cnt[3];
   genvar i;
   generate for (i = 0; i < K; i = i + 1) begin : chain
     (* DONT_TOUCH = "TRUE" *) LUT1 #(.INIT(2'b10)) buf_i (.I0(d[i]), .O(d[i+1]));
   end endgenerate
-  wire zero = ~d[K] & ~cnt[2] & ~cnt[1] & ~cnt[0];         // combinational: can glitch
-  always @(posedge clk) zero_q <= ~cnt[3] & ~cnt[2] & ~cnt[1] & ~cnt[0]; // a flip-flop: clean
+  wire zero = ~d[K] & ~cnt[2] & ~cnt[1] & ~cnt[0];        // combinational: can glitch
+  always @(posedge clk) begin
+    cnt <= cnt + 4'd1;
+    zero_q <= ~cnt[3] & ~cnt[2] & ~cnt[1] & ~cnt[0];       // a flip-flop: clean
+  end
   assign ja = {zero_q, zero};
 endmodule
 ```
-
-**Simulate.** RTL simulation has no delays, so I simulated Yosys's netlist for each $K$ in Icarus with small timing models: flip-flop 0.53 ns and LUT 0.13 ns from DS187, plus the assumed 0.5 ns of routing per LUT (Table 2).
 
 ---
 
@@ -484,7 +482,7 @@ Table 2, then the board: how to catch it.
 - Explain: sample combinational outputs with a clock, or make only one bit change at a time (Gray code).
 ```
 
-Table: Netlist simulation with made-up routing delays (my runs): what JA1 shows in two counter periods, for $K$ buffer LUTs on bit 3.
+Table: What JA1 shows in two counter periods for $K$ buffer LUTs on bit 3: my simulation of Yosys's netlist in Icarus (RTL simulation has no delays) with timing models: flip-flop 0.53 ns and LUT 0.13 ns from DS187, plus an assumed 0.5 ns of routing per LUT. JA2 gave two clean 10 ns pulses every time.
 
 | $K$ | Glitch at the 7 → 8 step | Real pulse at cnt = 0 | Pulses on JA1 |
 | --- | --- | --- | --- |
@@ -698,13 +696,12 @@ Figure: All 4096 inputs of the Hamming(12,8) decoder, grouped by what the decode
 ---
 
 ```notes
-Build: the RTL and the one model.
+Build: the RTL.
 - The syndrome is four XORs of six or five bits each; the correction flips bit syn.
-- The NumPy model is vectorized over all inputs at once: it returns the expected data and syndrome for an array.
-- The same decode() is imported by the cocotb test and by the Jupyter notebook.
+- The same decode() model is used by the cocotb test and by the Jupyter notebook (next slide).
 ```
 
-**Build.** The decoder and the NumPy model that the cocotb test and the notebook share:
+**Build.** The decoder:
 
 ```verilog
 // hamming_dec: Hamming(12,8) single-error-correcting decoder.
@@ -725,32 +722,35 @@ module hamming_dec (
 endmodule
 ```
 
+---
+
+```notes
+The model, and the simulation with cocotb.
+- The NumPy model is vectorized over all inputs at once: it returns the expected data and syndrome for an array.
+- cocotb drives the Verilog from Python: 4096 inputs, compared with decode(). PASS; with the bug, 2048 wrong, first at 0x800.
+```
+
+The NumPy model, shared by the cocotb test and the notebook:
+
 ```python
 import numpy as np
-DATA_POS = [3, 5, 6, 7, 9, 10, 11, 12]
-def decode(c):                               # vectorised over an array of codewords
-    c = np.asarray(c, dtype=np.int64); bit = lambda pos: (c >> (pos - 1)) & 1
-    syn = np.zeros_like(c)
-    for k in range(4):                       # parity k covers positions with bit k set
-        s = np.zeros_like(c)
-        for pos in range(1, 13):
-            if pos >> k & 1: s ^= bit(pos)
-        syn |= s << k
+def decode(c):                                 # vectorised over an array of codewords
+    c = np.asarray(c, dtype=np.int64); bit = lambda p: (c >> (p - 1)) & 1
+    syn = sum(np.bitwise_xor.reduce([bit(p) for p in range(1, 13) if p >> k & 1]) << k for k in range(4))
     fixed = c ^ np.where((syn >= 1) & (syn <= 12), 1 << np.clip(syn - 1, 0, 11), 0)
-    d = sum(((fixed >> (pos - 1)) & 1) << i for i, pos in enumerate(DATA_POS))
+    d = sum(((fixed >> (p - 1)) & 1) << i for i, p in enumerate([3, 5, 6, 7, 9, 10, 11, 12]))
     return d, syn
 ```
+
+**Simulate** (my runs, cocotb 2.1.0 on Icarus 12.0): a cocotb test, a Python coroutine driving the Verilog,[^cite-cocotb] sets each input, waits 1 ns, compares with `decode()`: 0 of 4096 wrong. With `p[12]` left out of `syn[2]`: 2048 wrong, the first at `0x800`. Yosys: 26 LUTs, 10 MUXF7, 2 MUXF8, 1 CARRY4.
 
 ---
 
 ```notes
-Simulate with cocotb, then the same check on the board.
-- cocotb drives the Verilog from Python: 4096 inputs, compared with decode(). PASS; with the bug, 2048 wrong, first at 0x800.
+The same check on the board.
 - On the board the DUT sits between two AXI GPIO channels: write the codeword, read data and syndrome.
 - Predicted: 4096 of 4096 agree. The time for the loop is yours to measure: it is two MMIO accesses per input.
 ```
-
-**Simulate** (my runs, cocotb 2.1.0 on Icarus 12.0): a cocotb test, a Python coroutine driving the Verilog,[^cite-cocotb] sets each input, waits 1 ns, compares with `decode()`: 0 of 4096 wrong. With `p[12]` left out of `syn[2]`: 2048 wrong, the first at `0x800`. Yosys: 26 LUTs, 10 MUXF7, 2 MUXF8, 1 CARRY4.
 
 [^cite-cocotb]: cocotb contributors, 2026 [@cocotb-docs].
 
