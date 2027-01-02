@@ -9,7 +9,7 @@ order: 1
 ```notes
 Section 17.1: one accelerator, from a Python model to an overlay.
 - Specify: an int8 dot product; a NumPy golden model; arithmetic intensity, the number that decides whether it can ever win.
-- Build and test: 25 lines of Verilog on AXI4-Stream, a cocotb testbench with random stalls, Verilator, and Yosys's count: two DSP slices.
+- Build and test: 24 lines of Verilog on AXI4-Stream, a cocotb testbench with random stalls, Verilator, and Yosys's count: two DSP slices.
 - Run: an AXI DMA feeds it from Jupyter; predicted speed-up over NumPy on the Cortex-A9, and Amdahl's law on the DMA's cost.
 ```
 
@@ -242,16 +242,12 @@ Figure: The roofline of the engine on its 32-bit stream (log-log). Roofs from th
 ## RTL, Testbench and Synthesis
 
 ```notes
-The Verilog: 25 lines.
+The Verilog: 24 lines.
 - Stage 1 registers the two products; stage 2 adds them to the accumulator. Two cycles from a beat to its effect on acc.
 - One enable for the whole pipeline: it moves unless a result is waiting and the sink is not ready. That single line is the AXI back-pressure.
 - TLAST: the sum goes out and the accumulator clears in the same cycle.
 - Verilator's lint with -Wall is clean.
 ```
-
-**Build** (the RTL). Two pipeline stages, and one enable, `en`, that stalls both while a result waits: that is all the back-pressure logic.[^cite-ug1037-hs]
-
-[^cite-ug1037-hs]: AMD, UG1037 v4.0 [@ug1037]: a transfer happens when READY and VALID are high at the rising clock edge, and VALID, once asserted, stays until the transfer completes.
 
 ```verilog
 module dot8_axis #(parameter DATA_W = 32, LANES = DATA_W / 16) (
@@ -260,8 +256,7 @@ module dot8_axis #(parameter DATA_W = 32, LANES = DATA_W / 16) (
   output wire s_axis_tready, m_axis_tlast,
   output reg  [31:0] m_axis_tdata, output reg m_axis_tvalid);
   wire en = ~m_axis_tvalid | m_axis_tready;  // stall only while a result waits
-  assign s_axis_tready = en & aresetn;
-  assign m_axis_tlast  = 1'b1;               // one word per vector
+  assign s_axis_tready = en & aresetn;  assign m_axis_tlast = 1'b1;  // one word per vector
   reg signed [15:0] prod [0:LANES-1];        // stage 1: the products
   reg v1, l1; reg signed [31:0] acc, sum; integer i;
   always @* begin                            // stage 2: add them to acc
@@ -291,7 +286,9 @@ The testbench and what it found.
 - The planted bug: TREADY ignoring a waiting result. It passes at full rate and fails 39 of 200 vectors with stalls. Back-pressure bugs hide until the sink stalls.
 ```
 
-**Build** (the testbench). A cocotb test drives the input stream from Python, with random gaps in TVALID and random stalls in the sink's TREADY, and compares every sum with `dot8` (abridged):[^cite-cocotb]
+**Build** (the RTL, above). Two pipeline stages; a beat moves only on an edge where TVALID and TREADY are both high,[^cite-ug1037-hs] and one enable, `en`, stalls both stages while a result waits: all the back-pressure logic. **Build** (the testbench). A cocotb test drives the input stream from Python, with random gaps in TVALID and random stalls in the sink's TREADY, and compares every sum with `dot8` (abridged):[^cite-cocotb]
+
+[^cite-ug1037-hs]: AMD, UG1037 v4.0 [@ug1037]: a transfer happens when READY and VALID are high at the rising clock edge, and VALID, once asserted, stays until the transfer completes.
 
 ```python
 @cocotb.test()
@@ -475,7 +472,7 @@ What Yosys makes of it, and what Vivado should report.
 - Timing: about 4 ns of DSP delay at speed grade minus 1, well inside 10 ns: expect positive slack.
 ```
 
-**Simulate** (Yosys 0.33, `synth_xilinx -family xc7 -noiopad`; an estimate of what Vivado will do, not Vivado's count). Table 1 is the netlist; simulated with Yosys's own models of the 7-series cells, it passes the same testbench, with and without stalls.
+**Simulate** (Yosys 0.33, `synth_xilinx -family xc7 -noiopad`: an estimate of Vivado's result, not Vivado's count). Simulated with Yosys's models of the 7-series cells, the netlist passes the same testbench.
 
 Table: Yosys's 7-series mapping of the engine, for a 32-bit stream (2 lanes) and a 64-bit stream (4 lanes).
 
@@ -486,7 +483,7 @@ Table: Yosys's 7-series mapping of the engine, for a 32-bit stream (2 lanes) and
 | Flip-flop (FDRE) | 35 | 35 | output register, valid, last |
 | INV | 3 | 3 | inverters Vivado folds into LUTs (my expectation) |
 
-Each DSP48E1 holds a 25 × 18 multiplier and a 48-bit adder-accumulator.[^cite-ug479] Yosys put the products in the M registers, chained the two slices through PCOUT–PCIN, and folded the accumulator into the first slice's C register, as its DSP pass does for multiply-accumulates with feedback on C.[^cite-yosys-dsp] My first version, with the beat's products summed before the accumulator, kept the accumulator in the fabric: 8 CARRY4s, 32 more flip-flops, 32 LUT6s. How you write the sum decides what the tool finds.
+Each DSP48E1 holds a 25 × 18 multiplier and a 48-bit adder-accumulator.[^cite-ug479] Yosys put the products in the M registers, chained the slices through PCOUT–PCIN, and folded the accumulator into the first slice's C register.[^cite-yosys-dsp] My first version, summing the beat's products before the accumulator, kept it in the fabric instead (8 CARRY4s, 32 more flip-flops): how you write the sum decides what the tool finds.
 
 **On the board.** Expect 2 DSP48E1 for the engine in Vivado's utilisation report, and far more logic in the DMA and interconnect. The longest path, M register through both post-adders into the C register, is 2.31 ns plus 1.52 ns of DSP delay in speed grade −1, the PYNQ-Z1's,[^cite-ds187-dsp] so expect several nanoseconds of slack at 100 MHz. **Explain.** Hard blocks are the FPGA's answer to arithmetic; write RTL they can absorb. **Try next.** `chparam -set DATA_W 64`: four lanes for no extra fabric.
 
