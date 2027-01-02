@@ -1,0 +1,797 @@
+---
+title: Context Engineering
+description: The context window as an agent's working memory and why long contexts degrade; keeping it small with compaction, tool-result clearing, notes and just-in-time retrieval; and prompt caching, which makes a long, growing prefix cheaper and faster to resend
+date: 2027-01-01
+tags: [Agents, Context]
+order: 1
+---
+
+```notes
+Section 4.1: everything an agent knows in one call is in its context window. This section is about managing that space.
+- The window as working memory, and the evidence that long contexts are used unevenly (lost in the middle, context rot).
+- Keeping it small over a long task: compaction, clearing old tool results, notes, just-in-time retrieval.
+- Prompt caching: paying less for the part that does not change.
+```
+
+## The Context Window as Working Memory
+
+```notes
+Analogy: the desk. Everything the model works with must be on it; the desk has a fixed size; clutter hides the page you need.
+- Define the context window and context engineering (Anthropic, September 2025).
+- Evidence 1, Lost in the Middle: GPT-3.5-Turbo, 20 documents: 75.8% with the answer first, 53.8% in the middle, below its 56.1% with no documents at all.
+- Evidence 2, length: RULER, half of 17 models fine at 32K; NoLiMa, 11 of 13 models below half their short-context score at 32K.
+- For agents: the window fills with their own tool results, so the problem gets worse every turn.
+```
+
+Think of the context window as a desk. Everything the model works with in one call must be on it: its instructions, the tools it may use, the conversation, every tool result so far. The desk has a fixed size, and a cluttered desk makes the one page you need harder to find, even when it is there.
+
+> **Definition** (Context window; context engineering). The **context window** is the set of tokens a model conditions on in one call, up to a fixed maximum: system prompt, tool definitions, messages, tool results and thinking. **Context engineering** is the practice of choosing and maintaining what goes into it at each call, so that the smallest set of high-signal tokens produces the desired behaviour.
+
+Anthropic, writing in September 2025, calls context "a finite resource with diminishing marginal returns": every token draws on the model's "attention budget", and as the number of tokens grows, the model's ability to recall information from them decreases (it calls this **context rot**), more gently in some models than in others.[^cite-ant-ctx] The effect has been measured in two ways, by where the information sits and by how long the context is. Liu et al. put the document holding the answer at different positions among 20 retrieved documents: accuracy was highest with it first or last and lowest in the middle, a U-shape; for GPT-3.5-Turbo the middle (53.8%) was worse than answering with no documents at all (56.1%).[^cite-lost] Tests of length find that models fall short of the windows they claim: on RULER only half of 17 models performed satisfactorily at 32K tokens,[^cite-ruler] and on NoLiMa, whose questions share few words with the fact that answers them, 11 of 13 models fell below half of their short-context score at 32K; GPT-4o fell from 99.3% to 69.7%.[^cite-nolima]
+
+[^cite-ant-ctx]: Anthropic, 2025 [@anthropic2025context].
+[^cite-lost]: Liu et al., 2024 [@liu2024lost].
+[^cite-ruler]: Hsieh et al., 2024 [@hsieh2024ruler].
+[^cite-nolima]: Modarressi et al., 2025 [@modarressi2025nolima].
+
+---
+
+```notes
+The figure: two views of the same problem.
+- Position: 20 documents, the answer moved from first to last. GPT-3.5-Turbo's U; Claude-1.3 flatter but lower. The dashed line: no documents at all.
+- Length: NoLiMa scores as the haystack grows from 1K to 32K tokens, for three models.
+- Point at a column to read the numbers. Both are from 2023–2025 models; newer ones degrade more gently, but the advice holds: keep the window small and put what matters where it is seen.
+```
+
+The figure shows both measurements.[^fig7-pos][^fig7-try]
+
+[^fig7-pos]: **Position:** multi-document QA with 20 documents (about 4K tokens), Liu et al., 2024, Table 6. **Length:** NoLiMa accuracy by context length, Modarressi et al., 2025, Table 3.
+[^fig7-try]: **Try it:** pick a view; point at a column to read its numbers.
+
+```p5
+// Long contexts are used unevenly. Position (Liu et al., 2024, Table 6):
+// accuracy of multi-document QA with 20 documents as the one holding the answer
+// moves from first to last, for GPT-3.5-Turbo and Claude-1.3, against
+// GPT-3.5-Turbo with no documents (56.1%). Length (Modarressi et al., 2025,
+// Table 3): NoLiMa accuracy from 1K to 32K tokens for three models.
+// Pick a view; point at a column. The explanation sits in a column on the right.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222;
+const k = Math.min(1, W / 680);
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const VIEWS = [
+  { name: "Position", xs: ["1st", "5th", "10th", "15th", "20th"], xlabel: "position of the document with the answer, of 20",
+    lo: 40, hi: 90, ticks: [40, 50, 60, 70, 80, 90],
+    lines: [["GPT-3.5-Turbo", () => theme.accent, [75.8, 57.2, 53.8, 55.4, 63.2]], ["Claude-1.3", amber, [59.9, 55.9, 56.8, 57.2, 60.1]]],
+    base: [56.1, "no documents (GPT-3.5-Turbo)"],
+    title: "Lost in the middle",
+    text: "The same answer, in the same 20 documents, is found far more often at the start or the end than in the middle. GPT-3.5-Turbo's middle is below its score with no documents." },
+  { name: "Length", xs: ["1K", "2K", "4K", "8K", "16K", "32K"], xlabel: "context length (tokens)",
+    lo: 0, hi: 100, ticks: [0, 25, 50, 75, 100],
+    lines: [["GPT-4o", () => theme.accent, [98.1, 98.0, 95.7, 89.2, 81.6, 69.7]], ["Llama 3.3 70B", green, [94.2, 87.4, 81.5, 72.1, 59.5, 42.7]], ["Claude 3.5 Sonnet", amber, [85.4, 84.0, 77.6, 61.7, 45.7, 29.8]]],
+    base: null,
+    title: "Context rot",
+    text: "When the question shares few words with the fact that answers it, accuracy falls steadily as the context grows, long before the window is full." },
+];
+let canvas, view = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 24) / 2, pillX = (i) => W + 16 + i * (PW + 6);
+const pillAt = (mx, my) => (my < 1 || my > 23 ? -1 : VIEWS.findIndex((_, i) => mx >= pillX(i) && mx <= pillX(i) + PW));
+const X0 = 40 * k, X1 = W - 16, Y0 = 26, Y1 = H - 58;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const i = pillAt(mx, my);
+  if (i >= 0) view = i;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), pill = pillAt(mx, my), V = VIEWS[view];
+  p.cursor(pill >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const n = V.xs.length, xOf = (i) => X0 + ((X1 - X0) * (i + 0.5)) / n, yOf = (v) => Y1 - ((v - V.lo) / (V.hi - V.lo)) * (Y1 - Y0);
+  // The column under the mouse, or the middle one.
+  let col = Math.floor(((mx - X0) / (X1 - X0)) * n);
+  const pointing = mx >= X0 && mx <= X1 && my >= 0 && my <= H && col >= 0 && col < n;
+  if (!pointing) col = view === 0 ? 2 : 5;
+
+  // The legend.
+  let lx = X0;
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.CENTER);
+  V.lines.forEach(([name, c]) => {
+    p.noStroke();
+    p.fill(...c());
+    p.rect(lx, 5, 12, 10, 2);
+    p.text(name, lx + 16, 10);
+    lx += p.textWidth(name) + 36;
+  });
+  if (V.base) {
+    p.stroke(...theme.ink, 120);
+    p.strokeWeight(1);
+    p.drawingContext.setLineDash([4, 4]);
+    p.line(lx, 10, lx + 18, 10);
+    p.drawingContext.setLineDash([]);
+    p.noStroke();
+    p.fill(...theme.soft);
+    setFont(11 * k, false);
+    p.text(`${V.base[1]}: ${V.base[0]}%`, lx + 24, 10);
+  }
+  // Axes and grid.
+  setFont(10.5 * k, false);
+  V.ticks.forEach((v) => {
+    p.stroke(...theme.soft, 45);
+    p.strokeWeight(1);
+    p.line(X0, yOf(v), X1, yOf(v));
+    p.noStroke();
+    p.fill(...theme.soft);
+    p.textAlign(p.RIGHT, p.CENTER);
+    p.text(`${v}%`, X0 - 5, yOf(v));
+  });
+  p.stroke(...theme.accent, 50);
+  p.strokeWeight(1);
+  p.noFill();
+  p.rect(xOf(col) - (X1 - X0) / n / 2, Y0 - 4, (X1 - X0) / n, Y1 - Y0 + 8, 3);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.TOP);
+  V.xs.forEach((x, i) => {
+    p.fill(...(i === col ? theme.accent : theme.soft));
+    setFont(10.5 * k, i === col);
+    p.text(x, xOf(i), Y1 + 6);
+  });
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.text(V.xlabel, (X0 + X1) / 2, Y1 + 21);
+  // The baseline: no documents.
+  if (V.base) {
+    p.stroke(...theme.ink, 120);
+    p.drawingContext.setLineDash([4, 4]);
+    p.line(X0, yOf(V.base[0]), X1, yOf(V.base[0]));
+    p.drawingContext.setLineDash([]);
+  }
+  // The lines, with dots.
+  V.lines.forEach(([, c, vals]) => {
+    p.noFill();
+    p.stroke(...c());
+    p.strokeWeight(2.2);
+    p.beginShape();
+    vals.forEach((v, i) => p.vertex(xOf(i), yOf(v)));
+    p.endShape();
+    p.noStroke();
+    p.fill(...c());
+    vals.forEach((v, i) => p.circle(xOf(i), yOf(v), i === col ? 9 : 6));
+  });
+  // The readout for the column.
+  setFont(11.5 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  let rx = X0;
+  p.fill(...theme.ink);
+  const head = view === 0 ? `Answer in document ${V.xs[col].replace(/\D/g, "")} of 20:` : `At ${V.xs[col]} tokens:`;
+  setFont(11.5 * k, true);
+  p.text(head, rx, H - 8);
+  rx += p.textWidth(head) + 8;
+  V.lines.forEach(([name, c, vals]) => {
+    setFont(11.5 * k, false);
+    p.fill(...c());
+    const s = `${name} ${vals[col].toFixed(1)}%`;
+    p.text(s, rx, H - 8);
+    rx += p.textWidth(s) + 12;
+  });
+
+  // The explanation column: the views as pills, then what this one shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  VIEWS.forEach((Q, i) => {
+    const on = i === view;
+    p.noStroke();
+    p.fill(...theme.accent, on ? 255 : i === pill ? 90 : 35);
+    p.rect(pillX(i), 1, PW, 22, 4);
+    p.fill(...(on ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(Q.name, pillX(i) + PW / 2, 12);
+  });
+  p.noStroke();
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...theme.accent);
+  setFont(12.5 * Math.max(k, 0.85), true);
+  p.text(V.title, W + 16, 36);
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(V.text, W + 16, 56, SIDE - 18);
+};
+```
+
+Figure: Long contexts are used unevenly: accuracy by the position of the answer among 20 documents (Liu et al., 2024) and by context length (NoLiMa, Modarressi et al., 2025); pick a view and point at a column.
+
+**In practice.** The window is working memory, not storage: keep it small, put instructions and key facts where they are seen (at the start or the end), and do not assume that a fact the model was shown is a fact it will use. An agent makes this harder for itself, because its window fills with its own tool results turn after turn; the rest of this section is about keeping it in check. Long context against retrieval for code is compared in [Context and Retrieval](/agentic-software-engineering/context-and-retrieval).
+
+## Compaction, Notes and Just-in-Time Retrieval
+
+```notes
+Analogy: at the end of a long day at the desk you file the finished papers, write a one-page note of where you are, and fetch a folder only when you need it.
+- Compaction: summarize the history near the limit and start again from the summary (Claude Code: decisions, open bugs, details; plus the five most recent files).
+- Tool-result clearing: the lightest touch; old raw results are replaced by placeholders.
+- Notes: the agent writes NOTES.md or a to-do list outside the window and reads it back.
+- Just-in-time: keep paths and queries, load the data when needed (grep, head, tail).
+- Subagents: do the search in a separate window, return 1,000–2,000 tokens.
+```
+
+At the end of a long day at a desk, you file the finished papers, write a one-page note of where you are, and leave the reference folders in the cabinet until you need one. Anthropic describes three techniques for agents whose work outgrows one context window, all in this spirit.[^cite-ant-lh]
+
+> **Definition** (Compaction; note-taking; just-in-time retrieval). **Compaction** replaces a conversation nearing the window's limit with a summary of it and continues in a fresh window from the summary. **Structured note-taking** (agentic memory) has the agent write notes to storage outside the window and read them back later. **Just-in-time retrieval** keeps only light references (file paths, stored queries, links) in the window and loads the data they point to with tools when it is needed.
+
+In Claude Code, compaction has the model summarize the history, keeping architectural decisions, unresolved bugs and implementation details and dropping redundant tool output; the agent continues from the summary plus the five files it accessed most recently. The lightest form is **tool-result clearing**: once a result deep in the history has been used, its raw text is dropped.[^cite-ant-compact] Notes can be a to-do list or a `NOTES.md` file; Claude playing Pokémon kept tallies and maps across thousands of game steps and read them back after each context reset. Just in time, Claude Code loads `CLAUDE.md` files up front but finds everything else with `glob` and `grep`, and reads large data with `head` and `tail` rather than loading it whole.[^cite-ant-jit] A fourth option moves work out of the window altogether: a **subagent** explores in its own window and returns a summary, often 1,000–2,000 tokens ([Chapter 6](/agentic-ai/multi-agent-systems)).[^cite-ant-sub]
+
+[^cite-ant-lh]: Anthropic, 2025 [@anthropic2025context].
+[^cite-ant-compact]: Anthropic, 2025 [@anthropic2025context].
+[^cite-ant-jit]: Anthropic, 2025 [@anthropic2025context].
+[^cite-ant-sub]: Anthropic, 2025 [@anthropic2025context].
+
+---
+
+```notes
+The API versions, dated January 2027, then the figure.
+- Server-side compaction (beta): on demand, or at a token threshold.
+- Context editing (beta): clear_tool_uses with a trigger, how many recent results to keep, a minimum to clear, tools to exclude. Clearing invalidates the prompt cache, hence clear_at_least.
+- Figure: start, fill, clear old results, compact, then notes and reading on demand. Watch the gauge.
+```
+
+The same techniques are API features. As of January 2027, Anthropic's API offers **server-side compaction** (in beta), which replaces older turns with a summary written on the server, either on request or when input reaches a token threshold,[^cite-ant-compaction] and **context editing** (in beta), which clears the oldest tool results past a threshold and leaves a placeholder for each. Clearing changes the prompt prefix and so invalidates the prompt cache (see the next part), which is why it takes a minimum amount to clear:[^cite-ant-edit]
+
+[^cite-ant-compaction]: Anthropic, 2027 [@anthropic2027compaction].
+[^cite-ant-edit]: Anthropic, 2027 [@anthropic2027contextediting].
+
+```python
+context_management = {"edits": [{
+    "type": "clear_tool_uses_20250919",
+    "trigger": {"type": "input_tokens", "value": 30000},    # start clearing here
+    "keep": {"type": "tool_uses", "value": 3},              # the 3 latest stay whole
+    "clear_at_least": {"type": "input_tokens", "value": 5000},
+    "exclude_tools": ["web_search"],                        # never clear these
+}]}
+```
+
+---
+
+```notes
+The figure: one long task in a made-up 200K window.
+- Start small; fill to 83% with tool results; clear old results (58K); compact (37K).
+- Then notes go out to a file, and files come in only when needed.
+- Point at the gauge: the model sees only what is in the bar.
+```
+
+The figure follows one long task through these steps.[^fig8-try]
+
+[^fig8-try]: **Try it:** press Next or Play, or click a step. The window size, token counts and files are made up.
+
+```p5
+// A context window over a long task (made-up sizes, a 200K-token window): it
+// starts with the system prompt, tools and project instructions; fills with
+// turns and their tool results; old tool results are cleared to placeholders;
+// the history is compacted into a summary; and the agent then keeps notes
+// outside the window and reads files just in time. Steps as listed.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 222;
+const k = Math.min(1, W / 680);
+const CAP = 200; // thousands of tokens
+const STEPS = ["Start", "Work", "Clear results", "Compact", "Notes, reads"];
+const TEXT = [
+  "A new window holds the system prompt, the tool definitions and the project instructions, and the task: 12K of 200K.",
+  "Every turn adds a message and a tool result. After 14 turns the window is 83% full, mostly with raw tool output that has already been used.",
+  "Tool-result clearing swaps all but the 3 latest results for short placeholders. The turns stay; the window drops to 58K.",
+  "Compaction replaces the history with a summary (decisions, open problems, details), keeping the last two turns whole: 37K.",
+  "The agent writes its progress to NOTES.md outside the window, and reads a file only when it needs one: just-in-time retrieval.",
+];
+// A window is a list of [kind, thousands of tokens].
+const turns = (n, toolK) => Array.from({ length: n }, () => [["msg", 1], ["tool", toolK]]).flat();
+const BASE = [["sys", 8], ["instr", 3], ["msg", 1]];
+const WINDOWS = [
+  BASE,
+  [...BASE, ...turns(14, 10)],
+  [...BASE, ...Array.from({ length: 11 }, () => [["msg", 1], ["ph", 0.2]]).flat(), ...turns(3, 10)],
+  [["sys", 8], ["instr", 3], ["sum", 4], ...turns(2, 10)],
+  [["sys", 8], ["instr", 3], ["sum", 4], ...turns(2, 10), ["msg", 1], ["jit", 3], ["msg", 1], ["jit", 5]],
+];
+let canvas, step = 0, since = 0, at = 0, playing = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const KIND = {
+  sys: [() => theme.ink, "system + tools"], instr: [() => theme.accent, "instructions"], msg: [() => theme.soft, "messages"],
+  tool: [green, "tool results"], ph: [() => theme.soft, "cleared"], sum: [amber, "summary"], jit: [() => theme.accent, "read on demand"],
+};
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  at = p.millis();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+  at = p.millis();
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      playing = false;
+      goTo(step + c.go);
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 2800) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  const el = p.millis() - at, t = ease(el / 1400);
+
+  // The window: a bar of capacity CAP, filled block by block.
+  const BX = 0, BY = 26, BW = W - 2, BH = 40, sx = BW / CAP;
+  const blocks = WINDOWS[step];
+  // While working, the turns arrive one after another.
+  const shownK = step === 1 ? 12 + (blocks.reduce((s, b) => s + b[1], 0) - 12) * t : Infinity;
+  let x = BX, used = 0;
+  blocks.forEach(([kind, kt]) => {
+    if (used >= shownK) return;
+    const w = Math.min(kt, shownK - used) * sx, [c] = KIND[kind];
+    p.stroke(...theme.paper);
+    p.strokeWeight(kt >= 1 ? 1 : 0.5);
+    if (kind === "ph") {
+      p.fill(...theme.soft, 90);
+    } else p.fill(...c(), kind === "msg" ? 120 : kind === "sys" ? 200 : 185);
+    p.rect(x, BY, Math.max(w, 1.5), BH);
+    x += w;
+    used += Math.min(kt, shownK - used);
+  });
+  // The outline and the 80% mark.
+  p.noFill();
+  p.stroke(...theme.ink, 160);
+  p.strokeWeight(1.2);
+  p.rect(BX, BY, BW, BH, 2);
+  p.stroke(...amber(), 200);
+  p.drawingContext.setLineDash([3, 3]);
+  p.line(BX + 0.8 * BW, BY - 6, BX + 0.8 * BW, BY + BH + 6);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...amber());
+  setFont(10.5 * k, false);
+  p.textAlign(p.CENTER, p.BOTTOM);
+  p.text("80%", BX + 0.8 * BW, BY - 7);
+  // The reading: used of capacity.
+  const total = Math.min(used, CAP);
+  p.fill(...theme.ink);
+  setFont(12 * k, true);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(`Context window: ${Math.round(total)}K of ${CAP}K tokens (${Math.round((100 * total) / CAP)}%)`, BX, BY - 7);
+
+  // The legend, for the kinds in this window.
+  const kinds = [...new Set(blocks.map(([kind]) => kind))];
+  let lx = BX;
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  kinds.forEach((kind) => {
+    const [c, name] = KIND[kind];
+    p.noStroke();
+    p.fill(...(kind === "ph" ? theme.soft : c()), kind === "ph" ? 90 : 185);
+    p.rect(lx, BY + BH + 9, 12, 10, 2);
+    p.fill(...theme.soft);
+    p.text(name, lx + 16, BY + BH + 14);
+    lx += p.textWidth(name) + 34;
+  });
+
+  // Outside the window: storage the agent can write to and read from.
+  const DY = 118, DH = H - DY - 4;
+  p.stroke(...theme.soft, 150);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([4, 3]);
+  p.noFill();
+  p.rect(0, DY, W - 2, DH, 6);
+  p.drawingContext.setLineDash([]);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(11 * k, true);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Outside the window: files, notes, the full transcript", 10, DY + 6);
+  const files = [["NOTES.md", 4], ["src/api.py", 4], ["logs/run.txt", 1], ["transcript", 2]];
+  files.forEach(([name, from], i) => {
+    const fx = 10 + i * ((W - 30) / 4), fy = DY + 30, fw = (W - 30) / 4 - 10;
+    const lit = step >= from && ((step === 4 && (i === 0 || i === 1)) || (step === 2 && i === 3) || (step === 3 && i === 3));
+    p.stroke(...(lit ? theme.accent : theme.soft), lit ? 255 : 130);
+    p.strokeWeight(lit ? 1.8 : 1);
+    p.fill(...theme.paper);
+    p.rect(fx, fy, fw, 28, 4);
+    p.noStroke();
+    p.fill(...(lit ? theme.accent : theme.ink));
+    setFont(11.5 * k, lit);
+    p.textAlign(p.CENTER, p.CENTER);
+    p.text(name, fx + fw / 2, fy + 14);
+    // Arrows between the window and storage.
+    if (lit) {
+      const ax = fx + fw / 2, up = step === 4 && i === 1;
+      p.stroke(...theme.accent, 220 * t);
+      p.strokeWeight(1.6);
+      const y1 = up ? fy - 2 : BY + BH + 24, y2 = up ? BY + BH + 24 : fy - 2;
+      p.line(ax, y1, ax, y2);
+      p.line(ax, y2, ax - 4, y2 + (up ? 6 : -6));
+      p.line(ax, y2, ax + 4, y2 + (up ? 6 : -6));
+      p.noStroke();
+      p.fill(...theme.accent, 255 * t);
+      setFont(10.5 * k, false);
+      p.textAlign(p.LEFT, p.CENTER);
+      p.text(i === 0 ? "write notes" : i === 1 ? "read when needed" : "kept in full", ax + 6, (y1 + y2) / 2);
+    }
+  });
+  p.fill(...theme.soft);
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("Only what is in the bar above is seen by the model in the next call.", 10, DY + 68, W - 30);
+
+  // The explanation column: buttons, the steps (two columns), then the text.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 120);
+  p.line(W + 16, ly - 5, width - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.text(TEXT[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: One long task in a 200K-token window (made-up sizes): the window fills with tool results, old results are cleared, the history is compacted, and notes and files live outside the window until needed; press Next or Play, or click a step.
+
+**In practice.** Anthropic's rule of thumb: compaction suits long back-and-forth, notes suit iterative work with clear milestones, and subagents suit research where parallel exploration pays.[^cite-ant-choose] Tune a compaction prompt on real traces, first for recall (keep everything that matters), then for precision; a summary that drops a detail whose importance only shows later is the typical failure. Memory that lasts beyond one task is Section 4.2.
+
+[^cite-ant-choose]: Anthropic, 2025 [@anthropic2025context].
+
+## Prompt Caching, Cost and Latency
+
+```notes
+Analogy: rereading a whole book from page one every time a page is added, versus keeping a bookmark.
+- An agent resends its whole history every turn; the prefix only grows.
+- Caching keeps the model's computed state (the KV cache) for a prefix and reuses it when the next request starts the same way.
+- Anthropic, January 2027: breakpoints or automatic; tools, system, messages in that order; 5-minute lifetime refreshed on each use, or 1 hour; write 1.25x (2x for 1 hour), read 0.1x.
+- OpenAI: on by default, 1,024-token minimum on newer models, discount up to 95%.
+- Rules: stable first, append only, no timestamps at the top; clearing and compaction break the prefix.
+```
+
+Imagine rereading a book from page one every time a page is added to it. That is what an agent does by default: each turn resends the whole conversation, whose beginning (tools, system prompt, earlier turns) has not changed since the last call. A bookmark would save the rereading.
+
+> **Definition** (Prompt caching). **Prompt caching** stores the model's computed state for a prompt prefix (the key-value tensors of attention, not the text) and reuses it when a later request begins with exactly the same prefix, so that only the new tokens are processed; reused tokens are billed at a reduced rate and the response starts sooner.[^cite-oai-kv]
+
+[^cite-oai-kv]: OpenAI, 2027 [@openai2027caching].
+
+As of January 2027, Anthropic's API caches up to a marked **cache breakpoint** (up to four per request) or, with automatic caching, up to the last cacheable block, and it caches the prefix in a fixed order: tools, then system, then messages. An entry lives 5 minutes, renewed free each time it is read, or 1 hour at a higher write price. Writing costs 1.25× the base input price (2× for the 1-hour lifetime), reading 0.1× (less on some newer models), and prompts below a model's minimum (512 to 4,096 tokens, by model) are not cached.[^cite-ant-cache] OpenAI caches by default on supported models, with a minimum of 1,024 tokens on its newer models and a discount on reused input of up to 95%; the whole prefix must match.[^cite-oai-cache]
+
+[^cite-ant-cache]: Anthropic, 2027 [@anthropic2027caching].
+[^cite-oai-cache]: OpenAI, 2027 [@openai2027caching].
+
+---
+
+```notes
+The rules that follow from "the whole prefix must match", then the figure.
+- Stable things first: tools, system prompt, project instructions. Append only. Nothing that changes (a timestamp) near the top.
+- Changing the tools, clearing tool results, or compacting rewrites the prefix: the next call pays a write.
+- Figure: made-up sizes, 6K fixed plus 3K per turn. Six turns: 99K token-units without caching, 37.5K with. Toggle the pause to see the cache expire.
+```
+
+Because reuse needs an identical prefix, the design rules are simple: put what never changes first (tool definitions, system prompt, project instructions), only append to the history, and keep anything that varies, such as a timestamp, out of the top. Changing the tool list, clearing old tool results or compacting all rewrite the prefix, so the next call pays for a fresh write.[^cite-ant-cache-rules] In the Python SDK, automatic caching is one field:
+
+[^cite-ant-cache-rules]: Anthropic, 2027 [@anthropic2027caching]; Anthropic, 2027 [@anthropic2027contextediting]; OpenAI, 2027 [@openai2027caching].
+
+```python
+response = client.messages.create(
+    model=MODEL, max_tokens=1024,
+    cache_control={"type": "ephemeral"},   # cache up to the last cacheable block
+    tools=TOOLS, system=SYSTEM, messages=history)
+print(response.usage.cache_read_input_tokens, response.usage.cache_creation_input_tokens)
+```
+
+---
+
+```notes
+The figure: six turns priced with and without caching.
+- Turn 1 writes everything at 1.25x: slightly dearer than no caching.
+- From turn 2 the old prefix is read at 0.1x; only the new 3K is written.
+- After six turns: 37.5K against 99K units. Toggle the pause: the cache expires and turn 4 pays a full write.
+```
+
+The figure prices six turns of an agent, with and without caching.[^fig9-try]
+
+[^fig9-try]: **Try it:** press Next or Play, or click a turn; toggle the pause. Sizes are made up (6K tokens of tools and system prompt, 3K per turn); prices use Anthropic's standard multipliers, in units of the base input price.
+
+```p5
+// Prompt caching over six turns of an agent (made-up sizes: 6K tokens of
+// tools and system prompt, then 3K per turn). Each request resends the whole
+// prefix; with caching the part sent before is read at 0.1x the input price and
+// only the new part is written, at 1.25x. The bars: cumulative cost with and
+// without caching. Toggle a pause longer than the cache lifetime before turn 4.
+// The drawing takes W; the explanation sits in a column on the right, SIDE wide.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236;
+const k = Math.min(1, W / 680);
+const FIXED = 6, PER = 3, TURNS = 6, READ = 0.1, WRITE = 1.25;
+const STEPS = Array.from({ length: TURNS }, (_, i) => `Turn ${i + 1}`);
+let canvas, step = 0, since = 0, at = 0, playing = false, pause = false;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const amber = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const green = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const ease = (t) => (t <= 0 ? 0 : t >= 1 ? 1 : t * t * (3 - 2 * t));
+// Tokens (K) in the request of turn t (1-based), and what it costs.
+const size = (t) => FIXED + PER * t;
+const expired = (t) => pause && t === 4;
+const cached = (t) => (t === 1 || expired(t) ? 0 : size(t - 1)); // read from cache
+const cost = (t) => ({ plain: size(t), cache: READ * cached(t) + WRITE * (size(t) - cached(t)) });
+const upTo = (t) => {
+  let a = 0, b = 0;
+  for (let i = 1; i <= t; i++) {
+    a += cost(i).plain;
+    b += cost(i).cache;
+  }
+  return [a, b];
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { kind: "go", go: -1, x: W + 16, w: 56, label: "Back" },
+  { kind: "go", go: 1, x: W + 78, w: 56, label: "Next" },
+  { kind: "play", x: W + 140, w: 70, label: "Play" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const TOG = { x: W + 16, y: 84, w: SIDE - 24, h: 22 };
+const onToggle = (mx, my) => mx >= TOG.x && mx <= TOG.x + TOG.w && my >= TOG.y && my <= TOG.y + TOG.h;
+const usable = (c) => c && (c.kind !== "go" || (step + c.go >= 0 && step + c.go < STEPS.length));
+const goTo = (s) => {
+  step = Math.max(0, Math.min(STEPS.length - 1, s));
+  at = p.millis();
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+  at = p.millis();
+};
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32);
+  if (onToggle(mx, my)) {
+    pause = !pause;
+    at = p.millis();
+  } else if (listed >= 0) {
+    playing = false;
+    goTo(listed);
+  } else if (usable(c)) {
+    if (c.kind === "go") {
+      playing = false;
+      goTo(step + c.go);
+    } else {
+      playing = !playing;
+      if (playing && step === STEPS.length - 1) goTo(0);
+      since = p.millis();
+    }
+  }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hit = controlAt(mx, my);
+  p.cursor(usable(hit) || onToggle(mx, my) || stepHit(mx, my, STEPS.length, W, 32) >= 0 ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 1800) {
+    if (step === STEPS.length - 1) playing = false;
+    else goTo(step + 1);
+    since = p.millis();
+  }
+  p.background(...theme.paper);
+  const t = step + 1, a = ease((p.millis() - at) / 700);
+
+  // The request of this turn: tools and system, then one block per turn.
+  const RY = 22, RH = 30, sx = (W - 2) / size(TURNS);
+  const read = cached(t);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12 * k, true);
+  p.textAlign(p.LEFT, p.BOTTOM);
+  p.text(`Request ${t}: ${size(t)}K tokens`, 0, RY - 5);
+  const parts = [["tools + system", FIXED], ...Array.from({ length: t }, (_, i) => [`turn ${i + 1}`, PER])];
+  let x = 0, acc = 0;
+  parts.forEach(([name, n]) => {
+    const fromCache = acc + n <= read, c = fromCache ? green() : amber();
+    p.stroke(...theme.paper);
+    p.strokeWeight(1.5);
+    p.fill(...c, fromCache ? 170 : 90 + 110 * a);
+    p.rect(x, RY, n * sx, RH, 3);
+    p.noStroke();
+    p.fill(...theme.ink);
+    setFont(10.5 * k, false);
+    p.textAlign(p.CENTER, p.CENTER);
+    if (n * sx > 40) p.text(name, x + (n * sx) / 2, RY + RH / 2);
+    x += n * sx;
+    acc += n;
+  });
+  // What this request costs.
+  setFont(11.5 * k, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.fill(...green());
+  p.text(`read from cache: ${read}K × 0.1`, 0, RY + RH + 6);
+  p.fill(...amber());
+  p.text(`written to cache: ${size(t) - read}K × 1.25`, 190 * k, RY + RH + 6);
+  p.fill(...theme.ink);
+  p.text(`= ${cost(t).cache.toFixed(2)}K, against ${cost(t).plain}K uncached`, 390 * k, RY + RH + 6);
+
+  // Cumulative cost, turn by turn: without caching (soft) and with (accent).
+  const CY0 = 96, CY1 = H - 22, max = upTo(TURNS)[0], bw = (W - 40) / TURNS;
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12 * k, true);
+  p.text("Cost so far, in thousands of input-token units", 0, CY0 - 16);
+  p.stroke(...theme.soft);
+  p.strokeWeight(1);
+  p.line(0, CY1, W - 2, CY1);
+  for (let i = 1; i <= TURNS; i++) {
+    const [plain, withCache] = upTo(i), bx = 20 + (i - 1) * bw, done = i <= t;
+    const hP = ((CY1 - CY0) * plain) / max, hC = ((CY1 - CY0) * withCache) / max;
+    p.noStroke();
+    p.fill(...theme.soft, done ? 150 : 35);
+    p.rect(bx, CY1 - hP, bw * 0.38, hP, 2, 2, 0, 0);
+    p.fill(...theme.accent, done ? 230 : 35);
+    p.rect(bx + bw * 0.42, CY1 - hC, bw * 0.38, hC, 2, 2, 0, 0);
+    p.fill(...(i === t ? theme.accent : theme.soft));
+    setFont(10.5 * k, i === t);
+    p.textAlign(p.CENTER, p.TOP);
+    p.text(`${i}`, bx + bw * 0.4, CY1 + 4);
+    if (done && i === t) {
+      p.fill(...theme.ink);
+      p.textAlign(p.CENTER, p.BOTTOM);
+      setFont(10.5 * k, false);
+      p.text(`${plain}`, bx + bw * 0.19, CY1 - hP - 2);
+      setFont(10.5 * k, true);
+      p.text(`${withCache.toFixed(1)}`, bx + bw * 0.61, CY1 - hC - 2);
+    }
+  }
+  // The legend of the chart.
+  setFont(10.5 * k, false);
+  p.textAlign(p.LEFT, p.CENTER);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.rect(20, CY0 - 3, 12, 10, 2);
+  p.text("without caching", 37, CY0 + 2);
+  p.fill(...theme.accent);
+  p.rect(20, CY0 + 13, 12, 10, 2);
+  p.text("with caching", 37, CY0 + 18);
+
+  // The explanation column: buttons, the turns (two columns), the toggle, the text.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    const on = c.kind === "play" && playing;
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : on || c === hit ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(on || usable(c) ? theme.paper : theme.accent));
+    setFont(12 * Math.max(k, 0.85), true);
+    p.text(c.kind === "play" && playing ? "Pause" : c.label, c.x + c.w / 2, 12);
+  }
+  const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+  p.textAlign(p.LEFT, p.TOP);
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  p.noStroke();
+  p.fill(...amber(), pause ? 255 : onToggle(mx, my) ? 90 : 40);
+  p.rect(TOG.x, TOG.y, TOG.w, TOG.h, 4);
+  p.fill(...(pause ? theme.paper : amber()));
+  setFont(11.5 * Math.max(k, 0.85), true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(pause ? "Pause before turn 4: on" : "Pause before turn 4: off", TOG.x + TOG.w / 2, TOG.y + 11);
+  const [sumPlain, sumCache] = upTo(t);
+  const text = t === 1
+    ? `The first request writes its whole ${size(1)}K prefix to the cache, at 1.25×: it costs a little more than sending it plain.`
+    : expired(t)
+      ? `The pause outlived the cache's 5-minute lifetime: turn 4 writes all ${size(4)}K again. So far: ${sumCache.toFixed(1)}K against ${sumPlain}K.`
+      : `Turn ${t} reads the ${cached(t)}K sent before at 0.1× and writes only its new ${PER}K. So far: ${sumCache.toFixed(1)}K against ${sumPlain}K (${Math.round((100 * sumCache) / sumPlain)}%).`;
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12.5 * Math.max(k, 0.85), false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text(text, W + 16, 114, SIDE - 18);
+};
+```
+
+Figure: Six turns of an agent with and without prompt caching (made-up sizes, standard multipliers): the cached prefix is read at a tenth of the price and only the new turn is written; press Next or Play, or click a turn, and toggle the pause.
+
+**In practice.** For an agent whose prefix grows every turn, caching is the largest single lever on cost and on time to first token; check the usage fields (`cache_read_input_tokens`, `cached_tokens`) to see that it is working. The serving side (KV caches, prefix sharing across requests) is in [Memory and Scheduling](/large-language-models/production-serving#section-memory-and-scheduling).
