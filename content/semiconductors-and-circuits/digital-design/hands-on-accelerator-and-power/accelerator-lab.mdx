@@ -1,0 +1,705 @@
+---
+title: Build an Accelerator
+description: An int8 dot-product engine on AXI4-Stream, specified by a NumPy golden model, tested with cocotb and Verilator, counted by Yosys, fed by an AXI DMA from a PYNQ notebook, and timed against NumPy on the Cortex-A9
+date: 2027-01-01
+tags: [Digital Design]
+order: 1
+---
+
+```notes
+Section 17.1: one accelerator, from a Python model to an overlay.
+- Specify: an int8 dot product; a NumPy golden model; arithmetic intensity, the number that decides whether it can ever win.
+- Build and test: 24 lines of Verilog on AXI4-Stream, a cocotb testbench with random stalls, Verilator, and Yosys's count: two DSP slices.
+- Run: an AXI DMA feeds it from Jupyter; predicted speed-up over NumPy on the Cortex-A9, and Amdahl's law on the DMA's cost.
+```
+
+## Specify and Model It in Python
+
+```notes
+The job and the numbers, before any Verilog.
+- The engine: y equals the sum of a_i times b_i, signed bytes in, a 32-bit sum out. The inner loop of every neural-network layer.
+- Each 32-bit beat carries two pairs; at 100 MHz that is 2 MACs per clock, 0.2 GMAC/s, and 400 MB/s in.
+- Arithmetic intensity: MACs per byte moved. A dot product has 0.5. Remember this number.
+- Overflow: products are at most 2 to the 14; a 32-bit sum holds 131,071 worst-case products.
+```
+
+The engine computes one thing: the **dot product** $y = \sum_i a_i b_i$ of two vectors of signed 8-bit integers, the operation at the heart of every matrix multiply and every neural-network layer.[^hw-link] Vectors arrive as a stream of 32-bit **beats**, each holding two pairs (byte $2i$ is $a_i$, byte $2i+1$ is $b_i$), and the last beat of a vector is marked, as AXI4-Stream marks packet boundaries, with TLAST.[^cite-ug1037-last] The 32-bit sum goes back on a second stream.
+
+> **Definition** (Arithmetic intensity). The **arithmetic intensity** $I$ of a kernel is the work it does per byte it moves between memory and the processor. Attainable performance is bounded by $\min(P_{\text{peak}},\, I \times B)$, where $B$ is the memory bandwidth: the **roofline**.[^cite-roofline]
+
+**Predict.** One beat per clock at 100 MHz is 2 multiply-accumulates (MACs) per clock, 0.2 GMAC/s, and $4 \times 10^8$ bytes/s in: the AXI DMA's own product guide measures 399.04 MB/s for a 32-bit stream at 100 MHz, 99.76% of that.[^cite-pg021-perf] A dot product of $N$ pairs moves $2N + 4$ bytes for $N$ MACs: $I \to 0.5$ MAC/byte. A product of two int8 values lies in $[-16256, 16384]$, so a 32-bit signed sum can hold $\lfloor (2^{31}-1)/2^{14} \rfloor = 131{,}071$ worst-case products ($-128 \times -128$), and the 131,072nd wraps to $-2^{31}$.
+
+[^hw-link]: Matrix engines built from such dot products are in [Hardware for ML](/hardware-for-ml/matrix-engines).
+[^cite-ug1037-last]: AMD, UG1037 v4.0 [@ug1037], on TLAST as the AXI4-Stream packet boundary.
+[^cite-roofline]: Williams, Waterman and Patterson, 2009 [@roofline], who define operational intensity per byte of DRAM traffic.
+[^cite-pg021-perf]: AMD, PG021 [@pg021], Table 2 (10,000 bytes, default configuration).
+
+---
+
+```notes
+The golden model: the specification you can run.
+- pack interleaves a and b into 32-bit words, little-endian, exactly as the DMA will read them.
+- dot8 is what the hardware computes: a 32-bit sum that wraps like a register.
+- The trap: np.dot on two int8 arrays returns an int8 and wraps at 256. For the known vector it says 118; the right answer is -3978.
+- Convert to a wider type first, always.
+```
+
+**Build** (the golden model). The model is the specification: the testbench compares the RTL against it, and the board against both.
+
+```python
+import numpy as np
+def pack(a, b):                  # int8 vectors -> 32-bit beats, 2 pairs each
+    buf = np.empty(2 * len(a), np.int8)
+    buf[0::2], buf[1::2] = a, b  # byte 2i = a_i, byte 2i+1 = b_i
+    return buf.view(np.uint32)   # little-endian: a_0 in bits 7:0
+def dot8(a, b):                  # what the hardware computes: wraps at 32 bits
+    s = np.dot(a.astype(np.int64), b.astype(np.int64))
+    return int(np.array(s & 0xFFFFFFFF, np.uint32).view(np.int32))
+```
+
+**Simulate** (my run, NumPy 2.5.3). For $a = [-13, 76, 47, 61, -43, 82, -42, 88]$ and $b = [-53, 48, -6, -101, -46, 8, -75, -87]$ (seeded random), `dot8` gives $-3978$; the four beats are `0x304ccbf3`, `0x9b3dfa2f`, `0x0852d2d5`, `0xa958b5d6`. But `np.dot(a, b)` on the int8 arrays returns **118**: NumPy keeps the inputs' type and wraps, as fixed-size integer types do.[^cite-np-overflow] And 131,072 pairs of $-128$ give $-2^{31}$, as predicted, while 131,071 give 2,147,467,264.
+
+[^cite-np-overflow]: NumPy documentation [@numpy-types], section "Overflow errors"; $-3978 \bmod 256 = 118$.
+
+---
+
+```notes
+The roofline of this board, step by step.
+- Step 1: the stream's roof, 0.4 GB/s times intensity.
+- Step 2: the engine's roof, 0.2 GMAC/s. They meet at 0.5 MAC per byte.
+- Step 3: the dot product sits exactly at the ridge: balanced.
+- Step 4: all 220 DSP slices could do 22 GMAC/s; the dot product cannot use them.
+- Step 5: matrix multiply: intensity n over 6. Reuse, not multipliers, is what pays.
+```
+
+The XC7Z020 has 220 DSP slices[^cite-ds190-dsp] and the streams here run at 100 MHz, so the fabric could do 110 times more MACs per second than this engine; Figure 1 shows why a dot product cannot use them.
+
+[^cite-ds190-dsp]: AMD, DS190 v1.11.1 [@ds190]: 53,200 LUTs, 106,400 flip-flops, 140 block RAMs of 36 Kb and 220 DSP slices in the XC7Z020.
+
+```p5
+// Roofline for int8 multiply-accumulates on the PYNQ-Z1: attainable GMAC/s =
+// min(compute roof, intensity x bandwidth). Roofs: a 32-bit stream at 100 MHz
+// (400 MB/s; PG021 measured 399 MB/s), the engine's 2 MACs per clock, and all
+// 220 DSP48E1 slices of the XC7Z020 (DS190) at 100 MHz. Pills pick n for an
+// n x n matrix multiply whose operands and result cross the stream once.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 236, k = Math.min(1, W / 680);
+const STEPS = ["The stream's roof", "The engine's roof", "The dot product", "All 220 DSPs", "Matrix multiply"];
+const BW = 0.4, ENGINE = 0.2, ALL = 22; // GB/s, GMAC/s, GMAC/s
+const NS = [16, 64, 256];
+let canvas, step = 0, ni = 1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const controls = [
+  { id: "back", x: W + 16, w: 56, label: "Back" },
+  { id: "next", x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const stepHit = (mx, my) => {
+  if (mx < W + 16 || mx > width || my < 29 || my > 29 + STEPS.length * 15) return -1;
+  return Math.floor((my - 29) / 15);
+};
+const PY = 32 + STEPS.length * 15 + 6, PW = (SIDE - 30) / 3, pX = (i) => W + 16 + i * (PW + 6);
+const nAt = (mx, my) => (my < PY || my > PY + 20 ? -1 : NS.findIndex((_, i) => mx >= pX(i) && mx <= pX(i) + PW));
+
+// Log-log axes: intensity 0.1 .. 1000 MAC/byte, performance 0.01 .. 100 GMAC/s.
+const x0 = 58 * k + 14, x1 = W - 14, y0 = 12, y1 = H - 38;
+const X = (v) => x0 + ((Math.log10(v) + 1) / 4) * (x1 - x0);
+const Y = (v) => y1 - ((Math.log10(v) + 2) / 4) * (y1 - y0);
+const fmt = (v) => (v >= 10 ? v.toFixed(0) : v >= 1 ? v.toFixed(1) : v.toFixed(2));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), s = stepHit(mx, my), n = nAt(mx, my);
+  if (c) step = Math.max(0, Math.min(STEPS.length - 1, step + (c.id === "next" ? 1 : -1)));
+  else if (s >= 0) step = s;
+  else if (n >= 0) { ni = n; step = 4; }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(controlAt(mx, my) || stepHit(mx, my) >= 0 || nAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+
+  // Grid and axes.
+  setFont(10.5 * k + 1, false);
+  for (let e = -1; e <= 3; e++) {
+    const x = X(10 ** e);
+    p.stroke(...theme.soft, 40); p.strokeWeight(1); p.line(x, y0, x, y1);
+    p.noStroke(); p.fill(...theme.soft); p.textAlign(p.CENTER, p.TOP);
+    p.text(e < 0 ? "0.1" : String(10 ** e), x, y1 + 4);
+  }
+  for (let e = -2; e <= 2; e++) {
+    const y = Y(10 ** e);
+    p.stroke(...theme.soft, 40); p.line(x0, y, x1, y);
+    p.noStroke(); p.fill(...theme.soft); p.textAlign(p.RIGHT, p.CENTER);
+    p.text(e < 0 ? (10 ** e).toFixed(-e) : String(10 ** e), x0 - 5, y);
+  }
+  p.stroke(...theme.ink); p.strokeWeight(1); p.line(x0, y1, x1, y1); p.line(x0, y0, x0, y1);
+  p.noStroke(); p.fill(...theme.ink); setFont(11 * k + 1.5, false);
+  p.textAlign(p.CENTER, p.TOP); p.text("MACs per byte moved (log)", (x0 + x1) / 2, y1 + 18);
+  p.push(); p.translate(12, (y0 + y1) / 2); p.rotate(-Math.PI / 2); p.textAlign(p.CENTER, p.TOP);
+  p.text("GMAC/s (log)", 0, -4); p.pop();
+
+  // The bandwidth line, faint beyond the roof.
+  const roof = step >= 3 ? ALL : step >= 1 ? ENGINE : 1e9;
+  const iEnd = Math.min(1000, 100 / BW);
+  p.stroke(...theme.ink, 70); p.strokeWeight(1);
+  p.drawingContext.setLineDash([4, 3]);
+  p.line(X(0.1), Y(BW * 0.1), X(iEnd), Y(BW * iEnd));
+  if (step >= 1) p.line(x0, Y(ENGINE), x1, Y(ENGINE));
+  if (step >= 3) p.line(x0, Y(ALL), x1, Y(ALL));
+  p.drawingContext.setLineDash([]);
+  // The roofline: min of the two.
+  p.stroke(...theme.accent); p.strokeWeight(2.4); p.noFill();
+  p.beginShape();
+  for (let e = -1; e <= 3.0001; e += 0.02) {
+    const i = 10 ** e;
+    p.vertex(X(i), Y(Math.min(roof, BW * i)));
+  }
+  p.endShape();
+  setFont(10.5 * k + 1, false); p.noStroke(); p.fill(...theme.ink);
+  p.textAlign(p.RIGHT, p.CENTER);
+  p.text("stream: 0.4 GB/s × intensity", X(3) - 8, Y(BW * 3));
+  if (step >= 1) { p.textAlign(p.RIGHT, p.BOTTOM); p.text("engine: 2 MACs × 100 MHz = 0.2", x1, Y(ENGINE) - 3); }
+  if (step >= 3) { p.textAlign(p.RIGHT, p.BOTTOM); p.text("220 DSPs × 100 MHz = 22", x1, Y(ALL) - 3); }
+  if (step === 1 || step === 2) {
+    p.stroke(...theme.accent, 120); p.strokeWeight(1);
+    p.line(X(0.5), Y(ENGINE), X(0.5), y1);
+    p.noStroke(); p.fill(...theme.accent); p.textAlign(p.LEFT, p.BOTTOM); p.text("ridge 0.5", X(0.5) + 3, y1 - 3);
+  }
+  if (step >= 3) {
+    p.stroke(...theme.accent, 120); p.strokeWeight(1);
+    p.line(X(ALL / BW), Y(ALL), X(ALL / BW), y1);
+    p.noStroke(); p.fill(...theme.accent); p.textAlign(p.LEFT, p.BOTTOM); p.text("ridge 55", X(ALL / BW) + 3, y1 - 3);
+  }
+  // Kernels.
+  const dotp = (i, v, col, label, below) => {
+    p.noStroke(); p.fill(...col); p.circle(X(i), Y(v), 9);
+    setFont(11 * k + 1.5, true); p.textAlign(p.LEFT, below ? p.TOP : p.BOTTOM);
+    p.text(label, X(i) + 7, Y(v) + (below ? 4 : -4));
+  };
+  if (step >= 2) dotp(0.5, Math.min(roof, BW * 0.5), amber, "dot product", true);
+  if (step >= 4) {
+    const n = NS[ni], I = n / 6;
+    dotp(I, Math.min(ALL, BW * I), green, `matmul n = ${n}`, BW * I > 8);
+  }
+
+  // Explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  controls.forEach((c) => {
+    const off = (c.id === "back" && step === 0) || (c.id === "next" && step === STEPS.length - 1);
+    p.noStroke(); p.fill(...theme.accent, off ? 60 : 255); p.rect(c.x, 1, c.w, 22, 11);
+    p.fill(...theme.paper); setFont(11.5, true); p.textAlign(p.CENTER, p.CENTER); p.text(c.label, c.x + c.w / 2, 12);
+  });
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.noStroke(); p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.textAlign(p.LEFT, p.TOP); p.text(`${i + 1}  ${name}`, W + 16, 32 + i * 15);
+  });
+  NS.forEach((n, i) => {
+    const on = step === 4 && i === ni;
+    p.stroke(...theme.accent); p.strokeWeight(1); p.fill(...(on ? theme.accent : theme.paper));
+    p.rect(pX(i), PY, PW, 20, 10);
+    p.noStroke(); p.fill(...(on ? theme.paper : theme.accent)); setFont(11, true); p.textAlign(p.CENTER, p.CENTER);
+    p.text(`n = ${n}`, pX(i) + PW / 2, PY + 10);
+  });
+  const ly = PY + 32;
+  p.stroke(...theme.soft, 80); p.line(W + 16, ly - 5, width - 4, ly - 5);
+  const n = NS[ni], I = n / 6, perf = Math.min(ALL, BW * I);
+  const say = [
+    "Every byte crosses one 32-bit AXI stream at 100 MHz: 400 MB/s. A kernel doing I MACs per byte can run no faster than 0.4 × I GMAC/s.",
+    "The engine does 2 multiply-accumulates per clock: 0.2 GMAC/s. The roofline is the lower of the two roofs; they meet at the ridge, 0.5 MAC per byte.",
+    "A dot product reads 2 bytes per MAC: 0.5 MAC/byte, exactly the ridge. The engine is balanced: it computes as fast as the stream feeds it.",
+    "The chip's 220 DSP slices could do 22 GMAC/s, but the dot product stays at 0.2: it is memory-bound. Only kernels past 55 MAC/byte could use them all.",
+    `An n × n int8 matmul reads 2n² bytes and writes 4n² (int32) for n³ MACs: n/6 MAC/byte. n = ${n}: ${fmt(I)} MAC/byte, up to ${fmt(perf)} GMAC/s, if its tiles fit on chip.`,
+  ];
+  setFont(12.5 * Math.max(k, 0.85), false); p.noStroke(); p.fill(...theme.ink); p.textAlign(p.LEFT, p.TOP);
+  p.text(say[step], W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The roofline of the engine on its 32-bit stream (log-log). Roofs from the clock, the engine's two lanes and the XC7Z020's 220 DSP slices; kernels placed by their arithmetic intensity. Step through, then pick n.
+
+**Explain.** An accelerator is fed, not just built: below the ridge more multipliers change nothing, and matrix engines win by reusing each byte many times ([Hardware for ML](/hardware-for-ml/foundations#section-workloads-and-limits)). **Try next.** Place a matrix-vector product with $x$ held on chip (1 MAC per byte of matrix) on the figure.
+
+## RTL, Testbench and Synthesis
+
+```notes
+The Verilog: 24 lines.
+- Stage 1 registers the two products; stage 2 adds them to the accumulator. Two cycles from a beat to its effect on acc.
+- One enable for the whole pipeline: it moves unless a result is waiting and the sink is not ready. That single line is the AXI back-pressure.
+- TLAST: the sum goes out and the accumulator clears in the same cycle.
+- Verilator's lint with -Wall is clean.
+```
+
+```verilog
+module dot8_axis #(parameter DATA_W = 32, LANES = DATA_W / 16) (
+  input  wire aclk, aresetn, s_axis_tvalid, s_axis_tlast, m_axis_tready,
+  input  wire [DATA_W-1:0] s_axis_tdata,     // LANES pairs: byte 2i = a_i, 2i+1 = b_i
+  output wire s_axis_tready, m_axis_tlast,
+  output reg  [31:0] m_axis_tdata, output reg m_axis_tvalid);
+  wire en = ~m_axis_tvalid | m_axis_tready;  // stall only while a result waits
+  assign s_axis_tready = en & aresetn;  assign m_axis_tlast = 1'b1;  // one word per vector
+  reg signed [15:0] prod [0:LANES-1];        // stage 1: the products
+  reg v1, l1; reg signed [31:0] acc, sum; integer i;
+  always @* begin                            // stage 2: add them to acc
+    sum = acc;
+    for (i = 0; i < LANES; i = i + 1) sum = sum + {{16{prod[i][15]}}, prod[i]};
+  end
+  always @(posedge aclk)
+    if (!aresetn) begin v1 <= 0; l1 <= 0; acc <= 0; m_axis_tvalid <= 0; end
+    else if (en) begin
+      v1 <= s_axis_tvalid; l1 <= s_axis_tlast;
+      for (i = 0; i < LANES; i = i + 1)
+        prod[i] <= $signed(s_axis_tdata[16*i +: 8]) * $signed(s_axis_tdata[16*i+8 +: 8]);
+      m_axis_tvalid <= v1 & l1;
+      if (v1 & l1) m_axis_tdata <= sum;
+      if (v1) acc <= l1 ? 32'sd0 : sum;
+    end
+endmodule
+```
+
+---
+
+```notes
+The testbench and what it found.
+- cocotb drives the stream from Python and compares every result with dot8. Random gaps on the source, random stalls on the sink, 30 percent each.
+- My run: four tests pass on Icarus; 300 random vectors, no mismatch. 1024 beats give the result after 1026 cycles: one beat per clock plus two of latency.
+- Verilator runs a plain Verilog testbench on the same vectors: same result.
+- The planted bug: TREADY ignoring a waiting result. It passes at full rate and fails 39 of 200 vectors with stalls. Back-pressure bugs hide until the sink stalls.
+```
+
+**Build** (the RTL, above). Two pipeline stages; a beat moves only on an edge where TVALID and TREADY are both high,[^cite-ug1037-hs] and one enable, `en`, stalls both stages while a result waits: all the back-pressure logic. **Build** (the testbench). A cocotb test drives the input stream from Python, with random gaps in TVALID and random stalls in the sink's TREADY, and compares every sum with `dot8` (abridged):[^cite-cocotb]
+
+[^cite-ug1037-hs]: AMD, UG1037 v4.0 [@ug1037]: a transfer happens when READY and VALID are high at the rising clock edge, and VALID, once asserted, stays until the transfer completes.
+
+```python
+@cocotb.test()
+async def test_random_with_backpressure(dut):
+    cocotb.start_soon(Clock(dut.aclk, 10, unit="ns").start())
+    await reset(dut)
+    vecs = [make(2 * int(rng.integers(1, 65)), rng) for _ in range(300)]
+    cocotb.start_soon(send(dut, [pack(a, b) for a, b in vecs], p_gap=0.3))
+    got = []
+    await receive(dut, len(vecs), p_stall=0.3, got=got)
+    assert got == [dot8(a, b) for a, b in vecs]
+```
+
+**Simulate** (my runs: cocotb 2.1.0 on Icarus Verilog 12.0;[^cite-icarus] Verilator 5.020[^cite-verilator] on a plain Verilog testbench, since this cocotb needs a newer Verilator). All four cocotb tests pass: the known vector ($-3978$), 300 random vectors (19,474 pairs) under 30% gaps and stalls with no mismatch, 1,024 beats with the sum out 1,026 cycles after the first (one beat per clock, two cycles of latency), and the overflow edge. Verilator and Icarus agree on 200 vectors of 32 beats: 6,403 cycles at full rate, 8,608 with stalls. A planted bug, `s_axis_tready` tied high, **passes** at full rate and fails 39 of 200 vectors once the sink stalls.
+
+[^cite-cocotb]: cocotb documentation [@cocotb-runner], for the Python runner that builds and runs the test.
+[^cite-icarus]: Icarus Verilog documentation [@icarus].
+[^cite-verilator]: Verilator documentation [@verilator], which compiles Verilog into a C++ model rather than interpreting it.
+
+---
+
+```notes
+The waveforms, as a logic analyser would show them.
+- Green columns: a beat moves, TVALID and TREADY both high. Amber: a result waits.
+- Step 1: the first beat, 8 times minus 8 plus 2 times minus 4: minus 72, in acc two cycles later.
+- Step 2: TLAST on cycle 4. Step 3: minus 95 comes out on cycle 6, and acc restarts.
+- Step 4: cycle 17: the sink is not ready, so s_tready drops. Point anywhere to decode a cycle.
+```
+
+The testbench's waveforms are on a logic analyser in Figure 2: three short vectors with made-up small values, so the sums can be checked by hand.[^la-how]
+
+[^la-how]: Try it: point at a cycle to decode its beat; the steps jump to what a trigger on TVALID·TREADY, TLAST, the result or a stall would catch. `s_tdata` shows the beat's low 16 bits.
+
+```p5
+// A virtual logic analyser on my Icarus run of dot8_axis (tb_dot8_axis.v with
+// +GAPS=1): 20 clock cycles, sampled at each rising edge, three vectors of
+// 8 pairs (4 beats each), made-up small values. Point at a cycle to read it;
+// the steps jump the cursor to the events a trigger would catch.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 240, k = Math.min(1, W / 680);
+// [tvalid, tready, tlast, tdata, v1, acc, m_tvalid, m_tready, m_tdata]
+const D = [[0,1,0,"00000000",0,0,0,1,null],[1,1,0,"fc02f808",0,0,0,0,null],[1,1,0,"0708fc03",1,0,0,1,null],[1,1,0,"f7050801",1,-72,0,1,null],[1,1,1,"06fb0006",1,-28,0,1,null],[1,1,0,"fb0604f9",1,-65,0,1,null],[0,1,0,"fb0604f9",1,0,1,1,-95],[1,1,0,"ffff09f9",0,-58,0,1,-95],[1,1,0,"00fc0006",1,-58,0,0,-95],[0,1,0,"00fc0006",1,-120,0,0,-95],[0,1,0,"00fc0006",0,-120,0,1,-95],[1,1,1,"01fc02fd",0,-120,0,1,-95],[1,1,0,"fb09ff00",1,-120,0,1,-95],[1,1,0,"fa060706",1,0,1,1,-130],[1,1,0,"02020704",1,-45,0,1,-130],[1,1,1,"f709f9fd",1,-39,0,1,-130],[0,1,0,"f709f9fd",1,-7,0,1,-130],[0,0,0,"f709f9fd",0,0,1,0,-67],[0,1,0,"f709f9fd",0,0,1,1,-67],[0,1,0,"f709f9fd",0,0,0,1,-67]];
+const N = D.length;
+const ROWS = [["aclk", "clk"], ["s_tvalid", 0], ["s_tready", 1], ["s_tlast", 2], ["s_tdata", 3], ["acc", 5], ["m_tvalid", 6], ["m_tready", 7], ["m_tdata", 8]];
+const sb = (h) => { const v = parseInt(h, 16); return [0, 8, 16, 24].map((s) => { const b = (v >>> s) & 255; return b > 127 ? b - 256 : b; }); };
+const first = (f) => D.findIndex(f);
+const EV = [
+  ["First beat taken", first((r) => r[0] && r[1])],
+  ["Last beat (TLAST)", first((r) => r[0] && r[1] && r[2])],
+  ["Result out", first((r) => r[6] && r[7])],
+  ["Back-pressure", first((r) => r[6] && !r[7])],
+];
+let canvas, cur = EV[0][1], step = 0, hover = -1;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const stepHit = (mx, my) => {
+  if (mx < W + 16 || mx > width || my < 0 || my > EV.length * 15 + 2) return -1;
+  return Math.floor((my - 2) / 15);
+};
+const LX = 62 * k + 12, RX = W - 8, TOP = 8, RH = (H - 30 - TOP) / ROWS.length;
+const cx = (i) => LX + (i / N) * (RX - LX);
+const cycleAt = (mx, my) => (mx < LX || mx > RX || my < 0 || my > H ? -1 : Math.floor(((mx - LX) / (RX - LX)) * N));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const s = stepHit(mx, my), c = cycleAt(mx, my);
+  if (s >= 0 && s < EV.length) { step = s; cur = EV[s][1]; }
+  else if (c >= 0) { cur = c; step = -1; }
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  hover = cycleAt(mx, my);
+  const sh = stepHit(mx, my);
+  p.cursor(sh >= 0 && sh < EV.length ? p.HAND : hover >= 0 ? p.CROSS : p.ARROW);
+  p.background(...theme.paper);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const show = hover >= 0 ? hover : cur;
+
+  // Cycle stripes for transfers: green where a beat moves, amber where a result waits.
+  for (let i = 0; i < N; i++) {
+    const r = D[i];
+    if (r[0] && r[1]) { p.noStroke(); p.fill(...green, 28); p.rect(cx(i), TOP, cx(i + 1) - cx(i), RH * ROWS.length); }
+    if (r[6] && !r[7]) { p.noStroke(); p.fill(...amber, 40); p.rect(cx(i), TOP, cx(i + 1) - cx(i), RH * ROWS.length); }
+  }
+  ROWS.forEach(([name, idx], j) => {
+    const yt = TOP + j * RH + 3, yb = TOP + (j + 1) * RH - 3, ym = (yt + yb) / 2;
+    setFont(10.5 * k + 1.5, false); p.noStroke(); p.fill(...theme.ink); p.textAlign(p.RIGHT, p.CENTER);
+    p.text(name, LX - 6, ym);
+    p.stroke(...theme.ink); p.strokeWeight(1.3); p.noFill();
+    if (idx === "clk") {
+      p.beginShape();
+      for (let i = 0; i < N; i++) {
+        const a = cx(i), b = (cx(i) + cx(i + 1)) / 2, c = cx(i + 1);
+        p.vertex(a, yb); p.vertex(a, yt); p.vertex(b, yt); p.vertex(b, yb); p.vertex(c, yb);
+      }
+      p.endShape();
+    } else if (idx === 3 || idx === 5 || idx === 8) {
+      for (let i = 0; i < N; i++) {
+        const v = D[i][idx], prev = i > 0 ? D[i - 1][idx] : undefined, next = i < N - 1 ? D[i + 1][idx] : undefined;
+        const a = cx(i), b = cx(i + 1), e = Math.min(4, (b - a) / 4);
+        if (v === null) { p.stroke(...theme.soft, 90); p.line(a, ym, b, ym); continue; }
+        p.stroke(...theme.ink);
+        const l = v !== prev ? a + e : a, r = v !== next ? b - e : b;
+        p.line(l, yt, r, yt); p.line(l, yb, r, yb);
+        if (v !== prev) { p.line(a, ym, l, yt); p.line(a, ym, l, yb); }
+        if (v !== next) { p.line(r, yt, b, ym); p.line(r, yb, b, ym); }
+        if (v !== prev) {
+          let run = 1; while (i + run < N && D[i + run][idx] === v) run++;
+          const label = idx === 3 ? v.slice(4) : String(v);
+          setFont(9.5 * k + 1, false); p.noStroke();
+          const faded = idx === 3 && !D[i][0];
+          p.fill(...(faded ? theme.soft : theme.ink));
+          if (p.textWidth(label) < cx(i + run) - a - 6) { p.textAlign(p.CENTER, p.CENTER); p.text(label, (a + cx(i + run)) / 2, ym); }
+        }
+      }
+    } else {
+      p.beginShape();
+      for (let i = 0; i < N; i++) {
+        const y = D[i][idx] ? yt : yb;
+        p.vertex(cx(i), y); p.vertex(cx(i + 1), y);
+      }
+      p.endShape();
+    }
+  });
+  // Time axis and cursor.
+  setFont(10 * k + 1, false); p.noStroke(); p.fill(...theme.soft); p.textAlign(p.CENTER, p.TOP);
+  for (let i = 0; i < N; i += 5) p.text(`${i * 10} ns`, cx(i), TOP + ROWS.length * RH + 4);
+  p.textAlign(p.RIGHT, p.TOP); p.text("10 ns per cycle", RX, TOP + ROWS.length * RH + 16);
+  const xc = (cx(show) + cx(show + 1)) / 2;
+  p.stroke(...theme.accent); p.strokeWeight(1.6); p.line(xc, TOP - 4, xc, TOP + ROWS.length * RH);
+  if (hover >= 0 && hover !== cur) { p.stroke(...theme.accent, 90); p.strokeWeight(1); const xx = (cx(cur) + cx(cur + 1)) / 2; p.line(xx, TOP, xx, TOP + ROWS.length * RH); }
+
+  // Explanation column: events as steps, then the cursor's cycle decoded.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  EV.forEach(([name, at], i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step);
+    p.noStroke(); p.fill(...(i === step ? theme.accent : theme.ink));
+    p.textAlign(p.LEFT, p.TOP); p.text(`${i + 1}  ${name} (cycle ${at})`, W + 16, 2 + i * 15);
+  });
+  const ly = 2 + EV.length * 15 + 8;
+  p.stroke(...theme.soft, 80); p.line(W + 16, ly - 5, width - 4, ly - 5);
+  const r = D[show], [a0, b0, a1, b1] = sb(r[3]);
+  setFont(12.5 * Math.max(k, 0.85), true); p.noStroke(); p.fill(...theme.accent); p.textAlign(p.LEFT, p.TOP);
+  p.text(`Cycle ${show}, ${show * 10} ns`, W + 16, ly);
+  const moved = r[0] && r[1], waits = r[6] && !r[7];
+  let t = moved
+    ? `A beat moves (TVALID and TREADY high): a0 = ${a0}, b0 = ${b0}, a1 = ${a1}, b1 = ${b1}, adding ${a0 * b0 + a1 * b1} two cycles later${r[2] ? "; TLAST ends the vector" : ""}.`
+    : r[0] ? "TVALID is high but TREADY is low: the beat waits." : "No beat: TVALID is low (the source paused).";
+  if (r[6]) t += waits ? ` The result ${r[8]} waits: m_tready is low, so s_tready drops and the pipeline holds.` : ` The result ${r[8]} is taken.`;
+  t += ` acc = ${r[5]}.`;
+  setFont(12.5 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(t, W + 16, ly + 18, SIDE - 18);
+};
+```
+
+Figure: My Icarus run of the engine with random gaps and stalls, sampled at each rising edge for 20 cycles (made-up input values). Click the events or point at any cycle.
+
+---
+
+```notes
+What Yosys makes of it, and what Vivado should report.
+- Two DSP48E1 slices do everything: the multipliers, the adder of the two products through the cascade, and the accumulator in the C register.
+- 37 LUTs and 35 flip-flops of glue; the 64-bit version needs four DSPs and nothing more.
+- The Yosys netlist, simulated with Yosys's models of the Xilinx cells, passes the same testbench.
+- Timing: about 4 ns of DSP delay at speed grade minus 1, well inside 10 ns: expect positive slack.
+```
+
+**Simulate** (Yosys 0.33, `synth_xilinx -family xc7 -noiopad`: an estimate of Vivado's result, not Vivado's count). Simulated with Yosys's models of the 7-series cells, the netlist passes the same testbench.
+
+Table: Yosys's 7-series mapping of the engine, for a 32-bit stream (2 lanes) and a 64-bit stream (4 lanes).
+
+| Resource | 32-bit stream | 64-bit stream | Role |
+| :-- | --: | --: | :-- |
+| DSP48E1 | 2 | 4 | multipliers, the adder chain, the accumulator |
+| LUT (LUT2/3/5) | 37 | 37 | glue logic |
+| Flip-flop (FDRE) | 35 | 35 | output register, valid, last |
+| INV | 3 | 3 | inverters Vivado folds into LUTs (my expectation) |
+
+Each DSP48E1 holds a 25 × 18 multiplier and a 48-bit adder-accumulator;[^cite-ug479] Yosys chained the two slices through PCOUT–PCIN and folded the accumulator into the first slice's C register.[^cite-yosys-dsp] Summing the beat's products first (my first version) kept the accumulator in the fabric: 8 CARRY4s, 32 more flip-flops.
+
+**On the board.** Expect 2 DSP48E1 for the engine. The longest path, 2.31 + 1.52 ns of DSP delay in speed grade −1,[^cite-ds187-dsp] predicts a WNS of several nanoseconds and zero TNS at 100 MHz. **Explain.** Write RTL the hard blocks can absorb. **Try next.** `chparam -set DATA_W 64`: four lanes, no extra fabric.
+
+[^cite-ug479]: AMD, UG479 v1.10 [@ug479].
+[^cite-yosys-dsp]: Yosys documentation [@yosys-xilinx], `xilinx_dsp`.
+[^cite-ds187-dsp]: AMD, DS187 v1.21 [@ds187], Table 66; the part is `xc7z020clg400-1` in the PYNQ-Z1 base overlay's build script [@pynq-sdist].
+
+## Overlay and Speed-Up
+
+```notes
+The board path: a block design with an AXI DMA.
+- The DMA's read channel turns a buffer in DDR into an AXI stream; the write channel turns the engine's output stream back into memory.
+- Settings that matter: no scatter-gather, buffer length register 26 bits (PYNQ's default maximum is 16 KB), 32-bit stream.
+- The DMA reaches DDR through a high-performance port; the PS controls it through a general-purpose port.
+- Save the .bit and the .hwh with the same name.
+```
+
+**Build** (the block design, Figure 3). The Zynq processing system with FCLK0 at 100 MHz, as in the PYNQ-Z1 base overlay;[^cite-base-fclk] an **AXI DMA** with scatter-gather off and both channels on, whose read channel (MM2S) turns a buffer in DDR into an AXI stream and whose write channel (S2MM) writes a stream back to memory;[^cite-pg021-core] the engine between them, added as an RTL module reference; the DMA's masters on the high-performance port S_AXI_HP0, a 32- or 64-bit port with 1 KB FIFOs into the DDR controller,[^cite-ug585-hp] and its control registers on the general-purpose port. Set the DMA's buffer-length register to 26 bits, its maximum, since PYNQ's default is 14 bits, 16 KB per transfer.[^cite-pynq-dma] Build the bitstream and copy the `.bit` and the `.hwh` to the board with the same name: PYNQ reads the design from the `.hwh`.[^cite-pynq-hwh] Read the utilisation report and WNS/TNS before copying, and check `Clocks.fclk0_mhz` on the board.
+
+[^cite-base-fclk]: PYNQ 3.0.1 [@pynq-sdist], `boards/Pynq-Z1/base/base.tcl`: FCLK0 is the 1,000 MHz IO PLL divided by 5 and 2; the CPUs run at 650 MHz.
+[^cite-pg021-core]: AMD, PG021 [@pg021]; the length field can be 8 to 26 bits wide.
+[^cite-ug585-hp]: AMD, UG585 [@ug585], AXI_HP interfaces.
+[^cite-pynq-dma]: PYNQ documentation, DMA [@pynq-dma], which also warns that a stream without TLAST never completes a transfer.
+[^cite-pynq-hwh]: PYNQ documentation, Overlay Design [@pynq-overlay-design].
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  D["DDR3 (PS)"] <--> HP["S_AXI_HP0"]
+  HP --> MM["DMA read (MM2S)"]
+  MM -- "AXI4-Stream, 32 bits" --> E["dot8_axis"]
+  E -- "one 32-bit sum per vector" --> S2["DMA write (S2MM)"]
+  S2 --> HP
+  CPU["Cortex-A9, Python"] -- "M_AXI_GP0: DMA registers" --> MM
+  CPU --> S2
+```
+
+Figure: The overlay: the AXI DMA moves a buffer from DDR through the engine and writes the sum back; Python sets up each transfer through the general-purpose port.
+
+---
+
+```notes
+The notebook: five steps.
+- Load the overlay; the DMA's name in the block design becomes an attribute.
+- allocate gives physically contiguous buffers that are also NumPy arrays; pack the pairs into them.
+- Arm the receive channel, start the send channel, wait for both. transfer flushes the buffer from the caches first.
+- Time NumPy on the same data, with the inputs converted to int32 first.
+- Check the two sums agree before timing anything.
+```
+
+**Build** (the notebook). `allocate` returns a physically contiguous buffer that is also a NumPy array;[^cite-pynq-alloc] the send channel's `transfer` flushes it from the CPU's caches before starting, and `wait` polls the channel until it is idle.[^cite-pynq-src]
+
+```python
+import numpy as np, time
+from pynq import Overlay, allocate
+ol, N = Overlay("dot8.bit"), 1 << 20           # dot8.hwh beside it; 1 M pairs
+dma = ol.axi_dma_0
+rng = np.random.default_rng(1)
+a, b = (rng.integers(-128, 128, N, dtype=np.int8) for _ in range(2))
+src = allocate(shape=(N // 2,), dtype=np.uint32)   # 2 pairs per word
+dst = allocate(shape=(1,), dtype=np.int32)
+src.view(np.int8)[0::2], src.view(np.int8)[1::2] = a, b
+t = time.perf_counter()
+dma.recvchannel.transfer(dst); dma.sendchannel.transfer(src)
+dma.sendchannel.wait(); dma.recvchannel.wait()
+t_pl = time.perf_counter() - t
+t = time.perf_counter()
+ref = np.dot(a.astype(np.int32), b.astype(np.int32))
+t_np = time.perf_counter() - t
+print(dst[0] == ref, t_np * 1e3, t_pl * 1e3, t_np / t_pl)
+```
+
+[^cite-pynq-alloc]: PYNQ documentation, Allocate [@pynq-allocate].
+[^cite-pynq-src]: PYNQ 3.0.1 [@pynq-sdist], `pynq/lib/dma.py`.
+
+---
+
+```notes
+Predict the speed-up before measuring it.
+- The overlay's time: a fixed cost per call, plus 5 ns per pair, two bytes at 400 MB/s.
+- NumPy's time on the A9: a guess, 5 to 20 ns per pair. Measure it with the notebook.
+- Speed-up can never exceed NumPy's time per pair over 5 ns, however large N. With 10 ns, 2x.
+- Below the break-even size the fixed cost wins and the overlay is slower. Point at the figure.
+```
+
+**Predict.** The overlay takes $T_0 + 5\ \text{ns} \times N$: two bytes per pair at 400 MB/s, plus a fixed cost per call $T_0$ for Python, the register writes, the cache flush and the polling. NumPy takes $cN$. I have no measured $c$ for NumPy on the 650 MHz Cortex-A9, nor $T_0$ for PYNQ, so Figure 4 offers guesses: **replace them with the notebook's numbers.** Whatever they are, the speed-up can never exceed $c / 5\ \text{ns}$, and below the break-even size $N^* = T_0 / (c - 5\ \text{ns})$ the overlay loses.
+
+```p5
+// Predicted time for one int8 dot product of N pairs: NumPy on the Cortex-A9
+// (t = c N, c a guess to replace by your measurement) against the overlay
+// (t = T0 + N x 5 ns: two bytes per pair over a 400 MB/s stream, plus a
+// fixed cost per call, also a guess). Pills pick c and T0; point at the plot.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 230, k = Math.min(1, W / 680);
+const CS = [5e-9, 10e-9, 20e-9], T0S = [20e-6, 100e-6, 500e-6], TS = 5e-9;
+let canvas, ci = 1, ti = 1, nPick = 1e6;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const PW = (SIDE - 30) / 3, pX = (i) => W + 16 + i * (PW + 6);
+const R1 = 17, R2 = 61;
+const pillAt = (mx, my, y) => (my < y || my > y + 20 ? -1 : [0, 1, 2].findIndex((i) => mx >= pX(i) && mx <= pX(i) + PW));
+const x0 = 56 * k + 14, x1 = W - 12, y0 = 10, y1 = H - 38;
+const X = (n) => x0 + ((Math.log10(n) - 2) / 6) * (x1 - x0);
+const Y = (t) => y1 - ((Math.log10(t) + 6) / 7) * (y1 - y0);
+const nAt = (mx, my) => (mx < x0 || mx > x1 || my < y0 || my > y1 ? null : 10 ** (2 + ((mx - x0) / (x1 - x0)) * 6));
+const time = (t) => (t >= 1 ? `${t.toFixed(2)} s` : t >= 1e-3 ? `${(t * 1e3).toFixed(t >= 0.1 ? 0 : 2)} ms` : `${(t * 1e6).toFixed(0)} µs`);
+const big = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)} M` : n >= 1e3 ? `${(n / 1e3).toFixed(0)} k` : n.toFixed(0));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const a = pillAt(mx, my, R1), b = pillAt(mx, my, R2), n = nAt(mx, my);
+  if (a >= 0) ci = a;
+  else if (b >= 0) ti = b;
+  else if (n) nPick = n;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse();
+  const hn = nAt(mx, my);
+  p.cursor(pillAt(mx, my, R1) >= 0 || pillAt(mx, my, R2) >= 0 ? p.HAND : hn ? p.CROSS : p.ARROW);
+  p.background(...theme.paper);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12];
+  const green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const c = CS[ci], T0 = T0S[ti];
+  const tNp = (n) => c * n, tFp = (n) => T0 + TS * n;
+
+  setFont(10.5 * k + 1, false);
+  for (let e = 2; e <= 8; e++) {
+    const x = X(10 ** e);
+    p.stroke(...theme.soft, 40); p.strokeWeight(1); p.line(x, y0, x, y1);
+    p.noStroke(); p.fill(...theme.soft); p.textAlign(p.CENTER, p.TOP); p.text(`10${["²", "³", "⁴", "⁵", "⁶", "⁷", "⁸"][e - 2]}`, x, y1 + 4);
+  }
+  ["1 µs", "10 µs", "100 µs", "1 ms", "10 ms", "100 ms", "1 s", "10 s"].forEach((l, i) => {
+    const y = Y(10 ** (i - 6));
+    p.stroke(...theme.soft, 40); p.line(x0, y, x1, y);
+    p.noStroke(); p.fill(...theme.soft); p.textAlign(p.RIGHT, p.CENTER); p.text(l, x0 - 5, y);
+  });
+  p.stroke(...theme.ink); p.line(x0, y1, x1, y1); p.line(x0, y0, x0, y1);
+  p.noStroke(); p.fill(...theme.ink); setFont(11 * k + 1.5, false); p.textAlign(p.CENTER, p.TOP);
+  p.text("pairs N in one dot product (log)", (x0 + x1) / 2, y1 + 18);
+
+  const curve = (f, col) => {
+    p.stroke(...col); p.strokeWeight(2.2); p.noFill(); p.beginShape();
+    for (let e = 2; e <= 8.0001; e += 0.05) { const t = f(10 ** e); if (t <= 10) p.vertex(X(10 ** e), Y(t)); }
+    p.endShape();
+  };
+  curve(tNp, amber); curve(tFp, green);
+  setFont(11 * k + 1.5, true); p.noStroke();
+  p.fill(...amber); p.textAlign(p.RIGHT, p.BOTTOM); p.text("NumPy on the A9", X(2e5) - 4, Y(tNp(2e5)) - 4);
+  p.fill(...green); p.textAlign(p.LEFT, p.BOTTOM); p.text("overlay: T0 + 5 ns × N", X(150), Y(tFp(150)) - 3);
+  const nStar = c > TS ? T0 / (c - TS) : Infinity;
+  if (nStar < 1e8) {
+    p.stroke(...theme.ink, 110); p.strokeWeight(1); p.drawingContext.setLineDash([3, 3]);
+    p.line(X(nStar), y0, X(nStar), y1); p.drawingContext.setLineDash([]);
+    p.noStroke(); p.fill(...theme.ink); setFont(10.5 * k + 1, false); p.textAlign(p.RIGHT, p.TOP);
+    p.text(`break-even ${big(nStar)}`, X(nStar) - 4, y0 + 2);
+  }
+  const n = hn || nPick;
+  p.stroke(...theme.accent); p.strokeWeight(1.4); p.line(X(n), y0, X(n), y1);
+  p.noStroke(); p.fill(...theme.accent); p.circle(X(n), Y(tNp(n)), 7); p.circle(X(n), Y(tFp(n)), 7);
+
+  // Explanation column.
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  const row = (label, y, vals, sel, fmt) => {
+    setFont(11, false); p.noStroke(); p.fill(...theme.soft); p.textAlign(p.LEFT, p.TOP); p.text(label, W + 16, y - 15);
+    vals.forEach((v, i) => {
+      const on = i === sel;
+      p.stroke(...theme.accent); p.strokeWeight(1); p.fill(...(on ? theme.accent : theme.paper)); p.rect(pX(i), y, PW, 20, 10);
+      p.noStroke(); p.fill(...(on ? theme.paper : theme.accent)); setFont(11, true); p.textAlign(p.CENTER, p.CENTER); p.text(fmt(v), pX(i) + PW / 2, y + 10);
+    });
+  };
+  row("NumPy per pair (guess)", R1, CS, ci, (v) => `${v * 1e9} ns`);
+  row("Fixed cost per call (guess)", R2, T0S, ti, (v) => `${v * 1e6} µs`);
+  const ly = R2 + 32;
+  p.stroke(...theme.soft, 80); p.line(W + 16, ly - 5, width - 4, ly - 5);
+  setFont(12.5 * Math.max(k, 0.85), true); p.noStroke(); p.fill(...theme.accent); p.textAlign(p.LEFT, p.TOP);
+  p.text(`N = ${big(n)} pairs`, W + 16, ly);
+  const s = tNp(n) / tFp(n);
+  const text = `NumPy ${time(tNp(n))}; overlay ${time(tFp(n))} (${time(T0)} fixed + ${time(TS * n)} streaming). Speed-up ${s.toFixed(2)}×, never above ${(c / TS).toFixed(0)}× however large N: the stream, not the engine, sets the limit.`;
+  setFont(12.5 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(text, W + 16, ly + 18, SIDE - 18);
+};
+```
+
+Figure: Predicted time for one dot product, NumPy against the overlay, on log-log axes; both costs per pair and the fixed cost are guesses, to be replaced by your measurements. Pick them, then point at a size.
+
+---
+
+```notes
+Amdahl's law on the data movement, and the checklist.
+- Amdahl: speeding up a fraction F of the work by S gives 1 over (1 minus F plus F over S).
+- Made-up example: 60 percent of a program's time in dot products, 2x faster: 1.43x overall.
+- The DMA's fixed cost acts like a serial part: it does not shrink as the engine gets faster.
+- On the board: measure c and T0, redraw the figure with your numbers, and see whether the break-even moved.
+```
+
+> **Proposition** (Amdahl's law). If a fraction $F$ of a task's time is sped up by a factor $S$, the whole task speeds up by $1 / \big((1-F) + F/S\big)$, at most $1/(1-F)$.[^cite-amdahl]
+
+> **Example** (Made-up numbers). A program spends 60% of its time in dot products and the overlay does them 2× faster: $1/(0.4 + 0.3) = 1.43\times$. Even an infinitely fast engine gives only $1/0.4 = 2.5\times$. And within one call, $T_0$ is a serial part that no engine shrinks: at $N = 10^4$ pairs and $T_0 = 100\ \mu$s it is 67% of the overlay's time.
+
+**On the board.** Run the notebook for $N = 10^3$ to $10^7$ and fit $c$ and $T_0$. **Predicted:** the sums agree exactly; the overlay's slope is close to 5 ns per pair; $T_0$ and $c$ are what you came to measure. **Explain.** An accelerator's speed-up is capped by its data path and eaten by its fixed costs; both are visible before any RTL is written. **Try next.** Widen the stream to 64 bits (the HP port allows it): the slope halves to 2.5 ns per pair, and the ceiling doubles.
+
+[^cite-amdahl]: MIT 6.004, 2017 [@mit6004-amdahl], after Amdahl's 1967 argument.
+
+**Checklist.** ☐ `dot8` and `np.dot` on int32 agree, and int8 `np.dot` visibly does not. ☐ cocotb passes with stalls; the planted bug fails. ☐ Yosys: 2 DSP48E1. ☐ Vivado: positive slack at 100 MHz, 2 DSPs in the engine. ☐ The notebook's sum equals NumPy's. ☐ $c$, $T_0$ and the break-even $N^*$, measured.
