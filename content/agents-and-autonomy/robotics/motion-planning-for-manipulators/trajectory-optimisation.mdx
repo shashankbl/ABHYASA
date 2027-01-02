@@ -1,0 +1,569 @@
+---
+title: Trajectory Optimisation and Practice
+description: 'Planning as optimisation (CHOMP and TrajOpt), graphs of convex sets that make it convex, and how MoveIt assembles planners, collision checking and time scaling'
+date: 2027-01-02
+tags: [Robotics]
+order: 2
+---
+
+```notes
+Section 9.2: from "any path" to "a good path".
+- Sub-section a: write the path as numbers and minimise a cost; CHOMP and TrajOpt, and why they get stuck in local minima.
+- Sub-section b: graphs of convex sets: cut free space into convex pieces and the problem becomes convex.
+- Sub-section c: MoveIt, where sampling planners, optimisers, collision checking and time scaling meet.
+```
+
+## CHOMP and TrajOpt
+
+```notes
+Planning as optimisation.
+- Parametrise the path (waypoints), write a cost, minimise. Needs a starting guess; finds a local optimum.
+- The cost: smoothness (a quadratic with matrix A) plus an obstacle cost on the signed distance.
+- CHOMP's trick: step along A⁻¹ times the gradient. A⁻¹ turns a push on a few waypoints into a smooth bend of the whole curve.
+- Figure: compare the two buttons; note they end in different valleys. Both are local.
+```
+
+A planner can also treat the path as the unknown of an optimisation: represent it by finitely many numbers (waypoints, spline or polynomial coefficients), and minimise a cost subject to the constraints, with collision avoidance among them. Gradient methods then find a locally optimal path, provided they start from a guess close to one; since the problem is not convex, they can also stall far from any feasible path.[^cite-nlp]
+
+Take $N$ waypoints $\xi = (q_1, \dots, q_N)$ between a fixed $q_0 = q_\text{start}$ and $q_{N+1} = q_\text{goal}$, and the cost
+
+$$
+U(\xi) = \underbrace{\tfrac12 \sum_{i=0}^{N} \lVert q_{i+1} - q_i \rVert^2}_{f_\text{smooth}} + \lambda \sum_{i=1}^{N} c\big(d(q_i)\big),
+$$
+
+where $d(q)$ is the signed distance to the obstacles and $c$ a penalty that is zero far from them and grows inside. The smoothness term is a quadratic, $f_\text{smooth} = \tfrac12 \xi^{\mathsf T} A \xi + b^{\mathsf T}\xi + \text{const}$, with $A$ the finite-difference matrix (2 on the diagonal, $-1$ beside it, per joint).
+
+> **Definition** (Covariant gradient step). The step of steepest descent measured in the smoothness norm $\lVert \delta \rVert_A^2 = \delta^{\mathsf T} A \delta$ is
+>
+> $$
+> \xi \leftarrow \xi - \eta\, A^{-1} \nabla U(\xi).
+> $$
+>
+> $A^{-1}$ has no zero entries: it spreads a push on a few waypoints over the whole trajectory as a smooth bend.
+
+**CHOMP** (Ratliff et al.) refines trajectories with such covariant gradient steps; it accepts initial paths that collide, so it can plan from a straight line on its own.[^cite-chomp] Its costs do not depend on how the trajectory is timed, and its obstacle cost reads a precomputed signed distance field.[^cite-chompsd] The journal version adds Hamiltonian Monte Carlo to escape high-cost local minima and hard constraints along the path.[^cite-zucker] The figure compares the covariant step with the plain gradient.[^fig-chomp]
+
+[^cite-nlp]: Lynch and Park, 2017 [@lynch2017], Section 10.7.
+[^cite-chomp]: Ratliff et al., 2009 [@ratliff2009].
+[^cite-chompsd]: Schulman et al., 2013 [@schulman2013], Section II, describing CHOMP.
+[^cite-zucker]: Zucker et al., 2013 [@zucker2013].
+[^fig-chomp]: Made-up C-space; 30 waypoints; obstacle weight 4, margin 0.6; steps $\eta = 0.05$ (covariant) and 0.1 (plain). The figure's penalty is ours, not CHOMP's exact one.
+
+```p5
+// A toy CHOMP: 30 waypoints between a fixed start and goal in a 2-D C-space
+// with two round C-obstacles, improved by the covariant (A⁻¹-smoothed) gradient
+// or by the plain gradient, from the same straight-line start.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 220, k = Math.min(1, W / 680);
+const OB = [[5.0, 3.2, 1.3], [8.2, 1.7, 0.9], [11.6, 4.2, 0.8]], S0 = [0.8, 2.6], G0 = [14.2, 3.0], N = 30, EPS = 0.6;
+const SX = (W - 8) / 15, SY = (H - 30) / 6.2, S = Math.min(SX, SY), X0 = (W - 15 * S) / 2, Y0 = 8;
+const ITERS = 60, RATES = [0.05, 0.1]; // covariant, plain
+let canvas, mode = 0, it = 0, playing = false, since = 0, runs = null;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+// The signed distance to the nearest obstacle, its gradient, and the obstacle
+// cost: zero beyond EPS, quadratic within it, linear inside.
+const sd = (x, y) => Math.min(...OB.map(([cx, cy, r]) => Math.hypot(x - cx, y - cy) - r));
+const sdGrad = (x, y) => {
+  const h = 1e-4;
+  return [(sd(x + h, y) - sd(x - h, y)) / (2 * h), (sd(x, y + h) - sd(x, y - h)) / (2 * h)];
+};
+const c = (d) => (d > EPS ? 0 : d >= 0 ? (EPS - d) ** 2 / (2 * EPS) : EPS / 2 - d);
+const dc = (d) => (d > EPS ? 0 : d >= 0 ? -(EPS - d) / EPS : -1);
+// A is the smoothness metric (finite differences: 2 on the diagonal, −1 beside
+// it); its inverse spreads a push on one waypoint smoothly over all of them.
+const Ainv = (() => {
+  const a = Array.from({ length: N }, (_, i) => Array.from({ length: 2 * N }, (_, j) => (j === i + N ? 1 : j < N && i === j ? 2 : j < N && Math.abs(i - j) === 1 ? -1 : 0)));
+  for (let i = 0; i < N; i++) {
+    const pv = a[i][i];
+    for (let j = 0; j < 2 * N; j++) a[i][j] /= pv;
+    for (let r = 0; r < N; r++) if (r !== i) { const fr = a[r][i]; for (let j = 0; j < 2 * N; j++) a[r][j] -= fr * a[i][j]; }
+  }
+  return a.map((row) => row.slice(N));
+})();
+const costs = (xi) => {
+  const pts = [S0, ...xi, G0];
+  let sm = 0, ob = 0;
+  for (let i = 1; i < pts.length; i++) sm += 0.5 * ((pts[i][0] - pts[i - 1][0]) ** 2 + (pts[i][1] - pts[i - 1][1]) ** 2);
+  for (const q of xi) ob += 4 * c(sd(...q));
+  return [sm, ob, Math.min(...xi.map((q) => sd(...q)))];
+};
+const gradient = (xi) => {
+  const pts = [S0, ...xi, G0];
+  return xi.map((q, i) => {
+    const a = pts[i], b = pts[i + 2], g = sdGrad(...q), w = 4 * dc(sd(...q));
+    return [2 * q[0] - a[0] - b[0] + w * g[0], 2 * q[1] - a[1] - b[1] + w * g[1]];
+  });
+};
+const run = (cov) => {
+  let xi = Array.from({ length: N }, (_, i) => [S0[0] + ((G0[0] - S0[0]) * (i + 1)) / (N + 1), S0[1] + ((G0[1] - S0[1]) * (i + 1)) / (N + 1)]);
+  const hist = [xi];
+  for (let t = 0; t < ITERS; t++) {
+    const g = gradient(xi), eta = RATES[cov ? 0 : 1];
+    const step = cov ? Ainv.map((row) => [0, 1].map((d) => row.reduce((s, v, j) => s + v * g[j][d], 0))) : g;
+    xi = xi.map((q, i) => [q[0] - eta * step[i][0], q[1] - eta * step[i][1]]);
+    hist.push(xi);
+  }
+  return hist;
+};
+
+const X = (x) => X0 + x * S, Y = (y) => Y0 + (6.2 - y) * S;
+const buttons = [
+  { id: "play", x: W + 16, y: 1, w: 70 },
+  { id: "reset", x: W + 92, y: 1, w: 64 },
+  { id: "m0", x: W + 16, y: 28, w: 112 },
+  { id: "m1", x: W + 134, y: 28, w: Math.max(90, SIDE - 136) },
+];
+const buttonAt = (mx, my) => buttons.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+  runs = [run(true), run(false)];
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = buttonAt(mx, my);
+  if (!b) return;
+  if (b.id === "play") {
+    if (it >= ITERS) it = 0;
+    playing = !playing;
+  } else if (b.id === "reset") {
+    playing = false;
+    it = 0;
+  } else {
+    mode = b.id === "m0" ? 0 : 1;
+    it = 0;
+    playing = true;
+  }
+  since = p.millis();
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hover = buttonAt(mx, my), f = Math.max(k, 0.85);
+  p.cursor(hover ? p.HAND : p.ARROW);
+  if (playing && p.millis() - since > 90) {
+    it = Math.min(ITERS, it + 1);
+    since = p.millis();
+    if (it === ITERS) playing = false;
+  }
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12], green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  p.background(...theme.paper);
+
+  // The C-space: obstacles with their cost margin (dashed), start and goal.
+  p.noFill();
+  p.stroke(...theme.soft, 160);
+  p.strokeWeight(1);
+  p.rect(X(0), Y(6.2), 15 * S, 6.2 * S);
+  for (const [cx, cy, r] of OB) {
+    p.noStroke();
+    p.fill(...theme.soft, 120);
+    p.circle(X(cx), Y(cy), 2 * r * S);
+    p.noFill();
+    p.stroke(...theme.soft, 140);
+    p.drawingContext.setLineDash([3, 3]);
+    p.circle(X(cx), Y(cy), 2 * (r + EPS) * S);
+    p.drawingContext.setLineDash([]);
+  }
+  // The trajectory: the straight start (faint), the current iterate, its waypoints.
+  const hist = runs[mode], xi = hist[it], pts = [S0, ...xi, G0];
+  p.stroke(...theme.ink, 60);
+  p.strokeWeight(1);
+  p.line(X(S0[0]), Y(S0[1]), X(G0[0]), Y(G0[1]));
+  p.stroke(...theme.accent);
+  p.strokeWeight(2);
+  for (let i = 1; i < pts.length; i++) p.line(X(pts[i - 1][0]), Y(pts[i - 1][1]), X(pts[i][0]), Y(pts[i][1]));
+  p.noStroke();
+  for (const q of xi) {
+    p.fill(...(sd(...q) < 0 ? amber : theme.accent));
+    p.circle(X(q[0]), Y(q[1]), 5);
+  }
+  p.fill(...green);
+  p.circle(X(S0[0]), Y(S0[1]), 10);
+  p.circle(X(G0[0]), Y(G0[1]), 10);
+  p.fill(...theme.soft);
+  setFont(10.5 * f, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("A 2-D C-space (made up): obstacles, their cost margin (dashed), start and goal (green)", W / 2, H - 14);
+
+  // The explanation column.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of buttons) {
+    const on = (b.id === "play" && playing) || b.id === `m${mode}`;
+    const label = b.id === "play" ? (playing ? "Pause" : "Play") : b.id === "reset" ? "Reset" : b.id === "m0" ? "Covariant (CHOMP)" : "Plain gradient";
+    p.fill(...theme.accent, on ? 255 : b === hover ? 90 : b.y > 10 ? 28 : 200);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on || b.y < 10 ? theme.paper : theme.accent));
+    setFont(11.5 * f, true);
+    p.text(label, b.x + b.w / 2, b.y + 12);
+  }
+  const [sm, ob, dmin] = costs(xi), x = W + 16;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * f, true);
+  p.fill(...theme.accent);
+  p.text(`Iteration ${it} of ${ITERS}`, x, 58);
+  setFont(12 * f, false);
+  p.fill(...theme.ink);
+  p.text(`Smoothness ${sm.toFixed(2)} · obstacle ${ob.toFixed(2)}\nClosest approach ${dmin.toFixed(2)}${dmin < 0 ? " (inside)" : ""}`, x, 58 + 18 * f, SIDE - 18);
+  const say = mode === 0
+    ? "Each step multiplies the gradient by A⁻¹: a push on the waypoints in the obstacle (amber) bends the whole curve, and it stays smooth and evenly spaced."
+    : "The plain gradient moves only the waypoints the obstacle touches; the rest follow slowly, through the smoothness term, so the curve kinks and bunches first.";
+  p.text(say, x, 58 + 56 * f, SIDE - 18);
+};
+```
+
+Figure: A toy CHOMP in a made-up 2-D C-space: 60 covariant steps (the whole curve bends, smoothly) against 60 plain gradient steps (only the colliding waypoints move at first), from the same straight line. Press Play; switch methods.
+
+---
+
+```notes
+TrajOpt: sequential convex optimisation, and the numbers.
+- Each iteration: convexify the problem around the current path, solve within a trust region, accept or shrink.
+- Constraints become l1 penalties with a growing weight; collisions become a hinge on the linearised signed distance.
+- The table: 198 problems on a PR2 arm. More solved, faster, shorter. Multi-start helps a lot.
+- Then the catch, from Tedrake: a path that goes right round an obstacle will not switch to the left. That is what sampling and GCS address.
+```
+
+**TrajOpt** (Schulman et al.) solves the same kind of problem by **sequential convex optimisation**: it replaces the cost and constraints by convex approximations around the current trajectory, solves that within a **trust region** (a box around the current iterate), and grows or shrinks the box by how well the model predicted the improvement. Constraints become $\ell_1$ penalties, $\lvert g(x)\rvert^+$ for $g(x) \le 0$ and $\lvert h(x) \rvert$ for $h(x) = 0$, whose weight grows in an outer loop until they are met; collision avoidance is a hinge penalty on the linearised signed distance, computed with GJK and EPA, and it also covers the robot's swept volume between time steps.[^cite-trajopt]
+
+[^cite-trajopt]: Schulman et al., 2013 [@schulman2013], Sections III to V; Schulman et al., 2014 [@schulman2014].
+
+Table: Arm planning on 198 problems for a 7-dof PR2 arm (Schulman et al., 2013, Table I; one planner omitted). "Multi" tries several initial trajectories; length is relative to the shortest path found.
+
+| Planner | Solved | Mean time (s) | Relative length |
+| --- | --- | --- | --- |
+| TrajOpt | 0.84 | 0.20 | 1.2 |
+| TrajOpt, multi | 0.99 | 0.32 | 1.2 |
+| OMPL RRT-Connect | 0.97 | 1.2 | 1.6 |
+| CHOMP | 0.66 | 3.1 | 2.4 |
+| CHOMP, multi | 0.85 | 6.0 | 2.6 |
+
+The catch is locality: a solver working on paths that pass an obstacle on the right will almost never find a shorter one on the left, because the path would have to get worse, by colliding, before it got better.[^cite-localmin]
+
+[^cite-localmin]: Tedrake, 2026 [@tedrake2026], Chapter 6, Kinematic trajectory optimization.
+
+**In practice.** Optimisers often polish a sampled path rather than plan alone: MoveIt can run OMPL first and hand its path to CHOMP or STOMP to smooth.[^cite-adapters]
+
+[^cite-adapters]: MoveIt documentation, Planning Adapters [@moveitadapters].
+
+## Graphs of Convex Sets
+
+```notes
+Make the optimisation convex by choosing where the path may go.
+- Cover free C-space with convex regions. A segment inside one region is collision-free; a path through overlapping regions is too.
+- The graph: a vertex per region, an edge per overlap. For a fixed route the path is a convex problem.
+- Choosing the route is combinatorial: a mixed-integer program. Its convex relaxation is tight, so GCS usually solves route and path in one convex program.
+- Figure: step through; the pills in step 4 compare routes.
+```
+
+Sampling planners reason globally but struggle with constraints on continuous curves; trajectory optimisation handles them but is local. **Graphs of convex sets (GCS)** aim at both. Inflate each sample, as a PRM would keep it, into a large **convex region** of free C-space. Within one region every straight segment is collision-free, and a path that passes from region to region through their overlaps is too. The regions and their overlaps form a graph, and planning becomes a shortest path in which visiting a vertex also means choosing a point (or a curve) in its set.[^cite-gcsidea]
+
+> **Definition** (Shortest path in a graph of convex sets). A graph whose vertices $v$ carry convex sets $X_v$, whose edge costs are convex functions of the points chosen at the two ends, and whose edges may carry convex constraints. The problem is to find a path from source to target and a point $x_v \in X_v$ at each vertex it visits, of least total cost.[^cite-gcsdef]
+
+The problem is hard in general (it can encode NP-hard problems), but written as a mixed-integer convex program it has a very tight convex relaxation: solving only the relaxation, with a little rounding, almost always recovers the optimum.[^cite-gcstight] For motion planning, Marcucci et al. put a Bézier curve with a time scaling in each region, so that velocity limits and smoothness hold at every instant, not only at samples.[^cite-gcs] Regions come from IRIS, which alternates separating hyperplanes with the largest inscribed ellipsoid, extended to C-space.[^cite-iris]
+
+[^cite-gcsidea]: Tedrake, 2026 [@tedrake2026], Chapter 6, Motion planning with graphs of convex sets.
+[^cite-gcsdef]: Tedrake, 2026 [@tedrake2026], Chapter 6; Marcucci et al., 2024 [@marcucci2024].
+[^cite-gcstight]: Tedrake, 2026 [@tedrake2026], Chapter 6; Marcucci et al., 2024 [@marcucci2024].
+[^cite-gcs]: Marcucci et al., 2023 [@marcucci2023].
+[^cite-iris]: Tedrake, 2026 [@tedrake2026], Chapter 6, Convex decomposition of collision-free configuration space.
+
+---
+
+```notes
+The toy, then the real arm.
+- Figure: six boxes, four routes. For each fixed route, the shortest path is a small convex problem; the pills give their lengths.
+- GCS does not enumerate routes: one convex relaxation picks route and points together.
+- Marcucci's iiwa numbers: 8 regions in 53 s; GCS shorter than PRM on all five tasks, and faster than plain PRM.
+- The rounded solution was the global optimum every time; the certificate was within 4.1% on average.
+```
+
+The toy below covers a made-up C-space with six boxes; for each fixed route through their graph, the shortest path is a small convex problem.[^fig-gcs]
+
+[^fig-gcs]: The sketch solves each route by projected gradient steps and compares the four; GCS instead solves one convex relaxation over all routes at once.
+
+```p5
+// Graphs of convex sets on a made-up 2-D C-space: obstacles, a cover of the
+// free space by six overlapping boxes, the graph of their overlaps, and the
+// shortest path along each route through it; GCS returns the shortest of all.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 230, k = Math.min(1, W / 680);
+const OBST = [[3.2, 0, 5.2, 3.6], [6.8, 2.2, 9.2, 5.3]]; // x0, y0, x1, y1
+const R = [[0, 0, 3.2, 6], [2.8, 3.8, 7.2, 6], [5.2, 0, 6.8, 6], [5.2, 0, 12, 2.2], [9.2, 0, 12, 6], [5.2, 5.3, 12, 6]];
+const QS = [1.0, 0.8], QG = [11.0, 3.6];
+const S = Math.min((W - 10) / 12, (H - 26) / 6), X0 = (W - 12 * S) / 2, Y0 = 4;
+const STEPS = ["Obstacles", "Convex regions", "Their graph", "One route", "The best route"];
+let canvas, step = 0, pick = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const inter = (a, b) => [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.min(a[2], b[2]), Math.min(a[3], b[3])];
+const overlaps = (a, b) => { const c = inter(a, b); return c[0] < c[2] && c[1] < c[3]; };
+const inBox = (q, b) => q[0] >= b[0] && q[0] <= b[2] && q[1] >= b[1] && q[1] <= b[3];
+const edges = [];
+R.forEach((a, i) => R.forEach((b, j) => { if (i < j && overlaps(a, b)) edges.push([i, j]); }));
+// Every simple route from the start's region to the goal's.
+const from = R.findIndex((b) => inBox(QS, b)), to = R.findIndex((b) => inBox(QG, b)), routes = [];
+const dfs = (i, path) => {
+  if (i === to) return void routes.push(path);
+  edges.forEach(([a, b]) => {
+    const j = a === i ? b : b === i ? a : -1;
+    if (j >= 0 && !path.includes(j)) dfs(j, [...path, j]);
+  });
+};
+dfs(from, [from]);
+// For a fixed route the problem is convex: one point in each overlap (a box),
+// segments in between; minimise total length by projected gradient steps.
+const solve = (route) => {
+  const boxes = route.slice(1).map((j, n) => inter(R[route[n]], R[j]));
+  let pts = boxes.map((b) => [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]);
+  for (let t = 0; t < 3000; t++) {
+    pts = pts.map((q, n) => {
+      const a = n ? pts[n - 1] : QS, c = n < pts.length - 1 ? pts[n + 1] : QG;
+      const da = Math.hypot(q[0] - a[0], q[1] - a[1]) || 1e-9, dc = Math.hypot(q[0] - c[0], q[1] - c[1]) || 1e-9, b = boxes[n];
+      const x = q[0] - 0.01 * ((q[0] - a[0]) / da + (q[0] - c[0]) / dc), y = q[1] - 0.01 * ((q[1] - a[1]) / da + (q[1] - c[1]) / dc);
+      return [Math.min(Math.max(x, b[0]), b[2]), Math.min(Math.max(y, b[1]), b[3])];
+    });
+  }
+  const all = [QS, ...pts, QG];
+  return { route, all, len: all.slice(1).reduce((s, q, n) => s + Math.hypot(q[0] - all[n][0], q[1] - all[n][1]), 0) };
+};
+const sols = routes.map(solve).sort((a, b) => a.len - b.len);
+const centre = (i) => [(R[i][0] + R[i][2]) / 2, (R[i][1] + R[i][3]) / 2];
+const X = (x) => X0 + x * S, Y = (y) => Y0 + (6 - y) * S;
+
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < STEPS.length;
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+// In step 4, the routes are pills under the explanation.
+const routeY = 32 + 3 * 15 + 8 + 50;
+const routeAt = (mx, my) => (step !== 3 ? -1 : sols.findIndex((_, i) => mx >= W + 16 && mx <= width - 4 && my >= routeY + i * 20 && my <= routeY + i * 20 + 17));
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, STEPS.length, W, 32), r = routeAt(mx, my);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step += c.go;
+  else if (r >= 0) pick = r;
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hitC = controlAt(mx, my), f = Math.max(k, 0.85);
+  p.cursor(usable(hitC) || stepHit(mx, my, STEPS.length, W, 32) >= 0 || routeAt(mx, my) >= 0 ? p.HAND : p.ARROW);
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12], green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  p.background(...theme.paper);
+
+  // The C-space and its obstacles.
+  p.noFill();
+  p.stroke(...theme.soft, 160);
+  p.strokeWeight(1);
+  p.rect(X(0), Y(6), 12 * S, 6 * S);
+  p.noStroke();
+  p.fill(...theme.soft, 130);
+  for (const [a, b, c, d] of OBST) p.rect(X(a), Y(d), (c - a) * S, (d - b) * S);
+  // The regions, each a box of free configurations (from step 2).
+  if (step >= 1) {
+    R.forEach(([a, b, c, d], i) => {
+      const used = step >= 3 && (step === 3 ? sols[pick] : sols[0]).route.includes(i);
+      p.stroke(...theme.accent, used ? 200 : 110);
+      p.strokeWeight(used ? 1.6 : 1);
+      p.fill(...theme.accent, used ? 40 : 14);
+      p.rect(X(a) + 1, Y(d) + 1, (c - a) * S - 2, (d - b) * S - 2, 3);
+    });
+  }
+  // The graph: a vertex per region, an edge per overlap.
+  if (step === 2) {
+    p.stroke(...theme.ink, 150);
+    p.strokeWeight(1.3);
+    for (const [i, j] of edges) p.line(X(centre(i)[0]), Y(centre(i)[1]), X(centre(j)[0]), Y(centre(j)[1]));
+    R.forEach((_, i) => {
+      p.stroke(...theme.ink);
+      p.fill(...theme.paper);
+      p.circle(X(centre(i)[0]), Y(centre(i)[1]), 18 * f);
+      p.noStroke();
+      p.fill(...theme.ink);
+      setFont(10.5 * f, true);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(String(i + 1), X(centre(i)[0]), Y(centre(i)[1]) + 1);
+    });
+  }
+  // A route's shortest path (step 4), or the best one (step 5).
+  if (step >= 3) {
+    const s = step === 3 ? sols[pick] : sols[0];
+    p.stroke(...theme.accent);
+    p.strokeWeight(2.6);
+    for (let n = 1; n < s.all.length; n++) p.line(X(s.all[n - 1][0]), Y(s.all[n - 1][1]), X(s.all[n][0]), Y(s.all[n][1]));
+    p.noStroke();
+    p.fill(...theme.accent);
+    for (const q of s.all.slice(1, -1)) p.circle(X(q[0]), Y(q[1]), 6);
+  }
+  p.noStroke();
+  p.fill(...green);
+  p.circle(X(QS[0]), Y(QS[1]), 10);
+  p.fill(...amber);
+  p.circle(X(QG[0]), Y(QG[1]), 10);
+  p.fill(...theme.soft);
+  setFont(10.5 * f, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("A made-up 2-D C-space: start (green), goal (amber)", W / 2, H - 14);
+
+  // The explanation column: Back and Next, the steps, what the step shows.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hitC ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * f, true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const colW = (SIDE - 18) / 2;
+  STEPS.forEach((name, i) => {
+    setFont(11.5 * f, i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / 3) * colW, 32 + (i % 3) * 15);
+  });
+  const ly = 32 + 3 * 15 + 8;
+  p.stroke(...theme.soft, 90);
+  p.line(W + 16, ly - 5, width - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12 * f, false);
+  const say = [
+    "Two obstacles in a 2-D C-space. A straight line from start to goal would cross the first.",
+    "Six boxes cover the free space. Each is convex: any segment between two of its points stays in it, so it is collision-free.",
+    `A vertex per box, an edge where two boxes overlap. There are ${routes.length} routes from the start's box to the goal's.`,
+    "Fix a route: put one point in each overlap and join them. Minimising length is then convex. Pick a route:",
+    `Over all routes, the best is ${sols[0].route.map((i) => i + 1).join("–")}, ${sols[0].len.toFixed(2)} long. GCS finds route and points together, in one convex relaxation.`,
+  ][step];
+  p.text(say, W + 16, ly, SIDE - 18);
+  if (step === 3) {
+    sols.forEach((s, i) => {
+      const y = routeY + i * 20, on = i === pick;
+      p.fill(...theme.accent, on ? 255 : 28);
+      p.rect(W + 16, y, SIDE - 20, 17, 4);
+      p.fill(...(on ? theme.paper : theme.accent));
+      setFont(11 * f, true);
+      p.text(`Boxes ${s.route.map((j) => j + 1).join("–")}: length ${s.len.toFixed(2)}`, W + 24, y + 3);
+    });
+  }
+};
+```
+
+Figure: Graphs of convex sets on a made-up 2-D C-space: obstacles, six convex boxes covering the free space, the graph of their overlaps, and the shortest path along each route. Step through; in step 4 pick a route.
+
+> **Example** (GCS against a PRM on a real arm). Marcucci et al. planned for a 7-dof KUKA iiwa between a rack and two bins. IRIS built eight regions from hand-picked seed poses in 53 s; the PRM's roadmap had 15,000 samples and took 16 minutes. On all five tasks GCS found shorter paths than the PRM, with and without shortcutting, and ran faster than the plain PRM; the rounded solution was the global optimum every time, and the certified gap averaged 4.1% (at most 13.0%). They also planned for two arms together, 14 degrees of freedom.[^cite-gcsiiwa]
+
+[^cite-gcsiiwa]: Marcucci et al., 2023 [@marcucci2023], Sections 7.4 and 7.5.
+
+**In practice.** GCS has a mature implementation in Drake, with IRIS for the regions.[^cite-drake] The regions cost time up front, so it suits robots that plan many times in the same cell, much as a PRM does.
+
+[^cite-drake]: Tedrake, 2026 [@tedrake2026], Chapter 6.
+
+## MoveIt in Practice
+
+```notes
+Where all of this runs on real arms.
+- move_group: one ROS node that ties robot model, state, planning scene, planners and controllers together.
+- The planning scene: the robot and the world, updated from sensors through an Octomap, checked by FCL.
+- A request goes through adapters, a planner (OMPL by default) and time parameterisation; out comes a trajectory for the controller.
+- The diagram follows the MoveIt documentation; dated January 2027.
+```
+
+**MoveIt** is the manipulation platform of ROS; MoveIt 2, for ROS 2, was first released in 2019.[^cite-mvindex] Its centre is the **`move_group`** node, which reads the robot's URDF and SRDF and its configuration (joint limits, kinematics, planners), listens to `/joint_states` and TF for the robot's state, keeps a **planning scene** (the robot, attached objects and the world), and sends trajectories to the robot's controllers through the `FollowJointTrajectory` action; its capabilities are plugins.[^cite-mvmg] The scene's world geometry comes from user input and from depth sensors through an occupancy map kept as an Octomap, which goes straight to FCL for collision checks.[^cite-mvpsm]
+
+A **motion plan request** names a goal (joint values or an end-effector pose) and optional constraints on positions, orientations, visibility or joints. The planning pipeline chains **request adapters** around a planner: before it, fixing a start state slightly outside its joint limits or in collision; after it, time parameterisation, because planners return paths and `move_group` returns a trajectory that respects velocity and acceleration limits.[^cite-mvmp] The recommended algorithm, as of January 2023, is time-optimal trajectory generation (TOTG), which needs the robot to start and end at rest; its default time step is 0.1 s.[^cite-mvtp] The time scaling itself is [Chapter 7](/robotics/trajectory-generation)'s subject.
+
+[^cite-mvindex]: MoveIt documentation, MoveIt 2 Documentation [@moveitindex].
+[^cite-mvmg]: MoveIt documentation, The move_group node [@moveitmovegroup].
+[^cite-mvpsm]: MoveIt documentation, Planning Scene Monitor [@moveitpsm].
+[^cite-mvmp]: MoveIt documentation, Motion Planning [@moveitplanning].
+[^cite-mvtp]: MoveIt documentation, Trajectory Processing [@moveittrajectory].
+
+---
+
+```notes
+The flow, and the choices a user makes.
+- Read the diagram left to right: request, adapters, planner, time parameterisation, controller. The scene feeds the collision checks.
+- Planners: OMPL by default (RRT-Connect in the examples), Pilz and CHOMP also available; optimal OMPL planners only converge asymptotically.
+- Task Constructor for multi-step tasks (pick and place), Servo for real-time control.
+- The OMPL setting for edge checking is the one most worth tuning.
+```
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  U["User: C++ or Python interface, RViz plugin"] --> MG["move_group"]
+  MG --> PRE["Request adapters: fix start state, workspace bounds"]
+  PRE --> PL["Planner plugin: OMPL (default), Pilz, CHOMP"]
+  PL --> POST["Response adapters: smoothing, time parameterisation (TOTG)"]
+  POST --> C["Controllers: FollowJointTrajectory"]
+  S["Sensors: point clouds, depth images"] --> PSM["Planning scene monitor: Octomap"]
+  J["Joint states and TF"] --> PSM
+  PSM --> FCL["Collision checks: FCL"]
+  FCL -.-> PL
+```
+
+Figure: The path of a motion plan request through MoveIt's `move_group` node, after the MoveIt documentation (January 2027); dashed: the planner's collision queries.
+
+Table: Planning choices in MoveIt (documentation of January 2027).
+
+| Choice | What it is |
+| --- | --- |
+| OMPL | The default, sampling planners; the Task Constructor's example uses RRT-Connect; RRT\*, PRM\*, FMT and others converge to optimal paths only asymptotically[^cite-t-ompl] |
+| Pilz, CHOMP | Also available by default in the planning pipeline[^cite-t-pilz] |
+| CHOMP or STOMP after OMPL | Adapters that smooth and optimise a sampled path[^cite-t-adapt] |
+| Task Constructor | Breaks a task such as pick and place into stages planned with MoveIt[^cite-t-mtc] |
+| Servo | Real-time control from joint velocities, an end-effector velocity or a pose[^cite-t-servo] |
+
+[^cite-t-ompl]: MoveIt documentation, MoveIt Task Constructor [@moveitmtc] and OMPL Planner [@moveitompl].
+[^cite-t-pilz]: MoveIt documentation, Motion Planning [@moveitplanning].
+[^cite-t-adapt]: MoveIt documentation, Planning Adapters [@moveitadapters].
+[^cite-t-mtc]: MoveIt documentation, MoveIt Task Constructor [@moveitmtc].
+[^cite-t-servo]: MoveIt documentation, Realtime Servo [@moveitservo].
+
+**In practice.** OMPL's default planners favour finding a path fast over its quality, and, being random, need not return the same path twice; the path is shortened and smoothed afterwards.[^cite-speed] Robot software more broadly, ROS 2 and its tools, is [Chapter 12](/robotics/robot-software-and-practice).
+
+[^cite-speed]: MoveIt documentation, OMPL Planner [@moveitompl].
