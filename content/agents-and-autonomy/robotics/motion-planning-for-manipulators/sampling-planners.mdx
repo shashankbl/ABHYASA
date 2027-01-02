@@ -1,0 +1,946 @@
+---
+title: Configuration Space and Sampling Planners
+description: 'Obstacles become regions of configuration space, a collision checker is the only way a planner sees them, and random trees and roadmaps find a way through without ever drawing them'
+date: 2027-01-02
+tags: [Robotics]
+order: 1
+---
+
+```notes
+Section 9.1: planning for an arm as the motion of a point.
+- Sub-section a: workspace obstacles become C-obstacles; for an arm they are curved and never computed exactly.
+- Sub-section b: so the planner asks a collision checker, one configuration and one edge at a time; GJK is the workhorse underneath.
+- Sub-section c: RRT-Connect and the PRM explore the free space by sampling, which is why they scale to six and seven joints.
+```
+
+## C-Space Obstacles for Arms
+
+```notes
+The problem, then the idea that makes it geometric.
+- Path planning: a continuous path in free C-space from start to goal; time scaling comes later (Chapter 7).
+- Lozano-Pérez's idea: the robot is a point in C-space; each obstacle becomes a forbidden region, a C-obstacle.
+- For a disc that only translates, the C-obstacle is the obstacle grown by the radius; for an arm it is a curved shape with no formula.
+- Figure: drag in the square. Each disc gives an S-shaped C-obstacle of its own colour; about a fifth of the square is forbidden.
+```
+
+**The problem.** The **path planning** problem is purely geometric: given a start configuration $q_\text{start}$ and a goal $q_\text{goal}$, find a continuous path $q(s)$, $s \in [0, 1]$, from one to the other that never collides; a time scaling later turns the path into a trajectory ([Chapter 7](/robotics/trajectory-generation)). It is also called the **piano mover's problem**.[^cite-pathplan]
+
+> **Definition** (C-obstacle, free C-space). The obstacles in the workspace split the configuration space $\mathcal C$ into the **obstacle space** $\mathcal C_\text{obs}$, the configurations in which the robot touches or penetrates an obstacle, and the **free C-space** $\mathcal C_\text{free}$, the rest. The part of $\mathcal C_\text{obs}$ due to one obstacle is its **C-obstacle**; joint limits are treated as obstacles too. Path planning is then the planning of a path for a *point* among the C-obstacles.[^cite-cobs]
+
+The idea is Lozano-Pérez's: describe the position and orientation of an object as a single point in a configuration space, one coordinate per degree of freedom, so that the configurations forbidden by other objects become regions of that space.[^cite-lozano] For a disc that only translates, the C-obstacle is the workspace obstacle grown by the disc's radius; for a translating polygon, the shape traced by sliding the robot around the obstacle. For an arm there is no such construction: each C-obstacle is a curved region, and C-obstacles are rarely described exactly.[^cite-rarely]
+
+[^cite-pathplan]: Lynch and Park, 2017 [@lynch2017], Section 10.1.1.
+[^cite-cobs]: Lynch and Park, 2017 [@lynch2017], Section 10.2.1.
+[^cite-lozano]: Lozano-Pérez, 1983 [@lozanoperez1983].
+[^cite-rarely]: Lynch and Park, 2017 [@lynch2017], Sections 10.2.1.2 to 10.2.1.4.
+
+---
+
+```notes
+The figure, and why nobody draws C-obstacles for real arms.
+- Drag in the square: the arm on the left follows; the dot turns the colour of the disc it hits.
+- Press Play to sweep through free space and C-obstacles.
+- The numbers: 180 by 180 checks, about a fifth in collision. A grid of 100 values per joint is a trillion cells for six joints.
+- So real planners keep obstacles in the workspace and ask a collision checker, one configuration at a time.
+```
+
+> **Example** (A 2R arm among four discs). Take a planar arm with links of 1.0 m and 0.8 m, each a segment with a 5 cm radius, joint limits of ±170°, and four discs placed beyond the reach of the first link (all numbers made up). Checking a 180 × 180 grid of configurations inside the limits, about 19% of them collide. Each disc makes an S-shaped C-obstacle: as $\theta_1$ swings the arm toward the disc, $\theta_2$ must bend the forearm away.[^fig-cspace]
+
+[^fig-cspace]: The figure checks a grid of 2-pixel cells, so it reports about 20%. The square is the torus of [Chapter 1](/robotics/foundations) cut open; the joint limits make its edges walls.
+
+```p5
+// The C-space of a 2R arm among four discs. Drag in the square (or press
+// Play) to move the arm; each disc and its C-obstacle share a colour.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226, k = Math.min(1, W / 680);
+const L1 = 1.0, L2 = 0.8, RAD = 0.05, LIM = (170 * Math.PI) / 180;
+const OBS = [[1.2, 0.75, 0.3], [-0.8, 1.2, 0.3], [0.35, -1.42, 0.28], [-1.45, -0.55, 0.25]];
+const SQ = H - 34, GAP = Math.max(16, (W - 2 * SQ) / 3);
+const WX = GAP, SQX = WX + SQ + GAP, TOP = 16; // the workspace panel, then the square
+const SC = SQ / 4, OX = WX + SQ / 2, OY = TOP + SQ / 2; // pixels per metre; the arm's base
+let canvas, th = [-2.62, 0.35], playing = false, dragging = false, since = 0, layer = null, layerDark = null, share = 0;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const segDist = (px, py, ax, ay, bx, by) => {
+  const dx = bx - ax, dy = by - ay, t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)));
+  return Math.hypot(px - ax - t * dx, py - ay - t * dy);
+};
+const fk = ([a, b]) => {
+  const ex = L1 * Math.cos(a), ey = L1 * Math.sin(a);
+  return [ex, ey, ex + L2 * Math.cos(a + b), ey + L2 * Math.sin(a + b)];
+};
+// The collision check: -1 if free, else the disc a link touches (-2: a joint limit).
+const hit = (q) => {
+  if (Math.abs(q[0]) > LIM || Math.abs(q[1]) > LIM) return -2;
+  const [ex, ey, fx, fy] = fk(q);
+  return OBS.findIndex(([cx, cy, r]) => segDist(cx, cy, 0, 0, ex, ey) < r + RAD || segDist(cx, cy, ex, ey, fx, fy) < r + RAD);
+};
+const hue = (i) => {
+  const d = theme.dark;
+  return [d ? [240, 175, 85] : [196, 112, 12], d ? [110, 205, 150] : [36, 135, 82], theme.ink, theme.soft][i];
+};
+const toAng = (v) => (v / SQ) * 2 * Math.PI - Math.PI;
+const sqX = (a) => SQX + ((a + Math.PI) / (2 * Math.PI)) * SQ;
+const sqY = (b) => TOP + SQ - ((b + Math.PI) / (2 * Math.PI)) * SQ;
+const inSquare = (mx, my) => mx >= SQX && mx <= SQX + SQ && my >= TOP && my <= TOP + SQ;
+const play = { x: W + 16, w: 70 };
+const overPlay = (mx, my) => mx >= play.x && mx <= play.x + play.w && my >= 1 && my <= 23;
+
+// The C-obstacles, drawn once into a layer (again when the theme changes).
+const drawLayer = () => {
+  layer = p.createGraphics(SQ, SQ);
+  layer.noStroke();
+  let inside = 0, bad = 0;
+  for (let i = 0; i < SQ; i += 2) {
+    for (let j = 0; j < SQ; j += 2) {
+      const q = [toAng(i + 1), toAng(SQ - j - 1)], h = hit(q);
+      if (h === -2) layer.fill(...theme.soft, 45);
+      else {
+        inside++;
+        if (h < 0) continue;
+        bad++;
+        layer.fill(...hue(h), 170);
+      }
+      layer.rect(i, j, 2, 2);
+    }
+  }
+  share = bad / inside;
+  layerDark = theme.dark;
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  if (overPlay(mx, my)) {
+    playing = !playing;
+    since = p.millis() - Math.asin(Math.max(-1, Math.min(1, th[0] / 2.9))) * 2400;
+  } else if (inSquare(mx, my)) {
+    playing = false;
+    dragging = true;
+    th = [toAng(mx - SQX), toAng(TOP + SQ - my)];
+  }
+};
+p.mouseDragged = () => {
+  if (!dragging) return;
+  const [mx, my] = mouse();
+  th = [toAng(Math.min(Math.max(mx, SQX), SQX + SQ) - SQX), toAng(TOP + SQ - Math.min(Math.max(my, TOP), TOP + SQ))];
+};
+p.mouseReleased = () => {
+  dragging = false;
+};
+
+p.draw = () => {
+  if (layer === null || layerDark !== theme.dark) drawLayer();
+  const [mx, my] = mouse();
+  p.cursor(overPlay(mx, my) || inSquare(mx, my) ? p.HAND : p.ARROW);
+  if (playing) {
+    const t = (p.millis() - since) / 2400;
+    th = [2.9 * Math.sin(t), 0.9 * Math.sin(2.3 * t + 0.4)];
+  }
+  const h = hit(th), f = Math.max(k, 0.85);
+  p.background(...theme.paper);
+
+  // The workspace: the discs, the reach circle and the arm.
+  p.noFill();
+  p.stroke(...theme.soft, 90);
+  p.strokeWeight(1);
+  p.drawingContext.setLineDash([3, 3]);
+  p.circle(OX, OY, 2 * (L1 + L2) * SC);
+  p.drawingContext.setLineDash([]);
+  OBS.forEach(([cx, cy, r], i) => {
+    p.noStroke();
+    p.fill(...hue(i), i === h ? 230 : 150);
+    p.circle(OX + cx * SC, OY - cy * SC, 2 * r * SC);
+  });
+  const [ex, ey, fx, fy] = fk(th);
+  p.stroke(...(h >= 0 ? hue(h) : theme.accent));
+  p.strokeWeight(2 * RAD * SC + 1);
+  p.line(OX, OY, OX + ex * SC, OY - ey * SC);
+  p.line(OX + ex * SC, OY - ey * SC, OX + fx * SC, OY - fy * SC);
+  p.stroke(...theme.ink);
+  p.strokeWeight(1.5);
+  p.fill(...theme.paper);
+  p.circle(OX, OY, 8);
+  p.circle(OX + ex * SC, OY - ey * SC, 7);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * f, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("Workspace (made-up arm and discs)", WX + SQ / 2, TOP + SQ + 4);
+
+  // The C-space square: the C-obstacles, the axes and the current configuration.
+  p.image(layer, SQX, TOP);
+  p.noFill();
+  p.stroke(...theme.soft, 160);
+  p.strokeWeight(1);
+  p.rect(SQX, TOP, SQ, SQ);
+  p.stroke(...theme.soft, 70);
+  p.line(SQX + SQ / 2, TOP, SQX + SQ / 2, TOP + SQ);
+  p.line(SQX, TOP + SQ / 2, SQX + SQ, TOP + SQ / 2);
+  p.noStroke();
+  p.fill(...theme.soft);
+  p.text("θ₁ from −180° to 180°", SQX + SQ / 2, TOP + SQ + 4);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("θ₂ ↑", SQX, 2);
+  p.fill(...(h >= 0 ? hue(h) : theme.accent));
+  p.stroke(...theme.paper);
+  p.strokeWeight(1.5);
+  p.circle(sqX(th[0]), sqY(th[1]), 11);
+
+  // The explanation column: Play, the configuration, what it touches.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.fill(...theme.accent, playing || overPlay(mx, my) ? 255 : 200);
+  p.rect(play.x, 1, play.w, 22, 4);
+  p.fill(...theme.paper);
+  setFont(12 * f, true);
+  p.textAlign(p.CENTER, p.CENTER);
+  p.text(playing ? "Pause" : "Play", play.x + play.w / 2, 12);
+  const x = W + 16, deg = (a) => `${Math.round((a * 180) / Math.PI)}°`;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12.5 * f, true);
+  p.fill(...theme.accent);
+  p.text(`θ = (${deg(th[0])}, ${deg(th[1])})`, x, 34);
+  p.fill(...(h >= 0 ? hue(h) : theme.ink));
+  p.text(h === -2 ? "Beyond a joint limit" : h >= 0 ? "In collision: in a C-obstacle" : "Free", x, 34 + 18 * f);
+  setFont(12 * f, false);
+  p.fill(...theme.ink);
+  p.text(
+    `Each point of the square is one configuration of the arm. A coloured region is a C-obstacle: the configurations in which a link touches the disc of that colour. Together they fill ${Math.round(100 * share)}% of the square inside the joint limits (±170°, the shaded edges).`,
+    x, 34 + 42 * f, SIDE - 18,
+  );
+  p.fill(...theme.soft);
+  p.text("Drag in the square, or press Play.", x, H - 18 * f, SIDE - 18);
+};
+```
+
+Figure: The C-space of a made-up 2R arm among four discs; each disc and its C-obstacle share a colour. Drag in the square, or press Play, to move the arm.
+
+A planner could mark a grid like this one and search it, but the grid grows exponentially with the number of joints: 100 values per joint is $10^{12}$ cells for six joints and $10^{14}$ for seven. Planners are judged instead by weaker guarantees: **complete** (finds a path if one exists, else reports failure), **resolution complete** (the same at the resolution of a grid) and **probabilistically complete** (the chance of finding an existing path tends to 1 as time goes on).[^cite-complete]
+
+[^cite-complete]: Lynch and Park, 2017 [@lynch2017], Sections 10.1.2 and 10.1.3.
+
+**In practice.** Nobody computes the C-obstacles of a six- or seven-joint arm. Planners keep the obstacles in the workspace, as meshes, primitives or point clouds, and ask a collision checker about one configuration at a time.
+
+## Collision Checking
+
+```notes
+The only question a planner asks of the world.
+- Distance, contact, penetration: the sign of d(q, B). A collision check only needs its sign.
+- Two phases: cheap bounding boxes rule out far pairs; hierarchies of bounding volumes narrow down the rest.
+- Underneath, pairs of convex pieces: GJK. The proposition says why: the distance between A and B is the distance from the origin to A − B.
+- Figure: step through; GJK never builds A − B, it only asks each shape for its extreme point in a direction.
+```
+
+For a robot at configuration $q$ and an obstacle $B$, let $d(q, B)$ be the distance between them: positive when apart, zero in contact, negative in penetration. A **collision check** only asks whether $d(q, B) \le 0$ for some obstacle; a distance query returns $d$ itself.[^cite-dist] It is the planner's inner loop: in most motion-planning applications, most of the computation time is spent on collision checking.[^cite-time]
+
+Checkers work in two phases. The **broad phase** skips pairs that are far apart, with simple bounding boxes around each body (the pairs of robot links worth checking are listed in advance). The **narrow phase** checks the remaining pairs with **bounding-volume hierarchies**: each body is a tree of spheres, boxes or convex hulls, each covering part of the body, and the check descends only where two volumes overlap; a tighter volume costs more to test.[^cite-bvh] Covers must be conservative, so that a "free" answer is always right.[^cite-conservative] At the leaves, pairs of convex pieces remain.
+
+> **Proposition** (Distance as a point problem). For compact convex sets $A$ and $B$, let $A - B = \{a - b : a \in A,\ b \in B\}$, their **Minkowski difference**. It is convex, and $\operatorname{dist}(A, B) = \min_{z \in A - B} \lVert z \rVert$; in particular $A$ and $B$ intersect if and only if $0 \in A - B$.
+>
+> **Proof.** $\lVert a - b \rVert$ over all pairs takes exactly the values $\lVert z \rVert$ over $z \in A - B$; and $a - b = 0$ means $a = b$ is a common point.
+
+[^cite-dist]: Lynch and Park, 2017 [@lynch2017], Section 10.2.2.
+[^cite-time]: LaValle, 2006 [@lavalle2006], Section 5.3.
+[^cite-bvh]: LaValle, 2006 [@lavalle2006], Sections 5.3.1 and 5.3.2.
+[^cite-conservative]: Lynch and Park, 2017 [@lynch2017], Section 10.2.2, with spheres as the example.
+
+---
+
+```notes
+GJK, step by step in the figure.
+- Step 2: the grey shape is A − B; the distance is the grey shape's nearest point to the origin.
+- Steps 3 on: a simplex (a point, a segment, a triangle) inside A − B, its closest point v, and a new support point in the direction −v.
+- Drag B onto A: the simplex swallows the origin and GJK reports a collision; a second algorithm (EPA) measures the depth.
+- The point to take away: the shapes are touched only through "your extreme point in this direction?".
+```
+
+The **Gilbert–Johnson–Keerthi (GJK)** algorithm computes the distance between two convex sets, with a cost roughly linear in their numbers of vertices.[^cite-gjk] It searches $A - B$ without building it, through **support mappings**, $s_A(v) = \arg\max_{x \in A} v \cdot x$, the point of $A$ farthest in direction $v$, because $s_{A - B}(v) = s_A(v) - s_B(-v)$. It keeps a simplex of points of $A - B$ (up to three in the plane), finds the simplex's point $v$ nearest the origin, adds the support point in direction $-v$, and stops when $v$ no longer improves. The penetration depth of overlapping shapes is a separate algorithm, **EPA**.[^cite-support] Step through it below.[^fig-gjk]
+
+[^cite-gjk]: Gilbert, Johnson and Keerthi, 1988 [@gilbert1988].
+[^cite-support]: Schulman et al., 2013 [@schulman2013], on signed distances, support mappings, GJK and EPA.
+[^fig-gjk]: Made-up shapes. Drag B onto A to see a collision: the simplex then contains the origin.
+
+```p5
+// GJK on two convex polygons: the shapes (drag B), their Minkowski difference
+// A − B, and the algorithm's simplices closing in on the origin.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226, k = Math.min(1, W / 680);
+const PW = (W - 20) / 2, S = Math.min(PW / 5.6, (H - 24) / 4.6); // panel width; pixels per unit
+const LX = PW / 2, CY = (H - 14) / 2; // the workspace panel's centre
+const RX = PW + 20 + 0.66 * PW, RY = CY - 0.45 * S; // the origin of the difference panel
+const A = [[-1.9, -0.7], [-0.9, -1.2], [-0.3, -0.4], [-0.7, 0.7], [-1.7, 0.5]];
+const BL = [[0, 0.6], [-0.5, -0.35], [0.55, -0.3]]; // B about its reference point
+let canvas, bp = [1.3, 0.5], step = 0, dragging = null;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const add = (a, b) => [a[0] + b[0], a[1] + b[1]], sub = (a, b) => [a[0] - b[0], a[1] - b[1]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1], cross = (a, b) => a[0] * b[1] - a[1] * b[0];
+const B = () => BL.map((v) => add(v, bp));
+// The support point of a polygon in direction d: its vertex farthest along d.
+const support = (P, d) => P.reduce((best, v) => (dot(v, d) > dot(best, d) ? v : best));
+// The convex hull of points (monotone chain), counter-clockwise.
+const hull = (pts) => {
+  const s = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]), lo = [], up = [];
+  for (const q of s) { while (lo.length > 1 && cross(sub(lo[lo.length - 1], lo[lo.length - 2]), sub(q, lo[lo.length - 2])) <= 0) lo.pop(); lo.push(q); }
+  for (const q of s.reverse()) { while (up.length > 1 && cross(sub(up[up.length - 1], up[up.length - 2]), sub(q, up[up.length - 2])) <= 0) up.pop(); up.push(q); }
+  return lo.slice(0, -1).concat(up.slice(0, -1));
+};
+// The point of a simplex (1 to 3 points, each {w, a, b}) closest to the origin,
+// with the smallest sub-simplex that holds it and its barycentric weights.
+const closest = (sx) => {
+  if (sx.length === 1) return { v: sx[0].w, keep: sx, lam: [1] };
+  if (sx.length === 2) {
+    const [P, Q] = sx, d = sub(Q.w, P.w), t = Math.max(0, Math.min(1, -dot(P.w, d) / dot(d, d)));
+    if (t === 0) return { v: P.w, keep: [P], lam: [1] };
+    if (t === 1) return { v: Q.w, keep: [Q], lam: [1] };
+    return { v: add(P.w, [t * d[0], t * d[1]]), keep: sx, lam: [1 - t, t] };
+  }
+  const [P, Q, R] = sx, s1 = cross(sub(Q.w, P.w), [-P.w[0], -P.w[1]]), s2 = cross(sub(R.w, Q.w), [-Q.w[0], -Q.w[1]]), s3 = cross(sub(P.w, R.w), [-R.w[0], -R.w[1]]);
+  if ((s1 >= 0 && s2 >= 0 && s3 >= 0) || (s1 <= 0 && s2 <= 0 && s3 <= 0)) return { v: [0, 0], keep: sx, lam: null };
+  return [[P, Q], [Q, R], [R, P]].map(closest).reduce((a, b) => (dot(a.v, a.v) <= dot(b.v, b.v) ? a : b));
+};
+// GJK: every iteration's simplex, closest point v and next support point w.
+const gjk = () => {
+  const Bv = B(), sup = (d) => { const a = support(A, d), b = support(Bv, [-d[0], -d[1]]); return { w: sub(a, b), a, b }; };
+  let sx = [sup([1, 0])], its = [];
+  for (let n = 0; n < 8; n++) {
+    const c = closest(sx);
+    if (c.lam === null) { its.push({ sx, v: [0, 0], hitAt: true }); return { its, dist: 0 }; }
+    const w = sup([-c.v[0], -c.v[1]]);
+    its.push({ sx, v: c.v, next: w, keep: c.keep, lam: c.lam });
+    if (dot(c.v, c.v) - dot(c.v, w.w) < 1e-9) {
+      const pa = c.keep.reduce((s, e, i) => add(s, [c.lam[i] * e.a[0], c.lam[i] * e.a[1]]), [0, 0]);
+      const pb = c.keep.reduce((s, e, i) => add(s, [c.lam[i] * e.b[0], c.lam[i] * e.b[1]]), [0, 0]);
+      return { its, dist: Math.sqrt(dot(c.v, c.v)), pa, pb };
+    }
+    sx = [...c.keep, w];
+  }
+  return { its, dist: null };
+};
+let run = gjk();
+const stepNames = () => ["The shapes", "A − B", ...run.its.map((_, i) => `Iteration ${i + 1}`), "The answer"];
+const stepHit = (mx, my, count, x0, top) => {
+  const perCol = count > 4 ? Math.ceil(count / 2) : count, colW = (SIDE - 18) / (count > 4 ? 2 : 1);
+  if (mx < x0 + 16 || mx > x0 + 16 + 2 * colW || my < top - 2 || my > top + perCol * 15 - 2) return -1;
+  const i = Math.floor((mx - x0 - 16) / colW) * perCol + Math.floor((my - top + 2) / 15);
+  return i < count && (count > 4 || mx < x0 + 16 + colW) ? i : -1;
+};
+const controls = [
+  { go: -1, x: W + 16, w: 56, label: "Back" },
+  { go: 1, x: W + 78, w: 56, label: "Next" },
+];
+const controlAt = (mx, my) => (my < 1 || my > 23 ? undefined : controls.find((c) => mx >= c.x && mx <= c.x + c.w));
+const usable = (c) => c && step + c.go >= 0 && step + c.go < stepNames().length;
+const toL = ([x, y]) => [LX + x * S, CY - y * S], toR = ([x, y]) => [RX + x * S, RY - y * S];
+const inB = (mx, my) => {
+  const q = [(mx - LX) / S, (CY - my) / S], P = B();
+  return P.every((v, i) => cross(sub(P[(i + 1) % P.length], v), sub(q, v)) >= 0);
+};
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const c = controlAt(mx, my), listed = stepHit(mx, my, stepNames().length, W, 32);
+  if (listed >= 0) step = listed;
+  else if (usable(c)) step += c.go;
+  else if (inB(mx, my)) dragging = [(mx - LX) / S - bp[0], (CY - my) / S - bp[1]];
+};
+p.mouseDragged = () => {
+  if (!dragging) return;
+  const [mx, my] = mouse();
+  bp = [Math.max(-1.9, Math.min(2.1, (mx - LX) / S - dragging[0])), Math.max(-1.4, Math.min(1.5, (CY - my) / S - dragging[1]))];
+  run = gjk();
+  step = Math.min(step, stepNames().length - 1);
+};
+p.mouseReleased = () => {
+  dragging = null;
+};
+
+const poly = (P, map) => {
+  p.beginShape();
+  for (const v of P) p.vertex(...map(v));
+  p.endShape(p.CLOSE);
+};
+const arrow = (a, b, head) => {
+  const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
+  p.line(a[0], a[1], b[0], b[1]);
+  p.line(b[0], b[1], b[0] - head * Math.cos(ang - 0.45), b[1] - head * Math.sin(ang - 0.45));
+  p.line(b[0], b[1], b[0] - head * Math.cos(ang + 0.45), b[1] - head * Math.sin(ang + 0.45));
+};
+
+p.draw = () => {
+  const [mx, my] = mouse(), hitC = controlAt(mx, my), names = stepNames(), last = names.length - 1;
+  p.cursor(usable(hitC) || stepHit(mx, my, names.length, W, 32) >= 0 || inB(mx, my) || dragging ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const f = Math.max(k, 0.85), amber = theme.dark ? [240, 175, 85] : [196, 112, 12], green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  const it = step >= 2 && step < last ? run.its[step - 2] : null;
+
+  // The left panel: A (green) and B (amber), the support points, the closest points.
+  p.strokeWeight(1.5);
+  p.stroke(...green);
+  p.fill(...green, 60);
+  poly(A, toL);
+  p.stroke(...amber);
+  p.fill(...amber, 60);
+  poly(B(), toL);
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * f, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("The workspace: drag B", LX, H - 14);
+  p.text("Minkowski difference A − B", PW + 20 + PW / 2, H - 14);
+  setFont(12 * f, true);
+  p.fill(...green);
+  p.text("A", ...toL([-1.3, -0.3]));
+  p.fill(...amber);
+  p.text("B", ...toL(add(bp, [0, -0.15])));
+  if (it && it.next) {
+    p.noStroke();
+    p.fill(...theme.accent);
+    p.circle(...toL(it.next.a), 8);
+    p.circle(...toL(it.next.b), 8);
+  }
+  if (step === last && run.pa) {
+    p.stroke(...theme.accent);
+    p.strokeWeight(2);
+    p.drawingContext.setLineDash([4, 3]);
+    p.line(...toL(run.pa), ...toL(run.pb));
+    p.drawingContext.setLineDash([]);
+  }
+
+  // The right panel: axes at the origin, then A − B and GJK's simplices.
+  p.stroke(...theme.soft, 90);
+  p.strokeWeight(1);
+  p.line(PW + 26, RY, width - SIDE - 20, RY);
+  p.line(RX, 4, RX, H - 20);
+  p.stroke(...theme.accent, 90);
+  p.line(PW + 10, 0, PW + 10, H - 18);
+  if (step >= 1) {
+    const D = hull(A.flatMap((a) => B().map((b) => sub(a, b))));
+    p.stroke(...theme.ink, 160);
+    p.strokeWeight(1.3);
+    p.fill(...theme.ink, 22);
+    poly(D, toR);
+  }
+  if (it) {
+    p.stroke(...theme.accent);
+    p.strokeWeight(2);
+    p.fill(...theme.accent, 45);
+    if (it.sx.length === 1) p.circle(...toR(it.sx[0].w), 7);
+    else poly(it.sx.map((e) => e.w), toR);
+    p.noStroke();
+    p.fill(...theme.accent);
+    for (const e of it.sx) p.circle(...toR(e.w), 6);
+    if (!it.hitAt) {
+      p.stroke(...theme.accent);
+      p.strokeWeight(1.6);
+      arrow(toR([0, 0]), toR(it.v), 6);
+      p.noStroke();
+      p.fill(...theme.paper);
+      p.stroke(...theme.accent);
+      p.circle(...toR(it.next.w), 9);
+    }
+  }
+  if (step === last && run.dist === 0) {
+    p.stroke(...theme.accent);
+    p.strokeWeight(2);
+    p.fill(...theme.accent, 45);
+    poly(run.its[run.its.length - 1].sx.map((e) => e.w), toR);
+  }
+  if (step === last && run.dist > 0) {
+    const v = run.its[run.its.length - 1].v;
+    p.stroke(...theme.accent);
+    p.strokeWeight(2.2);
+    arrow(toR([0, 0]), toR(v), 7);
+  }
+  p.noStroke();
+  p.fill(...theme.ink);
+  p.circle(RX, RY, 5);
+  setFont(10.5 * f, false);
+  p.textAlign(p.LEFT, p.TOP);
+  p.text("origin", RX + 4, RY + 3);
+
+  // The explanation column: Back and Next, the steps, what the step shows.
+  p.stroke(...theme.accent, 90);
+  p.line(W + 7, 0, W + 7, H);
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const c of controls) {
+    p.noStroke();
+    p.fill(...theme.accent, !usable(c) ? 28 : c === hitC ? 255 : 200);
+    p.rect(c.x, 1, c.w, 22, 4);
+    p.fill(...(usable(c) ? theme.paper : theme.accent));
+    setFont(12 * f, true);
+    p.text(c.label, c.x + c.w / 2, 12);
+  }
+  p.textAlign(p.LEFT, p.TOP);
+  const perCol = names.length > 4 ? Math.ceil(names.length / 2) : names.length, colW = (SIDE - 18) / (names.length > 4 ? 2 : 1);
+  names.forEach((name, i) => {
+    setFont(11.5 * f, i === step);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 90);
+  p.line(W + 16, ly - 5, width - 4, ly - 5);
+  p.noStroke();
+  p.fill(...theme.ink);
+  setFont(12 * f, false);
+  const d = run.dist === null ? "?" : run.dist.toFixed(2);
+  const say = step === 0
+    ? "Two convex polygons. Their distance is the length of the shortest segment from a point of A to a point of B."
+    : step === 1
+      ? "Subtract every point of B from every point of A: the set A − B is convex too, and its point nearest the origin is the shortest a − b. If it holds the origin, A and B overlap."
+      : it && it.hitAt
+        ? "The simplex now contains the origin: A and B overlap, and the distance is 0."
+        : it
+          ? `The simplex (blue) and its point v nearest the origin. GJK asks each shape for its extreme point along −v (dots, left); their difference is the next point of A − B (ring).`
+          : run.dist === 0
+            ? "The origin is inside A − B: the shapes collide. A depth algorithm (EPA) would now measure how far."
+            : `v stops improving: distance ${d}, between the two closest points (dashed), after ${run.its.length} iterations that never built A − B.`;
+  p.text(say, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: GJK on two made-up convex polygons: the shapes, their Minkowski difference, and each iteration's simplex (blue), closest point and new support point (ring). Step through, or drag B.
+
+A planner also needs whole edges checked, not just configurations. The usual way is to check points along the edge finely enough.[^cite-edge] In MoveIt's OMPL settings that resolution is `longest_valid_segment_fraction`: set it too low and planning is slow, too high and collisions with thin objects are missed.[^cite-lvsf] Figure 3 below checks every 0.02 rad, so each 0.25 rad step of its tree costs 13 checks.
+
+[^cite-edge]: LaValle, 2006 [@lavalle2006], Section 5.3.4; Lynch and Park, 2017 [@lynch2017], Section 10.2.2.
+[^cite-lvsf]: MoveIt documentation, OMPL Planner [@moveitompl].
+
+**In practice.** MoveIt checks collisions with FCL, into which its occupancy map (an Octomap built from depth sensors) passes directly.[^cite-psm] FCL offers discrete and continuous collision checks, distances and penetration depths for meshes, deformable and articulated models and noisy point clouds behind one interface.[^cite-fcl]
+
+[^cite-psm]: MoveIt documentation, Planning Scene Monitor [@moveitpsm].
+[^cite-fcl]: Pan, Chitta and Manocha, 2012 [@pan2012].
+
+## RRT-Connect and PRM for Arms
+
+```notes
+Sampling planners: explore by random samples, ask the checker, connect.
+- Four pieces: a sampler, a collision check, a nearest-neighbour search, a local planner (here straight lines).
+- RRT: grow one tree toward random samples. RRT-Connect: two trees, and a greedy pull of one toward the other.
+- The code is the whole algorithm: extend toward a sample, then connect greedily, then swap.
+- Designed for a 7-dof arm; probabilistically complete.
+```
+
+**Sampling planners** choose configurations at random, keep those the collision checker accepts, join each to nearby earlier samples with a simple **local planner** (here, a straight line in C-space), and so build a tree or a graph of feasible motions. They give up the optimality of a fine grid in exchange for finding a path quickly in high-dimensional spaces, and most are probabilistically complete.[^cite-sampling] The **rapidly exploring random tree (RRT)** grows one tree from the start: it samples $q_\text{samp}$, finds the nearest node, and adds the point a small step toward $q_\text{samp}$ if that motion is free; the samples pull the tree out into the free space.[^cite-rrt]
+
+> **Definition** (RRT-Connect). Grow two trees, from $q_\text{start}$ and from $q_\text{goal}$. In each iteration, **extend** one tree a step $\varepsilon$ toward a random sample; if it grew, **connect**: extend the other tree toward the new node again and again until it is blocked or reaches it. If it reaches it, the trees have met and the path runs through both. Then swap the trees' roles.[^cite-rrtc]
+
+Kuffner and LaValle designed it for a seven-joint model of a human arm and applied it to a six-joint PUMA arm among obstacles.[^cite-rrtc2] A balanced variant always grows the smaller tree.[^cite-balanced]
+
+[^cite-sampling]: Lynch and Park, 2017 [@lynch2017], Section 10.5.
+[^cite-rrt]: Lynch and Park, 2017 [@lynch2017], Section 10.5.1 and Algorithm 10.3.
+[^cite-rrtc]: Kuffner and LaValle, 2000 [@kuffner2000]; LaValle, 2006 [@lavalle2006], Section 5.5.3.
+[^cite-rrtc2]: Kuffner and LaValle, 2000 [@kuffner2000], abstract.
+[^cite-balanced]: LaValle, 2006 [@lavalle2006], Figure 5.24.
+
+---
+
+```notes
+The algorithm in code.
+- trees: a list of (configuration, parent index) per tree.
+- extend: nearest node, a step of at most eps toward q, accept if the new point and the edge are free.
+- The main loop: extend toward a sample; if that worked, connect the other tree greedily; swap.
+- On the Figure 1 arm it finishes with 74 nodes (seed 1 of NumPy's generator, footnote); the figure's own generator gives 67.
+```
+
+In code, given a collision check, an edge check and a sampler (NumPy as `np`):[^code-run]
+
+```python
+def rrt_connect(q_start, q_goal, free, edge_free, sample, eps=0.25, iters=3000):
+    trees = [[(np.array(q_start), -1)], [(np.array(q_goal), -1)]]
+    def extend(t, q):
+        nodes = [n for n, _ in trees[t]]
+        i = int(np.argmin([np.linalg.norm(n - q) for n in nodes]))
+        d = q - nodes[i]
+        new = q if np.linalg.norm(d) <= eps else nodes[i] + eps * d / np.linalg.norm(d)
+        if not (free(new) and edge_free(nodes[i], new)):
+            return "trapped", None
+        trees[t].append((new, i))
+        return ("reached" if new is q else "advanced"), len(trees[t]) - 1
+    a = 0
+    for _ in range(iters):
+        status, i = extend(a, sample())
+        if status != "trapped":
+            q_new = trees[a][i][0]
+            while (r := extend(1 - a, q_new))[0] == "advanced":
+                pass
+            if r[0] == "reached":
+                return trees, a, i, r[1]  # the two branches meet here
+        a = 1 - a
+    return None
+```
+
+[^code-run]: Run on the arm of Figure 1 from $(-150°, 20°)$ to $(60°, 20°)$, with uniform samples inside the joint limits, it returns after building 74 nodes.
+
+---
+
+```notes
+The roadmap, and the figure comparing the two.
+- PRM: build once (learning phase), query many times (query phase).
+- Figure: press Play for RRT-Connect, then pick PRM. Change the seed: different runs find different paths, some around the far side.
+- Both paths are jagged; shortcutting (try straight cuts between random waypoints) shortens them a lot.
+- Numbers for seed 1 are on the slide.
+```
+
+The **probabilistic roadmap (PRM)** splits planning in two. A **learning phase** samples free configurations and joins nearby pairs by free straight edges, storing the result as a graph; a **query phase** connects the start and the goal to the graph and searches it. Kavraki et al. applied it to planar arms with many joints, answering queries in a fraction of a second after a few dozen seconds of learning on a workstation of the time.[^cite-prm] The RRT is a **single-query** planner, the PRM a **multiple-query** one, worth it when the environment stays the same.[^cite-multi] The paths of both are jagged, so they are **shortcut**: a straight connection between two distant waypoints replaces the stretch between them when it is free.[^cite-shortcut]
+
+> **Example** (Figure 3, seed 1). The straight line from start to goal, 3.67 rad long, is blocked. RRT-Connect meets after 123 iterations and 67 nodes, with a path of 28 waypoints and 6.50 rad; shortcutting leaves 5 waypoints and 5.64 rad. The PRM (70 samples, 7 neighbours each) has 279 edges; its path is 7.14 rad, 6.28 rad after shortcutting.[^fig-plan]
+
+[^cite-prm]: Kavraki et al., 1996 [@kavraki1996].
+[^cite-multi]: Lynch and Park, 2017 [@lynch2017], Sections 10.1.2 and 10.5.2.
+[^cite-shortcut]: Lynch and Park, 2017 [@lynch2017], Section 10.8.
+[^fig-plan]: Lengths are in radians of joint motion, $\sum \lVert \Delta\theta \rVert$. Seeds 2 to 5 give other runs; seed 2's path goes the long way round.
+
+```p5
+// RRT-Connect and a PRM on the C-space of Figure 1's arm: play the search,
+// then the shortcut path, which the arm then follows.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 226, k = Math.min(1, W / 680);
+const L1 = 1.0, L2 = 0.8, RAD = 0.05, LIM = (170 * Math.PI) / 180, DEG = Math.PI / 180;
+const OBS = [[1.2, 0.75, 0.3], [-0.8, 1.2, 0.3], [0.35, -1.42, 0.28], [-1.45, -0.55, 0.25]];
+const QS = [-150 * DEG, 20 * DEG], QG = [60 * DEG, 20 * DEG];
+const SQ = H - 34, GAP = Math.max(16, (W - 2 * SQ) / 3);
+const WX = GAP, SQX = WX + SQ + GAP, TOP = 16;
+const SC = SQ / 4, OX = WX + SQ / 2, OY = TOP + SQ / 2;
+let canvas, method = 0, seed = 1, shown = 0, playing = false, doneAt = 0, layer = null, layerDark = null, result = null;
+
+const setFont = (size, bold) => {
+  p.textFont("Lato");
+  p.textStyle(bold ? p.BOLD : p.NORMAL);
+  p.textSize(size);
+};
+// The mouse in the sketch's own pixels, however much the slide is scaled.
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const segDist = (px, py, ax, ay, bx, by) => {
+  const dx = bx - ax, dy = by - ay, t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)));
+  return Math.hypot(px - ax - t * dx, py - ay - t * dy);
+};
+const fk = ([a, b]) => {
+  const ex = L1 * Math.cos(a), ey = L1 * Math.sin(a);
+  return [ex, ey, ex + L2 * Math.cos(a + b), ey + L2 * Math.sin(a + b)];
+};
+const free = (q) => {
+  if (Math.abs(q[0]) > LIM || Math.abs(q[1]) > LIM) return false;
+  const [ex, ey, fx, fy] = fk(q);
+  return OBS.every(([cx, cy, r]) => segDist(cx, cy, 0, 0, ex, ey) > r + RAD && segDist(cx, cy, ex, ey, fx, fy) > r + RAD);
+};
+// An edge is free if points every 0.02 rad along it are.
+const edgeFree = (a, b) => {
+  const n = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 0.02);
+  for (let i = 1; i <= n; i++) if (!free([a[0] + ((b[0] - a[0]) * i) / n, a[1] + ((b[1] - a[1]) * i) / n])) return false;
+  return true;
+};
+// A seeded random generator, so every run of a seed is the same.
+const rng = (s) => () => {
+  s = (s + 0x6d2b79f5) | 0;
+  let t = Math.imul(s ^ (s >>> 15), 1 | s);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+const length = (path) => path.slice(1).reduce((s, q, i) => s + dist(q, path[i]), 0);
+// RRT-Connect (Kuffner and LaValle): grow one tree a step of 0.25 rad toward a
+// random sample, then pull the other tree greedily toward the new node; swap.
+const rrtConnect = () => {
+  const R = rng(seed), T = [[{ q: QS, p: -1 }], [{ q: QG, p: -1 }]], events = [], EPS = 0.25;
+  const extend = (t, q) => {
+    const tr = T[t];
+    let best = 0;
+    tr.forEach((n, i) => { if (dist(n.q, q) < dist(tr[best].q, q)) best = i; });
+    const near = tr[best].q, d = dist(near, q), reach = d <= EPS;
+    const qn = reach ? q : [near[0] + ((q[0] - near[0]) * EPS) / d, near[1] + ((q[1] - near[1]) * EPS) / d];
+    if (!free(qn) || !edgeFree(near, qn)) return ["trapped"];
+    tr.push({ q: qn, p: best });
+    events.push({ t, a: near, b: qn });
+    return [reach ? "reached" : "advanced", tr.length - 1];
+  };
+  let a = 0;
+  for (let it = 1; it <= 3000; it++) {
+    const [s, ia] = extend(a, [(2 * R() - 1) * LIM, (2 * R() - 1) * LIM]);
+    if (s !== "trapped") {
+      let r;
+      do r = extend(1 - a, T[a][ia].q); while (r[0] === "advanced");
+      if (r[0] === "reached") {
+        const walk = (t, i) => { const out = []; for (; i >= 0; i = T[t][i].p) out.push(T[t][i].q); return out; };
+        const pa = walk(a, ia), pb = walk(1 - a, r[1]);
+        const path = a === 0 ? pa.reverse().concat(pb.slice(1)) : pb.reverse().concat(pa.slice(1));
+        return { events, path, its: it, nodes: T[0].length + T[1].length };
+      }
+    }
+    a = 1 - a;
+  }
+  return { events, path: null };
+};
+// A PRM (Kavraki et al.): 70 free samples, each joined to its 7 nearest by
+// free straight edges; then start and goal join, and Dijkstra finds the path.
+const prm = () => {
+  const R = rng(seed), V = [], events = [];
+  while (V.length < 70) {
+    const q = [(2 * R() - 1) * LIM, (2 * R() - 1) * LIM];
+    if (free(q)) { V.push(q); events.push({ node: q }); }
+  }
+  V.push(QS, QG);
+  const adj = V.map(() => []);
+  let edges = 0;
+  V.forEach((q, i) => {
+    V.map((r, j) => [dist(q, r), j]).filter(([, j]) => j !== i).sort((x, y) => x[0] - y[0]).slice(0, 7).forEach(([d, j]) => {
+      if (adj[i].some(([m]) => m === j) || !edgeFree(q, V[j])) return;
+      adj[i].push([j, d]);
+      adj[j].push([i, d]);
+      events.push({ t: 2, a: q, b: V[j] });
+      edges++;
+    });
+  });
+  const n = V.length, cost = V.map(() => Infinity), prev = V.map(() => -1), done = V.map(() => false);
+  cost[n - 2] = 0;
+  for (;;) {
+    let u = -1;
+    cost.forEach((c, i) => { if (!done[i] && c < Infinity && (u < 0 || c < cost[u])) u = i; });
+    if (u < 0 || u === n - 1) break;
+    done[u] = true;
+    for (const [v, w] of adj[u]) if (cost[u] + w < cost[v]) { cost[v] = cost[u] + w; prev[v] = u; }
+  }
+  if (cost[n - 1] === Infinity) return { events, path: null };
+  const path = [];
+  for (let i = n - 1; i >= 0; i = prev[i]) path.unshift(V[i]);
+  return { events, path, samples: 70, edges };
+};
+// Shortcutting: try 80 random pairs of waypoints; keep each straight cut that is free.
+const shortcut = (path) => {
+  const R = rng(seed + 100);
+  let q = path.slice();
+  for (let t = 0; t < 80 && q.length > 2; t++) {
+    let i = Math.floor(R() * q.length), j = Math.floor(R() * q.length);
+    if (i > j) [i, j] = [j, i];
+    if (j - i >= 2 && edgeFree(q[i], q[j])) q = q.slice(0, i + 1).concat(q.slice(j));
+  }
+  return q;
+};
+const plan = () => {
+  result = method === 0 ? rrtConnect() : prm();
+  if (result.path) result.short = shortcut(result.path);
+  shown = 0;
+  doneAt = 0;
+};
+plan();
+
+const toAng = (v) => (v / SQ) * 2 * Math.PI - Math.PI;
+const sqX = (a) => SQX + ((a + Math.PI) / (2 * Math.PI)) * SQ;
+const sqY = (b) => TOP + SQ - ((b + Math.PI) / (2 * Math.PI)) * SQ;
+const drawLayer = () => {
+  layer = p.createGraphics(SQ, SQ);
+  layer.noStroke();
+  for (let i = 0; i < SQ; i += 2) {
+    for (let j = 0; j < SQ; j += 2) {
+      const q = [toAng(i + 1), toAng(SQ - j - 1)];
+      if (Math.abs(q[0]) > LIM || Math.abs(q[1]) > LIM) layer.fill(...theme.soft, 45);
+      else if (!free(q)) layer.fill(...theme.soft, 110);
+      else continue;
+      layer.rect(i, j, 2, 2);
+    }
+  }
+  layerDark = theme.dark;
+};
+// Play/Pause, Reset; the method pills; the seed pill.
+const buttons = [
+  { id: "play", x: W + 16, y: 1, w: 70 },
+  { id: "reset", x: W + 92, y: 1, w: 64 },
+  { id: "m0", x: W + 16, y: 28, w: 96 },
+  { id: "m1", x: W + 118, y: 28, w: 52 },
+  { id: "seed", x: W + 176, y: 28, w: Math.max(56, SIDE - 178) },
+];
+const buttonAt = (mx, my) => buttons.find((b) => mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + 22);
+const total = () => result.events.length;
+
+p.setup = () => {
+  canvas = p.createCanvas(width, H).elt;
+  p.frameRate(30);
+};
+
+p.mousePressed = () => {
+  const [mx, my] = mouse();
+  if (mx < 0 || mx > width || my < 0 || my > H) return;
+  const b = buttonAt(mx, my);
+  if (!b) return;
+  if (b.id === "play") {
+    if (shown >= total()) plan();
+    playing = !playing;
+  } else if (b.id === "reset") {
+    playing = false;
+    shown = 0;
+    doneAt = 0;
+  } else {
+    if (b.id === "seed") seed = (seed % 5) + 1;
+    else method = b.id === "m0" ? 0 : 1;
+    plan();
+    playing = true;
+  }
+};
+
+// The arm at configuration q, drawn faintly or in full.
+const arm = (q, alpha, weight) => {
+  const [ex, ey, fx, fy] = fk(q);
+  p.strokeWeight(weight);
+  p.stroke(...theme.accent, alpha);
+  p.line(OX, OY, OX + ex * SC, OY - ey * SC);
+  p.line(OX + ex * SC, OY - ey * SC, OX + fx * SC, OY - fy * SC);
+};
+const polyline = (path) => {
+  for (let i = 1; i < path.length; i++) p.line(sqX(path[i - 1][0]), sqY(path[i - 1][1]), sqX(path[i][0]), sqY(path[i][1]));
+};
+// The point a fraction s of the way along a path.
+const along = (path, s) => {
+  const L = length(path);
+  let d = s * L;
+  for (let i = 1; i < path.length; i++) {
+    const seg = dist(path[i - 1], path[i]);
+    if (d <= seg) return [path[i - 1][0] + ((path[i][0] - path[i - 1][0]) * d) / seg, path[i - 1][1] + ((path[i][1] - path[i - 1][1]) * d) / seg];
+    d -= seg;
+  }
+  return path[path.length - 1];
+};
+
+p.draw = () => {
+  if (layer === null || layerDark !== theme.dark) drawLayer();
+  const [mx, my] = mouse(), hover = buttonAt(mx, my), f = Math.max(k, 0.85);
+  p.cursor(hover ? p.HAND : p.ARROW);
+  if (playing) {
+    shown = Math.min(total(), shown + (method === 0 ? 1 : 4));
+    if (shown === total()) { playing = false; doneAt = p.millis(); }
+  }
+  const finished = shown === total() && result.path;
+  const amber = theme.dark ? [240, 175, 85] : [196, 112, 12], green = theme.dark ? [110, 205, 150] : [36, 135, 82];
+  p.background(...theme.paper);
+
+  // The workspace: the discs; the arm at start and goal, and moving along the path.
+  OBS.forEach(([cx, cy, r]) => {
+    p.noStroke();
+    p.fill(...theme.soft, 130);
+    p.circle(OX + cx * SC, OY - cy * SC, 2 * r * SC);
+  });
+  p.noFill();
+  arm(QS, 60, 2 * RAD * SC);
+  arm(QG, 60, 2 * RAD * SC);
+  if (finished) {
+    const s = ((p.millis() - doneAt) / 4000) % 1.3;
+    arm(along(result.short, Math.min(1, s)), 255, 2 * RAD * SC + 1);
+  }
+  p.noStroke();
+  p.fill(...theme.soft);
+  setFont(10.5 * f, false);
+  p.textAlign(p.CENTER, p.TOP);
+  p.text("Start and goal (faint); the arm follows the path", WX + SQ / 2, TOP + SQ + 4);
+
+  // The C-space: obstacles, the trees or roadmap so far, then the paths.
+  p.image(layer, SQX, TOP);
+  p.noFill();
+  p.stroke(...theme.soft, 160);
+  p.strokeWeight(1);
+  p.rect(SQX, TOP, SQ, SQ);
+  for (let i = 0; i < shown; i++) {
+    const e = result.events[i];
+    if (e.node) {
+      p.noStroke();
+      p.fill(...theme.ink, 160);
+      p.circle(sqX(e.node[0]), sqY(e.node[1]), 4);
+      continue;
+    }
+    p.stroke(...(e.t === 0 ? green : e.t === 1 ? amber : theme.ink), e.t === 2 ? 90 : 200);
+    p.strokeWeight(1.2);
+    p.line(sqX(e.a[0]), sqY(e.a[1]), sqX(e.b[0]), sqY(e.b[1]));
+  }
+  if (finished) {
+    p.stroke(...theme.accent, 110);
+    p.strokeWeight(2);
+    polyline(result.path);
+    if (p.millis() - doneAt > 700) {
+      p.stroke(...theme.accent);
+      p.strokeWeight(2.6);
+      polyline(result.short);
+    }
+  }
+  p.noStroke();
+  p.fill(...green);
+  p.circle(sqX(QS[0]), sqY(QS[1]), 9);
+  p.fill(...amber);
+  p.circle(sqX(QG[0]), sqY(QG[1]), 9);
+  p.fill(...theme.soft);
+  p.text("C-space: start (green), goal (amber)", SQX + SQ / 2, TOP + SQ + 4);
+
+  // The explanation column: buttons, pills, and what the run found.
+  p.stroke(...theme.accent, 90);
+  p.strokeWeight(1);
+  p.line(W + 7, 0, W + 7, H);
+  p.noStroke();
+  p.textAlign(p.CENTER, p.CENTER);
+  for (const b of buttons) {
+    const on = (b.id === "play" && playing) || b.id === `m${method}`;
+    const label = b.id === "play" ? (playing ? "Pause" : "Play") : b.id === "reset" ? "Reset" : b.id === "m0" ? "RRT-Connect" : b.id === "m1" ? "PRM" : `Seed ${seed}`;
+    p.fill(...theme.accent, on ? 255 : b === hover ? 90 : b.y > 10 ? 28 : 200);
+    p.rect(b.x, b.y, b.w, 22, 4);
+    p.fill(...(on || b.y < 10 ? theme.paper : theme.accent));
+    setFont(11.5 * f, true);
+    p.text(label, b.x + b.w / 2, b.y + 12);
+  }
+  const x = W + 16;
+  p.textAlign(p.LEFT, p.TOP);
+  setFont(12 * f, false);
+  p.fill(...theme.ink);
+  const say = method === 0
+    ? "Two trees: green from the start, amber from the goal. Each step one tree grows 0.25 rad toward a random sample, and the other reaches for the new node until it is blocked or they meet."
+    : "The roadmap: 70 random free configurations, each joined to its 7 nearest by straight free edges. Start and goal join it; a shortest-path search finds the route.";
+  p.text(say, x, 58, SIDE - 18);
+  setFont(12 * f, true);
+  p.fill(...theme.accent);
+  let out = "Press Play.";
+  if (shown > 0 && !finished) out = method === 0 ? `Growing: ${shown} edges so far` : `Building: ${shown} of ${total()} nodes and edges`;
+  if (finished) {
+    const head = method === 0 ? `${result.its} iterations, ${result.nodes} nodes` : `${result.samples} samples, ${result.edges} edges`;
+    out = `${head}. Path ${length(result.path).toFixed(2)} rad, ${result.path.length} waypoints; shortcut: ${length(result.short).toFixed(2)} rad, ${result.short.length} waypoints.`;
+  }
+  p.text(out, x, H - 48 * f, SIDE - 18);
+};
+```
+
+Figure: RRT-Connect (green and amber trees) and a PRM on the C-space of Figure 1's made-up arm, then the path (faint) and its shortcut (bold), which the arm follows. Press Play; pick a method or a seed.
+
+**In practice.** The Open Motion Planning Library (OMPL) implements these planners and many more and is used through ROS; it is MoveIt's default planner library.[^cite-ompl] Its roadmap family alone includes LazyPRM, which checks vertices and edges only when they lie on a candidate path, and PRM\*, which converges to the optimal path.[^cite-omplplanners] Planning for cars, where the local planner must respect steering, is in [Autonomous Systems](/autonomous-systems/motion-planning).
+
+[^cite-ompl]: Şucan, Moll and Kavraki, 2012 [@sucan2012]; MoveIt documentation, OMPL Planner [@moveitompl].
+[^cite-omplplanners]: OMPL documentation, Available Planners [@omplplanners].
