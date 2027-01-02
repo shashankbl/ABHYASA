@@ -1,0 +1,421 @@
+---
+title: Timing You Can Measure
+description: A timing report read line by line on a path made to fail and then pipelined, a ring oscillator whose frequency measures a LUT's delay, and an asynchronous FIFO between two clocks with Gray-coded pointers
+date: 2027-01-01
+tags: [Digital Design, Hands-On]
+order: 1
+---
+
+```notes
+Section 16.1: three ways to see time on the fabric.
+- A timing report: what WNS and TNS mean, and how logic depth moves them.
+- A ring oscillator: the one circuit whose frequency is set by gate delay alone.
+- Two clocks: what crossing between them costs, and what Vivado reports.
+```
+
+## Reading a Timing Report
+
+```notes
+The report's first lines: WNS, TNS, WHS, THS, and failing endpoints.
+- The design: the sum of sixteen 16-bit numbers, flat or as a pipelined tree.
+- Yosys counts the levels: 12 flat, 6 pipelined. That is the prediction's input.
+- The delay model: data-sheet numbers for the flip-flop and LUT, and a routing share from AMD's methodology guide.
+```
+
+Vivado's timing summary opens with four numbers. For setup, the **worst negative slack** (WNS) is the worst slack of any path, and the **total negative slack** (TNS) sums the worst violation at every failing endpoint, 0 when all constraints are met; hold has the same pair, WHS and THS.[^cite-wns] A design meets timing when all four are non-negative. The theory of slack is in [Static Timing Analysis](/digital-design/timing-and-clocking#section-static-timing).
+
+[^cite-wns]: AMD, 2026 [@ug906].
+
+**Predict.** The design sums sixteen 16-bit numbers from register to register, flat or as an adder tree with a register after each level. Yosys maps the flat sum to a longest path of **12 logic levels** (five LUTs, two MUXF7, five CARRY4) and the pipelined tree to **6** (one LUT, five CARRY4). At speed grade -1, clock-to-out is at most 0.53 ns, setup 0.11 ns and a LUT 0.13 ns.[^cite-ds187] Routing is the rest: AMD treats a 7-series path as logic-dominated only when cells exceed 25% of its delay,[^cite-ug949] so budget 0.52 ns per LUT level with its route, and assume 0.2 ns per MUXF7 and 0.1 ns per carry hop. Flat: about 4.1 ns; pipelined: about 1.7 ns. Both pass at 100 MHz; at 333 MHz (3.0 ns) the flat sum should fail by about 1.1 ns and the tree pass by about 1.3 ns.
+
+[^cite-ds187]: AMD, 2020 [@ds187].
+[^cite-ug949]: AMD, 2026 [@ug949].
+
+---
+
+```notes
+The RTL: one parameter switches between the flat sum and the pipelined tree; the inputs come from an LFSR and the output is reduced to one pin, so nothing is optimised away.
+- Simulation: the two versions compute the same sums, the tree three clocks later.
+- Yosys: pipelining halves the LUTs and doubles the flip-flops.
+```
+
+**Build.** One parameter switches the structure:
+
+```verilog
+module sum16 #(parameter PIPE = 0) (input wire clk, output reg y = 0);
+  reg [255:0] r = 1;                                  // sixteen 16-bit inputs
+  always @(posedge clk) r <= {r[254:0], r[255] ^ r[253] ^ r[228] ^ r[226]};
+  reg [19:0] s = 0;
+  generate if (!PIPE) begin : flat                     // one long path
+    integer i; reg [19:0] acc;
+    always @(*) begin acc = 0; for (i = 0; i < 16; i = i + 1) acc = acc + r[16*i +: 16]; end
+    always @(posedge clk) s <= acc;
+  end else begin : tree                                // a register per level
+    reg [19:0] lv [0:4][0:15];
+    genvar a, b;
+    for (b = 0; b < 16; b = b + 1) begin : in always @(*) lv[0][b] = r[16*b +: 16]; end
+    for (a = 1; a <= 4; a = a + 1) begin : l
+      for (b = 0; b < (16 >> a); b = b + 1) begin : add
+        always @(posedge clk) lv[a][b] <= lv[a-1][2*b] + lv[a-1][2*b+1];
+      end
+    end
+    always @(*) s = lv[4][0];
+  end endgenerate
+  always @(posedge clk) y <= ^s;                       // one pin, so nothing is optimised away
+endmodule
+```
+
+---
+
+```notes
+The figure is the prediction: pick a design and a clock, and read the slack.
+- Board: no scope needed; the measurement is Vivado's report. Build four times: flat and tree, at 100 and 333 MHz.
+- Read the worst path: logic levels, and cell against route delay.
+```
+
+**Simulate.** Over 2000 clocks in Icarus Verilog, the pipelined sum equalled the flat sum three clocks earlier, every time. Yosys estimates 535 LUTs and 277 flip-flops flat, 259 LUTs and 523 flip-flops pipelined: pipelining traded logic for registers.[^fig7-try]
+
+[^fig7-try]: **Try it:** pick a design and a clock. Bars are the predicted delays along the worst path (data-sheet values and the stated assumptions), against the clock period.
+
+```p5
+// The worst path, predicted: clock-to-out, then each logic level (LUT with its
+// route 0.52 ns; MUXF7 0.2 ns; carry hop 0.1 ns, assumed), then setup, against
+// the clock period. Level lists are Yosys's longest paths for the two designs.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 170, k = Math.min(1, W / 680);
+const D = { LUT: 0.52, MUXF7: 0.2, CARRY4: 0.1 };
+const DES = [
+  { name: "flat", lv: ["LUT3", "LUT6", "MUXF7", "LUT4", "LUT2", "LUT6", "MUXF7", "CARRY4", "CARRY4", "CARRY4", "CARRY4", "CARRY4"] },
+  { name: "pipelined", lv: ["LUT2", "CARRY4", "CARRY4", "CARRY4", "CARRY4", "CARRY4"] },
+];
+const CLK = [100, 250, 333.3];
+const AMBER = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]), GREEN = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+let canvas, di = 0, ci = 2;
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (n) => (SIDE - 18 - (n - 1) * 5) / n, px = (n, i) => W + 16 + i * (pw(n) + 5);
+const hit = (mx, my, n, y) => (my < y || my > y + 22 ? -1 : [...Array(n).keys()].findIndex((i) => mx >= px(n, i) && mx <= px(n, i) + pw(n)));
+const pill = (n, i, y, label, on, over) => {
+  p.noStroke(); p.fill(...theme.accent, on ? 255 : over ? 70 : 28); p.rect(px(n, i), y, pw(n), 22, 4);
+  p.fill(...(on ? theme.paper : theme.accent)); setFont(11, true); p.textAlign(p.CENTER, p.CENTER); p.text(label, px(n, i) + pw(n) / 2, y + 11);
+};
+const kind = (c) => (c.startsWith("LUT") ? "LUT" : c);
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(20); };
+p.mousePressed = () => { const [mx, my] = mouse(), a = hit(mx, my, 2, 1), b = hit(mx, my, 3, 28); if (a >= 0) di = a; if (b >= 0) ci = b; };
+p.draw = () => {
+  const [mx, my] = mouse(), a = hit(mx, my, 2, 1), b = hit(mx, my, 3, 28);
+  p.cursor(a >= 0 || b >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const T = 1000 / CLK[ci], segs = [["clock-to-out", 0.53], ...DES[di].lv.map((c) => [c, D[kind(c)]]), ["setup", 0.11]];
+  const total = segs.reduce((s, x) => s + x[1], 0), slack = T - total, span = 11, X = (t) => 4 + (t / span) * (W - 8);
+  const Y = 46, BH = 30;
+  // the time axis
+  p.stroke(...theme.soft, 120); p.strokeWeight(1); p.line(X(0), Y + BH + 14, X(span), Y + BH + 14);
+  p.noStroke(); p.fill(...theme.soft); setFont(10 * k, false); p.textAlign(p.CENTER, p.TOP);
+  for (let t = 0; t <= 10; t += 1) { p.text(`${t}`, X(t), Y + BH + 18); }
+  p.text("ns after the launching clock edge", X(span / 2), Y + BH + 32);
+  // the segments
+  let t = 0;
+  segs.forEach(([c, d], i) => {
+    const kd = kind(c), col = i === 0 || i === segs.length - 1 ? theme.soft : kd === "LUT" ? theme.accent : kd === "MUXF7" ? AMBER() : GREEN();
+    p.stroke(...theme.paper); p.strokeWeight(1); p.fill(...col, 200); p.rect(X(t), Y, X(t + d) - X(t), BH);
+    t += d;
+  });
+  // the clock period
+  p.stroke(...theme.ink); p.strokeWeight(1.5); p.drawingContext.setLineDash([4, 3]);
+  p.line(X(T), Y - 22, X(T), Y + BH + 10); p.drawingContext.setLineDash([]);
+  p.noStroke(); p.fill(...theme.ink); setFont(11 * k, true); p.textAlign(X(T) > W * 0.8 ? p.RIGHT : p.CENTER, p.BOTTOM);
+  p.text(`capture edge, ${T.toFixed(2)} ns`, X(T) > W * 0.8 ? X(T) + 4 : X(T), Y - 24);
+  p.fill(...(slack >= 0 ? GREEN() : AMBER()), 70); p.rect(Math.min(X(T), X(total)), Y + BH + 3, Math.abs(X(T) - X(total)), 7);
+  // legend
+  setFont(10 * k, false); p.textAlign(p.LEFT, p.TOP);
+  [["LUT + route", theme.accent], ["MUXF7", AMBER()], ["carry hop", GREEN()], ["flip-flop", theme.soft]].forEach(([l, c], i) => {
+    p.fill(...c, 200); p.rect(4 + i * 110 * k, H - 16, 10, 10); p.fill(...theme.soft); p.text(l, 18 + i * 110 * k, H - 17);
+  });
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  DES.forEach((d, i) => pill(2, i, 1, `${d.name}, ${d.lv.length} levels`, i === di, i === a));
+  CLK.forEach((c, i) => pill(3, i, 28, `${Math.round(c)} MHz`, i === ci, i === b));
+  p.noStroke(); p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...(slack >= 0 ? theme.accent : AMBER()));
+  p.text(`WNS ≈ ${slack >= 0 ? "+" : ""}${slack.toFixed(2)} ns: ${slack >= 0 ? "met" : "fails"}`, W + 16, 58, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(`Path ≈ ${total.toFixed(2)} ns, so Fmax ≈ ${Math.round(1000 / total)} MHz (predicted). Routing is most of each blue bar.`, W + 16, 78, SIDE - 18);
+};
+```
+
+Figure: The predicted worst path of each design (data-sheet delays for the flip-flop and LUT, assumed routing and carry delays) against the clock period. Pick a design and a clock.
+
+**On the board.** Build four bitstreams: flat and pipelined, with FCLK0 at 100 MHz and through a Clocking Wizard at 333.3 MHz ($100 \times 10 / 3$). No scope is needed: the measurement is Vivado's timing summary. Record WNS, TNS and the failing endpoints, then open the worst path and compare its logic levels with Yosys's 12 and 6, and its cell and route delays with the 25% guide. **Explain.** Slack is a budget: registers cut a long path into short ones, at the price of latency and flip-flops. **Try next:** find the fewest pipeline registers that meet 333 MHz.
+
+## A Ring Oscillator in the Fabric
+
+```notes
+A deliberate combinational loop: an odd number of inversions has no stable state, so it oscillates.
+- Frequency is 1 / (2 N t_stage): measure f for several N and the slope gives the delay of one LUT with its route.
+- The tools fight a loop: synthesis merges inverters, timing cannot time it. Instantiate LUTs, DONT_TOUCH, and break the timing arc on purpose.
+```
+
+An odd number of inverters in a loop has no stable state: an edge runs round the ring, inverting the output every lap, so the ring oscillates with period $2 N t_\text{stage}$ for $N$ stages. It is the one circuit whose frequency is set by gate and wire delay alone, so it measures them.
+
+**Predict.** With a LUT at most 0.13 ns and routing about three times that (the budget above), a stage costs about 0.5 ns: 200 MHz for $N = 5$, 32 MHz for $N = 31$. Divided by 4096 for the pin, that is 49 kHz and 7.9 kHz. The line $1/f$ against $N$ should pass near the origin, with slope $2 \times 4096 \times t_\text{stage}$.
+
+**Build.** Each stage must be a LUT of its own, kept by `DONT_TOUCH`, which tells the tools not to remove an instance or optimise across it:[^cite-donttouch]
+
+[^cite-donttouch]: AMD, 2024 [@ug912].
+
+```verilog
+module ring #(parameter N = 5) (input wire en, output wire ro_div);
+  wire [N-1:0] w;                                    // N odd
+  (* DONT_TOUCH = "TRUE" *)
+  LUT2 #(.INIT(4'b0111)) nand0 (.O(w[0]), .I0(en), .I1(w[N-1]));  // enable
+  genvar i;
+  generate for (i = 1; i < N; i = i + 1) begin : inv
+    (* DONT_TOUCH = "TRUE" *) LUT1 #(.INIT(2'b01)) lut (.O(w[i]), .I0(w[i-1]));
+  end endgenerate
+  reg [11:0] div = 0;
+  always @(posedge w[N-1]) div <= div + 1'b1;        // the ring clocks a counter
+  assign ro_div = div[11];                           // f / 4096 to probe point ja[0]
+endmodule
+```
+
+---
+
+```notes
+Vivado cannot time a loop: break the arc yourself.
+- Simulation can only show the formula: an event-driven simulator with a delay per stage gives exactly 1/(2 N D).
+- A cycle-based simulator refuses: Verilator reports that the loop did not converge.
+- Synthesis: written as plain inverters, Yosys merged the ring and broke the loop; with instantiated LUTs it kept every stage.
+```
+
+Vivado cannot time a loop: it disables a timing arc somewhere in it and warns (TIMING-23), and AMD recommends choosing the break point yourself with `set_disable_timing` on the feedback.[^cite-timing23] If a DRC stops the bitstream on the loop, its message names the property that allows it; set it on this loop's net only.
+
+[^cite-timing23]: AMD, 2026 [@ug906].
+
+```tcl
+set_disable_timing -from I1 -to O [get_cells -hier nand0]
+```
+
+**Simulate.** In Icarus Verilog, with a model delay of 500 ps per stage, the ring ran at exactly $1/(2ND)$: 333.3 MHz for $N = 3$, 200.0 for 5, 66.7 for 15 and 32.3 for 31. A cycle-based simulator cannot run it at all: Verilator 5.020 stopped with "Input combinational region did not converge", the failure its manual describes for a loop that keeps toggling.[^cite-verilator] Written as plain inverters, the ring went through Yosys as two LUTs and a warning that it had broken a logic loop; with instantiated LUTs, all five stages stayed.
+
+[^cite-verilator]: Snyder, 2026 [@verilator].
+
+---
+
+```notes
+The figure: the edge running round the ring, and the predicted period at the pin against N.
+- Board: one bitstream per N, the scope's frequency readout, and the straight line.
+```
+
+The ring, and the line the measurement should give:[^fig8-try]
+
+[^fig8-try]: **Try it:** pick the number of stages and a stage delay. The delay is what you are measuring: 0.52 ns is the prediction, the others are for comparison.
+
+```p5
+// A ring of N inverting stages with one edge running round it; the frequency
+// is 1 / (2 N t), and the pin sees f / 4096. Right: 1/f of the pin against N
+// for the chosen stage delay (a prediction, not a measurement).
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 180, k = Math.min(1, W / 680);
+const NS = [3, 5, 7, 15, 31], TS = [0.3, 0.52, 0.8];
+let canvas, ni = 1, tsi = 1, t0 = 0;
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (n) => (SIDE - 18 - (n - 1) * 5) / n, px = (n, i) => W + 16 + i * (pw(n) + 5);
+const hit = (mx, my, n, y) => (my < y || my > y + 22 ? -1 : [...Array(n).keys()].findIndex((i) => mx >= px(n, i) && mx <= px(n, i) + pw(n)));
+const pill = (n, i, y, label, on, over) => {
+  p.noStroke(); p.fill(...theme.accent, on ? 255 : over ? 70 : 28); p.rect(px(n, i), y, pw(n), 22, 4);
+  p.fill(...(on ? theme.paper : theme.accent)); setFont(11, true); p.textAlign(p.CENTER, p.CENTER); p.text(label, px(n, i) + pw(n) / 2, y + 11);
+};
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(30); };
+p.mousePressed = () => { const [mx, my] = mouse(), a = hit(mx, my, 5, 1), b = hit(mx, my, 3, 28); if (a >= 0) { ni = a; t0 = p.millis(); } if (b >= 0) tsi = b; };
+p.draw = () => {
+  const [mx, my] = mouse(), a = hit(mx, my, 5, 1), b = hit(mx, my, 3, 28);
+  p.cursor(a >= 0 || b >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const N = NS[ni], ts = TS[tsi], f = 1000 / (2 * N * ts);        // MHz
+  // the ring, with the running edge (slowed down a billion times)
+  const cx = W * 0.22, cy = H / 2, R = Math.min(W * 0.17, H * 0.38);
+  const pos = ((p.millis() - t0) / 250) % (2 * N), at = Math.floor(pos) % N, lap = Math.floor(pos / N);
+  p.noFill(); p.stroke(...theme.soft, 120); p.strokeWeight(1); p.circle(cx, cy, 2 * R);
+  for (let i = 0; i < N; i++) {
+    const a0 = -Math.PI / 2 + (i * 2 * Math.PI) / N, x = cx + R * Math.cos(a0), y = cy + R * Math.sin(a0);
+    const high = (i < at) !== (lap % 2 === 1), s = Math.max(4, 11 - N / 4) * (k + 0.2);
+    p.push(); p.translate(x, y); p.rotate(a0 + Math.PI / 2);
+    p.stroke(...(i === at ? theme.accent : theme.ink)); p.strokeWeight(i === at ? 2 : 1);
+    p.fill(...(high ? theme.accent : theme.paper), i === at ? 255 : 120);
+    p.triangle(-s, -s, -s, s, s, 0); p.pop();
+  }
+  p.noStroke(); p.fill(...theme.ink); setFont(12 * k, true); p.textAlign(p.CENTER, p.CENTER);
+  p.text(`N = ${N}`, cx, cy - 8); setFont(10.5 * k, false); p.fill(...theme.soft); p.text(`NAND + ${N - 1} LUT1`, cx, cy + 9);
+  // 1/f of the pin against N
+  const PX = W * 0.5, PW2 = W - PX - 10, PY = 14, PH = H - 46, maxInv = 4096 * 2 * 31 * 0.8 / 1000; // µs
+  const gx = (n) => PX + (n / 32) * PW2, gy = (v) => PY + PH - (v / maxInv) * PH;
+  p.stroke(...theme.soft, 120); p.line(PX, PY, PX, PY + PH); p.line(PX, PY + PH, PX + PW2, PY + PH);
+  p.stroke(...theme.accent); p.strokeWeight(1.5); p.line(gx(0), gy(0), gx(32), gy((4096 * 2 * 32 * ts) / 1000));
+  NS.forEach((n, i) => { p.noStroke(); p.fill(...(i === ni ? theme.accent : theme.ink)); p.circle(gx(n), gy((4096 * 2 * n * ts) / 1000), i === ni ? 9 : 6); });
+  p.noStroke(); p.fill(...theme.soft); setFont(10 * k, false); p.textAlign(p.CENTER, p.TOP);
+  NS.forEach((n) => p.text(n, gx(n), PY + PH + 4)); p.text("stages N", PX + PW2 / 2, PY + PH + 17);
+  p.textAlign(p.LEFT, p.TOP); p.text("period at the pin (µs)", PX + 4, PY - 12);
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  NS.forEach((n, i) => pill(5, i, 1, `${n}`, i === ni, i === a));
+  TS.forEach((t, i) => pill(3, i, 28, `${t} ns`, i === tsi, i === b));
+  p.noStroke(); p.fill(...theme.ink); setFont(12.5 * Math.max(k, 0.85), false); p.textAlign(p.LEFT, p.TOP);
+  p.text(`${N} stages of ${ts} ns: the ring runs at ${f.toFixed(1)} MHz and the pin at ${((f * 1000) / 4096).toFixed(1)} kHz. The slope of the line is 2 × 4096 × ${ts} ns per stage.`, W + 16, 58, SIDE - 18);
+};
+```
+
+Figure: A ring of $N$ inverting stages with its edge running round (slowed down), and the predicted period at the pin against $N$. Pick $N$ and a stage delay; 0.52 ns is the prediction.
+
+**On the board.** One bitstream per $N$ (3, 5, 7, 15, 31), `en` from an AXI GPIO, `ro_div` on `ja[0]` (CH1). Use a compensated 10x probe, 20 µs/div for $N = 5$, and the scope's frequency readout. Plot $1/f$ against $N$ and read $t_\text{stage}$ from the slope. **Explain.** A stage is a LUT and a wire, and the wire is most of it. **Try next:** stretch the ring across the die with a Pblock and watch the slope grow with the routing.
+
+## Clock Domains
+
+```notes
+Two clocks that share nothing: FCLK0 at 100 MHz, and an MMCM on FCLK1 at 142.9 MHz.
+- Vivado times every pair of clocks unless told otherwise; tell it, and add the circuits that make the crossing safe.
+- The asynchronous FIFO crosses only pointers, and only in Gray code: one bit changes per step.
+- report_cdc is structural: it finds the synchronisers and flags what it cannot prove.
+- Constraints: bound the Gray buses' delay instead of ignoring them; datapath-only max delay of one read period.
+```
+
+Two clocks with no known phase relation are **asynchronous**. By default Vivado times paths between all clocks, so they must be declared asynchronous, and the crossings must carry synchronizers, since ignoring their timing does not make the hardware correct.[^cite-groups] The four PL clocks from the PS are asynchronous to each other.[^cite-fclk] The theory is in [Clocks and Clock Domains](/digital-design/timing-and-clocking#section-clocking).
+
+[^cite-groups]: AMD, 2026 [@ug903].
+[^cite-fclk]: AMD, 2026 [@ug585].
+
+**Predict.** Write with FCLK0 at 100 MHz; read at 142.857 MHz from an MMCM on FCLK1 (50 MHz): $F_\text{VCO} = 50 \times 20/1 = 1000$ MHz, inside the 600–1200 MHz range at speed grade -1,[^cite-vco] and $F_\text{out} = 1000/7$.[^cite-mmcm] An asynchronous FIFO crosses only its pointers, in **Gray code**, where one bit changes per step, so a sample caught mid-change reads the old or the new value, never a third. Vivado's `report_cdc` should find two-flip-flop synchronizers on both pointer buses and flag them CDC-6, a multi-bit synchronizer it cannot prove safe; Gray coding with a timing constraint makes them safe.[^cite-cdc6]
+
+[^cite-vco]: AMD, 2020 [@ds187].
+[^cite-mmcm]: AMD, 2018 [@ug472].
+[^cite-cdc6]: AMD, 2026 [@ug906].
+
+**Constrain.** Rather than ignore the pointer crossings, bound them: a datapath-only maximum delay ignores clock skew but keeps the Gray bits arriving within a read period of each other.[^cite-maxdelay]
+
+[^cite-maxdelay]: AMD, 2026 [@ug903].
+
+```tcl
+set_max_delay -datapath_only 7.0 -from [get_cells -hier wg_reg*] -to [get_cells -hier wg1_reg*]
+set_max_delay -datapath_only 7.0 -from [get_cells -hier rg_reg*] -to [get_cells -hier rg1_reg*]
+```
+
+---
+
+```notes
+The RTL: binary pointers with one extra bit, their Gray copies, two flip-flops each way.
+- The full flag compares the write pointer with the read pointer one lap behind: top two Gray bits inverted.
+```
+
+**Build.** Pointers with one extra bit tell full from empty:
+
+```verilog
+module afifo #(parameter W = 8, A = 4) (            // 2^A entries
+  input wire wclk, we, input wire [W-1:0] wd, output wire full,
+  input wire rclk, re, output wire [W-1:0] rd, output wire empty);
+  reg [W-1:0] mem [0:(1<<A)-1];
+  reg [A:0] wb = 0, wg = 0, rb = 0, rg = 0;         // binary and Gray, one extra bit
+  (* ASYNC_REG = "TRUE" *) reg [A:0] rg1 = 0, rg2 = 0, wg1 = 0, wg2 = 0;
+  wire [A:0] wb1 = wb + 1'b1, rb1 = rb + 1'b1;
+  always @(posedge wclk) begin
+    if (we && !full) begin mem[wb[A-1:0]] <= wd; wb <= wb1; wg <= wb1 ^ (wb1 >> 1); end
+    {rg2, rg1} <= {rg1, rg};                        // read pointer into wclk
+  end
+  always @(posedge rclk) begin
+    if (re && !empty) begin rb <= rb1; rg <= rb1 ^ (rb1 >> 1); end
+    {wg2, wg1} <= {wg1, wg};                        // write pointer into rclk
+  end
+  assign rd = mem[rb[A-1:0]];  assign empty = (rg == wg2);
+  assign full = (wg == {~rg2[A:A-1], rg2[A-2:0]});  // one lap ahead
+endmodule
+```
+
+---
+
+```notes
+Simulation: 13,117 words in order, both flags exercised, every Gray step one bit.
+- The torn-sample experiment: the same count crossing with skewed wires, binary tears one sample in 40, Gray never.
+- Board: a counter through the FIFO, an error counter read from Python.
+```
+
+**Simulate.** In Icarus Verilog, with random enables for 200 µs, 13,117 words went in and all came out in order; writes met a full FIFO on 2404 cycles and reads an empty one on 3705, and every pointer step changed one Gray bit. A 4-bit count crossing with no synchronizer, each bit on a wire 150 ps longer than the last (model delays), was **torn** (neither old nor new) in 3571 of 142,857 samples in binary, and never in Gray code. Yosys estimates 18 LUTs, 2 RAM32M and 38 flip-flops.[^fig9-try]
+
+[^fig9-try]: **Try it:** pick a step and a code, and click the wires to move the sampling edge. Each bit arrives 150 ps after the one below it.
+
+```p5
+// A 4-bit count crossing clock domains on wires of different length: bit k
+// changes 150 ps x k after the launching edge (model delays). The sampling edge
+// catches a mix of old and new bits: in binary that can be a third value
+// (torn); in Gray code only one bit changes, so it cannot.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 170, k = Math.min(1, W / 680);
+const STEPS = [[3, 4], [7, 8], [15, 0]], SK = 150, SPAN = 700;
+const AMBER = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+let canvas, si = 1, gray = false, ts = 320;
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (n) => (SIDE - 18 - (n - 1) * 5) / n, px = (n, i) => W + 16 + i * (pw(n) + 5);
+const hit = (mx, my, n, y) => (my < y || my > y + 22 ? -1 : [...Array(n).keys()].findIndex((i) => mx >= px(n, i) && mx <= px(n, i) + pw(n)));
+const pill = (n, i, y, label, on, over) => {
+  p.noStroke(); p.fill(...theme.accent, on ? 255 : over ? 70 : 28); p.rect(px(n, i), y, pw(n), 22, 4);
+  p.fill(...(on ? theme.paper : theme.accent)); setFont(11, true); p.textAlign(p.CENTER, p.CENTER); p.text(label, px(n, i) + pw(n) / 2, y + 11);
+};
+const LX = 70, X = (t) => LX + (t / SPAN) * (W - LX - 8), TOP = 10, LH = 30;
+const inWires = (mx, my) => mx > LX && mx < W - 4 && my > TOP && my < TOP + 4 * LH;
+const code = (v) => (gray ? v ^ (v >> 1) : v);
+const bin = (v) => v.toString(2).padStart(4, "0");
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(20); };
+p.mousePressed = () => {
+  const [mx, my] = mouse(), a = hit(mx, my, 3, 1), b = hit(mx, my, 2, 28);
+  if (a >= 0) si = a; if (b >= 0) gray = b === 1;
+  if (inWires(mx, my)) ts = Math.round((((mx - LX) / (W - LX - 8)) * SPAN) / 10) * 10;
+};
+p.draw = () => {
+  const [mx, my] = mouse(), a = hit(mx, my, 3, 1), b = hit(mx, my, 2, 28);
+  p.cursor(a >= 0 || b >= 0 || inWires(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const [from, to] = STEPS[si], o = code(from), n = code(to);
+  let got = 0;
+  for (let bit = 3; bit >= 0; bit--) {
+    const y = TOP + (3 - bit) * LH, ob = (o >> bit) & 1, nb = (n >> bit) & 1, tc = 60 + SK * bit;
+    const lv = (v) => y + (v ? 4 : LH - 8);
+    p.noStroke(); p.fill(...theme.soft); setFont(11 * k, false); p.textAlign(p.RIGHT, p.CENTER); p.text(`bit ${bit}`, LX - 8, y + LH / 2 - 2);
+    p.noFill(); p.stroke(...(ob !== nb ? theme.accent : theme.ink)); p.strokeWeight(1.6);
+    p.beginShape(); p.vertex(X(0), lv(ob)); p.vertex(X(tc), lv(ob)); p.vertex(X(tc), lv(nb)); p.vertex(X(SPAN), lv(nb)); p.endShape();
+    const v = ts >= tc ? nb : ob; got |= v << bit;
+    p.noStroke(); p.fill(...theme.ink); p.circle(X(ts), lv(v), 6);
+  }
+  p.stroke(...theme.ink); p.strokeWeight(1.2); p.drawingContext.setLineDash([4, 3]); p.line(X(ts), TOP - 4, X(ts), TOP + 4 * LH); p.drawingContext.setLineDash([]);
+  const torn = got !== o && got !== n;
+  p.noStroke(); setFont(11 * k, false); p.textAlign(p.LEFT, p.TOP); p.fill(...theme.soft);
+  p.text(`sampled ${ts} ps after the launching edge (click the wires to move it)`, LX, TOP + 4 * LH + 6);
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  STEPS.forEach(([f, t], i) => pill(3, i, 1, `${f} → ${t}`, i === si, i === a));
+  ["binary", "Gray"].forEach((l, i) => pill(2, i, 28, l, gray === (i === 1), i === b));
+  p.noStroke(); p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...(torn ? AMBER() : theme.accent));
+  p.text(`Caught ${bin(got)}: ${torn ? "torn" : got === n ? "the new value" : "the old value"}`, W + 16, 58, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(`${bin(o)} → ${bin(n)}. ${gray ? "Gray: one bit changes, so any sample is old or new. Simulated: 0 torn in 142,857." : `Binary: ${[0, 1, 2, 3].filter((q) => ((o ^ n) >> q) & 1).length} bits change at different times. Simulated: 3571 torn in 142,857.`}`, W + 16, 78, SIDE - 18);
+};
+```
+
+Figure: A count crossing clock domains on wires of different delay (model values): a binary sample can be torn, a Gray-coded one is always the old or the new value. Pick a step and a code; click to move the sample.
+
+**On the board.** Feed the FIFO a counter on the write side and check on the read side that each word is the last plus one; Python reads the word and error counts through AXI GPIO. Predicted: no errors, and CDC-6 but no CDC-1 (an unsynchronized crossing) in `report_cdc`. **Explain.** One bit may change per crossing, and the synchronizer gives it time to settle. **Try next:** remove the Gray conversion and see whether the report notices.
+
+## Checklist
+
+```notes
+What the owner should have after this section, each with its number.
+```
+
+- Flat sum at 333 MHz: WNS negative (about −1 ns predicted), about 12 levels; pipelined: WNS positive, about 6 levels.
+- The worst path's route delay is most of its total, as the 25% guide says.
+- Ring oscillator: $1/f$ against $N$ is a straight line; its slope gives the stage delay, predicted about 0.5 ns.
+- `report_cdc` shows CDC-6 on both Gray buses and no CDC-1; the FIFO's error counter stays at zero.

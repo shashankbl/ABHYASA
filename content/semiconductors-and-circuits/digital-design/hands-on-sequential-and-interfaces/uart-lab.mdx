@@ -1,0 +1,327 @@
+---
+title: A UART from Scratch
+description: A transmitter whose frames the scope decodes, a 16x-oversampling receiver whose tolerance to clock mismatch is simulated and then measured by retuning the PL clock, and a byte round trip through Python
+date: 2027-01-01
+tags: [Digital Design, Hands-On]
+order: 2
+---
+
+```notes
+Section 15.2: the serial port, the oldest interface still on every board, built from a counter and a shift register.
+- Transmitter: the frame and the baud divider. Receiver: oversampling and how far the two clocks may disagree.
+- Last: the round trip, with Python at both ends.
+```
+
+## The Transmitter
+
+```notes
+The frame first: idle high, a start bit 0, eight data bits LSB first, a stop bit 1.
+- At 115200 baud a bit is 8.68 µs, a frame 86.8 µs.
+- The divider: 100 MHz / 115200 = 868.06, rounded to 868, so the real rate is 0.006% fast.
+- At 921600 the rounding costs 0.45%, at 3 Mbaud 1%: that is what the receiver must absorb.
+```
+
+A **UART** sends a byte as a frame on one wire: the line idles high, a **start bit** (0) opens the frame, the data bits follow least significant first, and a **stop bit** (1) closes it, as in the Zynq's own UART.[^cite-tx] With eight data bits, no parity and one stop bit (**8N1**), a frame is ten bits.
+
+[^cite-tx]: AMD, 2026 [@ug585].
+
+**Predict.** At 115200 baud a bit lasts 8.68 µs, a frame 86.8 µs. Dividing 100 MHz by 868.06, rounded to 868, gives 115,207 baud (+0.006%); at 921,600 baud the divisor 109 costs −0.45%. The Zynq's UART divides the same way, and AMD tabulates its errors.[^cite-baud] A (`0x41`) goes out as 0, 1 0 0 0 0 0 1 0, 1. **Build.** A shift register and a bit timer:
+
+[^cite-baud]: AMD, 2026 [@ug585].
+
+```verilog
+module uart_tx #(parameter DIV = 868) (input wire clk,     // 100 MHz / 115200
+  input wire [7:0] data, input wire send, output reg tx = 1'b1, output wire busy);
+  reg [9:0] sh = 10'h3FF; reg [3:0] n = 0; reg [15:0] cnt = 0;  // frame, bits left, timer
+  assign busy = (n != 0);
+  always @(posedge clk) begin
+    if (n == 0) begin
+      if (send) begin sh <= {1'b1, data, 1'b0}; n <= 10; cnt <= 0; end  // stop, data, start
+    end else if (cnt == DIV - 1) begin cnt <= 0; sh <= {1'b1, sh[9:1]}; n <= n - 1'b1; end
+    else cnt <= cnt + 1'b1;
+    tx <= (n == 0) ? 1'b1 : sh[0];                      // LSB first
+  end
+endmodule
+```
+
+---
+
+```notes
+Simulation: 86.80 µs per frame, the bits of A exactly as predicted, and all 256 values through the receiver.
+- The figure: a virtual scope with decoding; pick a character and a rate.
+```
+
+**Simulate.** In Icarus Verilog the frame for A lasted 86.80 µs, and sampling the middle of each slot gave 0100000101: start, the bits of `0x41` LSB first, stop. Looped into the receiver below, all 256 byte values came back correct. Yosys estimates 54 LUTs, 30 flip-flops and 5 CARRY4.[^fig4-try]
+
+[^fig4-try]: **Try it:** pick a character and a baud rate. The frame follows the transmitter's rule; the decode line is what the scope should print.
+
+```p5
+// A virtual scope with UART decoding: the 8N1 frame of the chosen byte, LSB
+// first, at the chosen rate; divisor and error from rounding 100 MHz / baud.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 180, k = Math.min(1, W / 680);
+const CH = [["A", 0x41], ["U", 0x55], ["z", 0x7a], ["0", 0x30]];
+const BAUD = [[115200, 10], [921600, 1.5]];     // rate, µs per division
+let canvas, ci = 0, bi = 0;
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (n) => (SIDE - 18 - (n - 1) * 5) / n, px = (n, i) => W + 16 + i * (pw(n) + 5);
+const hit = (mx, my, n, y) => (my < y || my > y + 22 ? -1 : [...Array(n).keys()].findIndex((i) => mx >= px(n, i) && mx <= px(n, i) + pw(n)));
+const pill = (n, i, y, label, on, over) => {
+  p.noStroke(); p.fill(...theme.accent, on ? 255 : over ? 70 : 28); p.rect(px(n, i), y, pw(n), 22, 4);
+  p.fill(...(on ? theme.paper : theme.accent)); setFont(11, true); p.textAlign(p.CENTER, p.CENTER); p.text(label, px(n, i) + pw(n) / 2, y + 11);
+};
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(20); };
+p.mousePressed = () => { const [mx, my] = mouse(), a = hit(mx, my, 4, 1), b = hit(mx, my, 2, 28); if (a >= 0) ci = a; if (b >= 0) bi = b; };
+p.draw = () => {
+  const [mx, my] = mouse(), a = hit(mx, my, 4, 1), b = hit(mx, my, 2, 28);
+  p.cursor(a >= 0 || b >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const [rate, tb] = BAUD[bi], div = Math.round(1e8 / rate), real = 1e8 / div, bit = 1e6 / real;
+  const byte = CH[ci][1], bits = [0, ...[...Array(8).keys()].map((i) => (byte >> i) & 1), 1];
+  const SW = W - 4, SH = H - 52, dx = SW / 10, dy = SH / 6, t0 = tb;   // start edge one division in
+  p.stroke(...theme.soft, 70); p.strokeWeight(1);
+  for (let i = 0; i <= 10; i++) p.line(2 + i * dx, 2, 2 + i * dx, 2 + SH);
+  for (let j = 0; j <= 6; j++) p.line(2, 2 + j * dy, 2 + SW, 2 + j * dy);
+  const tx = (t) => 2 + (t / tb) * dx, vy = (v) => 2 + SH - (1 + v) * dy * 1.2;
+  const lvl = (t) => { const i = Math.floor((t - t0) / bit); return i < 0 || i > 9 ? 1 : bits[i]; };
+  p.noFill(); p.stroke(...theme.accent); p.strokeWeight(1.8); p.beginShape();
+  for (let t = 0; t <= 10 * tb; t += tb / 100) p.vertex(tx(t), vy(lvl(t) * 3.3 / 1.2));
+  p.endShape();
+  // bit labels and the decode bar
+  p.noStroke(); setFont(10.5 * k, false); p.textAlign(p.CENTER, p.CENTER);
+  bits.forEach((v, i) => {
+    const xm = tx(t0 + (i + 0.5) * bit);
+    if (xm > SW) return;
+    p.fill(...theme.soft); p.text(i === 0 ? "S" : i === 9 ? "P" : `${v}`, xm, vy(1.5));
+  });
+  const x1 = tx(t0), x2 = Math.min(tx(t0 + 10 * bit), SW);
+  p.fill(...theme.accent, 40); p.rect(x1, SH + 8, x2 - x1, 18, 3);
+  p.fill(...theme.ink); setFont(11 * k, true);
+  p.text(`0x${byte.toString(16).toUpperCase()}  '${CH[ci][0]}'`, (x1 + x2) / 2, SH + 17);
+  p.fill(...theme.soft); setFont(10 * k, false); p.textAlign(p.LEFT, p.TOP);
+  p.text(`CH1 1 V/div   ${tb} µs/div   trig ↓   decode UART ${rate} 8N1`, 2, SH + 32);
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  CH.forEach(([c], i) => pill(4, i, 1, c, i === ci, i === a));
+  BAUD.forEach(([r], i) => pill(2, i, 28, `${r}`, i === bi, i === b));
+  p.noStroke(); p.fill(...theme.ink); setFont(12.5 * Math.max(k, 0.85), false); p.textAlign(p.LEFT, p.TOP);
+  const err = (real / rate - 1) * 100;
+  p.text(`Divisor ${(1e8 / rate).toFixed(2)} → ${div}: ${Math.round(real)} baud, ${err >= 0 ? "+" : ""}${err.toFixed(3)}%. A bit lasts ${bit.toFixed(3)} µs and the frame ${(10 * bit).toFixed(1)} µs. Bits go out least significant first.`, W + 16, 58, SIDE - 18);
+};
+```
+
+Figure: A UART frame on a virtual scope with serial decoding: the 8N1 frame of the chosen character, following the transmitter's rule. Pick a character and a baud rate; the divisor and its error are computed from 100 MHz.
+
+---
+
+```notes
+Board: tx to ja[0], probed on CH1; Python writes the byte and a send bit, which the wrapper edge-detects into a one-clock pulse.
+- Scope settings: 10 µs/div, falling-edge trigger for the start bit, serial decode at 115200 8N1.
+- Without decode, read the bits by eye against the 8.68 µs grid.
+```
+
+**On the board.** `tx` goes to probe point `ja[0]` (CH1); an AXI GPIO carries the byte and a `send` bit, which a wrapper turns into a one-clock pulse with the edge detector of Section 15.1:
+
+```python
+g = ol.axi_gpio_4                              # ch1: [7:0] byte, bit 8 send
+def send(b):
+    g.channel1.write(b, 0x1FF); g.channel1.write(0x100 | b, 0x1FF); g.channel1.write(b, 0x1FF)
+send(0x41)
+```
+
+Set CH1 to 1 V/div and 10 µs/div, and trigger on a falling edge (the start bit) in single-shot mode. With serial decoding (UART, 115200 baud, 8 data bits, no parity, idle high, LSB first) the scope should read `0x41`; without it, count the bits against an 8.68 µs grid. **Explain.** A UART is a shift register and a timer; the divisor's rounding is the only error the sender adds. **Try next:** measure the bit at 921,600 baud with cursors and check the −0.45%.
+
+## The Receiver and Oversampling
+
+```notes
+The receiver has no clock from the sender: it re-times itself on every start edge.
+- 16 ticks per bit; wait 8 ticks to the middle of the start bit, then sample every 16.
+- The last sample is 9.5 bits after the edge: if the two rates differ by more than about 5%, it lands outside the stop bit.
+- Our divisor 54 makes our receiver 0.47% fast, so the window is lopsided: -5.4% to +5.1%.
+```
+
+The receiver has no clock from the sender. It finds the falling edge of the start bit, waits half a bit to reach its middle, then samples once per bit, so each sample lands mid-bit while the two clocks agree. It counts in **ticks** of 1/16 bit (**16x oversampling**); the Zynq's UART does the same by default, checks the start bit with three samples and takes a majority of three samples per bit.[^cite-rx]
+
+[^cite-rx]: AMD, 2026 [@ug585].
+
+**Predict.** The last sample, of the stop bit, comes 9.5 receiver bits after the start edge and must land inside the stop bit, which spans 9 to 10 sender bits. That bounds the mismatch to about $0.5/9.5 \approx 5.3\%$, less the uncertainty in finding the start edge: 1/16 bit for a receiver that looks only on ticks, one 10 ns clock here. The tick divisor $100\ \text{MHz}/(16 \times 115\,200) = 54.25$ rounds to 54, a receiver bit of 8.64 µs, 0.47% short, so the window is lopsided: a sender from about 5.4% slow to 5.1% fast.
+
+---
+
+```notes
+The RTL: a two-flop synchroniser, an edge detector, and a tick counter.
+- Simulation: an ideal sender whose bit is off by M percent, 200 random bytes back to back, M from -8% to +8% in quarter-percent steps.
+- Every byte right from -5.25% to +5.00%; from -5.50% and +5.25% on, wrong bytes and framing errors. The prediction said -5.4 and +5.1.
+```
+
+**Build.** Synchronize, find the edge, count ticks:
+
+```verilog
+module uart_rx #(parameter DIV16 = 54) (input wire clk, rx,   // 100 MHz / (16 x 115200)
+  output reg [7:0] data = 0, output reg valid = 0, output reg ferr = 0);
+  reg [2:0] s = 3'b111; reg [15:0] div = 0; reg [3:0] ph = 0, bitn = 0;  // bitn: 0 idle, 1 start, 2-9 data, 10 stop
+  wire tick = (div == DIV16 - 1);                 // 16 ticks per bit
+  always @(posedge clk) begin
+    s <= {s[1:0], rx}; valid <= 0; div <= tick ? 0 : div + 1'b1;   // two-flop synchroniser
+    if (bitn == 0) begin if (s[2] && !s[1]) begin bitn <= 1; ph <= 0; div <= 0; end end  // falling edge
+    else if (tick) begin
+      ph <= ph + 1'b1; if (ph == 15) bitn <= bitn + 1'b1;
+      if (ph == 7)                                // the middle of the bit
+        if (bitn == 1 && s[1]) bitn <= 0;         // a glitch, not a start
+        else if (bitn >= 2 && bitn <= 9) data <= {s[1], data[7:1]};
+        else if (bitn == 10) begin valid <= s[1]; ferr <= !s[1]; bitn <= 0; end
+    end
+  end
+endmodule
+```
+
+**Simulate.** An ideal sender, its bit off by $M$ = −8% to +8% in 0.25% steps, sent 200 random bytes back to back per step: every byte arrived intact from −5.25% to +5.00%; beyond, bytes went wrong with framing errors. Yosys: 39 LUTs, 37 flip-flops, 6 CARRY4.
+
+---
+
+```notes
+The figure: the receiver's samples drifting across the sender's bits as the error grows; the strip is the simulated sweep.
+- Board: make the mismatch by retuning FCLK0 from Python while a PC sends at exactly 115200.
+- The sample strobe on CH2 shows where the receiver looks.
+```
+
+Where the receiver samples, as the sender's error grows:[^fig5-try]
+
+[^fig5-try]: **Try it:** click the strip to set the sender's error. Dots are the receiver's samples on the sender's frame of `0x55`; amber ones land in the wrong bit.
+
+```p5
+// Where the receiver samples: the sender's frame of 0x55 with its bits M% longer
+// or shorter, and the receiver's samples, 8.64 µs apart (divisor 54) from the
+// start edge plus one clock. The strip below is the simulated sweep: every byte
+// right inside the green span, errors outside.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 170, k = Math.min(1, W / 680);
+const AMBER = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]), GREEN = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+const NOM = 1e6 / 115200, RXB = 864 / 100, BYTE = 0x55;
+const bits = [0, ...[...Array(8).keys()].map((i) => (BYTE >> i) & 1), 1];
+let canvas, m = 3;
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const SY = H - 40, SX0 = 30, SX1 = W - 30, sx = (v) => SX0 + ((v + 8) / 16) * (SX1 - SX0);
+const overStrip = (mx, my) => my > SY - 10 && my < SY + 22 && mx > SX0 - 5 && mx < SX1 + 5;
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(20); };
+p.mousePressed = () => { const [mx, my] = mouse(); if (overStrip(mx, my)) m = Math.max(-8, Math.min(8, Math.round((((mx - SX0) / (SX1 - SX0)) * 16 - 8) * 4) / 4)); };
+p.draw = () => {
+  const [mx, my] = mouse();
+  p.cursor(overStrip(mx, my) ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const bt = NOM * (1 + m / 100), span = 11 * NOM, X = (t) => 4 + (t / span) * (W - 8);
+  const top = 14, bot = 64;
+  // the sender's frame
+  p.noFill(); p.stroke(...theme.accent); p.strokeWeight(1.8); p.beginShape();
+  p.vertex(X(0), top);
+  bits.forEach((v, i) => { p.vertex(X(0.3 * NOM + i * bt), v ? top : bot); p.vertex(X(0.3 * NOM + (i + 1) * bt), v ? top : bot); });
+  p.vertex(X(span), top); p.endShape();
+  p.noStroke(); setFont(10 * k, false); p.textAlign(p.CENTER, p.TOP); p.fill(...theme.soft);
+  bits.forEach((v, i) => p.text(i === 0 ? "S" : i === 9 ? "P" : `d${i - 1}`, X(0.3 * NOM + (i + 0.5) * bt), bot + 4));
+  // the receiver's samples
+  let wrong = 0;
+  for (let i = 0; i < 10; i++) {
+    const t = 0.3 * NOM + 0.02 + (i + 0.5) * RXB, inBit = Math.floor((t - 0.3 * NOM) / bt), ok = inBit === i;
+    if (!ok) wrong++;
+    p.stroke(...(ok ? theme.ink : AMBER()), 120); p.strokeWeight(1); p.line(X(t), top - 6, X(t), bot + 2);
+    p.noStroke(); p.fill(...(ok ? theme.ink : AMBER())); p.circle(X(t), (top + bot) / 2, ok ? 7 : 9);
+  }
+  // the simulated sweep
+  p.noStroke(); p.fill(...theme.soft, 60); p.rect(SX0, SY, SX1 - SX0, 10, 2);
+  p.fill(...GREEN(), 200); p.rect(sx(-5.25), SY, sx(5.0) - sx(-5.25), 10, 2);
+  p.fill(...AMBER(), 160); p.rect(SX0, SY, sx(-5.5) - SX0, 10, 2); p.rect(sx(5.25), SY, SX1 - sx(5.25), 10, 2);
+  p.fill(...theme.accent); p.triangle(sx(m), SY - 2, sx(m) - 5, SY - 9, sx(m) + 5, SY - 9);
+  setFont(10 * k, false); p.fill(...theme.soft); p.textAlign(p.CENTER, p.TOP);
+  [-8, -4, 0, 4, 8].forEach((v) => p.text(`${v > 0 ? "+" : ""}${v}%`, sx(v), SY + 13));
+  p.textAlign(p.LEFT, p.BOTTOM); p.text("simulated: 200 bytes at each quarter percent", SX0, SY - 10);
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  p.noStroke(); p.textAlign(p.LEFT, p.TOP); setFont(12.5 * Math.max(k, 0.85), true); p.fill(...(wrong ? AMBER() : theme.accent));
+  p.text(`Sender ${m > 0 ? "+" : ""}${m.toFixed(2)}%`, W + 16, 4, SIDE - 18);
+  setFont(12.5 * Math.max(k, 0.85), false); p.fill(...theme.ink);
+  p.text(wrong ? `${wrong} of the 10 samples land in the wrong bit: the byte is wrong or the stop bit reads 0.`
+    : `All 10 samples land in their own bits. The receiver runs 0.47% fast, so its samples drift ${m > -0.47 ? "towards the start" : "towards the end"} of later bits.`, W + 16, 24, SIDE - 18);
+};
+```
+
+Figure: The receiver's samples on the sender's frame (`0x55`, drawn from the two bit times), with the simulated sweep below: every byte right in the green span, errors in amber. Click the strip to change the sender's error.
+
+**On the board.** Let a PC send at exactly 115,200 baud through a 3.3 V USB-serial adapter into `jb[0]`, and retune the receiver instead: PYNQ can set FCLK0 from Python.[^cite-setclk] Predicted: bytes correct for FCLK0 between about 94.6 and 105.1 MHz. Bring the sample strobe (`tick` at `ph == 7`) out on `ja[1]`: on CH2, at 20 µs/div triggered on the start bit, the strobes sit mid-bit and drift toward an edge as FCLK0 leaves 100 MHz. **Explain.** Re-timing on every start edge stops errors piling up beyond one frame: about 5% is the whole budget. **Try next:** sample only on ticks, as the Zynq's UART does, and predict the narrower window.
+
+[^cite-setclk]: PYNQ, 2022 [@pynq-ps].
+
+## Loopback and Talking to Python
+
+```notes
+Close the loop: bytes from Python on the PC, into the PL and back.
+- The echo design adds one to each byte, so a reply cannot be mistaken for a short circuit.
+- Two board routes: a PC with a USB-serial adapter and pyserial, or a jumper from TX to RX with AXI GPIO on both ends.
+- In simulation, cocotb lets the same Python play the PC.
+```
+
+The last step puts Python at both ends. The design returns every byte it receives plus one, so an echo cannot be mistaken for a wire shorting TX to RX:
+
+```verilog
+module uart_echo (input wire clk, rx, output wire tx);
+  wire [7:0] d; wire v, fe, busy;
+  uart_rx #(.DIV16(54)) r (.clk(clk), .rx(rx), .data(d), .valid(v), .ferr(fe));
+  uart_tx #(.DIV(868))  t (.clk(clk), .data(d + 8'd1), .send(v), .tx(tx), .busy(busy));
+endmodule
+```
+
+```mermaid
+%%{init: {"flowchart": {"useMaxWidth": false}}}%%
+flowchart LR
+  PC["Python on the PC (pyserial)"] -- "USB-serial adapter, 3.3 V" --> RX["jb[0]: uart_rx"]
+  RX --> INC["byte + 1"] --> TX["uart_tx: ja[0]"] -- "adapter" --> PC
+  NB["Jupyter on the board"] -. "or: AXI GPIO, with a jumper TX to RX" .-> RX
+```
+
+Figure: The round trip. The PC's Python sends through a USB-serial adapter and reads the echo; or Python on the board drives the transmitter and reads the receiver through AXI GPIO, with a jumper from TX to RX.
+
+---
+
+```notes
+Prediction for the round trip: PYNQ-Z1 comes back as QZOR.[2.
+- cocotb ran exactly that with Python coroutines as the PC: PASS.
+- Board: the adapter's TX to our RX and its RX to our TX, grounds joined; scope on both pins with decode shows the request and the reply one frame apart.
+- The board-only route: AXI GPIO loopback, all 256 values.
+```
+
+**Predict.** `PYNQ-Z1` comes back as `QZOR.[2`, each reply starting one frame after its request ends; at one byte per 86.8 µs, at most 11,520 bytes a second flow each way.
+
+**Simulate.** cocotb runs Python testbenches against the simulator;[^cite-cocotb] here Python coroutines played the PC, sending `PYNQ-Z1` bit by bit at exactly 115,200 baud into Icarus Verilog and decoding the replies mid-bit. It received `QZOR.[2` and passed. Yosys estimates 92 LUTs, 66 flip-flops and 13 CARRY4 for the echo.
+
+[^cite-cocotb]: cocotb contributors, 2026 [@cocotb].
+
+**On the board.** Join the adapter's TX to `jb[0]` (our RX), its RX to `ja[0]` (our TX), and the grounds. On the PC:
+
+```python
+import serial                                        # pip install pyserial
+with serial.Serial("/dev/ttyUSB0", 115200, timeout=1) as port:   # COM3 on Windows
+    port.write(b"PYNQ-Z1"); print(port.read(7))      # b'QZOR.[2' predicted
+```
+
+With two channels and decoding on both pins, the scope shows each request and its reply. Without an adapter, load a design with `uart_tx` and `uart_rx` on AXI GPIO, put a jumper from `ja[0]` to `jb[0]`, and send all 256 values from Jupyter through `MMIO` or `AxiGPIO`, checking each one that comes back.[^cite-mmio]
+
+[^cite-mmio]: PYNQ, 2022 [@pynq-mmio].
+
+**Explain.** An interface is a contract about time: both ends agree on the bit length, and the receiver re-times itself on every frame. **Try next:** add a parity bit and a FIFO in front of the transmitter, so Python can queue a whole string.
+
+## Checklist
+
+```notes
+What the owner should have after this section, each with its number.
+```
+
+- The scope decodes `0x41` from `send(0x41)`, and the frame measures 86.8 µs.
+- At 921,600 baud, the bit measures about 1.09 µs (divisor 109, −0.45%).
+- Sweeping FCLK0 from Python, bytes stay correct between about 94.6 and 105.1 MHz.
+- The sample strobe on CH2 sits mid-bit at 100 MHz.
+- The PC sends `PYNQ-Z1` and reads `QZOR.[2`; the AXI GPIO loopback returns all 256 values.

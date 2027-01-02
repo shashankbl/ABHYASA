@@ -1,0 +1,439 @@
+---
+title: Memory and Moving Data
+description: Block RAM and LUT RAM inferred from two templates and counted, a FIFO's flags tested at every corner and proved by induction, and a NumPy array moved through the PL by DMA with its throughput predicted
+date: 2027-01-01
+tags: [Digital Design, Hands-On]
+order: 2
+---
+
+```notes
+Section 16.2: memory you write in RTL, memory that queues, and memory the processor shares with the fabric.
+- Inference: one line of RTL decides block RAM or LUT RAM.
+- FIFO: the flags are where the bugs live; test the corners, then prove them.
+- DMA: a NumPy array through the PL and back, and what limits the rate.
+```
+
+## Inferring BRAM and LUT RAM
+
+```notes
+The rule: block RAM reads synchronously, LUT RAM asynchronously; write the read the way you want the memory.
+- Predict the primitives from the aspect ratios: 1K x 32 fits a RAMB36 as 1K x 36, 512 x 36 fits a RAMB18.
+- A SLICEM LUT holds 64 bits; RAM64M is 64 x 3 in four LUTs.
+- The budget: 140 RAMB36 and 53,200 LUTs in the Z-7020.
+```
+
+Both kinds of RAM write on the clock edge; **distributed (LUT) RAM** reads asynchronously and **block RAM** synchronously, and Vivado infers one or the other from how the read is written, unless the `RAM_STYLE` attribute says otherwise.[^cite-ug901] The circuits are in [Memories](/digital-design/memories).
+
+[^cite-ug901]: AMD, 2026 [@ug901].
+
+**Predict.** A RAMB36 can be 32K × 1 up to 1K × 36, or 512 × 72 in simple dual-port mode, and a RAMB18 up to 512 × 36.[^cite-ug473] So 1K × 32 should take one RAMB36, 4K × 32 four, and 2K × 8 one RAMB18. RAM64M packs 64 × 3 into four SLICEM LUTs,[^cite-ug474] so 64 × 8 needs three. The Z-7020 has 140 RAMB36 and 53,200 LUTs.[^cite-ds190]
+
+[^cite-ug473]: AMD, 2019 [@ug473].
+[^cite-ug474]: AMD, 2025 [@ug474].
+[^cite-ds190]: AMD, 2018 [@ds190].
+
+**Build.** Two templates, the same except for the read:
+
+```verilog
+module bram #(parameter W = 32, D = 1024) (input wire clk, we, input wire [$clog2(D)-1:0] wa, ra,
+                                           input wire [W-1:0] wd, output reg [W-1:0] rd);
+  reg [W-1:0] mem [0:D-1];
+  always @(posedge clk) begin if (we) mem[wa] <= wd; rd <= mem[ra]; end   // synchronous read
+endmodule
+module lutram #(parameter W = 8, D = 64) (input wire clk, we, input wire [$clog2(D)-1:0] wa, ra,
+                                          input wire [W-1:0] wd, output wire [W-1:0] rd);
+  reg [W-1:0] mem [0:D-1];
+  always @(posedge clk) if (we) mem[wa] <= wd;
+  assign rd = mem[ra];                                                     // asynchronous read
+endmodule
+```
+
+---
+
+```notes
+The Yosys table: every prediction held; note the small synchronous RAM that became LUT RAM plus flip-flops, and the cost of forcing a big RAM into LUTs.
+- The figure draws the primitives to scale against the chip's budget.
+- Board: Vivado's utilization report against this table; then a block RAM behind an AXI BRAM controller, written and read from NumPy.
+```
+
+**Simulate.** In Icarus Verilog both returned all 64 words written, the LUT RAM in the same cycle as its address, the block RAM after the next edge. Yosys's counts matched every prediction (Table 1); the surprises are instructive: a small synchronous RAM became LUT RAM with output flip-flops, and forcing 1K × 32 into LUTs cost 176 RAM64M plus 177 LUTs of read multiplexer, where one RAMB36 sufficed.
+
+Table: Memories inferred by Yosys (`synth_xilinx -family xc7`), run for these notes.
+
+| Depth × width | Read | Yosys result |
+| :-- | :-- | :-- |
+| 1024 × 32 | synchronous | 1 RAMB36E1 |
+| 4096 × 32 | synchronous | 4 RAMB36E1 |
+| 512 × 72 | synchronous | 1 RAMB36E1 |
+| 512 × 36 | synchronous | 1 RAMB18E1 |
+| 2048 × 8 | synchronous | 1 RAMB18E1 |
+| 64 × 16 | synchronous | 6 RAM64M + 16 flip-flops |
+| 64 × 16, `RAM_STYLE = "block"` | synchronous | 1 RAMB18E1 |
+| 64 × 8 | asynchronous | 3 RAM64M |
+| 256 × 8 | asynchronous | 12 RAM64M + 12 LUTs |
+| 1024 × 32, `RAM_STYLE = "distributed"` | synchronous | 176 RAM64M + 177 LUTs + 32 flip-flops |
+
+**On the board.** Vivado's utilization report after synthesis should show the same primitives. A block RAM runs to 388 MHz at speed grade -1 in write-first mode.[^cite-bramfmax] To use one from Python, put a block memory behind an AXI BRAM controller, then write a NumPy array through `MMIO` and read it back.[^fig10-try]
+
+[^cite-bramfmax]: AMD, 2020 [@ds187].
+[^fig10-try]: **Try it:** pick a memory. Squares are the primitives Yosys chose, drawn to scale; the bars are its share of the Z-7020.
+
+```p5
+// The primitives Yosys chose for each memory, drawn to scale: a RAMB36 holds
+// 36 Kb, a RAMB18 half that, a RAM64M 192 bits in four LUTs. Bars: the share of
+// the Z-7020's 140 RAMB36 and 53,200 LUTs (DS190).
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 180, k = Math.min(1, W / 680);
+const MEMS = [
+  { n: "1K×32", bits: 32768, b36: 1, b18: 0, r64: 0, lut: 0, how: "synchronous read: one RAMB36 as 1K × 36" },
+  { n: "4K×32", bits: 131072, b36: 4, b18: 0, r64: 0, lut: 0, how: "synchronous read: four RAMB36" },
+  { n: "2K×8", bits: 16384, b36: 0, b18: 1, r64: 0, lut: 0, how: "synchronous read: one RAMB18 as 2K × 9" },
+  { n: "64×8", bits: 512, b36: 0, b18: 0, r64: 3, lut: 0, how: "asynchronous read: three RAM64M, 12 LUTs" },
+  { n: "256×8", bits: 2048, b36: 0, b18: 0, r64: 12, lut: 12, how: "asynchronous read: 12 RAM64M and 12 LUTs to pick the row" },
+  { n: "1K×32 LUT", bits: 32768, b36: 0, b18: 0, r64: 176, lut: 177, how: "forced distributed: 176 RAM64M and a 177-LUT read multiplexer" },
+];
+const AMBER = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]), GREEN = () => (theme.dark ? [110, 205, 150] : [36, 135, 82]);
+let canvas, mi = 0;
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (SIDE - 28) / 3, px = (i) => W + 16 + (i % 3) * (pw + 5), py = (i) => 1 + Math.floor(i / 3) * 27;
+const hit = (mx, my) => MEMS.findIndex((_, i) => mx >= px(i) && mx <= px(i) + pw && my >= py(i) && my <= py(i) + 22);
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(20); };
+p.mousePressed = () => { const h = hit(...mouse()); if (h >= 0) mi = h; };
+p.draw = () => {
+  const [mx, my] = mouse(), h = hit(mx, my);
+  p.cursor(h >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const m = MEMS[mi], S = 56 * Math.max(k, 0.7);                 // a RAMB36 is S x S
+  let x = 6, y = 10;
+  const tile = (w, hgt, col, label) => {
+    if (x + w > W * 0.62) { x = 6; y += hgt + 4; }
+    p.stroke(...col); p.strokeWeight(1); p.fill(...col, 60); p.rect(x, y, w, hgt, 2);
+    if (label) { p.noStroke(); p.fill(...theme.ink); setFont(9.5 * k, false); p.textAlign(p.CENTER, p.CENTER); p.text(label, x + w / 2, y + hgt / 2); }
+    x += w + 4;
+  };
+  for (let i = 0; i < m.b36; i++) tile(S, S, theme.accent, "36 Kb");
+  for (let i = 0; i < m.b18; i++) tile(S, S / 2, theme.accent, "18 Kb");
+  const r = Math.max(3, S * Math.sqrt(192 / 36864)), rr = Math.max(r, 6);  // to scale, with a floor
+  for (let i = 0; i < m.r64; i++) { if (x + rr > W * 0.62) { x = 6; y += rr + 3; } p.noStroke(); p.fill(...GREEN(), 200); p.rect(x, y, rr, rr, 1); x += rr + 2; }
+  if (m.lut) { y += rr + 8; x = 6; p.noStroke(); p.fill(...theme.soft); setFont(10 * k, false); p.textAlign(p.LEFT, p.TOP); p.text(`+ ${m.lut} LUTs of read multiplexer`, x, y); }
+  // budget bars
+  const BX = W * 0.66, BW = W - BX - 8, bar = (yy, frac, label, col) => {
+    p.noStroke(); p.fill(...theme.soft, 50); p.rect(BX, yy, BW, 12, 2);
+    p.fill(...col); p.rect(BX, yy, Math.max(1, BW * Math.min(1, frac)), 12, 2);
+    p.fill(...theme.ink); setFont(10.5 * k, false); p.textAlign(p.LEFT, p.BOTTOM); p.text(label, BX, yy - 2);
+  };
+  const b36 = m.b36 + m.b18 / 2, luts = 4 * m.r64 + m.lut;
+  bar(34, b36 / 140, `block RAM: ${b36} of 140 RAMB36 (${((100 * b36) / 140).toFixed(1)}%)`, theme.accent);
+  bar(80, luts / 53200, `LUTs: ${luts} of 53,200 (${((100 * luts) / 53200).toFixed(2)}%)`, GREEN());
+  p.noStroke(); p.fill(...theme.soft); setFont(10.5 * k, false); p.textAlign(p.LEFT, p.TOP);
+  p.text(`${m.bits.toLocaleString("en")} bits stored`, BX, 104);
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  MEMS.forEach((q, i) => {
+    p.noStroke(); p.fill(...theme.accent, i === mi ? 255 : i === h ? 70 : 28); p.rect(px(i), py(i), pw, 22, 4);
+    p.fill(...(i === mi ? theme.paper : theme.accent)); setFont(10.5, true); p.textAlign(p.CENTER, p.CENTER); p.text(q.n, px(i) + pw / 2, py(i) + 11);
+  });
+  p.noStroke(); p.fill(...theme.ink); setFont(12.5 * Math.max(k, 0.85), false); p.textAlign(p.LEFT, p.TOP);
+  p.text(`${m.n}: ${m.how}.`, W + 16, 60, SIDE - 18);
+};
+```
+
+Figure: The primitives Yosys chose for six memories, drawn to scale (a RAMB36 is 36 Kb; a RAM64M 192 bits in four LUTs), with their share of the Z-7020. Pick a memory.
+
+**Explain.** Write the read the way you want the memory: a register on the read is a block RAM. **Try next:** add a second registered stage on the block RAM's output and find in Vivado's report whether it moved into the RAMB36.
+
+## A FIFO and Its Flags
+
+```notes
+The FIFO stores data anyone can get right; the flags are where the bugs live.
+- With a count, full is count 16 and empty is count 0; the corners are writes at full, reads at empty, and both at once.
+- Test: a random run against a model queue that forces every corner many times.
+- Proof: count never exceeds 16 and the pointers agree with the count, by induction.
+```
+
+A synchronous FIFO is a RAM with two pointers and the flags that stop a write when it is full and a read when it is empty. The data path is easy; the bugs live in the flags, at the corners: a write when full, a read when empty, and both at once at either end.
+
+**Predict.** With a count of the words held, full is `count == 16` and empty `count == 0`. A write when full and a read when empty are refused; a write and a read together leave the count unchanged, except that at full only the read happens (count 15) and at empty only the write (count 1). The promises to prove, in `fifo_props.vh`:
+
+```verilog
+reg init = 1; always @(posedge clk) init <= 0;
+always @(*) if (init) assume (rst);              // start from reset
+always @(*) if (!init) begin
+  assert (count <= (1 << A));                    // never over
+  assert (wp == rp + count[A-1:0]);              // pointers agree with the count
+  assert (!(full && empty));
+end
+```
+
+---
+
+```notes
+The RTL: refuse, never corrupt; the properties are included only for the formal tool.
+- Results: 20,000 cycles against the model, no mismatch, every corner hit hundreds of times.
+- Formal: BMC 40 steps and induction both pass; drop the full check and it fails at step 18, the seventeenth write.
+```
+
+**Build.** Refuse, never corrupt:
+
+```verilog
+module fifo #(parameter W = 8, A = 4, AF = 12) (input wire clk, rst, we, re, input wire [W-1:0] wd,
+  output wire [W-1:0] rd, output wire full, empty, afull, output reg [A:0] count = 0);
+  reg [W-1:0] mem [0:(1<<A)-1]; reg [A-1:0] wp = 0, rp = 0;
+  wire push = we && !full, pop = re && !empty;   // refuse, never corrupt
+  always @(posedge clk)
+    if (rst) begin wp <= 0; rp <= 0; count <= 0; end
+    else begin
+      if (push) begin mem[wp] <= wd; wp <= wp + 1'b1; end
+      if (pop) rp <= rp + 1'b1;
+      count <= count + push - pop;
+    end
+  assign rd = mem[rp]; assign full = (count == (1 << A)); assign empty = (count == 0); assign afull = (count >= AF);
+`ifdef FORMAL
+  `include "fifo_props.vh"                       // the properties, for the formal tool only
+`endif
+endmodule
+```
+
+**Simulate.** 20,000 cycles in Icarus Verilog against a model queue: 9649 pushes, 9646 pops, no mismatch in data, count or flags, with 331 writes at full, 350 reads at empty and 321 push-and-pops at the ends. Formally (SymbiYosys's engine, `yosys-smtbmc` with Z3[^cite-sby]) the bound held for 40 steps and induction succeeded; without the full check it failed at step 18, the seventeenth write. Yosys: 13 LUTs, 2 RAM32M, 13 flip-flops.
+
+[^cite-sby]: YosysHQ, 2023 [@sby].
+
+---
+
+```notes
+The figure steps through the corner cases on the ring.
+- Board: push from Python until full, one more write refused, then drain in order; full and empty on the scope.
+```
+
+The corners, one by one:[^fig11-try]
+
+[^fig11-try]: **Try it:** step through the corner cases. Slots fill clockwise; the arrows are the pointers.
+
+```p5
+// A 16-entry FIFO as a ring: filled slots in the accent, the write pointer (W)
+// and read pointer (R) as arrows, the count and flags beside. The steps are the
+// corner cases of the test, with the same refuse-never-corrupt rule as the RTL.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 200, k = Math.min(1, W / 680), N = 16;
+const AMBER = () => (theme.dark ? [240, 175, 85] : [196, 112, 12]);
+const STEPS = [
+  { name: "Empty", ops: [], say: "Reset: count 0, empty. The pointers meet." },
+  { name: "Read at empty", ops: [[0, 1]], say: "A read when empty is refused: the read pointer stays, the count stays 0." },
+  { name: "Both at empty", ops: [[1, 1]], say: "A write and a read together at empty: only the write happens. Count 1." },
+  { name: "Fill", ops: Array(15).fill([1, 0]), say: "Fifteen more writes: count 16, full. The write pointer has come round to the read pointer." },
+  { name: "Write at full", ops: [[1, 0]], say: "A write when full is refused: nothing is overwritten. Count stays 16." },
+  { name: "Both at full", ops: [[1, 1]], say: "A write and a read together at full: only the read happens. Count 15." },
+  { name: "Drain", ops: Array(15).fill([0, 1]), say: "Fifteen reads return the words in the order written. Empty again." },
+];
+let canvas, step = 0, fifo;
+const run = (upto) => {
+  const f = { q: [], wp: 0, rp: 0, next: 0, refused: false };
+  for (let s = 0; s <= upto; s++) STEPS[s].ops.forEach(([w, r]) => {
+    const full = f.q.length === N, empty = f.q.length === 0;
+    const push = w && !full, pop = r && !empty;
+    f.refused = (w && full) || (r && empty);
+    if (pop) { f.q.shift(); f.rp = (f.rp + 1) % N; }
+    if (push) { f.q.push(f.next++); f.wp = (f.wp + 1) % N; }
+  });
+  return f;
+};
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const BX = (i) => W + 16 + i * 62;
+const btnAt = (mx, my) => (my < 1 || my > 23 ? -1 : [0, 1].findIndex((i) => mx >= BX(i) && mx <= BX(i) + 56));
+const perCol = Math.ceil(STEPS.length / 2), colW = (SIDE - 18) / 2;
+const stepHit = (mx, my) => { if (mx < W + 16 || my < 30 || my > 30 + perCol * 15) return -1; const c = Math.floor((mx - W - 16) / colW), r = Math.floor((my - 30) / 15), i = c * perCol + r; return i < STEPS.length ? i : -1; };
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(20); fifo = run(0); };
+p.mousePressed = () => {
+  const [mx, my] = mouse(), b = btnAt(mx, my), s = stepHit(mx, my);
+  if (b === 0 && step > 0) step--; if (b === 1 && step < STEPS.length - 1) step++; if (s >= 0) step = s;
+  fifo = run(step);
+};
+p.draw = () => {
+  const [mx, my] = mouse(), b = btnAt(mx, my), sh = stepHit(mx, my);
+  p.cursor(b >= 0 || sh >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const cx = W * 0.3, cy = H / 2 + 4, R1 = Math.min(H * 0.42, W * 0.25), R0 = R1 * 0.62;
+  for (let i = 0; i < N; i++) {
+    const a0 = -Math.PI / 2 + (i * 2 * Math.PI) / N, a1 = a0 + (2 * Math.PI) / N;
+    const held = fifo.q.length && ((i - fifo.rp + N) % N) < fifo.q.length;
+    p.stroke(...theme.soft); p.strokeWeight(1); p.fill(...(held ? theme.accent : theme.paper), held ? 170 : 255);
+    p.beginShape();
+    for (let t = 0; t <= 8; t++) p.vertex(cx + R1 * Math.cos(a0 + ((a1 - a0) * t) / 8), cy + R1 * Math.sin(a0 + ((a1 - a0) * t) / 8));
+    for (let t = 8; t >= 0; t--) p.vertex(cx + R0 * Math.cos(a0 + ((a1 - a0) * t) / 8), cy + R0 * Math.sin(a0 + ((a1 - a0) * t) / 8));
+    p.endShape(p.CLOSE);
+    if (held) { const am = (a0 + a1) / 2, v = fifo.q[(i - fifo.rp + N) % N]; p.noStroke(); p.fill(...theme.paper); setFont(9.5 * k, true); p.textAlign(p.CENTER, p.CENTER); p.text(v, cx + ((R0 + R1) / 2) * Math.cos(am), cy + ((R0 + R1) / 2) * Math.sin(am)); }
+  }
+  const arrow = (idx, label, col, r) => {
+    const a = -Math.PI / 2 + ((idx + 0.5) * 2 * Math.PI) / N;
+    p.stroke(...col); p.strokeWeight(2); p.line(cx + r * Math.cos(a), cy + r * Math.sin(a), cx + (R0 - 2) * Math.cos(a), cy + (R0 - 2) * Math.sin(a));
+    p.noStroke(); p.fill(...col); setFont(11 * k, true); p.textAlign(p.CENTER, p.CENTER); p.text(label, cx + (r - 8) * Math.cos(a), cy + (r - 8) * Math.sin(a));
+  };
+  arrow(fifo.wp, "W", AMBER(), R0 * 0.45); arrow(fifo.rp, "R", theme.accent, R0 * 0.75);
+  // count and flags
+  const FX = W * 0.66, n = fifo.q.length;
+  const flag = (y, label, on) => { p.stroke(...theme.soft); p.strokeWeight(1); p.fill(...(on ? theme.accent : theme.paper)); p.circle(FX + 6, y, 11); p.noStroke(); p.fill(...theme.ink); setFont(11.5 * k, on); p.textAlign(p.LEFT, p.CENTER); p.text(label, FX + 18, y); };
+  p.noStroke(); p.fill(...theme.ink); setFont(13 * k, true); p.textAlign(p.LEFT, p.TOP); p.text(`count ${n}`, FX, 20);
+  flag(56, "full", n === N); flag(78, "afull (≥ 12)", n >= 12); flag(100, "empty", n === 0);
+  if (fifo.refused && step > 0) { p.noStroke(); p.fill(...AMBER()); setFont(11.5 * k, true); p.text("refused", FX, 122); }
+  // column
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  ["Back", "Next"].forEach((l, i) => {
+    const off = (i === 0 && step === 0) || (i === 1 && step === STEPS.length - 1);
+    p.noStroke(); p.fill(...theme.accent, off ? 12 : i === b ? 70 : 28); p.rect(BX(i), 1, 56, 22, 4);
+    p.fill(...theme.accent, off ? 90 : 255); setFont(11, true); p.textAlign(p.CENTER, p.CENTER); p.text(l, BX(i) + 28, 12);
+  });
+  STEPS.forEach((s, i) => {
+    setFont(11.5 * Math.max(k, 0.85), i === step); p.noStroke(); p.textAlign(p.LEFT, p.TOP);
+    p.fill(...(i === step ? theme.accent : i < step ? theme.ink : theme.soft));
+    p.text(`${i + 1}  ${s.name}`, W + 16 + Math.floor(i / perCol) * colW, 32 + (i % perCol) * 15);
+  });
+  const ly = 32 + perCol * 15 + 8;
+  p.stroke(...theme.soft, 90); p.line(W + 16, ly - 5, width - 4, ly - 5);
+  p.noStroke(); p.fill(...theme.ink); setFont(12.5 * Math.max(k, 0.85), false); p.text(STEPS[step].say, W + 16, ly, SIDE - 18);
+};
+```
+
+Figure: The FIFO's corner cases on its ring of 16 slots, with the same refuse-never-corrupt rule as the RTL. Step through, or click a step.
+
+**On the board.** Wire the FIFO between two AXI GPIO channels (write data and strobes out; read data, count and flags in) and bring `full` and `empty` to `ja[0]` and `ja[1]` (CH1, CH2). From Python, write until `full`, write once more and check the count stays 16, then read all 16 and check the order. On the scope, trigger on the rising edge of `full`. **Explain.** A flag is a promise about the count; prove the promise, and the data takes care of itself. **Try next:** register the flags (compute them from the next count) and re-run the proof.
+
+## DMA from Python
+
+```notes
+The processor and the fabric share DRAM; a DMA engine moves arrays between them while Python waits.
+- The ceiling: a 32-bit stream at 100 MHz is 400 MB/s; AMD measured 399 MB/s reading and 299 MB/s writing at 100 MHz.
+- Python adds a fixed cost per call, so small arrays are slow; fit t = t0 + n / B.
+- PYNQ's default limit is a 14-bit length: 16 KB per transfer unless the register is widened.
+```
+
+`MMIO` moves one 32-bit word per transaction: fine for registers, slow for arrays. An **AXI DMA** reads an array from memory given by `allocate`, streams it through the PL and writes the result back, while Python waits; PYNQ drives it in simple mode, and the stream must assert TLAST on its last word.[^cite-pynq-dma]
+
+[^cite-pynq-dma]: PYNQ, 2022 [@pynq-dma].
+
+**Predict.** A 32-bit stream at 100 MHz carries at most 400 MB/s. AMD measured 399.04 MB/s reading (MM2S) and 298.59 MB/s writing (S2MM) for 10,000-byte transfers at 100 MHz,[^cite-pg021] so a loop through the PL should settle near 300 MB/s for large arrays. Each call also pays a fixed Python cost $t_0$: $t(n) \approx t_0 + n/B$, and arrays shorter than $t_0 B$ run at under half speed.
+
+[^cite-pg021]: AMD, 2025 [@pg021].
+
+**Build.** Between MM2S and S2MM, a one-register stream stage that adds 1, so the result proves the data went through the PL:
+
+```verilog
+module axis_inc (input wire clk, rstn,
+  input  wire [31:0] s_tdata, input wire s_tvalid, s_tlast, output wire s_tready,
+  output reg  [31:0] m_tdata, output reg m_tvalid, m_tlast, input wire m_tready);
+  assign s_tready = !m_tvalid || m_tready;       // room, or the word leaves now
+  always @(posedge clk)
+    if (!rstn) m_tvalid <= 1'b0;
+    else if (s_tready) begin
+      m_tvalid <= s_tvalid; m_tdata <= s_tdata + 1; m_tlast <= s_tlast;
+    end
+endmodule
+```
+
+---
+
+```notes
+Simulation with cocotb: random valid and ready on both sides; every word +1, in order, TLAST on the last; one word per clock when nothing stalls.
+- The figure is the model t = t0 + n/B: pick B from AMD's numbers and a made-up t0.
+- Board: the Python cell, timing four sizes; fit t0 and B with polyfit.
+```
+
+**Simulate.** A cocotb test drove 4096 random words with random `valid` and `ready` on both sides: every word came out plus one, in order, with TLAST on the last only. With no stalls the stage passed one word per clock, 400 MB/s at 100 MHz; with `valid` or `ready` at 50% about half of that. Yosys estimates 2 LUTs, 34 flip-flops and 8 CARRY4.[^fig12-try]
+
+[^fig12-try]: **Try it:** pick a rate and a per-call cost. The rates are AMD's measurements; the costs are made up, for you to replace with your fit.
+
+```p5
+// Throughput against transfer size for t(n) = t0 + n / B: B is AMD's measured
+// rate for one channel at 100 MHz, t0 a made-up fixed cost per Python call.
+// Log scale in size; the dashed line is PYNQ's default 16 KB limit.
+const SIDE = Math.round(Math.min(270, Math.max(180, width * 0.27))), W = width - SIDE - 14;
+const H = 180, k = Math.min(1, W / 680);
+const BS = [[399.04, "MM2S 399"], [298.59, "S2MM 299"]], T0 = [20, 100, 500];   // MB/s; µs
+let canvas, bi = 1, ti = 1;
+const setFont = (size, bold) => { p.textFont("Lato"); p.textStyle(bold ? p.BOLD : p.NORMAL); p.textSize(size); };
+const mouse = () => {
+  const box = canvas.getBoundingClientRect();
+  return [((p.winMouseX - box.left) * width) / box.width, ((p.winMouseY - box.top) * H) / box.height];
+};
+const pw = (n) => (SIDE - 18 - (n - 1) * 5) / n, px = (n, i) => W + 16 + i * (pw(n) + 5);
+const hit = (mx, my, n, y) => (my < y || my > y + 22 ? -1 : [...Array(n).keys()].findIndex((i) => mx >= px(n, i) && mx <= px(n, i) + pw(n)));
+const pill = (n, i, y, label, on, over) => {
+  p.noStroke(); p.fill(...theme.accent, on ? 255 : over ? 70 : 28); p.rect(px(n, i), y, pw(n), 22, 4);
+  p.fill(...(on ? theme.paper : theme.accent)); setFont(11, true); p.textAlign(p.CENTER, p.CENTER); p.text(label, px(n, i) + pw(n) / 2, y + 11);
+};
+const L = 44, R = W - 8, T = 10, B = H - 34;
+const lx = (bytes) => L + ((Math.log10(bytes) - 3) / (Math.log10(64e6) - 3)) * (R - L), ly = (mbs) => B - (mbs / 420) * (B - T);
+p.setup = () => { canvas = p.createCanvas(width, H).elt; p.frameRate(20); };
+p.mousePressed = () => { const [mx, my] = mouse(), a = hit(mx, my, 2, 1), b = hit(mx, my, 3, 28); if (a >= 0) bi = a; if (b >= 0) ti = b; };
+p.draw = () => {
+  const [mx, my] = mouse(), a = hit(mx, my, 2, 1), b = hit(mx, my, 3, 28);
+  p.cursor(a >= 0 || b >= 0 ? p.HAND : p.ARROW);
+  p.background(...theme.paper);
+  const Bm = BS[bi][0], t0 = T0[ti], rate = (n) => n / (t0 + n / Bm);      // bytes / µs = MB/s
+  p.stroke(...theme.soft, 120); p.strokeWeight(1); p.line(L, T, L, B); p.line(L, B, R, B);
+  p.noStroke(); p.fill(...theme.soft); setFont(10 * k, false); p.textAlign(p.CENTER, p.TOP);
+  [[1e3, "1 KB"], [16384, "16 KB"], [1e6, "1 MB"], [64e6, "64 MB"]].forEach(([v, l]) => p.text(l, lx(v), B + 4));
+  p.textAlign(p.RIGHT, p.CENTER); [0, 100, 200, 300, 400].forEach((v) => p.text(v, L - 4, ly(v)));
+  p.push(); p.translate(10, (T + B) / 2); p.rotate(-Math.PI / 2); p.textAlign(p.CENTER, p.CENTER); p.text("MB/s", 0, 0); p.pop();
+  p.stroke(...theme.soft); p.drawingContext.setLineDash([3, 3]); p.line(lx(16384), T, lx(16384), B); p.line(L, ly(Bm), R, ly(Bm)); p.drawingContext.setLineDash([]);
+  p.noFill(); p.stroke(...theme.accent); p.strokeWeight(2); p.beginShape();
+  for (let e = 3; e <= Math.log10(64e6) + 1e-9; e += 0.02) p.vertex(lx(10 ** e), ly(rate(10 ** e)));
+  p.endShape();
+  const half = t0 * Bm; p.noStroke(); p.fill(...theme.accent); p.circle(lx(half), ly(Bm / 2), 8);
+  p.stroke(...theme.accent, 90); p.strokeWeight(1); p.line(W + 7, 0, W + 7, H);
+  BS.forEach(([_, l], i) => pill(2, i, 1, l, i === bi, i === a));
+  T0.forEach((t, i) => pill(3, i, 28, `t0 ${t} µs`, i === ti, i === b));
+  p.noStroke(); p.fill(...theme.ink); setFont(12.5 * Math.max(k, 0.85), false); p.textAlign(p.LEFT, p.TOP);
+  const kb = (x) => (x >= 1e6 ? `${(x / 1e6).toFixed(1)} MB` : `${Math.round(x / 1024)} KB`);
+  p.text(`Half speed at ${kb(half)} (the dot): below it the fixed cost dominates. At PYNQ's default 16 KB limit: ${rate(16384).toFixed(0)} MB/s. At 64 MB: ${rate(64e6).toFixed(0)} MB/s.`, W + 16, 58, SIDE - 18);
+};
+```
+
+Figure: Predicted throughput against transfer size, $n/(t_0 + n/B)$, with $B$ from AMD's measurements at 100 MHz and $t_0$ made up. Pick a rate and a cost; the dot is half speed.
+
+---
+
+```notes
+Board: the block design, the 26-bit length register, and the Python cell timing four sizes.
+- Fit t0 and B with polyfit: B should come out near 300 MB/s; t0 is your board's own.
+```
+
+**On the board.** The block design: the Zynq PS with an HP port (32 or 64 bits wide, with 1 KB FIFOs),[^cite-hp] an AXI DMA in simple mode, and `axis_inc` between its stream ports. PYNQ's DMA defaults to a 14-bit length register, 16 KB per transfer;[^cite-pynq-len] set it to 26 bits (64 MB), its maximum.[^cite-pg021-len] Then in Jupyter:
+
+[^cite-hp]: AMD, 2026 [@ug585].
+[^cite-pynq-len]: PYNQ, 2022 [@pynq-dma].
+[^cite-pg021-len]: AMD, 2025 [@pg021].
+
+```python
+import time, numpy as np
+from pynq import allocate
+dma = ol.axi_dma_0
+for n in [1 << 10, 1 << 14, 1 << 18, 1 << 22]:              # words: 4 KB to 16 MB
+    a = allocate(shape=(n,), dtype=np.uint32); b = allocate(shape=(n,), dtype=np.uint32)
+    a[:] = np.arange(n, dtype=np.uint32)
+    t = time.perf_counter()
+    dma.sendchannel.transfer(a); dma.recvchannel.transfer(b)
+    dma.sendchannel.wait(); dma.recvchannel.wait()
+    dt = time.perf_counter() - t
+    assert np.array_equal(b, a + 1)
+    print(f"{4 * n:>9} bytes  {dt * 1e6:9.1f} us  {4 * n / dt / 1e6:6.1f} MB/s")
+```
+
+Fit `np.polyfit(bytes, seconds, 1)`: the slope is $1/B$ and the intercept $t_0$. Predicted: $B$ near 300 MB/s. **Explain.** Bandwidth is for large transfers; every transfer first pays its fixed cost. **Try next:** widen the stream to 64 bits to match the HP port and predict the new ceiling.
+
+## Checklist
+
+```notes
+What the owner should have after this section, each with its number.
+```
+
+- Vivado's utilization matches Table 1: one RAMB36 for 1K × 32, three RAM64M for 64 × 8.
+- A NumPy array written to block RAM through `MMIO` reads back equal.
+- The FIFO refuses the seventeenth write and returns 0–15 in order; the proof passes and the bugged version fails.
+- The DMA loop returns `a + 1` at every size; the fit gives $B$ near 300 MB/s and a $t_0$ of your board's own.
